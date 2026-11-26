@@ -1,0 +1,2059 @@
+package cn.adgry.maling.ui.screens
+
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.IconButton
+import androidx.compose.runtime.LaunchedEffect
+import android.content.Intent
+import android.provider.Settings
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.activity.compose.rememberLauncherForActivityResult
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Notes
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Accessibility
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Feedback
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.School
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.material.icons.filled.Construction
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.PrivacyTip
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import cn.adgry.maling.AppViewModel
+import cn.adgry.maling.agent.ToolDef
+import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.data.ThemePrefsData
+import cn.adgry.maling.shell.ShellAccess
+import cn.adgry.maling.theme.PresetThemes
+import cn.adgry.maling.util.AppConfig
+import cn.adgry.maling.util.AppUpdate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(vm: AppViewModel) {
+    val settings by vm.settings.collectAsState(initial = cn.adgry.maling.data.AppSettings())
+    var page by remember { mutableStateOf("root") }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var importing by remember { mutableStateOf(false) }
+
+    // 聊天记录导入（v0.4.6）：RikkaHub zip / Chatbox JSON / 通用 messages JSON，格式自动嗅探
+    val importPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importing = true
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            val result = runCatching {
+                ctx.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                cn.adgry.maling.data.ChatImporter.import(ctx, uri, vm.sessionRepo)
+            }.getOrElse { cn.adgry.maling.data.ChatImporter.ImportResult(0, 0, "导入失败：${it.message}") }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                importing = false
+                vm.toast.value = if (result.sessions > 0) "已导入 ${result.detail}" else result.detail
+            }
+        }
+    }
+
+    Scaffold(topBar = {
+        TopAppBar(title = {
+            Text(when (page) {
+                "theme" -> "主题与字体"
+                "tools" -> "工具与权限"
+                "prompt" -> "系统提示词"
+                "stats" -> "使用统计"
+                "skills" -> "技能"
+                "about" -> "关于"
+                else -> "设置"
+            })
+        }, navigationIcon = {
+            if (page != "root") IconButton(onClick = { page = "root" }) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+            }
+        })
+    }) { padding ->
+        // 页面跳转请求（如 /stats → stats 子页）
+        LaunchedEffect(Unit) {
+            vm.settingsPageRequest.collect { req ->
+                if (req != null) {
+                    page = req
+                    vm.settingsPageRequest.value = null
+                }
+            }
+        }
+        when (page) {
+            "theme" -> ThemePage(vm, settings, Modifier.padding(padding))
+            "tools" -> ToolsPermPage(vm, settings, Modifier.padding(padding))
+            "prompt" -> PromptPage(vm, settings, Modifier.padding(padding))
+            "stats" -> cn.adgry.maling.ui.screens.StatsScreen(vm) { page = "root" }
+            "skills" -> SkillsPage(vm) { page = "root" }
+            "about" -> AboutPage(Modifier.padding(padding)) { page = "root" }
+            else -> Column(
+                Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                // Claude 风格设置卡：大圆角白卡 + 行间细分隔线
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
+                ) {
+                    ListItem(
+                        headlineContent = { Text("技能 Skills") },
+                        supportingContent = { Text("SKILL.md 技能包 · 安装/开关/删除") },
+                        leadingContent = { Icon(Icons.Filled.School, null) },
+                        modifier = Modifier.clickable { page = "skills" },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("使用统计") },
+                        supportingContent = { Text("消息热力图 · 今日/累计数据") },
+                        leadingContent = { Icon(Icons.Filled.BarChart, null) },
+                        modifier = Modifier.clickable { page = "stats" },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("导入聊天记录") },
+                        supportingContent = { Text("RikkaHub 备份 zip · Chatbox JSON · 通用 messages JSON") },
+                        leadingContent = { Icon(Icons.Filled.FileDownload, null) },
+                        modifier = Modifier.clickable { importPicker.launch(arrayOf("*/*")) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("主题与字体") },
+                        supportingContent = { Text("预设主题 · 深色模式 · AMOLED · 字体") },
+                        leadingContent = { Icon(Icons.Filled.Palette, null) },
+                        modifier = Modifier.clickable { page = "theme" },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("工具与权限") },
+                        supportingContent = { Text("执行环境 · 无障碍 · SSH · 内置工具开关") },
+                        leadingContent = { Icon(Icons.Filled.Construction, null) },
+                        modifier = Modifier.clickable { page = "tools" },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("系统提示词") },
+                        supportingContent = { Text((if (settings.customSystemPrompt.isBlank()) "内置默认" else "自定义 · ${settings.customSystemPrompt.take(14)}…") + (if (settings.safetyBoundary) " · 安全边界开" else "")) },
+                        leadingContent = { Icon(Icons.Filled.Notes, null) },
+                        modifier = Modifier.clickable { page = "prompt" },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("关于") },
+                        supportingContent = { Text("版本 · 检查更新 · 仓库 · 隐私政策") },
+                        leadingContent = { Icon(Icons.Filled.Info, null) },
+                        modifier = Modifier.clickable { page = "about" },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifier) {
+    val t = settings.theme
+    fun save(transform: (ThemePrefsData) -> ThemePrefsData) =
+        vm.saveSettings { s -> s.copy(theme = transform(s.theme)) }
+
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        // ===== 个性化：昵称与头像 =====
+        Text("个性化", style = MaterialTheme.typography.titleMedium)
+        ListItem(
+            headlineContent = { Text("显示昵称") },
+            supportingContent = { Text("在头像上方显示 AI 与用户昵称") },
+            trailingContent = {
+                Switch(checked = t.nickEnabled, onCheckedChange = { on -> save { it.copy(nickEnabled = on) } })
+            },
+        )
+        ListItem(
+            headlineContent = { Text("显示头像") },
+            supportingContent = { Text("关闭后聊天两侧不显示头像（昵称开关独立）") },
+            trailingContent = {
+                Switch(checked = t.avatarEnabled, onCheckedChange = { on -> save { it.copy(avatarEnabled = on) } })
+            },
+        )
+        // v0.4.7 比例缩放：自适应不同分辨率手机/平板（全局字号系数）
+        Text("界面缩放", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            listOf(0.85f to "小", 1.0f to "标准", 1.15f to "大", 1.3f to "特大").forEach { (scale, label) ->
+                androidx.compose.material3.FilterChip(
+                    selected = t.uiScale == scale,
+                    onClick = { save { it.copy(uiScale = scale) } },
+                    label = { Text(label) },
+                )
+            }
+        }
+        var userNick by remember(settings) { mutableStateOf(t.userNick) }
+        var aiNick by remember(settings) { mutableStateOf(t.aiNick) }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            cn.adgry.maling.ui.components.Avatar(name = t.userNick, avatarFile = t.userAvatar, defaultColor = androidx.compose.ui.graphics.Color(0xFF059669), size = 44.dp)
+            Spacer(Modifier.width(10.dp))
+            OutlinedTextField(value = userNick, onValueChange = { userNick = it }, label = { Text("你的昵称") }, singleLine = true, modifier = Modifier.weight(1f), textStyle = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = { save { it.copy(userNick = userNick) } }) { Text("保存") }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            cn.adgry.maling.ui.components.Avatar(name = t.aiNick, avatarFile = t.aiAvatar, defaultColor = androidx.compose.ui.graphics.Color(0xFF4F46E5), size = 44.dp)
+            Spacer(Modifier.width(10.dp))
+            OutlinedTextField(value = aiNick, onValueChange = { aiNick = it }, label = { Text("AI 昵称") }, singleLine = true, modifier = Modifier.weight(1f), textStyle = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = { save { it.copy(aiNick = aiNick) } }) { Text("保存") }
+        }
+        // 头像从图库选择（复制进 filesDir/avatars）
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        val userImgPicker = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
+            uri ?: return@rememberLauncherForActivityResult
+            runCatching {
+                val dir = java.io.File(ctx.filesDir, "avatars").apply { mkdirs() }
+                val name = "user_" + java.util.UUID.randomUUID().toString().take(6) + ".png"
+                ctx.contentResolver.openInputStream(uri)?.use { input ->
+                    java.io.File(dir, name).outputStream().use { input.copyTo(it) }
+                }
+                save { it.copy(userAvatar = name) }
+            }
+        }
+        val aiImgPicker = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
+            uri ?: return@rememberLauncherForActivityResult
+            runCatching {
+                val dir = java.io.File(ctx.filesDir, "avatars").apply { mkdirs() }
+                val name = "ai_" + java.util.UUID.randomUUID().toString().take(6) + ".png"
+                ctx.contentResolver.openInputStream(uri)?.use { input ->
+                    java.io.File(dir, name).outputStream().use { input.copyTo(it) }
+                }
+                save { it.copy(aiAvatar = name) }
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { userImgPicker.launch("image/*") }, modifier = Modifier.weight(1f)) { Text("更换你的头像") }
+            OutlinedButton(onClick = { aiImgPicker.launch("image/*") }, modifier = Modifier.weight(1f)) { Text("更换 AI 头像") }
+        }
+        Spacer(Modifier.padding(10.dp))
+
+        // ===== 界面偏好 =====
+        Text("界面偏好", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.padding(6.dp))
+        Text("导航位置", style = MaterialTheme.typography.labelLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 4.dp)) {
+            listOf("bottom" to "底部", "rail" to "左侧", "immersive" to "沉浸").forEach { (v, label) ->
+                FilterChip(selected = t.navPosition == v, onClick = { save { it.copy(navPosition = v) } }, label = { Text(label) })
+            }
+        }
+        if (t.navPosition == "immersive") {
+            Text(
+                "沉浸模式：仅对话页全屏无导航，通过会话抽屉右上角齿轮回到设置",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        ListItem(
+            headlineContent = { Text("沉浸模式（对话页隐藏导航）") },
+            supportingContent = { Text("底部/左侧导航时也可单独开启") },
+            trailingContent = {
+                Switch(checked = t.immersive, onCheckedChange = { on -> save { it.copy(immersive = on) } })
+            },
+        )
+        Spacer(Modifier.padding(12.dp))
+        HorizontalDivider()
+        Spacer(Modifier.padding(12.dp))
+
+        Text("主题预设", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.padding(6.dp))
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(4),
+            modifier = Modifier.fillMaxWidth().height(320.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            items(PresetThemes) { preset ->
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.clickable { save { it.copy(presetId2 = preset.id) } },
+                ) {
+                    // MChat 式迷你界面预览卡（真实 preset 配色）
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(96.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(preset.light.surface)
+                            .border(
+                                width = if (t.presetId2 == preset.id) 2.dp else 0.5.dp,
+                                color = if (t.presetId2 == preset.id) MaterialTheme.colorScheme.primary else preset.light.outlineVariant,
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            .padding(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(preset.light.primary))
+                        Box(
+                            Modifier.align(Alignment.End).clip(RoundedCornerShape(6.dp, 6.dp, 2.dp, 6.dp))
+                                .background(preset.light.primary).padding(horizontal = 8.dp, vertical = 2.dp)
+                        ) { Text("Hi", style = MaterialTheme.typography.labelSmall, color = preset.light.onPrimary) }
+                        Row {
+                            Box(Modifier.size(10.dp).clip(CircleShape).background(preset.light.secondary))
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.clip(RoundedCornerShape(6.dp)).background(preset.light.surfaceVariant).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                                Text("AI 回复", style = MaterialTheme.typography.labelSmall, color = preset.light.onSurface)
+                            }
+                        }
+                        Column(
+                            Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(4.dp))
+                                .background(androidx.compose.ui.graphics.Color(0xFF161B22)).padding(4.dp)
+                        ) {
+                            Text("fun main()", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = androidx.compose.ui.graphics.Color(0xFFC9D1D9))
+                            Text("  println(ok)", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = androidx.compose.ui.graphics.Color(0xFFC3E88D))
+                        }
+                    }
+                    // 旧色圈
+                    Box(
+                        Modifier.size(56.dp)
+                            .clip(CircleShape)
+                            .background(preset.light.primary)
+                            .border(
+                                width = if (t.presetId2 == preset.id) 3.dp else 0.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                                shape = CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(Modifier.size(20.dp).clip(CircleShape).background(preset.light.onPrimary))
+                    }
+                    Spacer(Modifier.padding(4.dp))
+                    Text(preset.name, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+        Spacer(Modifier.padding(12.dp))
+
+        // 代码块配色预览（MChat 式）
+        Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Column(Modifier.padding(12.dp)) {
+                Text("代码块配色预览", style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.height(6.dp))
+                val pv = cn.adgry.maling.m3l.darkPaletteForTheme(t.codeTheme)
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                        .background(pv.background).padding(10.dp)
+                ) {
+                    Text("fun bubble(msg: Message) {", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.text)
+                    Text("    val color = Color(0xFF4285F4)", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.string)
+                    Text("    // 主题注释色", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.comment)
+                    Text("    return shape(color)", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.keyword)
+                }
+                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                    listOf("github" to "GitHub", "dracula" to "Dracula", "onedark" to "One Dark", "solar" to "Solarized", "monokai" to "Monokai", "nord" to "Nord", "gruvbox" to "Gruvbox", "vscode" to "VSCode", "highcontrast" to "高对比").forEach { (v, label) ->
+                        FilterChip(selected = t.codeTheme == v, onClick = {
+                            save { it.copy(codeTheme = v) }
+                            cn.adgry.maling.m3l.CodeThemeHolder.current = v
+                        }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+                    }
+                }
+            }
+        }
+        Text("外观模式", style = MaterialTheme.typography.titleMedium)
+        ListItem(
+            headlineContent = { Text("思考内容自动折叠") },
+            supportingContent = { Text("开启后，思考结束将自动折叠思考内容") },
+            trailingContent = {
+                Switch(checked = t.autoCollapseThinking, onCheckedChange = { on -> save { it.copy(autoCollapseThinking = on) } })
+            },
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+            listOf("SYSTEM" to "跟随系统", "LIGHT" to "浅色", "DARK" to "深色").forEach { (v, label) ->
+                FilterChip(selected = t.colorMode == v, onClick = { save { it.copy(colorMode = v) } }, label = { Text(label) })
+            }
+        }
+        Spacer(Modifier.padding(8.dp))
+
+        Text("字体", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.padding(6.dp))
+        // MChat 式：两行各带预览文字的字体选择
+        val appFonts = listOf("gsf" to "Sans Flex", "serif" to "衬线", "anthropic" to "Anthropic", "oplus" to "Oplus Serif", "mono" to "JetBrains Mono", "system" to "系统默认")
+        val chatFonts = listOf("gsf" to "Sans Flex", "serif" to "衬线", "anthropic" to "Anthropic Serif", "oplus" to "Oplus Serif", "mono" to "JetBrains Mono", "system" to "系统默认")
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            appFonts.forEach { (v, label) ->
+                FilterChip(
+                    selected = t.appFont == v,
+                    onClick = { save { it.copy(appFont = v) } },
+                    label = {
+                        Text(
+                            "Aa " + label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
+                        )
+                    },
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
+        // 自定义字体导入（rikkahub 式：选 ttf/otf → filesDir/fonts → 芯片列表可选）
+        val fontPicker = rememberLauncherForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.GetContent()
+        ) { uri: android.net.Uri? ->
+            if (uri != null) {
+                runCatching {
+                    val fCtx = cn.adgry.maling.tools.BuiltinTools.appContext()
+                    val tmp = java.io.File(fCtx.cacheDir, "font_import_" + System.currentTimeMillis())
+                    fCtx.contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                    val name = cn.adgry.maling.theme.CustomFonts.import(fCtx, tmp)
+                    if (name != null) { save { it.copy(chatFont = "custom:" + name) }; vm.toast.value = "字体已导入: " + name } else vm.toast.value = "导入失败"
+                    tmp.delete()
+                }
+            }
+        }
+        OutlinedButton(onClick = { fontPicker.launch("*/*") }) {
+            Icon(Icons.Filled.Add, null, Modifier.size(14.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("导入自定义字体（ttf/otf）", style = MaterialTheme.typography.labelSmall)
+        }
+        val fCtx2 = cn.adgry.maling.tools.BuiltinTools.appContext()
+        val customFontNames = androidx.compose.runtime.remember { cn.adgry.maling.theme.CustomFonts.list(fCtx2) }
+        if (customFontNames.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                customFontNames.forEach { name ->
+                    FilterChip(
+                        selected = t.chatFont == "custom:" + name,
+                        onClick = { save { it.copy(chatFont = "custom:" + name) } },
+                        label = { Text("Aa " + name.take(8), style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("对话字体（聊天气泡）", style = MaterialTheme.typography.labelLarge)
+        Spacer(Modifier.height(4.dp))
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            chatFonts.forEach { (v, label) ->
+                FilterChip(
+                    selected = t.chatFont == v,
+                    onClick = { save { it.copy(chatFont = v) } },
+                    label = {
+                        Text(
+                            "Aa " + label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
+                        )
+                    },
+                )
+            }
+        }
+        Spacer(Modifier.padding(12.dp))
+
+        ListItem(
+            headlineContent = { Text("AMOLED 纯黑") },
+            supportingContent = { Text("深色模式下使用纯黑背景（省电）") },
+            trailingContent = {
+                Switch(checked = t.amoled, onCheckedChange = { on -> save { it.copy(amoled = on) } })
+            },
+        )
+        ListItem(
+            headlineContent = { Text("动态取色") },
+            supportingContent = { Text("Android 12+ 跟随壁纸取色（覆盖预设）") },
+            trailingContent = {
+                Switch(checked = t.dynamicColor, onCheckedChange = { on -> save { it.copy(dynamicColor = on) } })
+            },
+        )
+    }
+}
+
+private data class EnvProbeState(
+    val ubuntu: Pair<Boolean, String?>,
+    val termuxReady: Boolean,
+    val bashReady: Boolean,
+    val activeMode: ShellAccess.Mode,
+)
+
+@Composable
+private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Modifier) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var refreshTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshTick++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    var ubuntuSt by remember { mutableStateOf<Pair<Boolean, String?>?>(null) }
+    var termuxReady by remember { mutableStateOf(false) }
+    var bashReady by remember { mutableStateOf(false) }
+    var activeMode by remember { mutableStateOf(ShellAccess.Mode.LOCAL_SANDBOX) }
+    var a11yEnabled by remember { mutableStateOf(cn.adgry.maling.service.MlAccessibilityService.isEnabled()) }
+    var envBusy by remember { mutableStateOf(false) }
+
+    var axsInput by remember(settings.axsUrl) { mutableStateOf(settings.axsUrl) }
+    var axsTesting by remember { mutableStateOf(false) }
+    var axsStatusMsg by remember { mutableStateOf<String?>(null) }
+
+    var sshHost by remember(settings.sshHost) { mutableStateOf(settings.sshHost) }
+    var sshPort by remember(settings.sshPort) { mutableStateOf(settings.sshPort.toString()) }
+    var sshUser by remember(settings.sshUser) { mutableStateOf(settings.sshUser) }
+    var sshPass by remember(settings.sshPassword) { mutableStateOf(settings.sshPassword) }
+    var sshKey by remember(settings.sshKeyPath) { mutableStateOf(settings.sshKeyPath) }
+    var sshPassVisible by remember { mutableStateOf(false) }
+    var sshTesting by remember { mutableStateOf(false) }
+    var sshStatusMsg by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(refreshTick, settings.axsUrl) {
+        a11yEnabled = cn.adgry.maling.service.MlAccessibilityService.isEnabled()
+        val probed = withContext(Dispatchers.IO) {
+            EnvProbeState(
+                ubuntu = runCatching {
+                    cn.adgry.maling.shell.PRootUbuntu.probe(context)
+                    cn.adgry.maling.shell.PRootUbuntu.status(context)
+                }.getOrDefault(false to "状态读取失败"),
+                termuxReady = runCatching { cn.adgry.maling.shell.TermuxRuntime.isReady(context) }.getOrDefault(false),
+                bashReady = runCatching { java.io.File(context.filesDir, "termux/usr/bin/bash").isFile }.getOrDefault(false),
+                activeMode = runCatching { ShellAccess.availableMode(context) }.getOrDefault(ShellAccess.Mode.LOCAL_SANDBOX),
+            )
+        }
+        ubuntuSt = probed.ubuntu
+        termuxReady = probed.termuxReady
+        bashReady = probed.bashReady
+        activeMode = probed.activeMode
+    }
+
+    fun openAccessibilitySettings() {
+        runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            .onFailure { vm.toast.value = "无法打开系统无障碍设置，请手动在系统设置中开启" }
+    }
+
+    fun runAxsTest(rawUrl: String) {
+        val target = rawUrl.trim()
+        if (target.isBlank()) {
+            axsStatusMsg = "请先填写 AXS 服务地址"
+            vm.toast.value = "请先填写 AXS 服务地址"
+            return
+        }
+        axsTesting = true
+        axsStatusMsg = "正在测试 AXS 桥接…"
+        scope.launch(Dispatchers.IO) {
+            val test = ShellAccess.axsExec("id", urlOverride = target)
+            withContext(Dispatchers.Main) {
+                axsTesting = false
+                val ok = !test.startsWith("ERROR")
+                axsStatusMsg = if (ok) "测试通过：${test.trim().take(80)}" else test.take(120)
+                vm.toast.value = if (ok) "AXS 测试通过" else "AXS 测试失败：${test.removePrefix("ERROR(axs): ").take(60)}"
+            }
+        }
+    }
+
+    fun runSshTest() {
+        val host = sshHost.trim()
+        if (host.isBlank()) {
+            sshStatusMsg = "请先填写 SSH 主机地址"
+            vm.toast.value = "请先填写 SSH 主机地址"
+            return
+        }
+        val port = (sshPort.toIntOrNull() ?: 22).coerceIn(1, 65535)
+        val candidate = cn.adgry.maling.shell.SshClient.SshConfig(
+            host = host, port = port, user = sshUser.trim(), password = sshPass, keyPath = sshKey.trim(),
+        )
+        sshTesting = true
+        sshStatusMsg = "正在测试连接 $host:$port…"
+        scope.launch(Dispatchers.IO) {
+            val r = cn.adgry.maling.shell.SshClient.exec("echo ok && uname -n", configOverride = candidate)
+            withContext(Dispatchers.Main) {
+                sshTesting = false
+                val ok = !r.startsWith("ERROR")
+                sshStatusMsg = if (ok) "连接成功：${r.trim().replace("\n", " / ").take(80)}" else r.take(120)
+                vm.toast.value = if (ok) "SSH 连接成功" else "SSH 连接失败：${r.removePrefix("ERROR(ssh): ").take(60)}"
+            }
+        }
+    }
+
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+
+        // ============ 本机执行环境与能力通道 ============
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("执行环境与能力通道", style = MaterialTheme.typography.titleMedium)
+            val modeName = when (activeMode) {
+                ShellAccess.Mode.PROOT_UBUNTU -> "Ubuntu 沙箱"
+                ShellAccess.Mode.TERMUX_EMBED -> "Termux/BusyBox"
+                ShellAccess.Mode.AXS -> "AXS 桥接"
+                ShellAccess.Mode.LOCAL_SANDBOX -> "本地沙箱"
+            }
+            Surface(
+                color = if (activeMode == ShellAccess.Mode.LOCAL_SANDBOX) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(50),
+            ) {
+                Text(
+                    "当前：$modeName",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (activeMode == ShellAccess.Mode.LOCAL_SANDBOX) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            @Composable
+            fun EnvChannelRow(
+                title: String,
+                ok: Boolean,
+                statusText: String,
+                actionLabel: String,
+                actionEnabled: Boolean = true,
+                onAction: () -> Unit,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(title, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            (if (ok) "✓ " else "· ") + statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(
+                        onClick = onAction,
+                        enabled = actionEnabled,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) { Text(actionLabel, style = MaterialTheme.typography.labelMedium) }
+                }
+            }
+
+            val ubOk = ubuntuSt?.first == true
+            EnvChannelRow(
+                title = "内置 Ubuntu 沙箱（PRoot）",
+                ok = ubOk,
+                statusText = if (ubOk) "已就绪（完整 Linux 工具链）" else (ubuntuSt?.second ?: "未初始化（按需自动解压）"),
+                actionLabel = if (envBusy) "检测中" else if (ubOk) "重新检测" else "初始化重试",
+                actionEnabled = !envBusy,
+                onAction = {
+                    envBusy = true
+                    vm.toast.value = if (ubOk) "正在复检 Ubuntu 沙箱…" else "正在重新初始化 Ubuntu（约 1 分钟，请勿关闭应用）"
+                    scope.launch(Dispatchers.IO) {
+                        if (!ubOk) cn.adgry.maling.shell.PRootUbuntu.resetAndRetry(context)
+                        val ensured = runCatching { cn.adgry.maling.shell.PRootUbuntu.ensure(context) }.getOrDefault(false)
+                        if (ensured) {
+                            runCatching { cn.adgry.maling.shell.PRootUbuntu.probe(context) }
+                        }
+                        val stNow = cn.adgry.maling.shell.PRootUbuntu.status(context)
+                        val modeNow = ShellAccess.availableMode(context)
+                        withContext(Dispatchers.Main) {
+                            ubuntuSt = stNow
+                            activeMode = modeNow
+                            envBusy = false
+                            vm.toast.value = if (stNow.first) {
+                                "Ubuntu 沙箱已就绪"
+                            } else {
+                                stNow.second ?: "初始化未完成，可继续使用 Termux/本地沙箱"
+                            }
+                        }
+                    }
+                },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            EnvChannelRow(
+                title = "内置 Termux / BusyBox 引擎",
+                ok = termuxReady,
+                statusText = when {
+                    termuxReady && bashReady -> "已就绪（BusyBox + Bash）"
+                    termuxReady -> "BusyBox 已就绪（Bash 缺失，基础命令可用）"
+                    else -> "未初始化（点击右侧初始化）"
+                },
+                actionLabel = if (termuxReady) "打开终端" else "初始化",
+                actionEnabled = !envBusy,
+                onAction = {
+                    if (termuxReady) {
+                        vm.navRequest.value = "terminal"
+                    } else {
+                        envBusy = true
+                        vm.toast.value = "正在初始化 Termux / BusyBox 引擎…"
+                        scope.launch(Dispatchers.IO) {
+                            val okNow = runCatching { cn.adgry.maling.shell.TermuxRuntime.ensure(context) }.getOrDefault(false)
+                            val bNow = java.io.File(context.filesDir, "termux/usr/bin/bash").isFile
+                            val modeNow = ShellAccess.availableMode(context)
+                            withContext(Dispatchers.Main) {
+                                termuxReady = okNow
+                                bashReady = bNow
+                                activeMode = modeNow
+                                envBusy = false
+                                vm.toast.value = if (okNow) "Termux / BusyBox 引擎已就绪" else "初始化失败：${cn.adgry.maling.shell.TermuxRuntime.lastError.ifBlank { "请检查存储空间" }}"
+                            }
+                        }
+                    }
+                },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            EnvChannelRow(
+                title = "无障碍读屏与截屏服务",
+                ok = a11yEnabled,
+                statusText = when {
+                    a11yEnabled && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R ->
+                        "已开启（支持读屏、点击滑动与免提权截屏）"
+                    a11yEnabled ->
+                        "已开启（支持读屏与手势；截屏需 Android 11+）"
+                    else ->
+                        "未开启（读屏、界面操作与无障碍截屏需开启此服务）"
+                },
+                actionLabel = if (a11yEnabled) "管理" else "去开启",
+                onAction = { openAccessibilitySettings() },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            val remoteConfigured = settings.sshHost.isNotBlank() || settings.axsUrl.isNotBlank()
+            val remoteStatus = buildList {
+                if (settings.sshHost.isNotBlank()) {
+                    val userPrefix = settings.sshUser.takeIf { it.isNotBlank() }?.let { "$it@" } ?: ""
+                    add("SSH: $userPrefix${settings.sshHost}:${settings.sshPort}")
+                }
+                if (settings.axsUrl.isNotBlank()) add("AXS: ${settings.axsUrl}")
+            }.joinToString(" · ").ifBlank { "未配置（可选，按需在下方填写远程主机或桥接地址）" }
+            EnvChannelRow(
+                title = "SSH 远程主机 / 可选 AXS 桥接",
+                ok = remoteConfigured,
+                statusText = remoteStatus,
+                actionLabel = when {
+                    sshTesting || axsTesting -> "测试中"
+                    settings.sshHost.isNotBlank() -> "测 SSH"
+                    settings.axsUrl.isNotBlank() -> "测 AXS"
+                    else -> "下方配置"
+                },
+                actionEnabled = !sshTesting && !axsTesting,
+                onAction = {
+                    when {
+                        settings.sshHost.isNotBlank() -> runSshTest()
+                        settings.axsUrl.isNotBlank() -> runAxsTest(axsInput.trim().ifBlank { settings.axsUrl })
+                        else -> vm.toast.value = "请在下方「SSH 远程主机」或「可选 AXS 桥接」中填写连接信息"
+                    }
+                },
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f), modifier = Modifier.padding(vertical = 2.dp))
+            Text(
+                "工作区: " + cn.adgry.maling.tools.BuiltinTools.workspaceRoot().absolutePath,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "免提权说明：系统若限制 ptrace，PRoot Ubuntu 会自动降级内嵌 Termux/BusyBox 或本地应用沙箱，工作区文件与常规工具可正常使用。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+            )
+        }
+        Spacer(Modifier.padding(10.dp))
+
+        // ============ 可选 AXS / Termux HTTP 桥接 ============
+        Text("可选 AXS / Termux 桥接", style = MaterialTheme.typography.titleMedium)
+        Text("仅在外部 Termux 启动了本地 HTTP shell 桥接时填写，未配置时默认使用内置免提权沙箱链。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        OutlinedTextField(
+            value = axsInput, onValueChange = { axsInput = it },
+            label = { Text("服务地址（如 http://127.0.0.1:8912）") },
+            singleLine = true, textStyle = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                val trimmed = axsInput.trim()
+                vm.saveSettings { it.copy(axsUrl = trimmed) }
+                ShellAccess.axsUrl = trimmed
+                axsStatusMsg = null
+                scope.launch(Dispatchers.IO) {
+                    val modeNow = ShellAccess.availableMode(context)
+                    withContext(Dispatchers.Main) { activeMode = modeNow }
+                }
+                vm.toast.value = if (trimmed.isBlank()) "已清除 AXS 桥接地址" else "AXS 桥接地址已应用"
+            }) { Text("应用") }
+            TextButton(enabled = !axsTesting, onClick = { runAxsTest(axsInput) }) {
+                Text(if (axsTesting) "测试中…" else "测试(id)")
+            }
+        }
+        axsStatusMsg?.let { msg ->
+            Text(
+                msg,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (msg.startsWith("ERROR") || msg.contains("失败") || msg.contains("请先")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        Spacer(Modifier.padding(10.dp))
+
+        // ============ SSH 远程主机 ============
+        Text("SSH 远程主机", style = MaterialTheme.typography.titleMedium)
+        Text("连接远程服务器：AI 可通过 ssh_exec 远程执行命令、ssh_forward 建立本地端口转发隧道。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        OutlinedTextField(value = sshHost, onValueChange = { sshHost = it }, label = { Text("主机") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = sshPort, onValueChange = { v -> sshPort = v.filter { it.isDigit() }.take(5) }, label = { Text("端口") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.3f))
+            OutlinedTextField(value = sshUser, onValueChange = { sshUser = it }, label = { Text("用户名") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.7f))
+        }
+        OutlinedTextField(
+            value = sshPass,
+            onValueChange = { sshPass = it },
+            label = { Text("密码（或留空用私钥）") },
+            singleLine = true,
+            visualTransformation = if (sshPassVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                TextButton(onClick = { sshPassVisible = !sshPassVisible }) {
+                    Text(if (sshPassVisible) "隐藏" else "显示", style = MaterialTheme.typography.labelSmall)
+                }
+            },
+            textStyle = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        )
+        OutlinedTextField(value = sshKey, onValueChange = { sshKey = it }, label = { Text("私钥路径（可选，如工作区或 /sdcard/id_rsa）") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                val host = sshHost.trim()
+                val port = (sshPort.toIntOrNull() ?: 22).coerceIn(1, 65535)
+                val user = sshUser.trim()
+                val key = sshKey.trim()
+                vm.saveSettings { it.copy(sshHost = host, sshPort = port, sshUser = user, sshPassword = sshPass, sshKeyPath = key) }
+                cn.adgry.maling.shell.SshClient.config = if (host.isNotBlank()) cn.adgry.maling.shell.SshClient.SshConfig(host, port, user, sshPass, key) else null
+                sshStatusMsg = null
+                vm.toast.value = if (host.isBlank()) "已清除 SSH 配置" else "SSH 配置已保存"
+            }) { Text("保存") }
+            TextButton(enabled = !sshTesting, onClick = { runSshTest() }) { Text(if (sshTesting) "测试中…" else "测试连接") }
+        }
+        sshStatusMsg?.let { msg ->
+            Text(
+                msg,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (msg.startsWith("ERROR") || msg.contains("失败") || msg.contains("请先")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        Spacer(Modifier.padding(10.dp))
+
+        // ============ 后台保护 ============
+        Text("后台保护", style = MaterialTheme.typography.titleMedium)
+        ListItem(
+            headlineContent = { Text("电池优化豁免") },
+            supportingContent = { Text("长对话/后台任务不被系统杀（跳系统设置，需手动允许）") },
+            modifier = Modifier.clickable {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            android.net.Uri.parse("package:${context.packageName}"),
+                        ),
+                    )
+                }.onFailure { vm.toast.value = "当前系统不支持直接跳转电池优化设置" }
+            },
+        )
+        Spacer(Modifier.padding(10.dp))
+
+        // ============ Agent 任务限制（软熔断） ============
+        Text("Agent 任务限制", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.padding(6.dp))
+        var stepsText by remember(settings.maxAgentSteps) { mutableStateOf(if (settings.maxAgentSteps <= 0) "" else settings.maxAgentSteps.toString()) }
+        OutlinedTextField(
+            value = stepsText,
+            onValueChange = { v ->
+                val filtered = v.filter { it.isDigit() }.take(4)
+                stepsText = filtered
+                vm.saveSettings { s2 -> s2.copy(maxAgentSteps = filtered.toIntOrNull() ?: 0) }
+            },
+            label = { Text("最大步数") },
+            supportingText = { Text("留空 = 不限步（长任务不被腰斩，死循环由软熔断兜底）") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        var wallText by remember(settings.agentWallClockMin) { mutableStateOf(if (settings.agentWallClockMin <= 0) "" else settings.agentWallClockMin.toString()) }
+        OutlinedTextField(
+            value = wallText,
+            onValueChange = { v ->
+                val filtered = v.filter { it.isDigit() }.take(4)
+                wallText = filtered
+                filtered.toIntOrNull()?.let { parsed ->
+                    vm.saveSettings { s2 -> s2.copy(agentWallClockMin = parsed.coerceAtLeast(1)) }
+                }
+            },
+            label = { Text("单任务超时（分钟）") },
+            supportingText = { Text("不限步模式下的墙钟上限（最小 1 分钟），超时自动停止") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.padding(10.dp))
+
+        // ============ 工具权限（全局默认） ============
+        Text("工具权限", style = MaterialTheme.typography.titleMedium)
+        Text("允许：全部直接执行 · 询问（默认）：低风险直接执行，其余执行前询问 · 禁止：全部不执行。单工具的设置优先于全局默认。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val curLevel = cn.adgry.maling.agent.PermissionLevel.parse(settings.permissionDefault).name
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf("ALLOW" to "允许", "ASK" to "询问", "FORBID" to "禁止").forEach { (v, label) ->
+                        FilterChip(
+                            selected = curLevel == v,
+                            onClick = { vm.saveSettings { s -> s.copy(permissionDefault = v) } },
+                            label = { Text(label, modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Spacer(Modifier.padding(4.dp))
+                Text(
+                    when (curLevel) {
+                        "ALLOW" -> "当前：所有工具直接执行，不再弹出审批。"
+                        "FORBID" -> "当前：所有工具一律不执行，除非单工具另行允许。"
+                        else -> "当前：低风险工具直接执行，其余在执行前询问。"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+
+        // ============ 工作区（自定义目录） ============
+        Text("工作区", style = MaterialTheme.typography.titleMedium)
+        val curWs = settings.workspaceDir.ifBlank {
+            "应用私有目录（${context.filesDir.absolutePath}/workspace）"
+        }
+        Text("当前: $curWs", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+        var wsInput by remember(settings.workspaceDir) { mutableStateOf(settings.workspaceDir) }
+        OutlinedTextField(
+            value = wsInput, onValueChange = { wsInput = it },
+            label = { Text("自定义工作区绝对路径（留空=应用私有）") },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        )
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+            listOf("" to "私有目录", AppConfig.DEFAULT_EXTERNAL_WORKSPACE to "MaLing", "/sdcard/Documents" to "Documents", "/sdcard/Download" to "Download").forEach { (v, label) ->
+                FilterChip(selected = wsInput == v, onClick = { wsInput = v }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+            }
+        }
+        var wsMsg by remember { mutableStateOf<String?>(null) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = {
+                val dir = wsInput.trim()
+                val ok = if (dir.isBlank()) true else {
+                    val f = java.io.File(dir)
+                    (f.exists() && f.isDirectory && f.canWrite()) || (f.mkdirs() && f.canWrite())
+                }
+                wsMsg = when {
+                    dir.isBlank() -> "已恢复应用私有工作区"
+                    ok -> "目录可写，已应用"
+                    else -> "目录不可写（需存储权限或改用应用私有/已授权目录）"
+                }
+                if (ok) {
+                    vm.saveSettings { it.copy(workspaceDir = dir) }
+                    cn.adgry.maling.data.WorkspaceConfig.dir = dir
+                }
+            }) { Text("应用") }
+            wsMsg?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (it.contains("不可写")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+        Spacer(Modifier.padding(10.dp))
+
+        // ============ 无障碍服务（读屏与免提权截屏） ============
+        Text("无障碍与系统能力", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.padding(6.dp))
+
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Accessibility, null)
+                    Spacer(Modifier.padding(6.dp))
+                    Column {
+                        Text("无障碍服务（读屏、操作与截屏）", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            if (a11yEnabled) "已启用" else "未启用",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (a11yEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.padding(4.dp))
+                Text(
+                    "启用后智能体可读取当前屏幕节点、执行点击与滑动，并在 Android 11+ 免提权截取当前屏幕（ui_snapshot / ui_tap / screenshot_take）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(onClick = { openAccessibilitySettings() }) {
+                    Text(if (a11yEnabled) "去系统设置管理" else "去系统设置开启")
+                }
+            }
+        }
+        Spacer(Modifier.padding(16.dp))
+
+        // ============ 思考推理等级 ============
+        Text("思考推理等级", style = MaterialTheme.typography.titleMedium)
+        Text("控制模型的思考深度（支持 OpenAI o/gpt-5 系与 Claude 3.7+）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val efforts = listOf("", "low", "medium", "high", "xhigh", "max", "ultra")
+        val eLabels = listOf("Off", "Low", "Medium", "High", "xHigh", "Max", "Ultra")
+        val eCur = efforts.indexOf(settings.reasoningEffort).coerceAtLeast(0)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Text("Faster", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            androidx.compose.material3.Slider(
+                value = eCur.toFloat(),
+                onValueChange = { v ->
+                    val idx = (v + 0.5f).toInt().coerceIn(0, 6)
+                    if (idx != eCur) vm.saveSettings { it.copy(reasoningEffort = efforts[idx]) }
+                },
+                valueRange = 0f..6f,
+                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            )
+            Text("Smarter", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text(
+            "当前：${eLabels[eCur]}（Faster 响应快 · Smarter 思考深）",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Spacer(Modifier.padding(8.dp))
+
+        // ============ MCP 服务器 ============
+        Text("MCP 服务器", style = MaterialTheme.typography.titleMedium)
+        Text("连接 Streamable HTTP 协议的 MCP 服务，其工具自动注入本应用", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.padding(6.dp))
+        settings.mcpServers.forEach { m ->
+            ListItem(
+                overlineContent = { Text("MCP", style = MaterialTheme.typography.labelSmall) },
+                headlineContent = { Text(m.name) },
+                supportingContent = { Text((if (m.protocol == "sse") "[SSE] " else "") + m.url, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                trailingContent = {
+                    Row {
+                        Switch(checked = m.enabled, onCheckedChange = { on ->
+                            vm.saveSettings { s -> s.copy(mcpServers = s.mcpServers.map { if (it.id == m.id) it.copy(enabled = on) else it }) }
+                        })
+                        IconButton(onClick = {
+                            vm.saveSettings { s -> s.copy(mcpServers = s.mcpServers.filter { it.id != m.id }) }
+                        }) { Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp)) }
+                    }
+                },
+            )
+        }
+        var newMcpName by remember { mutableStateOf("") }
+        var newMcpUrl by remember { mutableStateOf("") }
+        var newMcpProto by remember { mutableStateOf("auto") }
+        var newMcpHeaders by remember { mutableStateOf("") }
+        OutlinedTextField(value = newMcpName, onValueChange = { newMcpName = it }, label = { Text("名称") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        OutlinedTextField(value = newMcpUrl, onValueChange = { newMcpUrl = it }, label = { Text("MCP URL（streamable 填完整端点 / SSE 填 /sse 端点）") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
+            Text("协议", style = MaterialTheme.typography.labelSmall)
+            listOf("auto" to "自动", "streamable" to "Streamable", "sse" to "SSE").forEach { (v, label) ->
+                FilterChip(selected = newMcpProto == v, onClick = { newMcpProto = v }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+            }
+        }
+        OutlinedTextField(value = newMcpHeaders, onValueChange = { newMcpHeaders = it }, label = { Text("自定义头（可选，每行 Key: Value，如 Authorization: Bearer xxx）") }, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        TextButton(onClick = {
+            if (newMcpUrl.isNotBlank()) {
+                val id = java.util.UUID.randomUUID().toString().take(8)
+                val hdrs = newMcpHeaders.lines().mapNotNull { l ->
+                    val i = l.indexOf(':')
+                    if (i > 0) l.take(i).trim() to l.substring(i + 1).trim() else null
+                }.toMap()
+                vm.saveSettings { s -> s.copy(mcpServers = s.mcpServers + cn.adgry.maling.provider.McpClient.McpServerConfig(id, newMcpName.ifBlank { "MCP-" + id }, newMcpUrl.trim(), protocol = newMcpProto, headers = hdrs)) }
+                newMcpName = ""; newMcpUrl = ""; newMcpHeaders = ""
+            }
+        }) { Icon(Icons.Filled.Add, null, Modifier.size(16.dp)); Spacer(Modifier.padding(4.dp)); Text("添加 MCP 服务器") }
+        Spacer(Modifier.padding(10.dp))
+
+        // ============ 自定义工具 ============
+        Text("自定义工具", style = MaterialTheme.typography.titleMedium)
+        Text("shell 命令模板，{{参数名}} 会被 AI 填的参数替换，在沙箱或已配置的桥接通道执行", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.padding(6.dp))
+        settings.customTools.forEach { ct ->
+            ListItem(
+                overlineContent = { Text("自定义", style = MaterialTheme.typography.labelSmall) },
+                headlineContent = { Text(ct.name, fontFamily = FontFamily.Monospace) },
+                supportingContent = { Text(ct.command, maxLines = 2, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) },
+                trailingContent = {
+                    Row {
+                        Switch(checked = ct.enabled, onCheckedChange = { on ->
+                            vm.saveSettings { s -> s.copy(customTools = s.customTools.map { if (it.name == ct.name) it.copy(enabled = on) else it }) }
+                        })
+                        IconButton(onClick = {
+                            vm.saveSettings { s -> s.copy(customTools = s.customTools.filter { it.name != ct.name }) }
+                        }) { Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp)) }
+                    }
+                },
+            )
+        }
+        var ctName by remember { mutableStateOf("") }
+        var ctDesc by remember { mutableStateOf("") }
+        var ctCmd by remember { mutableStateOf("") }
+        OutlinedTextField(value = ctName, onValueChange = { ctName = it }, label = { Text("工具名（英文）") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        OutlinedTextField(value = ctDesc, onValueChange = { ctDesc = it }, label = { Text("描述（AI 靠它判断何时用）") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        OutlinedTextField(value = ctCmd, onValueChange = { ctCmd = it }, label = { Text("命令模板，如 pm list packages | grep {{keyword}}") }, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        TextButton(onClick = {
+            if (ctName.isNotBlank() && ctCmd.isNotBlank()) {
+                vm.saveSettings { s -> s.copy(customTools = s.customTools + cn.adgry.maling.data.CustomToolDef(ctName.trim(), ctDesc.trim(), "{}", ctCmd.trim())) }
+                ctName = ""; ctDesc = ""; ctCmd = ""
+            }
+        }) { Icon(Icons.Filled.Add, null, Modifier.size(16.dp)); Spacer(Modifier.padding(4.dp)); Text("添加自定义工具") }
+        Spacer(Modifier.padding(12.dp))
+
+        // ============ 内置工具开关 ============
+        Text("内置工具", style = MaterialTheme.typography.titleMedium)
+        Text("共 ${(cn.adgry.maling.tools.BuiltinTools.all + cn.adgry.maling.tools.AdvancedFsTools.all + cn.adgry.maling.tools.ExtraTools.all + cn.adgry.maling.tools.MediaTools.all).size} 项内置能力，关闭后智能体将看不到对应工具", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.padding(6.dp))
+        (cn.adgry.maling.tools.BuiltinTools.all + cn.adgry.maling.tools.AdvancedFsTools.all + cn.adgry.maling.tools.ExtraTools.all + cn.adgry.maling.tools.MediaTools.all).forEach { tool ->
+            val enabled = settings.enabledTools.contains(tool.name)
+            val toolLevel = settings.toolPermissions[tool.name]?.let { cn.adgry.maling.agent.PermissionLevel.parse(it).name }
+            val (riskLabel, riskBg, riskFg) = when (tool.risk) {
+                ToolDef.Risk.HIGH -> Triple("高危", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
+                ToolDef.Risk.MEDIUM -> Triple("中风险", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
+                ToolDef.Risk.LOW -> Triple("低风险", MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            ListItem(
+                headlineContent = {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(tool.name, style = MaterialTheme.typography.labelLarge, fontFamily = FontFamily.Monospace)
+                        Surface(color = riskBg, shape = RoundedCornerShape(4.dp)) {
+                            Text(riskLabel, style = MaterialTheme.typography.labelSmall, color = riskFg, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+                        }
+                    }
+                },
+                supportingContent = { Text(tool.description, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall) },
+                trailingContent = {
+                    Column(horizontalAlignment = Alignment.End) {
+                        Switch(
+                            checked = enabled,
+                            onCheckedChange = { on ->
+                                vm.saveSettings { s ->
+                                    s.copy(enabledTools = if (on) s.enabledTools + tool.name else s.enabledTools - tool.name)
+                                }
+                            },
+                        )
+                    }
+                },
+            )
+            if (enabled) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp),
+                ) {
+                    Text("权限：", style = MaterialTheme.typography.labelSmall)
+                    var menuOpen by remember { mutableStateOf(false) }
+                    val options = listOf<Pair<String?, String>>(null to "跟随全局", "ALLOW" to "允许", "ASK" to "询问", "FORBID" to "禁止")
+                    Box {
+                        OutlinedButton(
+                            onClick = { menuOpen = true },
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        ) {
+                            Text(options.firstOrNull { it.first == toolLevel }?.second ?: "跟随全局", style = MaterialTheme.typography.labelSmall)
+                            Icon(Icons.Filled.ArrowDropDown, null, Modifier.size(16.dp))
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            options.forEach { (v, label) ->
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    onClick = {
+                                        menuOpen = false
+                                        vm.saveSettings { s ->
+                                            s.copy(toolPermissions = if (v == null) s.toolPermissions - tool.name else s.toolPermissions + (tool.name to v))
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.padding(32.dp))
+    }
+}
+
+private fun privacyPolicyMarkdown(): String = """
+# ${AppConfig.APP_NAME} 隐私政策
+
+## 数据收集
+${AppConfig.APP_NAME} **不收集任何用户数据**。所有会话、角色卡、设置与工作区文件均存储在设备本地（应用私有目录或你主动指定的工作区）。
+
+## 网络传输
+仅当你配置了 AI 提供商、MCP 服务、SSH 远程主机或调用联网搜索/请求工具时，相关数据会直接发送到**你配置的**目标端点。${AppConfig.APP_NAME} 不经过任何第三方中转服务器。
+
+## 权限使用
+- **工作区与存储**：仅用于读写你指定的本地工作区文件及导出调试日志
+- **网络权限**：仅用于调用你配置的 AI API、插件、MCP、SSH 或联网工具
+- **无障碍服务（可选）**：仅在你主动前往系统设置启用后，用于读取当前屏幕内容、执行界面自动化与 Android 11+ 无障碍截屏
+- **日历与通知（可选）**：仅在你调用相关日程或提醒工具时使用
+
+## 删除数据
+卸载应用或清理应用数据即删除全部本地记录与配置。
+""".trim()
+
+/** 技能管理页：列表/开关/删除/从文件安装 */
+@Composable
+private fun SkillsPage(vm: AppViewModel, onBack: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var skills by remember { mutableStateOf(listOf<cn.adgry.maling.data.SkillRepo.Skill>()) }
+    var msg by remember { mutableStateOf<String?>(null) }
+    fun reload() {
+        skills = cn.adgry.maling.data.SkillRepo(context).list()
+    }
+    LaunchedEffect(Unit) { reload() }
+
+    val repo = cn.adgry.maling.data.SkillRepo(context)
+    var ghUrl by remember { mutableStateOf("") }
+    var ghBusy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val picker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val name = (uri.lastPathSegment ?: "").lowercase()
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("读取失败")
+                    if (name.endsWith(".zip") || name.endsWith(".skill")) {
+                        val tmp = java.io.File(context.cacheDir, "import_skill.zip")
+                        tmp.writeBytes(bytes)
+                        repo.installFromZipFile(tmp)
+                            .onSuccess { reload(); msg = "已安装技能（含附属文件）：${it.name}" }
+                            .onFailure { msg = "安装失败：${it.message}" }
+                        tmp.delete()
+                    } else {
+                        repo.install(String(bytes))
+                            .onSuccess { reload(); msg = "已安装技能：${it.name}" }
+                            .onFailure { msg = "安装失败：${it.message}" }
+                    }
+                }.onFailure { msg = "读取失败：${it.message}" }
+            }
+        }
+    }
+
+    Scaffold(
+        floatingActionButton = {
+            androidx.compose.material3.ExtendedFloatingActionButton(
+                onClick = { picker.launch("*/*") },
+                icon = { Icon(Icons.Filled.School, null) },
+                text = { Text("导入技能包/文件") },
+            )
+        },
+    ) { pad ->
+        Column(Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .padding(pad)
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp)) {
+            // 说明卡
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text("技能 = AI 的说明书", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                    Text(
+                        "SKILL.md 格式：简介常驻提示词，正文由 AI 按需读取（skill_read）。\n兼容 agentskills.io 标准，Claude Code / android-skills 生态的技能直接装。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                    )
+                }
+            }
+            // GitHub 导入卡
+            Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("从 GitHub 导入", style = MaterialTheme.typography.titleSmall)
+                    Text("支持 owner/repo、/tree/分支、子目录路径（取该目录 SKILL.md + 附属文件）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
+                        OutlinedTextField(
+                            value = ghUrl, onValueChange = { ghUrl = it },
+                            placeholder = { Text("github.com/user/repo/tree/main/skills/foo") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                ghBusy = true
+                                scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                    repo.installFromGithub(ghUrl)
+                                        .onSuccess { reload(); msg = "已从 GitHub 安装：${it.name}" }
+                                        .onFailure { msg = "GitHub 导入失败：${it.message}" }
+                                    ghBusy = false
+                                }
+                            },
+                            enabled = ghUrl.isNotBlank() && !ghBusy,
+                        ) { Text("导入") }
+                    }
+                    if (ghBusy) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+                }
+            }
+            msg?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(vertical = 4.dp))
+            }
+            if (skills.isEmpty()) {
+                // 空态：居中图形 + 引导
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 48.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        Icons.Filled.School, null,
+                        Modifier.size(64.dp), tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
+                    )
+                    Spacer(Modifier.padding(10.dp))
+                    Text("还没有技能", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "点右下角安装 SKILL.md，或去 GitHub 搜\nagentskills / android-skills 下载技能文件",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            } else {
+                Spacer(Modifier.padding(8.dp))
+                Text("已安装 ${skills.size} 个", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.padding(4.dp))
+                skills.forEach { sk ->
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (sk.enabled) MaterialTheme.colorScheme.surfaceContainerLow
+                            else MaterialTheme.colorScheme.surfaceContainer,
+                        ),
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                    ) {
+                        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(sk.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                Text(
+                                    if (sk.enabled) "已启用" else "已停用",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (sk.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.clickable {
+                                        cn.adgry.maling.data.SkillRepo(context).toggle(sk.name); reload()
+                                    },
+                                )
+                                Switch(checked = sk.enabled, onCheckedChange = {
+                                    cn.adgry.maling.data.SkillRepo(context).toggle(sk.name); reload()
+                                })
+                                IconButton(onClick = {
+                                    cn.adgry.maling.data.SkillRepo(context).delete(sk.name); reload()
+                                }) { Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp)) }
+                            }
+                            Text(
+                                sk.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 3,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 关于页：版本/检查更新/仓库/文档/反馈/隐私政策 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
+    val scroll = rememberScrollState()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    fun openUri(u: String) = runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(u)))
+    }.onFailure {
+        android.widget.Toast.makeText(context, "未找到可用于打开链接的应用", android.widget.Toast.LENGTH_SHORT).show()
+    }
+    var showPrivacyDoc by remember { mutableStateOf(false) }
+    var showPluginDoc by remember { mutableStateOf(false) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updateStatus by remember { mutableStateOf<String?>(null) }
+    var availableRelease by remember { mutableStateOf<AppUpdate.ReleaseInfo?>(null) }
+    var downloading by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableIntStateOf(0) }
+    var downloadError by remember { mutableStateOf<String?>(null) }
+    var pendingInstallApk by remember { mutableStateOf<java.io.File?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
+
+    fun launchApkInstaller(apkFile: java.io.File) {
+        runCatching {
+            context.startActivity(AppUpdate.createInstallIntent(context, apkFile))
+        }.onFailure { err ->
+            downloadError = "无法拉起系统安装器（${err.message ?: "容器限制"}），请点击「浏览器打开 Release」下载安装"
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val apk = pendingInstallApk ?: return@rememberLauncherForActivityResult
+        if (!apk.isFile) {
+            downloadError = "安装包缓存已失效，请重新下载"
+            pendingInstallApk = null
+            return@rememberLauncherForActivityResult
+        }
+        val canInstall = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O ||
+            context.packageManager.canRequestPackageInstalls()
+        if (canInstall) {
+            downloadError = null
+            launchApkInstaller(apk)
+        } else {
+            downloadError = "尚未授予「安装未知应用」权限，请授权后重试或点击「浏览器打开 Release」"
+        }
+    }
+
+    fun tryInstallApk(apkFile: java.io.File) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            pendingInstallApk = apkFile
+            downloadError = "请先在系统设置中允许“${AppConfig.APP_NAME}”安装未知应用，授权后返回即可继续安装"
+            runCatching {
+                unknownSourcesLauncher.launch(
+                    Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        android.net.Uri.parse("package:${context.packageName}"),
+                    ),
+                )
+            }.onFailure { err ->
+                downloadError = "无法打开未知应用安装设置（${err.message ?: "容器限制"}），请手动授权或使用浏览器打开 Release"
+            }
+            return
+        }
+        downloadError = null
+        launchApkInstaller(apkFile)
+    }
+
+    val privacyDocText = privacyPolicyMarkdown()
+    if (showPrivacyDoc) {
+        cn.adgry.maling.ui.components.DocViewerDialog(title = "隐私政策", markdown = privacyDocText) { showPrivacyDoc = false }
+    }
+    if (showPluginDoc) {
+        cn.adgry.maling.ui.components.DocViewerDialog(title = "插件开发文档", markdown = PLUGIN_DOC_MD) { showPluginDoc = false }
+    }
+    availableRelease?.let { release ->
+        UpdateAvailableDialog(
+            release = release,
+            downloading = downloading,
+            downloadProgress = downloadProgress,
+            downloadError = downloadError,
+            hasDownloadedApk = pendingInstallApk?.isFile == true,
+            onDownloadAndInstall = {
+                val existingApk = pendingInstallApk
+                if (existingApk != null && existingApk.isFile) {
+                    tryInstallApk(existingApk)
+                    return@UpdateAvailableDialog
+                }
+                if (release.apkUrl.isNullOrBlank()) {
+                    openUri(release.htmlUrl.ifBlank { "${AppConfig.REPO_URL}/releases" })
+                    return@UpdateAvailableDialog
+                }
+                if (downloading || downloadJob?.isActive == true) return@UpdateAvailableDialog
+                downloading = true
+                downloadError = null
+                downloadProgress = 0
+                val newJob = scope.launch(Dispatchers.Main, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    val selfJob = kotlin.coroutines.coroutineContext[Job]
+                    try {
+                        val res = AppUpdate.downloadApk(context, release) { pct ->
+                            withContext(Dispatchers.Main) {
+                                if (downloadJob === selfJob) downloadProgress = pct
+                            }
+                        }
+                        withContext(Dispatchers.Main) {
+                            if (downloadJob === selfJob) {
+                                res.onSuccess { file ->
+                                    pendingInstallApk = file
+                                    tryInstallApk(file)
+                                }.onFailure { err ->
+                                    downloadError = err.message ?: "安装包下载或校验失败，请使用浏览器下载"
+                                }
+                            }
+                        }
+                    } finally {
+                        if (downloadJob === selfJob) {
+                            downloading = false
+                            downloadJob = null
+                        }
+                    }
+                }
+                downloadJob = newJob
+                newJob.start()
+            },
+            onOpenBrowser = {
+                openUri(release.htmlUrl.ifBlank { "${AppConfig.REPO_URL}/releases" })
+            },
+            onDismiss = {
+                downloadJob?.cancel()
+                downloadJob = null
+                downloading = false
+                downloadError = null
+                pendingInstallApk = null
+                availableRelease = null
+            },
+        )
+    }
+
+    Column(modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // 优先读取 assets/maling-logo.png，缺失时回退应用启动图标
+                androidx.compose.foundation.layout.Box(
+                    Modifier.size(136.dp).background(
+                        MaterialTheme.colorScheme.primaryContainer,
+                        androidx.compose.foundation.shape.RoundedCornerShape(30.dp),
+                    ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val logoBmp = androidx.compose.runtime.remember {
+                        runCatching {
+                            context.assets.open("maling-logo.png").use { android.graphics.BitmapFactory.decodeStream(it) }
+                        }.getOrNull() ?: runCatching {
+                            context.packageManager.getApplicationIcon(context.packageName).let { d -> val s = 256; val b = android.graphics.Bitmap.createBitmap(s, s, android.graphics.Bitmap.Config.ARGB_8888); val c = android.graphics.Canvas(b); d.setBounds(0, 0, s, s); d.draw(c); b }
+                        }.getOrNull()
+                    }
+                    if (logoBmp != null) Image(
+                        bitmap = logoBmp.asImageBitmap(),
+                        contentDescription = AppConfig.APP_NAME,
+                        modifier = Modifier.size(120.dp).clip(MaterialTheme.shapes.extraLarge),
+                    ) else Icon(Icons.Filled.Build, null, Modifier.size(64.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                }
+                Text(
+                    AppConfig.APP_NAME,
+                    style = MaterialTheme.typography.headlineLarge.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Black),
+                )
+                Text("免提权 Android AI 智能体助手", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                androidx.compose.material3.Surface(shape = MaterialTheme.shapes.extraSmall, color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Text("${AppConfig.APP_NAME} v${cn.adgry.maling.BuildConfig.VERSION_NAME}", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                }
+            }
+            Text("应用信息", Modifier.fillMaxWidth().padding(start = 8.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            val c1 = MaterialTheme.colorScheme.primaryContainer
+            val t1 = MaterialTheme.colorScheme.onPrimaryContainer
+            ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
+                Column {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(38.dp).background(c1, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Icon(Icons.Filled.Code, null, Modifier.size(20.dp), tint = t1) }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("版本", style = MaterialTheme.typography.bodyLarge)
+                            Text(cn.adgry.maling.BuildConfig.VERSION_NAME + " / " + cn.adgry.maling.BuildConfig.VERSION_CODE, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(38.dp).background(c1, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Icon(Icons.Filled.Smartphone, null, Modifier.size(20.dp), tint = t1) }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("系统", style = MaterialTheme.typography.bodyLarge)
+                            Text(android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + " / Android " + android.os.Build.VERSION.RELEASE, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !checkingUpdate) {
+                                checkingUpdate = true
+                                updateStatus = null
+                                scope.launch {
+                                    try {
+                                        when (val res = AppUpdate.checkLatest()) {
+                                            is AppUpdate.CheckResult.UpToDate -> {
+                                                val msg = "当前已是最新版本 (v${cn.adgry.maling.BuildConfig.VERSION_NAME})"
+                                                updateStatus = msg
+                                                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                                            }
+                                            is AppUpdate.CheckResult.Available -> {
+                                                updateStatus = "发现新版本 ${res.info.tagName}"
+                                                pendingInstallApk = null
+                                                downloadError = null
+                                                downloadProgress = 0
+                                                availableRelease = res.info
+                                            }
+                                            is AppUpdate.CheckResult.Error -> {
+                                                updateStatus = res.message
+                                                android.widget.Toast.makeText(context, res.message, android.widget.Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    } finally {
+                                        checkingUpdate = false
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(38.dp).background(c1, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                            if (checkingUpdate) {
+                                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = t1)
+                            } else {
+                                Icon(Icons.Filled.SystemUpdate, null, Modifier.size(20.dp), tint = t1)
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("检查更新", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                text = when {
+                                    checkingUpdate -> "正在检查 GitHub Releases…"
+                                    updateStatus != null -> updateStatus!!
+                                    else -> "当前版本 v${cn.adgry.maling.BuildConfig.VERSION_NAME} · 点击检查更新"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            Text("资源与支持", Modifier.fillMaxWidth().padding(start = 8.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            val c2 = MaterialTheme.colorScheme.tertiaryContainer
+            val t2 = MaterialTheme.colorScheme.onTertiaryContainer
+            ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
+                Column {
+                    Row(Modifier.fillMaxWidth().clickable { openUri(AppConfig.REPO_URL) }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(38.dp).background(c2, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Icon(GitHubIcon, null, Modifier.size(22.dp), tint = t2) }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("GitHub 仓库", style = MaterialTheme.typography.bodyLarge)
+                            Text(AppConfig.REPO_URL.removePrefix("https://"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().clickable { openUri(AppConfig.DOCS_URL) }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(38.dp).background(c2, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Icon(Icons.Filled.MenuBook, null, Modifier.size(20.dp), tint = t2) }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("使用文档", style = MaterialTheme.typography.bodyLarge)
+                            Text(AppConfig.DOCS_URL.removePrefix("https://"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().clickable { openUri(AppConfig.ISSUES_URL) }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(38.dp).background(c2, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Icon(Icons.Filled.BugReport, null, Modifier.size(20.dp), tint = t2) }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("问题反馈", style = MaterialTheme.typography.bodyLarge)
+                            Text(AppConfig.ISSUES_URL.removePrefix("https://"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().clickable { showPluginDoc = true }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(38.dp).background(c2, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Icon(Icons.Filled.Extension, null, Modifier.size(20.dp), tint = t2) }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("插件与技能开发文档", style = MaterialTheme.typography.bodyLarge)
+                            Text("点击查看（应用内展示）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().clickable { showPrivacyDoc = true }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(38.dp).background(c2, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Icon(Icons.Filled.PrivacyTip, null, Modifier.size(20.dp), tint = t2) }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("隐私政策", style = MaterialTheme.typography.bodyLarge)
+                            Text("点击查看（应用内展示）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+            val exportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip"),
+            ) { uri ->
+                if (uri != null) scope.launch {
+                    val r = runCatching {
+                        val os = context.contentResolver.openOutputStream(uri) ?: error("无法写入所选位置")
+                        os.use { cn.adgry.maling.util.DebugLog.exportZip(context, it) }
+                    }
+                    android.widget.Toast.makeText(
+                        context,
+                        if (r.isSuccess) "调试日志已导出" else "导出失败：" + (r.exceptionOrNull()?.message ?: "未知错误"),
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+            // 导出命名：maling_log_设备型号_时间.zip（型号取 Build 去空格，时间 yyyyMMdd-HHmmss）
+            OutlinedButton(onClick = {
+                val model = android.os.Build.MODEL?.replace(Regex("[\\s/]+"), "-")?.take(20)?.ifBlank { "device" } ?: "device"
+                val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+                exportLauncher.launch("maling_log_${model}_$ts.zip")
+            }, modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
+                Icon(Icons.Filled.FileDownload, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("导出调试日志（zip）", style = MaterialTheme.typography.labelLarge)
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun UpdateAvailableDialog(
+    release: AppUpdate.ReleaseInfo,
+    downloading: Boolean,
+    downloadProgress: Int,
+    downloadError: String?,
+    hasDownloadedApk: Boolean,
+    onDownloadAndInstall: () -> Unit,
+    onOpenBrowser: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val hasApk = !release.apkUrl.isNullOrBlank()
+    AlertDialog(
+        onDismissRequest = { if (!downloading) onDismiss() },
+        title = { Text("发现新版本 ${release.tagName}") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "当前版本：v${cn.adgry.maling.BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (release.apkSizeBytes > 0L) {
+                    Text(
+                        "安装包大小：${formatApkSize(release.apkSizeBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (!release.apkName.isNullOrBlank()) {
+                    Text(
+                        "安装包：${release.apkName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                Text(
+                    text = release.notes.ifBlank { "暂无更新说明。" },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (!hasApk) {
+                    Text(
+                        "当前 Release 未附带直接安装包，请使用浏览器前往 Release 页面查看。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (downloading) {
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(
+                        progress = { downloadProgress.coerceIn(0, 100) / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "正在下载并校验安装包… $downloadProgress%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (!downloadError.isNullOrBlank()) {
+                    Text(
+                        downloadError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (hasApk) {
+                    OutlinedButton(
+                        onClick = onOpenBrowser,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("浏览器打开 Release")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (hasApk) {
+                Button(
+                    onClick = onDownloadAndInstall,
+                    enabled = !downloading,
+                ) {
+                    Text(
+                        when {
+                            downloading -> "下载中…"
+                            hasDownloadedApk -> "立即安装"
+                            else -> "立即下载安装"
+                        },
+                    )
+                }
+            } else {
+                Button(onClick = onOpenBrowser) {
+                    Text("浏览器打开 Release")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (downloading) "取消" else "关闭")
+            }
+        },
+    )
+}
+
+private fun formatApkSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> "$bytes B"
+}
+
+
+
+// GitHub octicon mark（rikkahub HugeIcons.Github 同款视觉）
+private val GitHubIcon: androidx.compose.ui.graphics.vector.ImageVector by lazy {
+    androidx.compose.ui.graphics.vector.ImageVector.Builder(
+        name = "GitHubMark", defaultWidth = 24.dp, defaultHeight = 24.dp,
+        viewportWidth = 16f, viewportHeight = 16f,
+    ).apply {
+        path(
+            fill = androidx.compose.ui.graphics.SolidColor(androidx.compose.ui.graphics.Color.Black),
+            pathFillType = androidx.compose.ui.graphics.PathFillType.NonZero,
+        ) {
+            // octicon mark-github v16 官方路径
+            moveTo(8f, 0.0f)
+            curveTo(3.58f, 0.0f, 0.0f, 3.58f, 0.0f, 8.0f)
+            curveTo(0.0f, 11.54f, 2.29f, 14.53f, 5.47f, 15.59f)
+            curveTo(5.87f, 15.67f, 6.02f, 15.42f, 6.02f, 15.21f)
+            curveTo(6.02f, 15.02f, 6.01f, 14.42f, 6.01f, 13.79f)
+            curveTo(4.0f, 14.23f, 3.52f, 12.9f, 3.52f, 12.9f)
+            curveTo(3.15f, 11.96f, 2.61f, 11.72f, 2.61f, 11.72f)
+            curveTo(1.86f, 11.21f, 2.67f, 11.22f, 2.67f, 11.22f)
+            curveTo(3.5f, 11.28f, 3.94f, 12.07f, 3.94f, 12.07f)
+            curveTo(4.68f, 13.33f, 5.89f, 12.97f, 6.04f, 12.76f)
+            curveTo(6.07f, 12.25f, 6.28f, 11.9f, 6.51f, 11.71f)
+            curveTo(4.74f, 11.51f, 2.87f, 10.83f, 2.87f, 7.94f)
+            curveTo(2.87f, 7.12f, 3.16f, 6.45f, 3.95f, 5.92f)
+            curveTo(3.9f, 5.73f, 3.65f, 4.96f, 4.01f, 3.94f)
+            curveTo(4.01f, 3.94f, 4.65f, 3.74f, 6.0f, 4.69f)
+            curveTo(6.6f, 4.52f, 7.24f, 4.44f, 7.88f, 4.43f)
+            curveTo(8.52f, 4.44f, 9.16f, 4.52f, 9.76f, 4.69f)
+            curveTo(11.11f, 3.74f, 11.75f, 3.94f, 11.75f, 3.94f)
+            curveTo(12.11f, 4.96f, 11.86f, 5.73f, 11.81f, 5.92f)
+            curveTo(12.6f, 6.45f, 12.89f, 7.12f, 12.89f, 7.94f)
+            curveTo(12.89f, 10.84f, 11.02f, 11.51f, 9.24f, 11.7f)
+            curveTo(9.53f, 11.95f, 9.79f, 12.45f, 9.79f, 13.22f)
+            curveTo(9.79f, 14.31f, 9.78f, 15.19f, 9.78f, 15.47f)
+            curveTo(9.78f, 15.68f, 9.93f, 15.93f, 10.33f, 15.85f)
+            curveTo(13.51f, 14.53f, 15.8f, 11.54f, 15.8f, 8.0f)
+            curveTo(15.8f, 3.58f, 12.42f, 0.0f, 8.0f, 0.0f)
+            close()
+        }
+    }.build()
+}
+
+// ============ 系统提示词页：自定义注入（txt/md/json 导入）+ 安全边界开关 ============
+@Composable
+private fun PromptPage(vm: AppViewModel, settings: AppSettings, modifier: Modifier) {
+    var text by remember(settings.customSystemPrompt) { mutableStateOf(settings.customSystemPrompt) }
+    var showDefault by remember { mutableStateOf(false) }
+
+    // 文件导入：txt/md 原文；json 提取 system_prompt/systemPrompt/system/prompt/instructions/content 字段
+    val promptPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetContent()
+    ) { uri: android.net.Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val ctx = cn.adgry.maling.tools.BuiltinTools.appContext()
+            val raw = ctx.contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
+                ?: error("无法读取所选文件")
+            val parsed = parsePromptFile(uri, raw)
+                ?: throw IllegalStateException("JSON 未找到 system_prompt / system / prompt / instructions / content 字段")
+            val clean = parsed.trim()
+            text = clean
+            vm.saveSettings { it.copy(customSystemPrompt = clean) }
+            vm.toast.value = "已导入并保存（${clean.length} 字）"
+        }.onFailure { vm.toast.value = "导入失败：${it.message?.take(60)}" }
+    }
+
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)
+    ) {
+        Text("系统提示词", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "优先级：会话角色卡设定 > 全局自定义 > 内置默认。安全边界（若开启）始终附加在最末尾。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(12.dp))
+
+        ListItem(
+            headlineContent = { Text("工具调用安全边界") },
+            supportingContent = { Text("在系统提示词末尾附加高危约束：禁破坏性命令、禁隐私外传、高影响操作先确认。建议保持开启") },
+            trailingContent = {
+                Switch(checked = settings.safetyBoundary, onCheckedChange = { on ->
+                    vm.saveSettings { it.copy(safetyBoundary = on) }
+                })
+            },
+        )
+        Spacer(Modifier.height(12.dp))
+
+        Text("自定义提示词", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "留空使用内置默认。支持导入 .txt / .md / .json 文件",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = text,
+            onValueChange = { text = it },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp),
+            label = { Text(if (text.isBlank()) "（当前：内置默认）" else "自定义系统提示词") },
+            placeholder = { Text("粘贴或从文件导入提示词内容…") },
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = {
+                vm.saveSettings { it.copy(customSystemPrompt = text.trim()) }
+                vm.toast.value = if (text.isBlank()) "已保存：恢复使用内置默认" else "系统提示词已保存（${text.trim().length} 字）"
+            }) { Text("保存") }
+            OutlinedButton(onClick = { promptPicker.launch("*/*") }) { Text("导入文件") }
+            TextButton(onClick = {
+                text = ""
+                vm.saveSettings { it.copy(customSystemPrompt = "") }
+                vm.toast.value = "已恢复内置默认"
+            }) { Text("恢复默认") }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        TextButton(onClick = { showDefault = !showDefault }) {
+            Text(if (showDefault) "收起内置默认提示词" else "查看内置默认提示词")
+        }
+        if (showDefault) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    cn.adgry.maling.agent.DEFAULT_SYSTEM_PROMPT + "\n\n" + cn.adgry.maling.agent.SAFETY_BOUNDARY,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
+    }
+}
+
+/** json 取 system_prompt 等字段（含嵌套 data 兜底，兼容角色卡）；txt/md 原文返回 */
+private fun parsePromptFile(uri: android.net.Uri, raw: String): String? {
+    val trimmed = raw.trim()
+    val looksJson = trimmed.startsWith("{") || (uri.lastPathSegment ?: "").endsWith(".json", ignoreCase = true)
+    if (!looksJson) return raw
+    return runCatching {
+        val obj = org.json.JSONObject(trimmed)
+        val candidates = listOf(obj, obj.optJSONObject("data") ?: obj)
+        candidates.firstNotNullOfOrNull { o ->
+            sequenceOf("system_prompt", "systemPrompt", "system", "prompt", "instructions", "content", "description")
+                .mapNotNull { k -> o.optString(k).takeIf { it.isNotBlank() } }
+                .firstOrNull()
+        }
+    }.getOrNull()
+}
+

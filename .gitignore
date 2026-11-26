@@ -1,0 +1,30 @@
+# Keystores, signing secrets, and environment files
+*.p12
+*.jks
+*.keystore
+*.env
+
+# Local configuration
+local.properties
+
+# Build outputs and packages
+*.apk
+*.aab
+*.sha256
+*.log
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+.kotlin/
+
+# IDE and OS files
+*.iml
+.idea/
+*.hprof
+.DS_Store
+
+# Agent scratch and local SDD artifacts
+.superpowers/

@@ -1,0 +1,22 @@
+{
+  "id": "translate-pro",
+  "name": "多语翻译",
+  "version": "1.0.0",
+  "author": "adgry",
+  "description": "多语言互译插件（MyMemory 免费服务，无需 API Key）",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "translate_text",
+      "description": "将文本从源语言翻译为目标语言（如 from=en, to=zh-CN 或 from=zh, to=en）",
+      "parameters": "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"待翻译文本\"},\"from\":{\"type\":\"string\",\"description\":\"源语言代码，如 en、zh、ja\"},\"to\":{\"type\":\"string\",\"description\":\"目标语言代码，如 zh-CN、en、ja\"}},\"required\":[\"text\",\"from\",\"to\"]}",
+      "endpoint": {
+        "method": "GET",
+        "url": "https://api.mymemory.translated.net/get?q={{text}}&langpair={{from}}|{{to}}",
+        "headers": {},
+        "bodyTemplate": null,
+        "resultPath": "responseData.translatedText"
+      }
+    }
+  ]
+}

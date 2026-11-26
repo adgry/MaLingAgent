@@ -1,0 +1,6 @@
+[
+  {"name": "web-dev-toolkit", "type": "skill", "desc": "前端开发技能包：HTML/CSS/JS 最佳实践与组件模板", "url": "https://raw.githubusercontent.com/adgry/MaLingAgent/main/extensions/skills/web-dev-toolkit.md", "size": 374},
+  {"name": "python-data", "type": "skill", "desc": "Python 数据处理技能：pandas/CSV/JSON 清洗模板", "url": "https://raw.githubusercontent.com/adgry/MaLingAgent/main/extensions/skills/python-data.md", "size": 287},
+  {"name": "android-helper", "type": "skill", "desc": "Android 调试与界面排查技能：无障碍读屏、截屏与系统速查", "url": "https://raw.githubusercontent.com/adgry/MaLingAgent/main/extensions/skills/android-helper.md", "size": 524},
+  {"name": "translate-pro", "type": "plugin", "desc": "多语翻译工具插件（MyMemory 免费接口，http 工具）", "url": "https://raw.githubusercontent.com/adgry/MaLingAgent/main/extensions/plugins/translate-pro.json", "size": 758}
+]

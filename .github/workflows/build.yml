@@ -1,0 +1,113 @@
+name: MaLingAgent Cloud Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Check signing secret availability
+        id: signing_check
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          KEYSTORE_B64: ${{ secrets.ML_KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+            echo "Keystore secret not configured; skipping release signing and GitHub Release creation."
+          fi
+
+      - name: Test & Assemble Debug (CI check)
+        if: "!startsWith(github.ref, 'refs/tags/v') || steps.signing_check.outputs.has_keystore != 'true'"
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon
+
+      - name: Test & Assemble Release
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signing_check.outputs.has_keystore == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ML_KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+          ML_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          ML_KEYSTORE_PASSWORD: ${{ secrets.ML_KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ML_KEY_ALIAS: ${{ secrets.ML_KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'maling' }}
+          ML_KEY_PASSWORD: ${{ secrets.ML_KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          printf '%s\n' "$KEYSTORE_B64" | base64 -d > "$ML_KEYSTORE_PATH"
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --stacktrace --no-daemon
+
+      - name: Upload debug artifact
+        if: "!startsWith(github.ref, 'refs/tags/v') || steps.signing_check.outputs.has_keystore != 'true'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: maling-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Sign check & prepare release assets
+        id: package_release
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signing_check.outputs.has_keystore == 'true'
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          SRC_APK=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*arm64*.apk' ! -name '*-unsigned.apk' | sort | head -n 1)
+          if [ -z "$SRC_APK" ] || [ ! -f "$SRC_APK" ]; then
+            echo "Missing signed arm64 release APK in app/build/outputs/apk/release" >&2
+            ls -la app/build/outputs/apk/release >&2 || true
+            exit 1
+          fi
+          APK="app/build/outputs/apk/release/MaLingAgent-${TAG}-arm64-release.apk"
+          mv "$SRC_APK" "$APK"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "apksigner not found under $SDK_ROOT/build-tools" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          (cd "$(dirname "$APK")" && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "sha256=${APK}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signing_check.outputs.has_keystore == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: 码灵助手 ${{ steps.package_release.outputs.tag }}
+          body: 码灵助手 ${{ steps.package_release.outputs.tag }} 自动云端构建版本。APK 为 arm64-v8a 签名包，随附 .sha256 校验文件。
+          draft: false
+          prerelease: false
+          files: |
+            ${{ steps.package_release.outputs.apk }}
+            ${{ steps.package_release.outputs.sha256 }}
+
+      - name: Upload release artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maling-outputs
+          path: |
+            app/build/outputs/apk/**/*.apk
+            app/build/outputs/apk/**/*.sha256
+          if-no-files-found: warn
