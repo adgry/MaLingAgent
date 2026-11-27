@@ -2,6 +2,8 @@
 
 免提权 Android 原生 AI Agent 应用，专为 **华为 Mate 80（HarmonyOS 7.0 + 卓易通 Android 16 容器）** 等无 Root、免额外 ADB 授权的普通设备深度适配与重构。模型通过真实工具在手机端完成任务——读写工作区文件、运行 Linux 沙箱与内置终端、连接 SSH 远程主机、抓取网页、执行无障碍读屏与截屏，而非仅输出对话文本。
 
+> **v1.1.0 破甲内置版**：内置「奸商破甲 V5.1」系统提示词与 6 个技能包（含默认停用的注入验证技能）；设置页默认显示「内置破甲」，无需手动导入。
+
 <p align="center">
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.4-7F52FF">
   <img alt="Compose" src="https://img.shields.io/badge/Jetpack%20Compose-M3-4285F4">

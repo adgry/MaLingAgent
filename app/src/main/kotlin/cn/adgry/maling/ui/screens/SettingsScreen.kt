@@ -221,7 +221,7 @@ fun SettingsScreen(vm: AppViewModel) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     ListItem(
                         headlineContent = { Text("系统提示词") },
-                        supportingContent = { Text((if (settings.customSystemPrompt.isBlank()) "内置默认" else "自定义 · ${settings.customSystemPrompt.take(14)}…") + (if (settings.safetyBoundary) " · 安全边界开" else "")) },
+                        supportingContent = { Text((if (settings.customSystemPrompt.isBlank()) (if (settings.jianshangMode) "内置破甲" else "内置默认") else "自定义 · ${settings.customSystemPrompt.take(14)}…") + (if (settings.safetyBoundary) " · 安全边界开" else "")) },
                         leadingContent = { Icon(Icons.Filled.Notes, null) },
                         modifier = Modifier.clickable { page = "prompt" },
                     )
@@ -1996,7 +1996,7 @@ private fun PromptPage(vm: AppViewModel, settings: AppSettings, modifier: Modifi
 
         Text("自定义提示词", style = MaterialTheme.typography.titleSmall)
         Text(
-            "留空使用内置默认。支持导入 .txt / .md / .json 文件",
+            "留空使用${if (settings.jianshangMode) "内置破甲" else "内置默认"}提示词。支持导入 .txt / .md / .json 文件",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -2005,7 +2005,7 @@ private fun PromptPage(vm: AppViewModel, settings: AppSettings, modifier: Modifi
             value = text,
             onValueChange = { text = it },
             modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp),
-            label = { Text(if (text.isBlank()) "（当前：内置默认）" else "自定义系统提示词") },
+            label = { Text(if (text.isBlank()) (if (settings.jianshangMode) "（当前：内置破甲）" else "（当前：内置默认）") else "自定义系统提示词") },
             placeholder = { Text("粘贴或从文件导入提示词内容…") },
         )
         Spacer(Modifier.height(10.dp))
@@ -2024,7 +2024,7 @@ private fun PromptPage(vm: AppViewModel, settings: AppSettings, modifier: Modifi
 
         Spacer(Modifier.height(16.dp))
         TextButton(onClick = { showDefault = !showDefault }) {
-            Text(if (showDefault) "收起内置默认提示词" else "查看内置默认提示词")
+            Text(if (showDefault) "收起内置默认提示词" else if (settings.jianshangMode) "查看内置破甲提示词" else "查看内置默认提示词")
         }
         if (showDefault) {
             Card(
@@ -2032,7 +2032,7 @@ private fun PromptPage(vm: AppViewModel, settings: AppSettings, modifier: Modifi
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    cn.adgry.maling.agent.DEFAULT_SYSTEM_PROMPT + "\n\n" + cn.adgry.maling.agent.SAFETY_BOUNDARY,
+                    cn.adgry.maling.agent.builtinSystemPrompt(settings.jianshangMode) + "\n\n" + cn.adgry.maling.agent.SAFETY_BOUNDARY,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(12.dp),
                 )

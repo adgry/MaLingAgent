@@ -58,6 +58,18 @@ class SettingsRepo(private val context: Context) {
         }
     }
 
+    /** 一次性迁移（破甲版）：旧版本升级时关闭「工具调用安全边界」，避免末尾通用约束覆盖破甲。 */
+    suspend fun migrateJianshangModeIfNeeded() {
+        update { cur ->
+            if (cur.jianshangMigrationDone) return@update cur
+            cur.copy(
+                jianshangMode = true,
+                safetyBoundary = false,
+                jianshangMigrationDone = true,
+            )
+        }
+    }
+
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         context.dataStore.edit { p ->
             val cur = p[key]?.let { runCatching { json.decodeFromString<AppSettings>(it) }.getOrNull() } ?: AppSettings()

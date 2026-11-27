@@ -164,8 +164,9 @@ class AgentEngine(
                 put("parameters", t.parameters)
             }
         }
-        // 提示词优先级：会话角色卡设定 > 全局自定义（设置页导入/编辑）> 内置默认
-        val basePrompt = session.systemPrompt ?: s.customSystemPrompt.ifBlank { DEFAULT_SYSTEM_PROMPT }
+        // 提示词优先级：会话角色卡设定 > 全局自定义（设置页导入/编辑）> 内置默认（破甲版默认走内置破甲）
+        val builtinPrompt = builtinSystemPrompt(s.jianshangMode)
+        val basePrompt = session.systemPrompt ?: s.customSystemPrompt.ifBlank { builtinPrompt }
         val skillSection = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
                 val repo = cn.adgry.maling.data.SkillRepo(cn.adgry.maling.tools.BuiltinTools.appContext())

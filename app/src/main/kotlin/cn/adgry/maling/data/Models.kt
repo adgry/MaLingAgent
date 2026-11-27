@@ -143,8 +143,12 @@ data class AppSettings(
     val workspaceDir: String = "",
     // 全局自定义系统提示词（空=内置默认；会话角色卡设定优先于此）
     val customSystemPrompt: String = "",
+    // 破甲内置模式：内置默认提示词使用 assets/jianshang/system_prompt.md
+    val jianshangMode: Boolean = true,
+    // 一次性迁移：旧版本升级时关闭安全边界，避免末尾通用约束覆盖破甲（用户之后可手动打开）
+    val jianshangMigrationDone: Boolean = false,
     // 工具调用安全边界（附加在任何系统提示词末尾，防意外高危操作；可关闭）
-    val safetyBoundary: Boolean = true,
+    val safetyBoundary: Boolean = false,
     // AXS/Termux HTTP shell 服务（如 http://127.0.0.1:8912）
     val axsUrl: String = "",
     // SSH 隧道（host/port/user/password/keyPath）

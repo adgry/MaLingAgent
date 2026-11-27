@@ -81,6 +81,20 @@ class MaLingApp : Application() {
                     if (repo.list().none { it.name == skillName }) repo.install(text)
                 }
             }
+            // 破甲技能包（assets/skills_pack/*.skill，zip 内含 SKILL.md + references/scripts + .disabled）
+            assets.list("skills_pack")?.forEach { name ->
+                if (!name.endsWith(".skill", ignoreCase = true)) return@forEach
+                runCatching {
+                    val expected = name.removeSuffix(".skill")
+                    if (repo.list().any { it.name == expected }) return@runCatching
+                    val tmp = java.io.File(cacheDir, "seed_" + name)
+                    assets.open("skills_pack/$name").use { input ->
+                        tmp.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    repo.installFromZipFile(tmp)
+                    tmp.delete()
+                }
+            }
         }
     }
 }

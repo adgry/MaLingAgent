@@ -101,6 +101,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { settingsRepo.migrateMediaToolsIfNeeded() }
             // 导航默认切沉浸模式（v0.3.4，一次性）
             runCatching { settingsRepo.migrateNavImmersiveIfNeeded() }
+            // 破甲版：第一次升级时关闭安全边界（一次性）
+            runCatching { settingsRepo.migrateJianshangModeIfNeeded() }
         }
         reloadPlugins()
         reloadSessions()
