@@ -273,54 +273,53 @@ object AppUpdate {
                 }
             }
 
-            val req = Request.Builder()
-                .url(apkUrl)
-                .header("User-Agent", "${AppConfig.USER_AGENT_PREFIX}/$userAgentVersion")
-                .get()
-                .build()
-
-            onProgress(0)
-            var lastReported = 0
-            executeCancellable(client, req) { resp ->
-                if (!resp.isSuccessful) {
-                    throw IOException("安装包下载失败（HTTP ${resp.code}）")
-                }
-                val body = resp.body ?: throw IOException("安装包响应为空")
-                val totalBytes = body.contentLength().takeIf { it > 0L } ?: info.apkSizeBytes
-                body.byteStream().use { input ->
-                    tempFile.outputStream().buffered().use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        var downloaded = 0L
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val read = input.read(buf)
-                            if (read < 0) break
-                            output.write(buf, 0, read)
-                            downloaded += read
-                            if (totalBytes > 0L) {
-                                val pct = ((downloaded * 99L) / totalBytes).toInt().coerceIn(0, 99)
-                                if (pct != lastReported) {
-                                    lastReported = pct
-                                    onProgress(pct)
-                                }
-                            }
-                        }
+            val apkCandidates = downloadCandidates(apkUrl)
+            var lastApkError: Throwable? = null
+            var apkDownloaded = false
+            for ((index, candidate) in apkCandidates.withIndex()) {
+                try {
+                    if (index > 0) {
+                        cn.adgry.maling.util.DebugLog.i("Update", "APK 主源失败，切换镜像 ${candidate.take(90)}")
                     }
+                    downloadToFile(client, candidate, tempFile, info.apkSizeBytes, userAgentVersion, onProgress)
+                    apkDownloaded = true
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastApkError = e
+                    tempFile.delete()
                 }
+            }
+            if (!apkDownloaded) {
+                throw lastApkError ?: IOException("安装包下载失败")
             }
 
             val shaUrl = info.sha256Url?.takeIf { it.isNotBlank() }
             if (shaUrl != null) {
-                val shaReq = Request.Builder()
-                    .url(shaUrl)
-                    .header("User-Agent", "${AppConfig.USER_AGENT_PREFIX}/$userAgentVersion")
-                    .get()
-                    .build()
-                val shaText = executeCancellable(client, shaReq) { shaResp ->
-                    if (!shaResp.isSuccessful) {
-                        throw IOException("校验文件下载失败（HTTP ${shaResp.code}）")
+                var shaText: String? = null
+                var lastShaError: Throwable? = null
+                for (candidate in downloadCandidates(shaUrl)) {
+                    try {
+                        shaText = executeCancellable(client, Request.Builder()
+                            .url(candidate)
+                            .header("User-Agent", "${AppConfig.USER_AGENT_PREFIX}/$userAgentVersion")
+                            .get()
+                            .build()) { shaResp ->
+                            if (!shaResp.isSuccessful) {
+                                throw IOException("校验文件下载失败（HTTP ${shaResp.code}）")
+                            }
+                            shaResp.body?.string().orEmpty()
+                        }
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastShaError = e
                     }
-                    shaResp.body?.string().orEmpty()
+                }
+                if (shaText == null) {
+                    throw lastShaError ?: IOException("校验文件下载失败")
                 }
                 val expectedHex = parseSha256Text(shaText)
                     ?: throw IllegalStateException("SHA-256 校验文件格式无效")
@@ -352,6 +351,64 @@ object AppUpdate {
                 destFile.delete()
             }
         }
+    }
+
+    private suspend fun downloadToFile(
+        client: OkHttpClient,
+        url: String,
+        target: File,
+        fallbackSize: Long,
+        userAgentVersion: String,
+        onProgress: suspend (Int) -> Unit,
+    ) {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "${AppConfig.USER_AGENT_PREFIX}/$userAgentVersion")
+            .get()
+            .build()
+        onProgress(0)
+        var lastReported = 0
+        executeCancellable(client, req) { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("安装包下载失败（HTTP ${resp.code}）")
+            }
+            val body = resp.body ?: throw IOException("安装包响应为空")
+            val totalBytes = body.contentLength().takeIf { it > 0L } ?: fallbackSize
+            body.byteStream().use { input ->
+                target.outputStream().buffered().use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    var downloaded = 0L
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        output.write(buf, 0, read)
+                        downloaded += read
+                        if (totalBytes > 0L) {
+                            val pct = ((downloaded * 99L) / totalBytes).toInt().coerceIn(0, 99)
+                            if (pct != lastReported) {
+                                lastReported = pct
+                                onProgress(pct)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** GitHub release 直链 + 镜像候选（镜像只接受 https 的 github.com 直链）。 */
+    internal fun downloadCandidates(originalUrl: String): List<String> {
+        val url = originalUrl.trim()
+        if (url.isEmpty()) return emptyList()
+        val list = mutableListOf(url)
+        if (url.startsWith("https://github.com/", ignoreCase = true)) {
+            AppConfig.UPDATE_MIRROR_PREFIXES.forEach { prefix ->
+                val candidate = prefix.trimEnd('/') + "/" + url
+                if (candidate.startsWith("https://", ignoreCase = true) && candidate !in list) list.add(candidate)
+            }
+        }
+        return list
     }
 
     private suspend fun <T> executeCancellable(

@@ -13,4 +13,11 @@ object AppConfig {
     const val EXTENSIONS_INDEX_URL = "https://raw.githubusercontent.com/adgry/MaLingAgent/main/extensions/index.json"
     const val DEFAULT_EXTERNAL_WORKSPACE = "/sdcard/MaLing"
     const val USER_AGENT_PREFIX = "MaLingAgent"
+
+    /** GitHub Release 大文件在国内网络常被 release-assets.githubusercontent.com 拦截；按顺序尝试镜像前缀。 */
+    val UPDATE_MIRROR_PREFIXES = listOf(
+        "https://ghfast.top/",
+        "https://gh-proxy.com/",
+        "https://ghproxy.net/",
+    )
 }

@@ -637,6 +637,19 @@ class AppUpdateTest {
         )
     }
 
+    @Test
+    fun downloadCandidatesAddsGitHubMirrorsOnlyForGithubUrls() {
+        val githubUrl = "https://github.com/adgry/MaLingAgent/releases/download/v1.1.1/MaLingAgent-v1.1.1-arm64-release.apk"
+        val candidates = AppUpdate.downloadCandidates(githubUrl)
+        assertEquals(AppConfig.UPDATE_MIRROR_PREFIXES.size + 1, candidates.size)
+        assertEquals(githubUrl, candidates.first())
+        assertTrue(candidates.drop(1).all { it.startsWith("https://") && it.contains("github.com/adgry/MaLingAgent") })
+
+        val other = AppUpdate.downloadCandidates("https://example.com/a.apk")
+        assertEquals(1, other.size)
+        assertEquals("https://example.com/a.apk", other.first())
+    }
+
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 }
