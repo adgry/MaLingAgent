@@ -62,20 +62,49 @@ object CostBudgetEvaluator {
         for (session in sessions) {
             val fallbackModel = session.modelId?.takeIf { it.isNotBlank() }
             for (msg in session.messages) {
-                if (msg.inputTokens <= 0L && msg.outputTokens <= 0L) continue
-                val ts = if (msg.timestamp > 0L) msg.timestamp else session.updatedAt
-                if (ts < monthStartMs) continue
-                val model = msg.model?.takeIf { it.isNotBlank() } ?: fallbackModel
-                val cost = ModelPricing.estimateCostUsd(
-                    model = model,
-                    inputTokens = msg.inputTokens,
-                    cachedTokens = msg.cachedTokens,
-                    outputTokens = msg.outputTokens,
-                )
-                if (!cost.isFinite() || cost <= 0.0) continue
-                monthlySpent += cost
-                if (ts >= todayStartMs) {
-                    dailySpent += cost
+                if (msg.versions.isNotEmpty()) {
+                    for (ver in msg.versions) {
+                        val vIn = ver.inputTokens.toLong().coerceAtLeast(0L)
+                        val vOut = ver.outputTokens.toLong().coerceAtLeast(0L)
+                        val vCached = ver.cachedTokens.toLong().coerceAtLeast(0L)
+                        if (vIn <= 0L && vOut <= 0L) continue
+                        val ts = when {
+                            ver.timestamp > 0L -> ver.timestamp
+                            msg.timestamp > 0L -> msg.timestamp
+                            else -> session.createdAt
+                        }
+                        if (ts < monthStartMs) continue
+                        val model = ver.model.takeIf { it.isNotBlank() }
+                            ?: msg.model?.takeIf { it.isNotBlank() }
+                            ?: fallbackModel
+                        val cost = ModelPricing.estimateCostUsd(
+                            model = model,
+                            inputTokens = vIn,
+                            cachedTokens = vCached,
+                            outputTokens = vOut,
+                        )
+                        if (!cost.isFinite() || cost <= 0.0) continue
+                        monthlySpent += cost
+                        if (ts >= todayStartMs) {
+                            dailySpent += cost
+                        }
+                    }
+                } else {
+                    if (msg.inputTokens <= 0L && msg.outputTokens <= 0L) continue
+                    val ts = if (msg.timestamp > 0L) msg.timestamp else session.createdAt
+                    if (ts < monthStartMs) continue
+                    val model = msg.model?.takeIf { it.isNotBlank() } ?: fallbackModel
+                    val cost = ModelPricing.estimateCostUsd(
+                        model = model,
+                        inputTokens = msg.inputTokens,
+                        cachedTokens = msg.cachedTokens,
+                        outputTokens = msg.outputTokens,
+                    )
+                    if (!cost.isFinite() || cost <= 0.0) continue
+                    monthlySpent += cost
+                    if (ts >= todayStartMs) {
+                        dailySpent += cost
+                    }
                 }
             }
         }
@@ -194,13 +223,17 @@ object CostBudgetEvaluator {
                 else ->
                     "本月预算已超额（$fMonth / $fMonthLim）"
             }
-            CostBudgetLevel.WARNING_80 -> when {
-                dailyWarn && monthlyWarn ->
-                    "日/月预算均接近上限（日 ${(dailyRatio * 100).toInt()}% · 月 ${(monthlyRatio * 100).toInt()}%）"
-                dailyWarn ->
-                    "今日预算已用 ${(dailyRatio * 100).toInt()}%（$fDaily / $fDailyLim）"
-                else ->
-                    "本月预算已用 ${(monthlyRatio * 100).toInt()}%（$fMonth / $fMonthLim）"
+            CostBudgetLevel.WARNING_80 -> {
+                val dailyPct = (dailyRatio * 100f).toInt().coerceIn(80, 99)
+                val monthlyPct = (monthlyRatio * 100f).toInt().coerceIn(80, 99)
+                when {
+                    dailyWarn && monthlyWarn ->
+                        "日/月预算均接近上限（日 $dailyPct% · 月 $monthlyPct%）"
+                    dailyWarn ->
+                        "今日预算已用 $dailyPct%（$fDaily / $fDailyLim）"
+                    else ->
+                        "本月预算已用 $monthlyPct%（$fMonth / $fMonthLim）"
+                }
             }
             CostBudgetLevel.OK -> {
                 val parts = buildList {

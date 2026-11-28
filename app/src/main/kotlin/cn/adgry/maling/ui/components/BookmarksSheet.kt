@@ -100,13 +100,17 @@ fun BookmarksSheet(
     val view = LocalView.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
     var searchQuery by remember { mutableStateOf("") }
     var selectedTag by remember { mutableStateOf<String?>(null) }
     var editingBookmark by remember { mutableStateOf<MessageBookmark?>(null) }
+    var pendingRemoveBookmark by remember { mutableStateOf<MessageBookmark?>(null) }
+    var exporting by remember { mutableStateOf(false) }
     var inlineBanner by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // message to isError
     var pendingExportList by remember { mutableStateOf<List<MessageBookmark>>(emptyList()) }
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { !exporting },
+    )
 
     val allTags = remember(bookmarks) {
         bookmarks.flatMap { it.tags }
@@ -146,11 +150,12 @@ fun BookmarksSheet(
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/markdown"),
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null || exporting) return@rememberLauncherForActivityResult
         val snapshot = pendingExportList.ifEmpty { bookmarks }
+        exporting = true
         scope.launch {
-            val res = try {
-                withContext(Dispatchers.IO) {
+            try {
+                val resCount = withContext(Dispatchers.IO) {
                     val md = BookmarkRepo(context).exportMarkdown(snapshot)
                     val out = context.contentResolver.openOutputStream(uri)
                         ?: throw IllegalStateException("无法打开目标导出文件")
@@ -160,19 +165,20 @@ fun BookmarksSheet(
                     }
                     snapshot.size
                 }
+                Haptics.confirm(view)
+                inlineBanner = ("已导出 $resCount 条收藏为 Markdown") to false
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 inlineBanner = ("导出 Markdown 失败：${e.message ?: "未知错误"}") to true
-                return@launch
+            } finally {
+                exporting = false
             }
-            Haptics.confirm(view)
-            inlineBanner = ("已导出 $res 条收藏为 Markdown") to false
         }
     }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!exporting) onDismiss() },
         sheetState = sheetState,
     ) {
         Column(
@@ -216,8 +222,9 @@ fun BookmarksSheet(
                     )
                 }
                 FilledTonalButton(
-                    enabled = filtered.isNotEmpty(),
+                    enabled = !exporting && filtered.isNotEmpty(),
                     onClick = {
+                        if (exporting) return@FilledTonalButton
                         Haptics.tick(view)
                         pendingExportList = filtered
                         exportLauncher.launch(BookmarkRepo.defaultExportFileName())
@@ -226,7 +233,12 @@ fun BookmarksSheet(
                 ) {
                     Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("导出 MD", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    Text(
+                        text = if (exporting) "导出中…" else "导出 MD",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 
@@ -381,6 +393,7 @@ fun BookmarksSheet(
                         BookmarkItemCard(
                             bookmark = bm,
                             onJump = {
+                                if (exporting) return@BookmarkItemCard
                                 Haptics.tick(view)
                                 onJumpToMessage(bm.sessionId, bm.messageId)
                                 onDismiss()
@@ -400,8 +413,7 @@ fun BookmarksSheet(
                             },
                             onRemove = {
                                 Haptics.tick(view)
-                                onRemove(bm.id)
-                                inlineBanner = ("已取消收藏") to false
+                                pendingRemoveBookmark = bm
                             },
                         )
                     }
@@ -422,6 +434,36 @@ fun BookmarksSheet(
                 inlineBanner = ("已更新收藏备注与标签") to false
             },
             onDismiss = { editingBookmark = null },
+        )
+    }
+
+    pendingRemoveBookmark?.let { target ->
+        val extraHint = if (target.note.isNotBlank() || target.tags.isNotEmpty()) {
+            "（该条收藏包含自定义备注或标签，移除后将一并清除）"
+        } else {
+            ""
+        }
+        AlertDialog(
+            onDismissRequest = { pendingRemoveBookmark = null },
+            title = { Text("取消收藏") },
+            text = {
+                Text("确定从收藏夹中移除来自「${target.sessionTitle.ifBlank { "未命名对话" }}」的这条消息吗？$extraHint")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        Haptics.confirm(view)
+                        onRemove(target.id)
+                        pendingRemoveBookmark = null
+                        inlineBanner = ("已取消收藏") to false
+                    },
+                ) {
+                    Text("确认移除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoveBookmark = null }) { Text("保留") }
+            },
         )
     }
 }
@@ -634,7 +676,8 @@ private fun BookmarkMetaEditorDialog(
                 OutlinedTextField(
                     value = tagsText,
                     onValueChange = { tagsText = it.take(260) },
-                    label = { Text("标签（逗号或空格分隔，最多 ${BookmarkRepo.MAX_TAGS} 个）") },
+                    label = { Text("标签（逗号/空格分隔）") },
+                    supportingText = { Text("最多 ${BookmarkRepo.MAX_TAGS} 个标签") },
                     placeholder = { Text("如：代码, 方案, 模板") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),

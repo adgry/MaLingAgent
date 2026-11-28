@@ -1,5 +1,6 @@
 package cn.adgry.maling.provider
 
+import cn.adgry.maling.agent.AgentEngine
 import cn.adgry.maling.util.ModelPricing
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -9,6 +10,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 /**
  * Wave 15 Stage A Track A2 单元测试：
@@ -138,5 +140,87 @@ class ModelCapsAndPricingTest {
         assertEquals("0.028", ModelPricing.formatRateHint(0.028))
         assertEquals("0", ModelPricing.formatRateHint(0.0))
         assertEquals("0", ModelPricing.formatRateHint(Double.NaN))
+    }
+
+    @Test
+    fun localeIndependentNormalizationWorksUnderTurkishLocale() {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale("tr", "TR"))
+
+            // 内置匹配不受土耳其语 'I' -> 'ı' 大小写规则破坏
+            val geminiMeta = ModelRegistry.lookupDefault("GEMINI-2.5-PRO")
+            assertTrue(geminiMeta.vision)
+            assertTrue(geminiMeta.reasoning)
+            assertEquals(128_000, ModelRegistry.lookupDefault("KIMI-K2").contextLength)
+
+            val geminiRate = ModelPricing.lookupDefaultRate("GEMINI-2.5-PRO")
+            assertNotNull(geminiRate)
+            assertEquals(1.25, geminiRate!!.inputPerM, 1e-6)
+            assertNotNull(ModelPricing.lookupDefaultRate("KIMI-K2"))
+            assertNotNull(ModelPricing.lookupDefaultRate("GPT-5-MINI"))
+
+            // 覆盖表归一化与查询同样使用 Locale.ROOT
+            val overrides = mapOf(
+                "KIMI-PRIVATE-I" to ModelRegistry.ModelCapsOverride(
+                    reasoning = true,
+                    inputPricePerM = 1.5,
+                    outputPricePerM = 6.0,
+                ),
+            )
+            assertNotNull(ModelRegistry.findOverride(overrides, "kimi-private-i"))
+            ModelRegistry.setOverrides(overrides)
+            assertTrue(ModelRegistry.lookup("kimi-private-i").reasoning)
+            assertEquals(7.5, ModelPricing.estimateCostUsd("kimi-private-i", 1_000_000L, 0L, 1_000_000L), 1e-6)
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun applyModelReasoningOverrideControlsOutboundEffortAndBudget() {
+        // 模型级覆盖关闭：压制全局/会话推理强度并清空自定义思考预算
+        val suppressed = AgentEngine.applyModelReasoningOverride(
+            resolvedEffort = "high",
+            budgetOverride = 16_384,
+            modelReasoningOverride = false,
+        )
+        assertEquals("off", suppressed.first)
+        assertNull(suppressed.second)
+
+        // 模型级覆盖开启：当会话与全局强度均为空时默认启用 medium
+        val enabledDefault = AgentEngine.applyModelReasoningOverride(
+            resolvedEffort = "",
+            budgetOverride = null,
+            modelReasoningOverride = true,
+        )
+        assertEquals("medium", enabledDefault.first)
+        assertNull(enabledDefault.second)
+
+        // 模型级覆盖开启但已有明确推理强度（含会话显式 off）：保持已有配置不变
+        val enabledKeepHigh = AgentEngine.applyModelReasoningOverride(
+            resolvedEffort = "high",
+            budgetOverride = 8_192,
+            modelReasoningOverride = true,
+        )
+        assertEquals("high", enabledKeepHigh.first)
+        assertEquals(8_192, enabledKeepHigh.second)
+
+        val enabledRespectSessionOff = AgentEngine.applyModelReasoningOverride(
+            resolvedEffort = "off",
+            budgetOverride = null,
+            modelReasoningOverride = true,
+        )
+        assertEquals("off", enabledRespectSessionOff.first)
+        assertNull(enabledRespectSessionOff.second)
+
+        // 自动（null）：原样透传
+        val autoPassthrough = AgentEngine.applyModelReasoningOverride(
+            resolvedEffort = "low",
+            budgetOverride = 4_096,
+            modelReasoningOverride = null,
+        )
+        assertEquals("low", autoPassthrough.first)
+        assertEquals(4_096, autoPassthrough.second)
     }
 }

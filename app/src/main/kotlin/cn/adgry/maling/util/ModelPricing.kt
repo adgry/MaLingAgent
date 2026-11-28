@@ -33,7 +33,7 @@ object ModelPricing {
         }
         val sanitized = LinkedHashMap<String, ModelRegistry.ModelCapsOverride>(overrides.size)
         overrides.forEach { (rawKey, rawVal) ->
-            val normKey = rawKey.trim().lowercase()
+            val normKey = rawKey.trim().lowercase(Locale.ROOT)
             if (normKey.isEmpty()) return@forEach
             val inP = rawVal.inputPricePerM?.takeIf { it.isFinite() && it >= 0.0 }
             val cachedP = rawVal.cachedInputPricePerM?.takeIf { it.isFinite() && it >= 0.0 }
@@ -51,7 +51,7 @@ object ModelPricing {
 
     /** 查询内置公开参考单价（忽略用户覆盖，供 UI 显示默认参考单价提示） */
     fun lookupDefaultRate(modelId: String): PriceRate? {
-        val m = modelId.trim().lowercase().takeIf { it.isNotEmpty() } ?: return null
+        val m = modelId.trim().lowercase(Locale.ROOT).takeIf { it.isNotEmpty() } ?: return null
         return when {
             // OpenAI GPT-6 / GPT-5 / GPT-4.x / o-series
             m.contains("gpt-6") -> PriceRate(inputPerM = 1.50, cachedInputPerM = 0.15, outputPerM = 10.00)
@@ -94,7 +94,7 @@ object ModelPricing {
 
     /** 解析生效单价（优先合并大小写不敏感的用户自定义覆盖，缺省字段回退内置参考单价） */
     fun resolveEffectiveRate(model: String?): PriceRate? {
-        val norm = model?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        val norm = model?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
         val defaultRate = lookupDefaultRate(norm)
         val override = priceOverrides[norm] ?: return defaultRate
         val inPrice = override.inputPricePerM ?: defaultRate?.inputPerM ?: 0.0

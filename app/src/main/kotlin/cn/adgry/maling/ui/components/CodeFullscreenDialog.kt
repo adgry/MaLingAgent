@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -109,6 +110,9 @@ private const val MIN_CODE_FONT_SP = 10f
 private const val MAX_CODE_FONT_SP = 18f
 private const val DEFAULT_CODE_FONT_SP = 13f
 private const val MAX_CODE_SEARCH_MATCHES = 2000
+private const val MAX_HIGHLIGHT_LINES = 3000
+private const val MAX_HIGHLIGHT_CHARS = 200_000
+private const val MAX_DIRECT_PREFIX_MEASURE_CHARS = 4096
 
 internal data class CodeSearchMatch(
     val lineIndex: Int,
@@ -116,12 +120,19 @@ internal data class CodeSearchMatch(
     val endExclusive: Int,
 )
 
+private data class CodeSearchState(
+    val query: String = "",
+    val matches: List<CodeSearchMatch> = emptyList(),
+    val searching: Boolean = false,
+)
+
 /**
  * Wave 15 全屏代码阅读器弹窗：
  *
  * - 沉浸式全屏 M3 Dialog（`decorFitsSystemWindows = false`、系统栏明暗图标同步、`BackHandler`、本地 `SnackbarHost`）；
- * - 复用 TextMate 离线语法高亮引擎，支持 `A-`/`A+` 字号缩放（`10sp..18sp`）、自动换行/单层整体横向滚动切换、
- *   行内关键词搜索高亮与上下跳转、可选「成品画布」一键直达、自定义命名保存到工作区及一键复制；
+ * - 复用 TextMate 离线语法高亮引擎（超长代码自动保护跳过分词以防主锁阻塞），支持 `A-`/`A+` 字号缩放（`10sp..18sp`）、
+ *   自动换行/单层整体横向滚动切换、行内关键词搜索高亮与纵向/横向联动跳转、可选「成品画布」一键直达、
+ *   自定义命名异步保存到工作区 `snippets/` 及一键复制；
  * - 单层外置 `SelectionContainer` 支持跨行框选复制，动态宽度行号栏使用 `DisableSelection` 防止误选，
  *   横向测量按 8 格展开 `\t` 避免长缩进代码右侧截断。
  */
@@ -131,7 +142,7 @@ fun CodeFullscreenDialog(
     code: String,
     language: String,
     suggestedName: String = "",
-    onSaveToWorkspace: (fileName: String, content: String) -> Unit,
+    onSaveToWorkspace: suspend (fileName: String, content: String) -> Result<String>,
     onOpenArtifactStudio: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
@@ -139,6 +150,7 @@ fun CodeFullscreenDialog(
     val appContext = context.applicationContext
     val clipboard = LocalClipboard.current
     val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -163,11 +175,53 @@ fun CodeFullscreenDialog(
     var searchQuery by remember { mutableStateOf("") }
     var activeMatchIndex by remember { mutableIntStateOf(0) }
     var showSaveDialog by remember { mutableStateOf(false) }
+    var savingFile by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val hScroll = rememberScrollState()
     LaunchedEffect(code) {
         hScroll.scrollTo(0)
+    }
+
+    val codeLineHeightSp = (fontSizeSp * 1.55f).sp
+    val gutterStyle = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontSize = (fontSizeSp - 1.5f).coerceAtLeast(9f).sp,
+        lineHeight = codeLineHeightSp,
+        color = palette.muted,
+    )
+    val codeStyle = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontSize = fontSizeSp.sp,
+        lineHeight = codeLineHeightSp,
+        color = palette.text,
+    )
+
+    val lineDigits = remember(lines.size) {
+        maxOf(3, lines.size.toString().length)
+    }
+    val gutterWidth: Dp = remember(lineDigits, gutterStyle, density) {
+        val px = textMeasurer.measure(
+            text = AnnotatedString("8".repeat(lineDigits)),
+            style = gutterStyle,
+            maxLines = 1,
+        ).size.width
+        with(density) { px.toDp() } + 16.dp
+    }
+    val widestSamples = remember(lines) {
+        selectWidestCodeSamples(lines, limit = 8)
+    }
+    val maxCodeLineWidth: Dp = remember(widestSamples, codeStyle, density) {
+        val maxPx = widestSamples.maxOfOrNull { sample ->
+            val expanded = if ('\t' in sample) sample.replace("\t", "        ") else sample
+            textMeasurer.measure(
+                text = AnnotatedString(expanded.ifEmpty { " " }),
+                style = codeStyle,
+                softWrap = false,
+                maxLines = 1,
+            ).size.width
+        } ?: 0
+        with(density) { maxPx.toDp() } + 28.dp
     }
 
     val diffLines: List<AnnotatedString>? = remember(isDiff, lines, darkTheme) {
@@ -199,12 +253,17 @@ fun CodeFullscreenDialog(
     val highlightedLines by produceState(
         initialValue = diffLines ?: lines.map { AnnotatedString(it) },
         lines,
+        code.length,
         normalizedLang,
         darkTheme,
         codeTheme,
     ) {
         if (diffLines != null) {
             value = diffLines
+            return@produceState
+        }
+        if (lines.size > MAX_HIGHLIGHT_LINES || code.length > MAX_HIGHLIGHT_CHARS) {
+            value = lines.map { AnnotatedString(it) }
             return@produceState
         }
         value = try {
@@ -216,35 +275,75 @@ fun CodeFullscreenDialog(
         }
     }
 
-    val searchMatches by produceState<List<CodeSearchMatch>>(
-        initialValue = emptyList(),
+    val searchState by produceState(
+        initialValue = CodeSearchState(),
         lines,
         searchQuery,
     ) {
         val q = searchQuery.trim()
         if (q.isEmpty()) {
-            value = emptyList()
+            value = CodeSearchState()
             return@produceState
         }
+        // 防抖期间立即清空旧查询结果并标记 searching，避免 ▲/▼ 跳转到旧关键词位置
+        value = CodeSearchState(query = q, matches = emptyList(), searching = true)
         if (lines.size > 300) delay(100L)
-        value = try {
+        val found = try {
             withContext(Dispatchers.Default) {
                 findCodeMatches(lines, q, MAX_CODE_SEARCH_MATCHES)
             }
         } catch (ce: CancellationException) {
             throw ce
         }
+        value = CodeSearchState(query = q, matches = found, searching = false)
     }
+
+    val trimmedQuery = searchQuery.trim()
+    val isSearchFresh = !searchState.searching && searchState.query == trimmedQuery
+    val searchMatches = if (isSearchFresh) searchState.matches else emptyList()
 
     val matchesByLine = remember(searchMatches) {
         if (searchMatches.isEmpty()) emptyMap() else searchMatches.groupBy { it.lineIndex }
     }
 
-    LaunchedEffect(searchMatches) {
+    suspend fun scrollToMatch(match: CodeSearchMatch) {
+        listState.animateScrollToItem((match.lineIndex - 2).coerceAtLeast(0))
+        if (!softWrap) {
+            val rawLine = lines.getOrNull(match.lineIndex).orEmpty()
+            val safeStart = match.start.coerceIn(0, rawLine.length)
+            val prefix = rawLine.substring(0, safeStart)
+            val expandedPrefix = if ('\t' in prefix) prefix.replace("\t", "        ") else prefix
+            val prefixPx = when {
+                expandedPrefix.isEmpty() -> 0
+                expandedPrefix.length <= MAX_DIRECT_PREFIX_MEASURE_CHARS -> textMeasurer.measure(
+                    text = AnnotatedString(expandedPrefix),
+                    style = codeStyle,
+                    softWrap = false,
+                    maxLines = 1,
+                ).size.width
+                else -> {
+                    val unitPx = textMeasurer.measure(
+                        text = AnnotatedString("M"),
+                        style = codeStyle,
+                        softWrap = false,
+                        maxLines = 1,
+                    ).size.width.coerceAtLeast(1)
+                    (expandedPrefix.length.toLong() * unitPx).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                }
+            }
+            val marginPx = with(density) { 48.dp.roundToPx() }
+            val targetX = (prefixPx - marginPx).coerceIn(0, hScroll.maxValue)
+            hScroll.animateScrollTo(targetX)
+        }
+    }
+
+    LaunchedEffect(searchState) {
         activeMatchIndex = 0
-        val first = searchMatches.firstOrNull()
-        if (first != null) {
-            listState.animateScrollToItem((first.lineIndex - 2).coerceAtLeast(0))
+        if (!searchState.searching && searchState.query == searchQuery.trim()) {
+            val first = searchState.matches.firstOrNull()
+            if (first != null) {
+                scrollToMatch(first)
+            }
         }
     }
 
@@ -255,9 +354,9 @@ fun CodeFullscreenDialog(
         if (searchMatches.isEmpty()) return
         val next = (clampedActiveIdx + delta + searchMatches.size) % searchMatches.size
         activeMatchIndex = next
-        val targetLine = searchMatches[next].lineIndex
+        val target = searchMatches[next]
         scope.launch {
-            listState.animateScrollToItem((targetLine - 2).coerceAtLeast(0))
+            scrollToMatch(target)
         }
     }
 
@@ -275,13 +374,13 @@ fun CodeFullscreenDialog(
     val activeRowTint = if (darkTheme) Color(0x28F59E0B) else Color(0x1FF59E0B)
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!savingFile) onDismiss() },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
         ),
     ) {
-        BackHandler(enabled = !showSaveDialog) {
+        BackHandler(enabled = !showSaveDialog && !savingFile) {
             if (showSearchBar) {
                 showSearchBar = false
                 searchQuery = ""
@@ -311,7 +410,7 @@ fun CodeFullscreenDialog(
                 topBar = {
                     TopAppBar(
                         navigationIcon = {
-                            IconButton(onClick = onDismiss) {
+                            IconButton(onClick = onDismiss, enabled = !savingFile) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                             }
                         },
@@ -406,22 +505,38 @@ fun CodeFullscreenDialog(
                             ) {
                                 OutlinedButton(
                                     onClick = { showSaveDialog = true },
+                                    enabled = !savingFile,
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Save,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(17.dp),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = "存到工作区",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    if (savingFile) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "保存中…",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Filled.Save,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "存到工作区",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                                 Button(
                                     onClick = {
@@ -462,7 +577,7 @@ fun CodeFullscreenDialog(
                         .consumeWindowInsets(innerPadding)
                         .imePadding(),
                 ) {
-                    // 紧凑工具条：字号 A- / A+、自动换行开关、可选「成品画布」直达按钮
+                    // 紧凑工具条：字号 A- / A+ 与可选「成品画布」直达按钮（顶栏已有自动换行按钮，横向可滚杜绝 360dp×1.25x 截断）
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier.fillMaxWidth(),
@@ -472,6 +587,7 @@ fun CodeFullscreenDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                         ) {
                             // A- / 13sp / A+ 缩放控件
@@ -508,36 +624,6 @@ fun CodeFullscreenDialog(
                                     )
                                 }
                             }
-
-                            // 自动换行状态胶囊
-                            Surface(
-                                color = if (softWrap) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerHigh
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { softWrap = !softWrap },
-                            ) {
-                                Text(
-                                    text = if (softWrap) "自动换行：开" else "自动换行",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (softWrap) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (softWrap) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                )
-                            }
-
-                            Spacer(Modifier.weight(1f))
 
                             if (onOpenArtifactStudio != null) {
                                 Surface(
@@ -617,20 +703,20 @@ fun CodeFullscreenDialog(
                                     },
                                     modifier = Modifier.weight(1f),
                                 )
-                                if (searchQuery.isNotBlank()) {
-                                    val countLabel = if (searchMatches.isEmpty()) {
-                                        "0"
-                                    } else {
-                                        "${clampedActiveIdx + 1}/${searchMatches.size}"
+                                if (trimmedQuery.isNotEmpty()) {
+                                    val countLabel = when {
+                                        !isSearchFresh -> "…"
+                                        searchMatches.isEmpty() -> "0"
+                                        else -> "${clampedActiveIdx + 1}/${searchMatches.size}"
                                     }
                                     Text(
                                         text = countLabel,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
-                                        color = if (searchMatches.isEmpty()) {
-                                            MaterialTheme.colorScheme.error
-                                        } else {
-                                            MaterialTheme.colorScheme.primary
+                                        color = when {
+                                            !isSearchFresh -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            searchMatches.isEmpty() -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.primary
                                         },
                                         maxLines = 1,
                                         softWrap = false,
@@ -638,7 +724,7 @@ fun CodeFullscreenDialog(
                                     )
                                     IconButton(
                                         onClick = { jumpToMatch(-1) },
-                                        enabled = searchMatches.isNotEmpty(),
+                                        enabled = isSearchFresh && searchMatches.isNotEmpty(),
                                         modifier = Modifier.size(34.dp),
                                     ) {
                                         Icon(
@@ -649,7 +735,7 @@ fun CodeFullscreenDialog(
                                     }
                                     IconButton(
                                         onClick = { jumpToMatch(+1) },
-                                        enabled = searchMatches.isNotEmpty(),
+                                        enabled = isSearchFresh && searchMatches.isNotEmpty(),
                                         modifier = Modifier.size(34.dp),
                                     ) {
                                         Icon(
@@ -666,58 +752,6 @@ fun CodeFullscreenDialog(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                     // 主代码区：单层 SelectionContainer + DisableSelection 动态行号栏 + 单层外置 horizontalScroll
-                    val textMeasurer = rememberTextMeasurer()
-                    val codeLineHeightSp = (fontSizeSp * 1.55f).sp
-                    val gutterStyle = TextStyle(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = (fontSizeSp - 1.5f).coerceAtLeast(9f).sp,
-                        lineHeight = codeLineHeightSp,
-                        color = palette.muted,
-                    )
-                    val codeStyle = TextStyle(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = fontSizeSp.sp,
-                        lineHeight = codeLineHeightSp,
-                        color = palette.text,
-                    )
-
-                    val lineDigits = remember(lines.size) {
-                        maxOf(3, lines.size.toString().length)
-                    }
-                    val gutterWidth: Dp = remember(lineDigits, gutterStyle, density) {
-                        val px = textMeasurer.measure(
-                            text = AnnotatedString("8".repeat(lineDigits)),
-                            style = gutterStyle,
-                            maxLines = 1,
-                        ).size.width
-                        with(density) { px.toDp() } + 16.dp
-                    }
-                    val maxCodeLineWidth: Dp = remember(lines, codeStyle, density) {
-                        val widestSamples = lines
-                            .asSequence()
-                            .sortedByDescending { line ->
-                                line.sumOf { ch ->
-                                    when {
-                                        ch == '\t' -> 8
-                                        ch.code > 0x2E7F -> 2
-                                        else -> 1
-                                    }
-                                }
-                            }
-                            .take(8)
-                            .toList()
-                        val maxPx = widestSamples.maxOfOrNull { sample ->
-                            val expanded = if ('\t' in sample) sample.replace("\t", "        ") else sample
-                            textMeasurer.measure(
-                                text = AnnotatedString(expanded.ifEmpty { " " }),
-                                style = codeStyle,
-                                softWrap = false,
-                                maxLines = 1,
-                            ).size.width
-                        } ?: 0
-                        with(density) { maxPx.toDp() } + 28.dp
-                    }
-
                     BoxWithConstraints(
                         modifier = Modifier
                             .weight(1f)
@@ -808,10 +842,28 @@ fun CodeFullscreenDialog(
                 },
                 fallbackExt = remember(normalizedLang) { codeFileExtensionFor(normalizedLang) },
                 onConfirm = { cleanName ->
-                    showSaveDialog = false
-                    onSaveToWorkspace(cleanName, code)
-                    Haptics.confirm(dialogView)
-                    showNotice("已保存到工作区：$cleanName")
+                    if (!savingFile) {
+                        showSaveDialog = false
+                        savingFile = true
+                        scope.launch {
+                            val saveResult = try {
+                                onSaveToWorkspace(cleanName, code)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (err: Throwable) {
+                                Result.failure(err)
+                            } finally {
+                                savingFile = false
+                            }
+                            saveResult.onSuccess { relPath ->
+                                Haptics.confirm(dialogView)
+                                showNotice("已保存到工作区：$relPath")
+                            }.onFailure { err ->
+                                Haptics.reject(dialogView)
+                                showNotice("保存失败：${err.message ?: "未知错误"}")
+                            }
+                        }
+                    }
                 },
                 onDismiss = { showSaveDialog = false },
             )
@@ -866,7 +918,7 @@ private fun SaveCodeToWorkspaceDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "请输入要保存的文件名（仅保存在当前工作区根目录，自动过滤非法路径字符）：",
+                    text = "请输入要保存的文件名（保存至当前工作区 snippets/ 目录，自动过滤非法路径字符）：",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -902,6 +954,40 @@ private fun SaveCodeToWorkspaceDialog(
             }
         },
     )
+}
+
+internal fun selectWidestCodeSamples(lines: List<String>, limit: Int = 8): List<String> {
+    if (lines.isEmpty() || limit <= 0) return emptyList()
+    val top = ArrayList<Pair<Int, String>>(limit + 1)
+    var minWeight = Int.MIN_VALUE
+    for (line in lines) {
+        var weight = 0
+        for (ch in line) {
+            weight += when {
+                ch == '\t' -> 8
+                ch.code > 0x2E7F -> 2
+                else -> 1
+            }
+        }
+        if (top.size < limit) {
+            top.add(weight to line)
+            if (top.size == limit) {
+                top.sortByDescending { it.first }
+                minWeight = top.last().first
+            }
+        } else if (weight > minWeight) {
+            top[limit - 1] = weight to line
+            var idx = limit - 1
+            while (idx > 0 && top[idx].first > top[idx - 1].first) {
+                val tmp = top[idx - 1]
+                top[idx - 1] = top[idx]
+                top[idx] = tmp
+                idx--
+            }
+            minWeight = top.last().first
+        }
+    }
+    return top.map { it.second }
 }
 
 internal fun findCodeMatches(

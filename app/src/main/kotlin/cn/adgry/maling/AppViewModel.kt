@@ -135,11 +135,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var workflowJob: Job? = null
 
     // W15 精选消息收藏夹与智能费用预算守护状态
+    private val bookmarkMutex = Mutex()
+    private val bookmarkGen = AtomicLong(0L)
     private val _bookmarks = MutableStateFlow<List<MessageBookmark>>(emptyList())
     val bookmarks: StateFlow<List<MessageBookmark>> = _bookmarks
     fun reloadBookmarks() {
+        val gen = bookmarkGen.incrementAndGet()
         viewModelScope.launch(Dispatchers.IO) {
-            _bookmarks.value = runCatching { bookmarkRepo.loadAll() }.getOrDefault(emptyList())
+            bookmarkMutex.withLock {
+                if (bookmarkGen.get() != gen) return@withLock
+                val loaded = runCatching { bookmarkRepo.loadAll() }.getOrDefault(emptyList())
+                if (bookmarkGen.get() == gen) {
+                    _bookmarks.value = loaded
+                }
+            }
         }
     }
 
@@ -376,6 +385,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         appInForeground.set(inForeground)
         if (inForeground) {
             AgentForegroundService.cancelApprovalNotification(getApplication())
+            if (latestSettings.dailyBudgetUsd > 0.0 || latestSettings.monthlyBudgetUsd > 0.0) {
+                refreshCostBudgetStatus()
+            }
         }
     }
 
@@ -1015,8 +1027,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .getOrDefault(AssistantPresetRepo.BUILTIN_PRESETS)
                 _workflowMacros.value = runCatching { workflowMacroRepo.loadAll() }
                     .getOrDefault(WorkflowMacroRepo.BUILTIN_MACROS)
-                _bookmarks.value = runCatching { bookmarkRepo.loadAll() }
-                    .getOrDefault(emptyList())
+                val bmGen = bookmarkGen.incrementAndGet()
+                bookmarkMutex.withLock {
+                    val loadedBookmarks = runCatching { bookmarkRepo.loadAll() }.getOrDefault(emptyList())
+                    if (bookmarkGen.get() == bmGen) {
+                        _bookmarks.value = loadedBookmarks
+                    }
+                }
                 _ragStats.value = runCatching { workspaceRagIndex().getStats() }
                     .getOrDefault(RagIndexStats(0, 0, 0L))
                 Triple(s, p, c)
@@ -2694,22 +2711,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Wave 16 (#239 P1 #2)：挂起版代码片段落盘（返回 `Result<relPath>`，不发全局 toast，供 `CodeFullscreenDialog` 本地 Snackbar 展示） */
+    suspend fun saveCodeSnippetToWorkspaceSuspend(fileName: String, content: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            artifactSaveMutex.withLock {
+                try {
+                    val safeName = sanitizeWorkspaceLeafName(fileName, fallback = "snippet.txt")
+                    val snippetsDir = File(workspaceRepo.root.canonicalFile, "snippets").apply { mkdirs() }
+                    val uniqueName = resolveUniqueArtifactFileName(snippetsDir, safeName)
+                    val relPath = "snippets/$uniqueName"
+                    workspaceRepo.writeTextFile(relPath, content).getOrThrow()
+                    Result.success(relPath)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Result.failure(e)
+                }
+            }
+        }
+
     /** Wave 15：将代码全屏阅读器中的代码片段安全落盘到工作区 `snippets/<name>`（Mutex 串行防连点同名覆写、防穿越、自动去重） */
     fun saveCodeSnippetToWorkspace(fileName: String, content: String) {
         viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                artifactSaveMutex.withLock {
-                    runCatching {
-                        val safeName = sanitizeWorkspaceLeafName(fileName, fallback = "snippet.txt")
-                        val snippetsDir = File(workspaceRepo.root.canonicalFile, "snippets").apply { mkdirs() }
-                        val uniqueName = resolveUniqueArtifactFileName(snippetsDir, safeName)
-                        val relPath = "snippets/$uniqueName"
-                        workspaceRepo.writeTextFile(relPath, content).getOrThrow()
-                        relPath
-                    }
-                }
-            }
-            res.fold(
+            saveCodeSnippetToWorkspaceSuspend(fileName, content).fold(
                 onSuccess = { relPath ->
                     toast.value = "已保存到工作区：$relPath"
                 },
@@ -3108,20 +3132,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleBookmark(session: ChatSession, msg: Message) {
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    bookmarkRepo.toggle(
-                        sessionId = session.id,
-                        sessionTitle = session.title,
-                        messageId = msg.id,
-                        role = msg.role,
-                        model = msg.model?.takeIf { it.isNotBlank() } ?: session.modelId.orEmpty(),
-                        content = msg.content,
-                    )
+                bookmarkMutex.withLock {
+                    runCatching {
+                        val (added, updated) = bookmarkRepo.toggle(
+                            sessionId = session.id,
+                            sessionTitle = session.title,
+                            messageId = msg.id,
+                            role = msg.role,
+                            model = msg.model?.takeIf { it.isNotBlank() } ?: session.modelId.orEmpty(),
+                            content = msg.content,
+                        )
+                        bookmarkGen.incrementAndGet()
+                        _bookmarks.value = updated
+                        added
+                    }
                 }
             }
             res.fold(
-                onSuccess = { (added, updated) ->
-                    _bookmarks.value = updated
+                onSuccess = { added ->
                     toast.value = if (added) "已加入收藏夹" else "已取消收藏"
                 },
                 onFailure = { e ->
@@ -3134,11 +3162,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun updateBookmarkMeta(id: String, note: String, tags: List<String>) {
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching { bookmarkRepo.updateMeta(id, note, tags) }
+                bookmarkMutex.withLock {
+                    runCatching {
+                        val updated = bookmarkRepo.updateMeta(id, note, tags)
+                        bookmarkGen.incrementAndGet()
+                        _bookmarks.value = updated
+                    }
+                }
             }
             res.fold(
-                onSuccess = { updated ->
-                    _bookmarks.value = updated
+                onSuccess = {
                     toast.value = "已更新收藏备注"
                 },
                 onFailure = { e ->
@@ -3151,11 +3184,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun removeBookmark(id: String) {
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching { bookmarkRepo.remove(id) }
+                bookmarkMutex.withLock {
+                    runCatching {
+                        val updated = bookmarkRepo.remove(id)
+                        bookmarkGen.incrementAndGet()
+                        _bookmarks.value = updated
+                    }
+                }
             }
             res.fold(
-                onSuccess = { updated ->
-                    _bookmarks.value = updated
+                onSuccess = {
                     toast.value = "已移除收藏"
                 },
                 onFailure = { e ->
@@ -3242,7 +3280,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _sessions.value.forEach { if (!deletedSessions.contains(it.id)) put(it.id, it) }
             _activeSession.value?.let { if (!deletedSessions.contains(it.id)) put(it.id, it) }
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        // Wave 16 (#238 P1 #3)：首屏会话加载完成后走纯内存 Dispatchers.Default 快速通道，每轮对话零磁盘复扫
+        if (preloadedSessions == null && initialSessionsLoaded.get()) {
+            val inMemorySessions = liveSnapshot.values.toList()
+            viewModelScope.launch(Dispatchers.Default) {
+                val status = runCatching {
+                    CostBudgetEvaluator.evaluate(
+                        sessions = inMemorySessions,
+                        dailyLimitUsd = safeDaily,
+                        monthlyLimitUsd = safeMonthly,
+                    )
+                }.getOrDefault(OFF_COST_BUDGET_STATUS)
+                if (costBudgetEvalGen.get() == gen) {
+                    _costBudgetStatus.value = status
+                }
+            }
+            return
+        }
+        val dispatcher = if (preloadedSessions != null) Dispatchers.Default else Dispatchers.IO
+        viewModelScope.launch(dispatcher) {
             val baseList = preloadedSessions
                 ?: runCatching { sessionRepo.list() }.getOrDefault(emptyList())
             val mergedById = LinkedHashMap<String, ChatSession>(baseList.size + liveSnapshot.size)

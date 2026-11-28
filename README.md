@@ -107,7 +107,7 @@
 | SSH 远程 | `ssh_exec` `ssh_forward` |
 | 应用与设备 | `app_list` `app_open` `ui_snapshot` `ui_tap` `ui_back` `ui_home` `ui_scroll` `screenshot_take` `notify` `notify_post` `clipboard_get` `clipboard_write` `vibrate` `alarm_set` `calendar_list` `calendar_add` `calendar_open` `share_content` `device_info` |
 | 媒体处理 | `image_generate` `video_generate` `video_status` `image_info` `image_convert` |
-| 记忆与技能 | `memory_save` `memory_read` `skill_list` `skill_read` |
+| 记忆与技能 | `memory_save` `memory_read` `workspace_rag_search` `skill_list` `skill_read` |
 
 ## 扩展机制
 

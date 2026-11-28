@@ -1,5 +1,6 @@
 package cn.adgry.maling.data
 
+import cn.adgry.maling.ui.components.formatBudgetInput
 import cn.adgry.maling.util.CostBudgetEvaluator
 import cn.adgry.maling.util.CostBudgetLevel
 import kotlinx.coroutines.runBlocking
@@ -270,6 +271,159 @@ class BookmarkAndBudgetTest {
         assertNull(CostBudgetEvaluator.sanitizeBudgetUsd("Infinity"))
         assertNull(CostBudgetEvaluator.sanitizeBudgetUsd("abc"))
         assertEquals("2026-11-15", CostBudgetEvaluator.localDateKey(nowMs, tz))
+    }
+
+    @Test
+    fun bookmarkRepoBinarySearchByteTrimMatchesDiskAndExportClosesUnclosedFences() {
+        val dir = Files.createTempDirectory("maling_bm_trim_fence").toFile()
+        try {
+            val file = File(dir, BookmarkRepo.FILE_NAME)
+            // Small byte cap (1800 bytes) to exercise O(log N) binary-search trim cleanly
+            val repo = BookmarkRepo(file, maxFileBytes = 1_800L)
+
+            val initial = (1..20).map { i ->
+                MessageBookmark(
+                    id = "bm_$i",
+                    sessionId = "s_$i",
+                    sessionTitle = "会话 $i",
+                    messageId = "m_$i",
+                    content = "内容_$i " + "A".repeat(120),
+                    createdAt = i.toLong() * 100L,
+                )
+            }
+            val replaced = repo.replaceAll(initial)
+            val fromDisk = repo.loadAll()
+            assertTrue("Trimmed list must be strictly smaller than 20", replaced.size in 1 until 20)
+            assertEquals("Returned list must match disk exactly (no ghost items)", fromDisk, replaced)
+            assertEquals("Newest bookmark must be retained first", "bm_20", replaced.first().id)
+            assertTrue("Persisted file must obey byte cap", file.length() <= 1_800L)
+
+            // toggle ON another newest item must also return exact persisted list matching disk
+            val (added, afterToggle) = repo.toggle(
+                sessionId = "s_new",
+                sessionTitle = "最新",
+                messageId = "m_new",
+                content = "NEW " + "B".repeat(120),
+                nowMs = 99_999L,
+            )
+            assertTrue(added)
+            assertEquals(repo.loadAll(), afterToggle)
+            assertEquals("m_new", afterToggle.first().messageId)
+            assertTrue(file.length() <= 1_800L)
+
+            // exportMarkdown closes unclosed backtick & tilde fences and strips backticks from model
+            val tricky = listOf(
+                MessageBookmark(
+                    id = "bm_fence_1",
+                    sessionId = "s1",
+                    sessionTitle = "截断代码块",
+                    messageId = "m1",
+                    model = "custom`model`v1",
+                    content = "说明如下：\n```kotlin\nfun main() { println(1) }",
+                    createdAt = 2_000L,
+                ),
+                MessageBookmark(
+                    id = "bm_fence_2",
+                    sessionId = "s2",
+                    sessionTitle = "波浪线围栏",
+                    messageId = "m2",
+                    model = "gpt-5",
+                    content = "~~~~bash\necho hi",
+                    createdAt = 1_000L,
+                ),
+            )
+            val md = repo.exportMarkdown(tricky, nowMs = 1_770_000_000_000L)
+            assertTrue("Backticks inside model name must be stripped", md.contains("模型：`custom'model'v1`"))
+            assertTrue("Unclosed ``` fence must be closed before --- separator", md.contains("println(1) }\n```\n\n---\n\n## 2."))
+            assertTrue("Unclosed ~~~~ fence must be closed at end", md.trimEnd().endsWith("echo hi\n~~~~"))
+            // Already-closed fence must not gain an extra stray closing fence
+            val closedOnly = BookmarkRepo.closeUnclosedCodeFence("```kt\nval x = 1\n```")
+            assertEquals("```kt\nval x = 1\n```", closedOnly)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun costBudgetEvaluatorSumsAllMessageVersionsUsesCreatedAtFallbackAndCapsWarningAt99() {
+        val tz = TimeZone.getTimeZone("Asia/Shanghai")
+        val nowMs = Calendar.getInstance(tz).apply {
+            set(2026, Calendar.NOVEMBER, 15, 16, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val todayTs = Calendar.getInstance(tz).apply {
+            set(2026, Calendar.NOVEMBER, 15, 10, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val prevMonthTs = Calendar.getInstance(tz).apply {
+            set(2026, Calendar.OCTOBER, 20, 12, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        // Regenerated message with 2 versions (gpt-5 output $10 / 1M):
+        // v0 = 100k out ($1.00 today), v1 = 50k out ($0.50 today) -> total $1.50 regardless of activeVersionIndex!
+        val regenMsg = Message(
+            id = "m-regen",
+            role = "assistant",
+            model = "gpt-5",
+            outputTokens = 50_000L,
+            timestamp = todayTs,
+            versions = listOf(
+                MessageVersion(content = "v1", model = "gpt-5", outputTokens = 100_000, timestamp = todayTs),
+                MessageVersion(content = "v2", model = "gpt-5", outputTokens = 50_000, timestamp = todayTs),
+            ),
+            activeVersionIndex = 1,
+        )
+        // Legacy session from last month that was renamed/pinned today (updatedAt = todayTs, createdAt = prevMonthTs, msg.timestamp = 0L)
+        val renamedOldSession = ChatSession(
+            id = "s-legacy",
+            modelId = "gpt-5",
+            createdAt = prevMonthTs,
+            updatedAt = todayTs,
+            messages = listOf(
+                Message(id = "m-old", role = "assistant", model = "gpt-5", outputTokens = 500_000L, timestamp = 0L),
+            ),
+        )
+        val sessions = listOf(
+            ChatSession(id = "s-regen", modelId = "gpt-5", createdAt = todayTs, updatedAt = todayTs, messages = listOf(regenMsg)),
+            renamedOldSession,
+        )
+
+        val status = CostBudgetEvaluator.evaluateWithTimeZone(sessions, dailyLimitUsd = 10.0, monthlyLimitUsd = 100.0, nowMs = nowMs, timeZone = tz)
+        assertEquals("Both regenerated versions must be summed ($1.50) and legacy pinned session excluded", 1.50, status.dailySpentUsd, 1e-4)
+        assertEquals(1.50, status.monthlySpentUsd, 1e-4)
+
+        // Switching activeVersionIndex to 0 must NOT alter summed spend
+        val switchedSessions = listOf(
+            ChatSession(
+                id = "s-regen",
+                modelId = "gpt-5",
+                createdAt = todayTs,
+                updatedAt = todayTs,
+                messages = listOf(regenMsg.copy(activeVersionIndex = 0, outputTokens = 100_000L)),
+            ),
+        )
+        val switchedStatus = CostBudgetEvaluator.evaluateWithTimeZone(switchedSessions, 10.0, 100.0, nowMs, tz)
+        assertEquals(1.50, switchedStatus.dailySpentUsd, 1e-4)
+
+        // WARNING_80 right below 100% (Float rounds ratio to 1.0f) must clamp display to 99%, never 100%
+        val nearLimit = CostBudgetEvaluator.evaluateWithTimeZone(
+            sessions = switchedSessions,
+            dailyLimitUsd = 1.5000001,
+            monthlyLimitUsd = 0.0,
+            nowMs = nowMs,
+            timeZone = tz,
+        )
+        assertEquals(CostBudgetLevel.WARNING_80, nearLimit.level)
+        assertTrue("Expected 99% clamp in summaryText, got: ${nearLimit.summaryText}", nearLimit.summaryText.contains("99%"))
+        assertFalse("WARNING_80 must never display 100%", nearLimit.summaryText.contains("100%"))
+
+        // Sub-cent budget input formatting preserves small positive values
+        assertEquals("0.004", formatBudgetInput(0.004))
+        assertEquals("0.0005", formatBudgetInput(0.0005))
+        assertEquals("5", formatBudgetInput(5.0))
+        assertEquals("1.5", formatBudgetInput(1.5))
+        assertEquals("", formatBudgetInput(0.0))
     }
 
     private fun buildZip(vararg entries: Pair<String, ByteArray>): ByteArray {

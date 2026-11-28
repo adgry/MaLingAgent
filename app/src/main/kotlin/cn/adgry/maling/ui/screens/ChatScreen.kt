@@ -1307,7 +1307,7 @@ fun ChatScreen(vm: AppViewModel) {
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .clickable(onClick = onClick)
-                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                        .padding(horizontal = 6.dp, vertical = 7.dp),
                 ) {
                     Text(
                         text = label,
@@ -1339,7 +1339,7 @@ fun ChatScreen(vm: AppViewModel) {
                         Haptics.tick(view)
                         fullscreenCodeTarget = block.code to rawLang
                     },
-                    modifier = Modifier.size(28.dp),
+                    modifier = Modifier.size(32.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.OpenInFull,
@@ -1464,108 +1464,97 @@ fun ChatScreen(vm: AppViewModel) {
                     )
                     if (!drawerBatchMode) {
                         HorizontalDivider()
+                        @Composable
+                        fun DrawerQuickChip(
+                            icon: ImageVector,
+                            label: String,
+                            count: Int,
+                            tint: Color,
+                            onClick: () -> Unit,
+                            modifier: Modifier = Modifier,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onClick),
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = label,
+                                            tint = tint,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Text(
+                                            text = count.toString(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = Mono,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = tint,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            DrawerQuickChip(
+                                icon = Icons.Filled.AutoAwesome,
+                                label = "预设",
+                                count = assistantPresets.size,
+                                tint = MaterialTheme.colorScheme.primary,
+                                onClick = {
                                     scope.launch { drawerState.close() }
                                     showAssistantPresets = true
-                                }
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "智能体预设",
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
+                                },
                                 modifier = Modifier.weight(1f),
                             )
-                            Text(
-                                text = "${assistantPresets.size} 个方案",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
+                            DrawerQuickChip(
+                                icon = Icons.Filled.Bolt,
+                                label = "工作流",
+                                count = workflowMacros.size,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                onClick = {
                                     scope.launch { drawerState.close() }
                                     showWorkflowSheet = true
-                                }
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Bolt,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "多步工作流",
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
+                                },
                                 modifier = Modifier.weight(1f),
                             )
-                            Text(
-                                text = "${workflowMacros.size} 个流程",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.tertiary,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
+                            DrawerQuickChip(
+                                icon = Icons.Filled.Star,
+                                label = "收藏夹",
+                                count = bookmarks.size,
+                                tint = MaterialTheme.colorScheme.primary,
+                                onClick = {
                                     scope.launch { drawerState.close() }
                                     showBookmarksSheet = true
-                                }
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Star,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "收藏夹",
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
+                                },
                                 modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = "${bookmarks.size} 条",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -2857,11 +2846,12 @@ fun ChatScreen(vm: AppViewModel) {
                 // 可折叠、可关闭的主界面迷你终端窗（独立子 Composable 订阅 TerminalFeed，隔离主树重组）
                 MiniTerminalStrip(isRunning = isRunning)
 
-                // W15 智能费用预算软预警横幅（80% / 超额提醒，按本地日期一键今日忽略，不阻断发消息）
-                val todayBudgetKey = CostBudgetEvaluator.localDateKey()
+                // W15 / W16 智能费用预算软预警横幅（按「日期 + 预警等级」记忆忽略，80% 忽略后升至 100% 超额仍会提醒）
+                val todayBudgetKey = remember(costBudgetStatus) { CostBudgetEvaluator.localDateKey() }
+                val budgetDismissToken = "$todayBudgetKey:${costBudgetStatus.level.name}"
                 if ((costBudgetStatus.level == CostBudgetLevel.WARNING_80 ||
                         costBudgetStatus.level == CostBudgetLevel.EXCEEDED) &&
-                    dismissedBudgetDateKey != todayBudgetKey
+                    dismissedBudgetDateKey != budgetDismissToken
                 ) {
                     CostBudgetAlertBanner(
                         status = costBudgetStatus,
@@ -2871,7 +2861,7 @@ fun ChatScreen(vm: AppViewModel) {
                         },
                         onDismissToday = {
                             Haptics.tick(view)
-                            dismissedBudgetDateKey = todayBudgetKey
+                            dismissedBudgetDateKey = budgetDismissToken
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3638,7 +3628,7 @@ fun ChatScreen(vm: AppViewModel) {
             code = code,
             language = rawLang,
             onSaveToWorkspace = { fileName, body ->
-                vm.saveCodeSnippetToWorkspace(fileName, body)
+                vm.saveCodeSnippetToWorkspaceSuspend(fileName, body)
             },
             onOpenArtifactStudio = if (isRenderable) {
                 {

@@ -342,12 +342,18 @@ class AgentEngine(
 
         var activeSystemPrompt = buildSystemPromptForModel(activeModel)
 
-        val effort = resolveEffectiveReasoningEffort(
+        val baseEffort = resolveEffectiveReasoningEffort(
             sessionEffortOverride = session.reasoningEffortOverride,
             sessionDeepThink = session.deepThink,
             globalEffort = s.reasoningEffort,
         )
-        val budgetOverride = session.thinkingBudgetOverride
+        val baseBudgetOverride = session.thinkingBudgetOverride
+        fun resolveReasoningForModel(targetModel: String): Pair<String, Int?> =
+            applyModelReasoningOverride(
+                resolvedEffort = baseEffort,
+                budgetOverride = baseBudgetOverride,
+                modelReasoningOverride = ModelRegistry.findOverride(s.modelCaps, targetModel)?.reasoning,
+            )
         var activeHttpClient = ProviderGateway.httpClient(activeProvider, s.globalProxyUrl)
 
         var current = session
@@ -517,8 +523,9 @@ class AgentEngine(
                 var fallbackCount = 0
                 var attempt = 0
                 var toolsDropped = routeSchemas.isEmpty()
-                var eff = effort
-                var budgetVal = budgetOverride
+                val (initialEffort, initialBudget) = resolveReasoningForModel(activeModel)
+                var eff = initialEffort
+                var budgetVal = initialBudget
                 var thinkingDropped = false
                 var (request, usedKey) = buildRequest(
                     routeProvider = activeProvider,
@@ -716,9 +723,10 @@ class AgentEngine(
                                     contextOverride = current.contextOverride,
                                     pinnedConvTurnIndices = sanitizedPinnedIndices,
                                 )
+                                val (fallbackEffort, fallbackBudget) = resolveReasoningForModel(activeModel)
                                 attempt = 0
-                                eff = effort
-                                budgetVal = budgetOverride
+                                eff = fallbackEffort
+                                budgetVal = fallbackBudget
                                 thinkingDropped = false
                                 streamState.reset()
                                 inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
@@ -1439,6 +1447,22 @@ class AgentEngine(
                 }
             }
             return adapted
+        }
+
+        /**
+         * Wave 16 (#238 P1 #1)：将模型级 `ModelCapsOverride.reasoning` 覆盖应用到出站推理参数：
+         * - `false`：显式关闭该模型推理/思考，强制 `effort = "off"` 且清空 `budgetOverride`；
+         * - `true`：若会话与全局推理强度均为空则默认启用 `"medium"`，否则保留已有推理强度与预算；
+         * - `null`：沿用原解析结果不变。
+         */
+        internal fun applyModelReasoningOverride(
+            resolvedEffort: String,
+            budgetOverride: Int?,
+            modelReasoningOverride: Boolean?,
+        ): Pair<String, Int?> = when (modelReasoningOverride) {
+            false -> "off" to null
+            true -> (resolvedEffort.ifBlank { "medium" }) to budgetOverride
+            null -> resolvedEffort to budgetOverride
         }
 
         /** Wave 10：判断 HTTP 400 是否由上游不支持思考/推理参数触发，需剥离 effort 与 thinkingBudgetOverride 后重试 */

@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -70,6 +71,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -1269,6 +1271,8 @@ private fun ModelCapsDialog(
     val (parsedInPrice, inPriceOk) = parseOptionalNonNegPrice(inPriceText)
     val (parsedCachedPrice, cachedPriceOk) = parseOptionalNonNegPrice(cachedPriceText)
     val (parsedOutPrice, outPriceOk) = parseOptionalNonNegPrice(outPriceText)
+    val ctxIsZero = ctxText.isNotBlank() && ctxText.toIntOrNull() == 0
+    val outIsZero = outText.isNotBlank() && outText.toIntOrNull() == 0
     val allPricesValid = inPriceOk && cachedPriceOk && outPriceOk
     val hasAnyDraftOverride = toolsSel != null ||
         visionSel != null ||
@@ -1295,7 +1299,10 @@ private fun ModelCapsDialog(
                 )
                 Spacer(Modifier.height(10.dp))
                 Text("工具调用", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     listOf(null to "自动", true to "开启", false to "关闭").forEach { (v, l) ->
                         FilterChip(
                             selected = toolsSel == v,
@@ -1306,7 +1313,10 @@ private fun ModelCapsDialog(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text("图片输入", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     listOf(null to "自动", true to "开启", false to "关闭").forEach { (v, l) ->
                         FilterChip(
                             selected = visionSel == v,
@@ -1317,7 +1327,10 @@ private fun ModelCapsDialog(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text("推理 / 思考", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     listOf(null to "自动", true to "开启", false to "关闭").forEach { (v, l) ->
                         FilterChip(
                             selected = reasoningSel == v,
@@ -1332,7 +1345,11 @@ private fun ModelCapsDialog(
                     onValueChange = { ctxText = it.filter { c -> c.isDigit() }.take(8) },
                     label = { Text("上下文窗口（tokens）") },
                     placeholder = { Text(auto.contextLength?.toString() ?: "自动") },
+                    supportingText = if (ctxIsZero) {
+                        { Text("填写 0 或留空将恢复自动/默认上下文识别") }
+                    } else null,
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1355,7 +1372,11 @@ private fun ModelCapsDialog(
                     onValueChange = { outText = it.filter { c -> c.isDigit() }.take(7) },
                     label = { Text("最大输出（tokens）") },
                     placeholder = { Text(auto.maxOutput?.toString() ?: "自动") },
+                    supportingText = if (outIsZero) {
+                        { Text("填写 0 或留空将恢复自动/默认输出上限") }
+                    } else null,
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1377,6 +1398,7 @@ private fun ModelCapsDialog(
                     label = { Text("输入单价 ($/1M)") },
                     placeholder = { Text(defaultRate?.let { ModelPricing.formatRateHint(it.inputPerM) } ?: "自动") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     isError = !inPriceOk,
                     supportingText = if (!inPriceOk) {
                         { Text("请输入 ≥ 0 的有效数字") }
@@ -1391,6 +1413,7 @@ private fun ModelCapsDialog(
                     label = { Text("缓存命中单价 ($/1M)") },
                     placeholder = { Text(defaultRate?.let { ModelPricing.formatRateHint(it.cachedInputPerM) } ?: "自动") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     isError = !cachedPriceOk,
                     supportingText = if (!cachedPriceOk) {
                         { Text("请输入 ≥ 0 的有效数字") }
@@ -1405,6 +1428,7 @@ private fun ModelCapsDialog(
                     label = { Text("输出单价 ($/1M)") },
                     placeholder = { Text(defaultRate?.let { ModelPricing.formatRateHint(it.outputPerM) } ?: "自动") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     isError = !outPriceOk,
                     supportingText = if (!outPriceOk) {
                         { Text("请输入 ≥ 0 的有效数字") }
@@ -1446,11 +1470,11 @@ private fun ModelCapsDialog(
                         cachedInputPricePerM = parsedCachedPrice,
                         outputPricePerM = parsedOutPrice,
                     )
-                    val normKey = model.trim().lowercase()
+                    val normKey = model.trim().lowercase(java.util.Locale.ROOT)
                     vm.saveSettings { s2 ->
                         val caps = s2.modelCaps.toMutableMap()
                         // 清理可能残留的不同大小写重复键，统一归一化存储
-                        caps.keys.removeAll { it.trim().lowercase() == normKey }
+                        caps.keys.removeAll { it.trim().lowercase(java.util.Locale.ROOT) == normKey }
                         if (!o.isEmpty() && normKey.isNotEmpty()) {
                             caps[normKey] = o
                         }

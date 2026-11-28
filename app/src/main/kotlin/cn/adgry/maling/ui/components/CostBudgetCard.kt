@@ -126,30 +126,35 @@ fun CostBudgetCard(
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(20.dp),
                 )
-                Text(
-                    text = "费用预算守护",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = badgeBg,
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = badgeText,
-                        style = MaterialTheme.typography.labelSmall,
+                        text = "费用预算守护",
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = badgeFg,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = badgeBg,
+                    ) {
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = badgeFg,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
                 }
-                Spacer(Modifier.weight(1f))
                 FilledTonalButton(
                     onClick = {
                         Haptics.tick(view)
@@ -288,14 +293,19 @@ private fun BudgetMeterRow(
     limitUsd: Double,
     ratio: Float,
 ) {
+    val isExceeded = limitUsd > 0.0 && spentUsd >= limitUsd
     val barColor = when {
         limitUsd <= 0.0 -> MaterialTheme.colorScheme.outline
-        ratio >= 1.0f -> MaterialTheme.colorScheme.error
+        isExceeded -> MaterialTheme.colorScheme.error
         ratio >= CostBudgetEvaluator.WARNING_THRESHOLD_RATIO -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.primary
     }
     val valueText = if (limitUsd > 0.0) {
-        val pct = (ratio * 100f).toInt().coerceAtLeast(0)
+        val pct = if (isExceeded) {
+            (ratio * 100f).toInt().coerceAtLeast(100)
+        } else {
+            (ratio * 100f).toInt().coerceIn(0, 99)
+        }
         "${ModelPricing.formatCost(spentUsd)} / ${ModelPricing.formatCost(limitUsd)} ($pct%)"
     } else {
         "${ModelPricing.formatCost(spentUsd)} · 未设上限"
@@ -317,7 +327,7 @@ private fun BudgetMeterRow(
                 style = MaterialTheme.typography.labelMedium,
                 fontFamily = BudgetMono,
                 fontWeight = FontWeight.SemiBold,
-                color = if (limitUsd > 0.0 && ratio >= 1.0f) {
+                color = if (isExceeded) {
                     MaterialTheme.colorScheme.error
                 } else {
                     MaterialTheme.colorScheme.onSurface
@@ -348,7 +358,8 @@ private fun CostBudgetEditDialog(
 ) {
     var dailyText by remember { mutableStateOf(formatBudgetInput(initialDailyUsd)) }
     var monthlyText by remember { mutableStateOf(formatBudgetInput(initialMonthlyUsd)) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var dailyError by remember { mutableStateOf<String?>(null) }
+    var monthlyError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -376,11 +387,13 @@ private fun CostBudgetEditDialog(
                     value = dailyText,
                     onValueChange = {
                         dailyText = it.take(16)
-                        errorMsg = null
+                        dailyError = null
                     },
                     prefix = { Text("$") },
                     placeholder = { Text("0 = 关闭") },
                     singleLine = true,
+                    isError = dailyError != null,
+                    supportingText = dailyError?.let { err -> { Text(err) } },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -394,7 +407,7 @@ private fun CostBudgetEditDialog(
                             selected = currentDaily != null && kotlin.math.abs(currentDaily - usd) < 1e-6,
                             onClick = {
                                 dailyText = formatBudgetInput(usd)
-                                errorMsg = null
+                                dailyError = null
                             },
                             label = { Text(label, maxLines = 1, softWrap = false) },
                         )
@@ -410,11 +423,13 @@ private fun CostBudgetEditDialog(
                     value = monthlyText,
                     onValueChange = {
                         monthlyText = it.take(16)
-                        errorMsg = null
+                        monthlyError = null
                     },
                     prefix = { Text("$") },
                     placeholder = { Text("0 = 关闭") },
                     singleLine = true,
+                    isError = monthlyError != null,
+                    supportingText = monthlyError?.let { err -> { Text(err) } },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -428,19 +443,11 @@ private fun CostBudgetEditDialog(
                             selected = currentMonthly != null && kotlin.math.abs(currentMonthly - usd) < 1e-6,
                             onClick = {
                                 monthlyText = formatBudgetInput(usd)
-                                errorMsg = null
+                                monthlyError = null
                             },
                             label = { Text(label, maxLines = 1, softWrap = false) },
                         )
                     }
-                }
-
-                if (errorMsg != null) {
-                    Text(
-                        text = errorMsg.orEmpty(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
                 }
             }
         },
@@ -449,15 +456,15 @@ private fun CostBudgetEditDialog(
                 onClick = {
                     val parsedDaily = CostBudgetEvaluator.sanitizeBudgetUsd(dailyText)
                     val parsedMonthly = CostBudgetEvaluator.sanitizeBudgetUsd(monthlyText)
-                    if (parsedDaily == null) {
-                        errorMsg = "每日预算无效：请输入 0 至 ${CostBudgetEvaluator.MAX_BUDGET_USD.toInt()} 之间的合法数字"
-                        return@Button
+                    dailyError = if (parsedDaily == null) {
+                        "请输入 0 至 ${CostBudgetEvaluator.MAX_BUDGET_USD.toInt()} 之间的合法数字"
+                    } else null
+                    monthlyError = if (parsedMonthly == null) {
+                        "请输入 0 至 ${CostBudgetEvaluator.MAX_BUDGET_USD.toInt()} 之间的合法数字"
+                    } else null
+                    if (parsedDaily != null && parsedMonthly != null) {
+                        onSave(parsedDaily, parsedMonthly)
                     }
-                    if (parsedMonthly == null) {
-                        errorMsg = "每月预算无效：请输入 0 至 ${CostBudgetEvaluator.MAX_BUDGET_USD.toInt()} 之间的合法数字"
-                        return@Button
-                    }
-                    onSave(parsedDaily, parsedMonthly)
                 },
             ) {
                 Text("保存预算")
@@ -469,11 +476,11 @@ private fun CostBudgetEditDialog(
     )
 }
 
-private fun formatBudgetInput(usd: Double): String {
+internal fun formatBudgetInput(usd: Double): String {
     if (!usd.isFinite() || usd <= 0.0) return ""
     return if (usd == usd.toLong().toDouble()) {
         usd.toLong().toString()
     } else {
-        String.format(Locale.US, "%.2f", usd).trimEnd('0').trimEnd('.')
+        String.format(Locale.US, "%.4f", usd).trimEnd('0').trimEnd('.')
     }
 }

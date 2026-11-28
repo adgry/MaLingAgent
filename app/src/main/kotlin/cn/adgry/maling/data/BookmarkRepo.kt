@@ -35,9 +35,14 @@ data class MessageBookmark(
  * - `ReentrantLock` + `tmp -> flush -> fd.sync -> rename` 原子持久化至 `filesDir/bookmarks.json`；
  * - 强制 `<= 8 MB` 流式有界读取与最多 `500` 条上限，防异常或损坏文件导致 OOM。
  */
-class BookmarkRepo(private val file: File) {
+class BookmarkRepo internal constructor(
+    private val file: File,
+    private val maxFileBytes: Long,
+) {
 
-    constructor(context: Context) : this(File(context.filesDir, FILE_NAME))
+    constructor(file: File) : this(file, MAX_FILE_BYTES)
+
+    constructor(context: Context) : this(File(context.filesDir, FILE_NAME), MAX_FILE_BYTES)
 
     private val lock = ReentrantLock()
     private val json = Json {
@@ -86,8 +91,8 @@ class BookmarkRepo(private val file: File) {
         val exists = current.any { it.sessionId == sid && it.messageId == mid }
         if (exists) {
             val next = current.filterNot { it.sessionId == sid && it.messageId == mid }
-            writeAtomicLocked(next)
-            return@withLock false to next
+            val persisted = writeAtomicLocked(next)
+            return@withLock false to persisted
         }
         val safeRole = role.trim().lowercase(Locale.US).takeIf { it in VALID_ROLES } ?: "assistant"
         val created = MessageBookmark(
@@ -105,8 +110,9 @@ class BookmarkRepo(private val file: File) {
         val next = (listOf(created) + current)
             .sortedWith(BOOKMARK_COMPARATOR)
             .take(MAX_BOOKMARKS)
-        writeAtomicLocked(next)
-        true to next
+        val persisted = writeAtomicLocked(next)
+        val kept = persisted.any { it.sessionId == sid && it.messageId == mid }
+        kept to persisted
     }
 
     /** 更新收藏条目的备注与标签（不存在时保持原列表） */
@@ -120,7 +126,6 @@ class BookmarkRepo(private val file: File) {
             if (bm.id == cleanId) bm.copy(note = safeNote, tags = safeTags) else bm
         }
         writeAtomicLocked(next)
-        next
     }
 
     /** 按 ID 移除收藏条目 */
@@ -131,8 +136,9 @@ class BookmarkRepo(private val file: File) {
         val next = current.filterNot { it.id == cleanId }
         if (next.size != current.size) {
             writeAtomicLocked(next)
+        } else {
+            current
         }
-        next
     }
 
     /** 整体替换全部收藏（自动清洗、去重、按时间倒序并截断至 `MAX_BOOKMARKS`） */
@@ -142,7 +148,6 @@ class BookmarkRepo(private val file: File) {
     ): List<MessageBookmark> = lock.withLock {
         val cleaned = sanitizeList(list, nowMs)
         writeAtomicLocked(cleaned)
-        cleaned
     }
 
     /** 将收藏列表导出为结构化可读 Markdown 文档 */
@@ -162,9 +167,10 @@ class BookmarkRepo(private val file: File) {
             list.forEachIndexed { idx, bm ->
                 val title = bm.sessionTitle.ifBlank { "未命名对话" }
                 append("## ").append(idx + 1).append(". ").append(title).append("\n\n")
+                val safeModel = bm.model.replace('`', '\'').trim()
                 val metaParts = buildList {
                     add(if (bm.role == "user") "角色：提问" else "角色：回复")
-                    if (bm.model.isNotBlank()) add("模型：`${bm.model}`")
+                    if (safeModel.isNotEmpty()) add("模型：`$safeModel`")
                     if (bm.createdAt > 0L) add("收藏于：${stampFmt.format(Date(bm.createdAt))}")
                     if (bm.tags.isNotEmpty()) add("标签：${bm.tags.joinToString(" ") { "#$it" }}")
                 }
@@ -175,7 +181,7 @@ class BookmarkRepo(private val file: File) {
                     }
                     append("\n")
                 }
-                append(bm.content.trim()).append("\n")
+                append(closeUnclosedCodeFence(bm.content.trim())).append("\n")
                 if (idx < list.lastIndex) {
                     append("\n---\n\n")
                 }
@@ -186,7 +192,7 @@ class BookmarkRepo(private val file: File) {
     private fun readAllLocked(): List<MessageBookmark> {
         if (!file.isFile) return emptyList()
         return runCatching {
-            val raw = readBoundedUtf8(file, MAX_FILE_BYTES)?.trim().orEmpty()
+            val raw = readBoundedUtf8(file, maxFileBytes)?.trim().orEmpty()
             if (raw.isEmpty()) return emptyList()
             val decoded = json.decodeFromString(ListSerializer(MessageBookmark.serializer()), raw)
             sanitizeList(decoded, fallbackNowMs = 0L)
@@ -235,20 +241,45 @@ class BookmarkRepo(private val file: File) {
         return out.sortedWith(BOOKMARK_COMPARATOR).take(MAX_BOOKMARKS)
     }
 
-    private fun writeAtomicLocked(bookmarks: List<MessageBookmark>) {
+    private fun encodeBookmarks(bookmarks: List<MessageBookmark>): ByteArray =
+        json.encodeToString(ListSerializer(MessageBookmark.serializer()), bookmarks)
+            .toByteArray(Charsets.UTF_8)
+
+    /** 二分裁剪超限收藏列表至 `maxFileBytes` 内（O(log N) 编码，返回真实落盘列表与字节数组） */
+    private fun trimToByteBudget(bookmarks: List<MessageBookmark>): Pair<List<MessageBookmark>, ByteArray> {
+        val fullPayload = encodeBookmarks(bookmarks)
+        if (fullPayload.size.toLong() <= maxFileBytes) {
+            return bookmarks to fullPayload
+        }
+        if (bookmarks.size <= 1) {
+            throw IllegalArgumentException("收藏夹数据超过体积上限")
+        }
+        var lo = 1
+        var hi = bookmarks.size - 1
+        var bestList: List<MessageBookmark>? = null
+        var bestPayload: ByteArray? = null
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val candidate = bookmarks.subList(0, mid)
+            val encoded = encodeBookmarks(candidate)
+            if (encoded.size.toLong() <= maxFileBytes) {
+                bestList = candidate
+                bestPayload = encoded
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        if (bestList == null || bestPayload == null) {
+            throw IllegalArgumentException("收藏夹数据超过体积上限")
+        }
+        return bestList.toList() to bestPayload
+    }
+
+    private fun writeAtomicLocked(bookmarks: List<MessageBookmark>): List<MessageBookmark> {
         val parent = file.parentFile?.apply { mkdirs() }
             ?: throw IllegalStateException("无法确定收藏夹父目录")
-        var working = bookmarks
-        var payload = json.encodeToString(ListSerializer(MessageBookmark.serializer()), working)
-            .toByteArray(Charsets.UTF_8)
-        while (payload.size.toLong() > MAX_FILE_BYTES && working.size > 1) {
-            working = working.dropLast(1)
-            payload = json.encodeToString(ListSerializer(MessageBookmark.serializer()), working)
-                .toByteArray(Charsets.UTF_8)
-        }
-        if (payload.size.toLong() > MAX_FILE_BYTES) {
-            throw IllegalArgumentException("收藏夹数据超过 8MB 上限")
-        }
+        val (persisted, payload) = trimToByteBudget(bookmarks)
         val tmp = File(parent, ".${file.name}.${UUID.randomUUID().toString().take(8)}.tmp")
         try {
             tmp.outputStream().use { fos ->
@@ -266,6 +297,7 @@ class BookmarkRepo(private val file: File) {
         } finally {
             if (tmp.exists()) runCatching { tmp.delete() }
         }
+        return persisted
     }
 
     companion object {
@@ -325,6 +357,47 @@ class BookmarkRepo(private val file: File) {
                 .filter { it == '\n' || (it.code >= 0x20 && it.code != 0x7F) }
                 .trim()
                 .take(maxLen)
+
+        /** 闭合收藏正文中未闭合的围栏代码块（``` / ~~~），防止导出 Markdown 吞掉后续分隔线与条目 */
+        internal fun closeUnclosedCodeFence(content: String): String {
+            var openChar: Char? = null
+            var openLen = 0
+            for (rawLine in content.lines()) {
+                var i = 0
+                while (i < rawLine.length && i < 3 && rawLine[i] == ' ') i++
+                if (i >= rawLine.length) continue
+                val ch = rawLine[i]
+                if (openChar == null) {
+                    if (ch == '`' || ch == '~') {
+                        var j = i
+                        while (j < rawLine.length && rawLine[j] == ch) j++
+                        val runLen = j - i
+                        if (runLen >= 3) {
+                            val rest = rawLine.substring(j)
+                            if (ch == '~' || !rest.contains('`')) {
+                                openChar = ch
+                                openLen = runLen
+                            }
+                        }
+                    }
+                } else if (ch == openChar) {
+                    var j = i
+                    while (j < rawLine.length && rawLine[j] == ch) j++
+                    val runLen = j - i
+                    val trailingBlank = rawLine.substring(j).all { it == ' ' || it == '\t' }
+                    if (runLen >= openLen && trailingBlank) {
+                        openChar = null
+                        openLen = 0
+                    }
+                }
+            }
+            val unclosed = openChar ?: return content
+            return if (content.isEmpty()) {
+                unclosed.toString().repeat(openLen)
+            } else {
+                content + "\n" + unclosed.toString().repeat(openLen)
+            }
+        }
 
         internal fun readBoundedUtf8(file: File, maxBytes: Long): String? {
             if (!file.isFile || file.length() > maxBytes) return null

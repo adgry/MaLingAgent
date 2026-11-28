@@ -1,5 +1,6 @@
 package cn.adgry.maling.provider
 
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -146,11 +147,11 @@ object ModelRegistry {
         overrides: Map<String, ModelCapsOverride>,
         modelId: String,
     ): ModelCapsOverride? {
-        val norm = modelId.trim().lowercase()
+        val norm = modelId.trim().lowercase(Locale.ROOT)
         if (norm.isEmpty() || overrides.isEmpty()) return null
         overrides[modelId]?.let { return it }
         overrides[norm]?.let { return it }
-        return overrides.entries.firstOrNull { it.key.trim().lowercase() == norm }?.value
+        return overrides.entries.firstOrNull { it.key.trim().lowercase(Locale.ROOT) == norm }?.value
     }
 
     /** 整体替换用户覆盖表（不可变快照，键大小写不敏感，并同步更新 ModelPricing 自定义单价表） */
@@ -162,7 +163,7 @@ object ModelRegistry {
         }
         val normalized = LinkedHashMap<String, ModelCapsOverride>(map.size)
         map.forEach { (k, v) ->
-            val normKey = k.trim().lowercase()
+            val normKey = k.trim().lowercase(Locale.ROOT)
             if (normKey.isNotEmpty()) {
                 normalized[normKey] = v
             }
@@ -174,7 +175,7 @@ object ModelRegistry {
 
     /** 纯内置识别（忽略全局用户覆盖，供 UI 展示自动推断值而无需修改全局状态） */
     fun lookupDefault(modelId: String): ModelMeta {
-        val id = modelId.trim().lowercase()
+        val id = modelId.trim().lowercase(Locale.ROOT)
         if (id.isEmpty()) return ModelMeta.UNKNOWN
         return rules.firstOrNull { r ->
             val matched = (r.keywords.isNotEmpty() && r.keywords.any { id.contains(it) }) ||
@@ -185,7 +186,7 @@ object ModelRegistry {
 
     /** 查询模型元数据（内置规则 + 大小写不敏感的用户覆盖，含 reasoning 覆盖） */
     fun lookup(modelId: String): ModelMeta {
-        val id = modelId.trim().lowercase()
+        val id = modelId.trim().lowercase(Locale.ROOT)
         val rule = lookupDefault(id)
         val o = userOverridesRef.get()[id] ?: return rule
         return ModelMeta(
