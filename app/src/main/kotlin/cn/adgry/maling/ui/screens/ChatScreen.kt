@@ -167,11 +167,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.BuildConfig
 import cn.adgry.maling.agent.ArenaSlotConfig
 import cn.adgry.maling.agent.ContextBudgetAnalyzer
 import cn.adgry.maling.agent.ContextBudgetReport
+import cn.adgry.maling.agent.ToolsetProfiles
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.CharacterCard
 import cn.adgry.maling.data.CharacterRepo
@@ -202,6 +206,7 @@ import cn.adgry.maling.provider.ModelKind
 import cn.adgry.maling.provider.ModelMeta
 import cn.adgry.maling.provider.ModelRegistry
 import cn.adgry.maling.ui.components.ApprovalCard
+import cn.adgry.maling.ui.components.AssistantPresetSheet
 import cn.adgry.maling.ui.components.Avatar
 import cn.adgry.maling.ui.components.ChatAttachment
 import cn.adgry.maling.ui.components.ChatExportSheet
@@ -225,6 +230,7 @@ import cn.adgry.maling.ui.components.StarterRecipesGrid
 import cn.adgry.maling.ui.components.UniversalSearchDialog
 import cn.adgry.maling.ui.components.ToolCard
 import cn.adgry.maling.ui.components.ToolExecutionTimelineCard
+import cn.adgry.maling.ui.components.ToolsetProfilePicker
 import cn.adgry.maling.ui.components.UserBubble
 import cn.adgry.maling.ui.components.WorkspaceFileChips
 import cn.adgry.maling.ui.components.stripMarkdownSnippet
@@ -233,6 +239,7 @@ import cn.adgry.maling.util.ChatDraftBridge
 import cn.adgry.maling.util.CrashHandler
 import cn.adgry.maling.util.Haptics
 import cn.adgry.maling.util.ModelPricing
+import cn.adgry.maling.util.TtsPreferencesHelper
 import cn.adgry.maling.util.TtsSpeaker
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
@@ -309,6 +316,7 @@ fun ChatScreen(vm: AppViewModel) {
     val checkpoints by vm.checkpoints.collectAsState()
     val arenaState by vm.arenaState.collectAsState()
     val pendingScrollTarget by vm.pendingScrollTarget.collectAsState()
+    val assistantPresets by vm.assistantPresets.collectAsState()
 
     LaunchedEffect(settings.theme.codeTheme) {
         CodeThemeHolder.current = settings.theme.codeTheme
@@ -329,6 +337,7 @@ fun ChatScreen(vm: AppViewModel) {
     var showModelPicker by remember { mutableStateOf(false) }
     var regenModelTargetMsgId by remember { mutableStateOf<String?>(null) }
     var showCharacters by remember { mutableStateOf(false) }
+    var showAssistantPresets by remember { mutableStateOf(false) }
     var showTemplates by remember { mutableStateOf(false) }
     var showSessionSettings by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
@@ -383,6 +392,25 @@ fun ChatScreen(vm: AppViewModel) {
     }
     LaunchedEffect(session?.id) {
         ttsSpeaker.stop()
+    }
+    LaunchedEffect(settings.ttsSpeechRate) {
+        ttsSpeaker.setRate(TtsPreferencesHelper.clampRate(settings.ttsSpeechRate))
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isScreenResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isScreenResumed = true
+                Lifecycle.Event.ON_PAUSE -> isScreenResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // W4-8 语义触觉反馈：事件边界触发（审批弹窗 / 轮次成功完成 / 失败错误）
@@ -772,6 +800,33 @@ fun ChatScreen(vm: AppViewModel) {
             ttsSpeaker.stop()
         }
     }
+
+    var lastAutoReadMsgId by remember(session?.id) {
+        mutableStateOf(if (isRunning) null else TtsPreferencesHelper.initialLastAutoReadId(session))
+    }
+    val latestAssistantMsg = messages.lastOrNull { it.role == "assistant" }
+    LaunchedEffect(
+        isBusy,
+        latestAssistantMsg?.id,
+        latestAssistantMsg?.content?.length,
+        settings.ttsAutoReadReplies,
+        isScreenResumed,
+        session?.id,
+    ) {
+        if (TtsPreferencesHelper.shouldAutoRead(
+                autoReadEnabled = settings.ttsAutoReadReplies,
+                isScreenResumed = isScreenResumed,
+                isRunning = isBusy,
+                sessionId = session?.id,
+                latestAssistant = latestAssistantMsg,
+                lastAutoReadMsgId = lastAutoReadMsgId,
+            )
+        ) {
+            val target = latestAssistantMsg ?: return@LaunchedEffect
+            lastAutoReadMsgId = target.id
+            ttsSpeaker.speak(target.id, target.content)
+        }
+    }
     val toolResults = remember(messages) {
         messages.filter { it.role == "tool" && it.toolCallId != null }.associateBy { it.toolCallId!! }
     }
@@ -1117,6 +1172,7 @@ fun ChatScreen(vm: AppViewModel) {
                 modifier = Modifier.fillMaxHeight().widthIn(max = 316.dp),
             ) {
                 if (drawerVisible) {
+                    Column(Modifier.fillMaxSize()) {
                     SessionDrawerContent(
                         sessions = mergedDrawerSessions,
                         activeSessionId = session?.id,
@@ -1174,7 +1230,38 @@ fun ChatScreen(vm: AppViewModel) {
                                 deletedSessionsForUndo = removed
                             }
                         },
+                        modifier = Modifier.weight(1f),
                     )
+                    HorizontalDivider()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                scope.launch { drawerState.close() }
+                                showAssistantPresets = true
+                            }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "智能体预设",
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "${assistantPresets.size} 个方案",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    }
                 }
             }
         },
@@ -1245,6 +1332,11 @@ fun ChatScreen(vm: AppViewModel) {
                                 Icon(Icons.Filled.MoreVert, "更多")
                             }
                             DropdownMenu(expanded = showMore, onDismissRequest = { showMore = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("智能体预设") },
+                                    leadingIcon = { Icon(Icons.Filled.AutoAwesome, null) },
+                                    onClick = { showMore = false; showAssistantPresets = true },
+                                )
                                 DropdownMenuItem(
                                     text = { Text("全局搜索") },
                                     leadingIcon = { Icon(Icons.Filled.ManageSearch, null) },
@@ -1831,6 +1923,10 @@ fun ChatScreen(vm: AppViewModel) {
                                                 launchArena = recipe.launchArena,
                                             )
                                         },
+                                        onOpenAssistantPresets = {
+                                            Haptics.tick(view)
+                                            showAssistantPresets = true
+                                        },
                                     )
                                 }
                             } else {
@@ -2058,20 +2154,16 @@ fun ChatScreen(vm: AppViewModel) {
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
                                 modifier = Modifier.weight(1f),
                             )
-                            val rateLabel = String.format(Locale.US, "%.2gx", speechRate)
+                            val rateLabel = TtsPreferencesHelper.formatRate(speechRate)
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(50))
                                     .clickable {
-                                        val nextRate = when {
-                                            speechRate < 0.95f -> 1.0f
-                                            speechRate < 1.2f -> 1.25f
-                                            speechRate < 1.45f -> 1.5f
-                                            else -> 0.8f
-                                        }
+                                        val nextRate = TtsPreferencesHelper.nextRate(speechRate)
                                         ttsSpeaker.setRate(nextRate)
+                                        vm.updateTtsPrefs(rate = nextRate)
                                     },
                             ) {
                                 Text(
@@ -2453,6 +2545,15 @@ fun ChatScreen(vm: AppViewModel) {
                     workspaceRoot = wsRoot,
                     relPaths = activeSess.pinnedWorkspaceFiles,
                 )
+                val effectiveBuiltinCount = ToolsetProfiles.resolveEnabledTools(
+                    activeSess.toolProfile,
+                    settings.enabledTools,
+                ).size
+                val effectiveExternalCount = if (ToolsetProfiles.allowsExternalTools(activeSess.toolProfile)) {
+                    settings.customTools.count { it.enabled }
+                } else {
+                    0
+                }
                 val modelMeta = ModelRegistry.lookup(curModelId)
                 val effectiveWindow = ContextBudgetAnalyzer.resolveEffectiveWindow(activeSess, modelMeta.contextLength)
                 ContextBudgetAnalyzer.analyze(
@@ -2460,7 +2561,7 @@ fun ChatScreen(vm: AppViewModel) {
                     settings = settings,
                     systemPrompt = basePrompt,
                     memoryText = memoryText,
-                    enabledToolCount = settings.enabledTools.size + settings.customTools.count { it.enabled },
+                    enabledToolCount = effectiveBuiltinCount + effectiveExternalCount,
                     effectiveWindow = effectiveWindow,
                     pinnedWorkspaceBytes = pinnedBytes,
                 )
@@ -2496,6 +2597,10 @@ fun ChatScreen(vm: AppViewModel) {
                 onRemovePinnedFile = { rel ->
                     Haptics.tick(view)
                     vm.togglePinWorkspaceFile(rel)
+                },
+                onSelectToolProfile = { profileId ->
+                    Haptics.tick(view)
+                    vm.setSessionToolProfile(profileId)
                 },
             )
         }
@@ -2780,10 +2885,47 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
+    // ============ W8-2 智能体预设抽屉 ============
+    if (showAssistantPresets) {
+        val curProfile = session?.toolProfile.orEmpty()
+        val curToolCount = ToolsetProfiles.resolveEnabledTools(curProfile, settings.enabledTools).size +
+            if (ToolsetProfiles.allowsExternalTools(curProfile)) settings.customTools.count { it.enabled } else 0
+        AssistantPresetSheet(
+            presets = assistantPresets,
+            currentToolCount = curToolCount,
+            onLaunchPreset = { preset ->
+                Haptics.confirm(view)
+                showAssistantPresets = false
+                vm.startWithAssistantPreset(preset)
+            },
+            onSaveCustomPreset = { preset ->
+                Haptics.confirm(view)
+                vm.saveCustomAssistantPreset(preset)
+            },
+            onDuplicatePreset = { preset ->
+                Haptics.tick(view)
+                vm.duplicateAssistantPreset(preset)
+            },
+            onDeleteCustomPreset = { id ->
+                Haptics.reject(view)
+                vm.deleteCustomAssistantPreset(id)
+            },
+            onDismiss = { showAssistantPresets = false },
+        )
+    }
+
     // ============ 会话设置弹层 ============
     if (showSessionSettings) {
+        val curProfile = session?.toolProfile.orEmpty()
+        val curToolCount = ToolsetProfiles.resolveEnabledTools(curProfile, settings.enabledTools).size +
+            if (ToolsetProfiles.allowsExternalTools(curProfile)) settings.customTools.count { it.enabled } else 0
         SessionSettingsSheet(
             session = session,
+            currentToolCount = curToolCount,
+            onSelectToolProfile = { profileId ->
+                Haptics.tick(view)
+                vm.setSessionToolProfile(profileId)
+            },
             onSave = { temp, topP, maxTokens, sysPrompt, clearSys ->
                 vm.updateSessionParams(
                     temperature = temp,
@@ -3662,6 +3804,8 @@ private fun PromptTemplatesSheet(
 @Composable
 private fun SessionSettingsSheet(
     session: ChatSession?,
+    currentToolCount: Int,
+    onSelectToolProfile: (String) -> Unit,
     onSave: (temperature: Float?, topP: Float?, maxTokens: Int?, systemPrompt: String?, clearSystemPrompt: Boolean) -> Unit,
     onInsertBoundary: () -> Unit,
     onClearBoundary: () -> Unit,
@@ -3757,6 +3901,18 @@ private fun SessionSettingsSheet(
                     )
                 }
             }
+
+            HorizontalDivider()
+
+            Text("会话工具方案", style = MaterialTheme.typography.titleSmall)
+            ToolsetProfilePicker(
+                selectedProfileId = session?.toolProfile.orEmpty(),
+                currentToolCount = currentToolCount,
+                onSelectProfile = { onSelectToolProfile(it.id) },
+                compact = true,
+                allowInheritOption = true,
+                onSelectInherit = { onSelectToolProfile("") },
+            )
 
             HorizontalDivider()
 
@@ -4055,7 +4211,10 @@ private fun HtmlPreviewDialog(
 }
 
 @Composable
-private fun EmptyHint(onSelectRecipe: (StarterRecipe) -> Unit) {
+private fun EmptyHint(
+    onSelectRecipe: (StarterRecipe) -> Unit,
+    onOpenAssistantPresets: () -> Unit,
+) {
     Column(
         Modifier.fillMaxWidth().padding(top = 36.dp, start = 8.dp, end = 8.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -4086,7 +4245,39 @@ private fun EmptyHint(onSelectRecipe: (StarterRecipe) -> Unit) {
             fontFamily = Mono,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(14.dp))
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(50),
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .clickable(onClick = onOpenAssistantPresets),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.AutoAwesome,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = "智能体预设",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                Text(
+                    text = "· 切换角色与工具方案",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
         StarterRecipesGrid(
             onSelectRecipe = onSelectRecipe,
             modifier = Modifier.fillMaxWidth(),

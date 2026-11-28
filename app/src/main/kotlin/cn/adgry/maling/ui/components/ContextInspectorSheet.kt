@@ -86,6 +86,7 @@ fun ContextInspectorSheet(
     pinnedWorkspaceFiles: List<String> = emptyList(),
     onAddPinnedFile: (() -> Unit)? = null,
     onRemovePinnedFile: ((String) -> Unit)? = null,
+    onSelectToolProfile: ((String) -> Unit)? = null,
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val statusPalette = resolveUsageStatusPalette(report.usageRatio, isDark)
@@ -395,6 +396,54 @@ fun ContextInspectorSheet(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // 2.6 W8-1 会话工具配置方案快捷切换（一键瘦身工具 Schema Token）
+            if (onSelectToolProfile != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Build,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = "会话工具方案",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "${report.enabledToolCount} 个工具",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = InspectorMono,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        ToolsetProfilePicker(
+                            selectedProfileId = session.toolProfile,
+                            currentToolCount = report.enabledToolCount,
+                            onSelectProfile = { onSelectToolProfile(it.id) },
+                            compact = true,
+                            allowInheritOption = true,
+                            onSelectInherit = { onSelectToolProfile("") },
+                        )
                     }
                 }
             }

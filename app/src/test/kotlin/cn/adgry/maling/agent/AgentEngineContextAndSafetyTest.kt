@@ -1,5 +1,6 @@
 package cn.adgry.maling.agent
 
+import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ProviderConfig
@@ -7,6 +8,7 @@ import cn.adgry.maling.data.ProviderType
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
 import cn.adgry.maling.provider.ChatTurn
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -441,5 +443,39 @@ class AgentEngineContextAndSafetyTest {
         assertTrue(summary.contains("normal middle to summarize"))
         assertFalse("Excluded user message must never leak into summary", summary.contains("SENSITIVE_EXCLUDED_PROMPT"))
         assertFalse("Excluded tool output must never leak into summary", summary.contains("SENSITIVE_EXCLUDED_TOOL_RESULT"))
+    }
+
+    // ============ Wave 8B: ToolsetProfiles & Models Legacy JSON Compat ============
+
+    @Test
+    fun wave8bToolsetProfilesAndModelsLegacyJsonCompat() {
+        val allGlobal = AppSettings.defaultTools()
+        // chat_only 必须解析为 0 内置工具且禁用所有外部 MCP/插件/自定义工具
+        assertTrue(ToolsetProfiles.resolveEnabledTools("chat_only", allGlobal).isEmpty())
+        assertFalse(ToolsetProfiles.allowsExternalTools("chat_only"))
+
+        // light_office 返回精简工具集并允许外部工具；空串继承全局集合
+        assertEquals(ToolsetProfiles.of(ToolsetProfileId.LIGHT_OFFICE).tools, ToolsetProfiles.resolveEnabledTools("light_office", allGlobal))
+        assertTrue(ToolsetProfiles.allowsExternalTools("light_office"))
+        val customGlobal = setOf("fs_read", "web_search")
+        assertEquals(customGlobal, ToolsetProfiles.resolveEnabledTools("", customGlobal))
+
+        // 旧版 JSON（缺少 toolProfile / ttsSpeechRate / ttsAutoReadReplies）必须无损反序列化为默认值
+        val codec = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacySession = codec.decodeFromString(ChatSession.serializer(), """{"id":"legacy-s","title":"旧会话"}""")
+        assertEquals("", legacySession.toolProfile)
+        val legacySettings = codec.decodeFromString(AppSettings.serializer(), """{"autoCompact":true}""")
+        assertEquals(1.0f, legacySettings.ttsSpeechRate, 0.0001f)
+        assertFalse(legacySettings.ttsAutoReadReplies)
+
+        // 新字段往返序列化保持一致
+        val modernSession = ChatSession(id = "mod-s", toolProfile = ToolsetProfileId.CHAT_ONLY.id)
+        val decodedSession = codec.decodeFromString(ChatSession.serializer(), codec.encodeToString(ChatSession.serializer(), modernSession))
+        assertEquals("chat_only", decodedSession.toolProfile)
+
+        val modernSettings = AppSettings(ttsSpeechRate = 1.5f, ttsAutoReadReplies = true)
+        val decodedSettings = codec.decodeFromString(AppSettings.serializer(), codec.encodeToString(AppSettings.serializer(), modernSettings))
+        assertEquals(1.5f, decodedSettings.ttsSpeechRate, 0.0001f)
+        assertTrue(decodedSettings.ttsAutoReadReplies)
     }
 }

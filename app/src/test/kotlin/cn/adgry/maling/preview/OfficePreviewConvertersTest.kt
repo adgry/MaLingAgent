@@ -90,7 +90,16 @@ class OfficePreviewConvertersTest {
         assertEquals(FilePreviewType.LEGACY_OFFICE, FilePreviewClassifier.classify(File("old.xls")))
         assertEquals(FilePreviewType.LEGACY_OFFICE, FilePreviewClassifier.classify(File("old.ppt")))
 
-        assertEquals(FilePreviewType.BINARY, FilePreviewClassifier.classify(File("app.apk")))
+        assertEquals(FilePreviewType.ARCHIVE, FilePreviewClassifier.classify(File("app.apk")))
+        assertEquals(FilePreviewType.ARCHIVE, FilePreviewClassifier.classify(File("bundle.zip")))
+        assertEquals(FilePreviewType.ARCHIVE, FilePreviewClassifier.classify(File("backup.tar.gz")))
+        assertEquals(FilePreviewType.ARCHIVE, FilePreviewClassifier.classify(File("pkg.tgz")))
+        assertEquals(FilePreviewType.ARCHIVE, FilePreviewClassifier.classify(File("lib.jar")))
+        assertEquals(FilePreviewType.ARCHIVE, FilePreviewClassifier.classify(File("data.tar")))
+        assertEquals("TAR.GZ", FilePreviewClassifier.badgeLabel(FilePreviewType.ARCHIVE, "gz"))
+        assertEquals("ZIP", FilePreviewClassifier.badgeLabel(FilePreviewType.ARCHIVE, "zip"))
+
+        assertEquals(FilePreviewType.BINARY, FilePreviewClassifier.classify(File("tool.exe")))
         assertEquals(
             FilePreviewType.BINARY,
             FilePreviewClassifier.classify(File("blob.dat"), sampleText = "ABC\u0000DEF"),

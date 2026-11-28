@@ -50,11 +50,15 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.BuildConfig
+import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.ui.components.ModelLeaderboardCard
+import cn.adgry.maling.util.LeaderboardReport
+import cn.adgry.maling.util.LeaderboardSort
+import cn.adgry.maling.util.ModelLeaderboardAnalyzer
 import cn.adgry.maling.util.ModelPricing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -114,7 +118,10 @@ fun StatsScreen(
     val sessionsFlow by vm.sessions.collectAsState()
     val activeSessionFlow by vm.activeSession.collectAsState()
     var stats by remember { mutableStateOf<FullStats?>(null) }
+    var loadedSessions by remember { mutableStateOf<List<ChatSession>>(emptyList()) }
     var period by remember { mutableIntStateOf(4) } // 0日 1周 2月 3年 4累计
+    var sortBy by remember { mutableStateOf(LeaderboardSort.USAGE) }
+    var leaderboardReport by remember { mutableStateOf<LeaderboardReport?>(null) }
 
     // Read-only: MaLingApp.onCreate() increments launch_count ONCE per cold start in "stats" prefs.
     val launches = remember(context) {
@@ -122,7 +129,7 @@ fun StatsScreen(
     }
 
     LaunchedEffect(sessionsFlow.size, activeSessionFlow?.messages?.size) {
-        stats = withContext(Dispatchers.IO) {
+        val (sessions, computed) = withContext(Dispatchers.IO) {
             val sessions = vm.sessionRepo.list()
             val byDay = TreeMap<Long, DayUsage>()
             val byModel = HashMap<String, ModelUsage>()
@@ -203,7 +210,19 @@ fun StatsScreen(
                 val t = it.input + it.output
                 if (t > peak) peak = t
             }
-            FullStats(byDay, byModel, total, sessions.size, inTok, outTok, cacheTok, peak, cur, maxS, tools)
+            sessions to FullStats(byDay, byModel, total, sessions.size, inTok, outTok, cacheTok, peak, cur, maxS, tools)
+        }
+        loadedSessions = sessions
+        stats = computed
+    }
+
+    LaunchedEffect(loadedSessions, period, sortBy) {
+        leaderboardReport = withContext(Dispatchers.IO) {
+            ModelLeaderboardAnalyzer.analyze(
+                sessions = loadedSessions,
+                periodDays = ModelLeaderboardAnalyzer.periodDaysForIndex(period),
+                sortBy = sortBy,
+            )
         }
     }
 
@@ -570,46 +589,17 @@ fun StatsScreen(
                 }
             }
 
-            // 模型累计排行
-            Card {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text("模型累计", style = MaterialTheme.typography.titleSmall)
-                    Spacer(Modifier.height(6.dp))
-                    val models = st.byModel.entries.sortedByDescending { it.value.input + it.value.output }.take(10)
-                    if (models.isEmpty()) {
-                        Text("暂无模型调用记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        val maxTok = (models.firstOrNull()?.let { it.value.input + it.value.output } ?: 1L).coerceAtLeast(1L)
-                        models.forEach { (model, u) ->
-                            val tok = u.input + u.output
-                            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                                Row(Modifier.fillMaxWidth()) {
-                                    Text(
-                                        model.substringAfterLast('/'),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = Mono,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        "${fmtTok(tok)} · ${u.requests}次",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Box(
-                                    Modifier
-                                        .fillMaxWidth((tok.toFloat() / maxTok).coerceIn(0.02f, 1f))
-                                        .height(6.dp)
-                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), RoundedCornerShape(3.dp)),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            // W8-3 模型性能排行榜（综合 / 速度 / 首包 / 缓存 / 费用）
+            val currentLeaderboard = leaderboardReport ?: ModelLeaderboardAnalyzer.analyze(
+                sessions = emptyList(),
+                periodDays = ModelLeaderboardAnalyzer.periodDaysForIndex(period),
+                sortBy = sortBy,
+            )
+            ModelLeaderboardCard(
+                report = currentLeaderboard,
+                sortBy = sortBy,
+                onSortChange = { sortBy = it },
+            )
 
             // 设备与应用信息
             Card {

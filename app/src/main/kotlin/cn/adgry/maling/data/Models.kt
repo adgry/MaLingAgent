@@ -123,6 +123,7 @@ data class ChatSession(
     val pinnedWorkspaceFiles: List<String> = emptyList(),
     val folder: String = "",
     val tags: List<String> = emptyList(),
+    val toolProfile: String = "",
 )
 
 // ============ 设置 ============
@@ -177,6 +178,8 @@ data class AppSettings(
     val keepScreenOnWhileRunning: Boolean = false,
     val autoInjectMemory: Boolean = true,
     val promptTemplates: List<PromptTemplate> = emptyList(),
+    val ttsSpeechRate: Float = 1.0f,
+    val ttsAutoReadReplies: Boolean = false,
 ) {
     companion object {
         fun defaultTools(): Set<String> = setOf(

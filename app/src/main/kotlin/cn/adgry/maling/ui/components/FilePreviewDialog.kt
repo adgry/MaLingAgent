@@ -70,6 +70,7 @@ import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.TextSnippet
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -175,6 +176,7 @@ import cn.adgry.maling.preview.FilePreviewClassifier
 import cn.adgry.maling.preview.FilePreviewType
 import cn.adgry.maling.preview.PptxToHtmlConverter
 import cn.adgry.maling.preview.SpreadsheetToHtmlConverter
+import cn.adgry.maling.preview.StructuredDataPreviewRenderer
 import cn.adgry.maling.preview.WorkspaceWebInterceptor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -244,6 +246,7 @@ internal fun previewBadgeStyle(type: FilePreviewType, ext: String): PreviewBadge
         FilePreviewType.MARKDOWN -> PreviewBadgeStyle(label, Color(0xFF0891B2), Icons.AutoMirrored.Filled.Article)
         FilePreviewType.PDF -> PreviewBadgeStyle(label, Color(0xFFDC2626), Icons.Filled.PictureAsPdf)
         FilePreviewType.IMAGE -> PreviewBadgeStyle(label, Color(0xFFDB2777), Icons.Filled.Image)
+        FilePreviewType.ARCHIVE -> PreviewBadgeStyle(label, Color(0xFFD97706), Icons.Filled.Archive)
         FilePreviewType.DIFF -> PreviewBadgeStyle(label, Color(0xFFD97706), Icons.AutoMirrored.Filled.CompareArrows)
         FilePreviewType.CODE -> PreviewBadgeStyle(label, Color(0xFF4F46E5), Icons.Filled.Code)
         FilePreviewType.PLAIN_TEXT -> PreviewBadgeStyle(label, Color(0xFF64748B), Icons.AutoMirrored.Filled.TextSnippet)
@@ -431,16 +434,18 @@ internal suspend fun openWithExternalAppSuspend(context: Context, file: File) {
 @Composable
 fun FilePreviewDialog(
     file: File,
-    workspaceRoot: File,
-    relativePath: String,
+    workspaceRoot: File? = null,
+    relativePath: String = file.name,
     codeTheme: String = "github",
     onCopyRef: (() -> Unit)? = null,
     onSendToChat: (() -> Unit)? = null,
     onSaveText: (suspend (String) -> Result<Unit>)? = null,
     onDelete: (() -> Unit)? = null,
+    onWorkspaceMutated: (() -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
+    val effectiveWorkspaceRoot = workspaceRoot ?: file.parentFile ?: context.filesDir
     val scope = rememberCoroutineScope()
     val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
@@ -545,7 +550,11 @@ fun FilePreviewDialog(
     val badge = remember(previewType, file.extension) {
         previewBadgeStyle(previewType, file.extension)
     }
-    val supportsSourceToggle = !isEditing && FilePreviewClassifier.supportsSourceToggle(previewType)
+    val isInteractiveJson = previewType == FilePreviewType.CODE &&
+        file.extension.equals("json", ignoreCase = true)
+    val isInteractiveStructured = isInteractiveJson || previewType == FilePreviewType.CSV
+    val supportsSourceToggle = !isEditing &&
+        (FilePreviewClassifier.supportsSourceToggle(previewType) || isInteractiveJson)
     val subtitleText = remember(badge.label, fileSizeBytes, relativePath, isEditing, isDirty, editorText) {
         if (isEditing) {
             val linesCount = editorText.count { it == '\n' } + 1
@@ -672,7 +681,11 @@ fun FilePreviewDialog(
                                         )
                                         Spacer(Modifier.width(4.dp))
                                         Text(
-                                            text = if (showSource) "渲染" else "源码",
+                                            text = when {
+                                                !showSource -> "源码"
+                                                isInteractiveStructured -> "交互"
+                                                else -> "渲染"
+                                            },
                                             style = MaterialTheme.typography.labelMedium,
                                         )
                                     }
@@ -808,15 +821,33 @@ fun FilePreviewDialog(
                         previewType == FilePreviewType.HTML -> {
                             HtmlPreviewContent(
                                 file = file,
-                                workspaceRoot = workspaceRoot,
+                                workspaceRoot = effectiveWorkspaceRoot,
                                 reloadTick = reloadTick,
                                 darkTheme = darkTheme,
                                 onOpenExternal = triggerExternalOpen,
                             )
                         }
+                        previewType == FilePreviewType.ARCHIVE -> {
+                            ArchivePreviewContent(
+                                file = file,
+                                workspaceRoot = effectiveWorkspaceRoot,
+                                onExtracted = { _ -> onWorkspaceMutated?.invoke() },
+                                onToast = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() },
+                            )
+                        }
+                        isInteractiveJson || previewType == FilePreviewType.CSV -> {
+                            StructuredDataWebPreviewContent(
+                                file = file,
+                                reloadTick = reloadTick,
+                                isJson = isInteractiveJson,
+                                codeTheme = codeTheme,
+                                darkTheme = darkTheme,
+                                onEdit = if (canEdit) ({ enterEditMode() }) else null,
+                                onOpenExternal = triggerExternalOpen,
+                            )
+                        }
                         previewType == FilePreviewType.DOCX ||
                         previewType == FilePreviewType.XLSX ||
-                        previewType == FilePreviewType.CSV ||
                         previewType == FilePreviewType.PPTX -> {
                             OfflineOfficePreviewContent(
                                 file = file,
@@ -1268,6 +1299,139 @@ private fun OfflineOfficePreviewContent(
                 if (state.doc.truncated) {
                     val suffix = state.doc.summary.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
                     TruncationInfoBanner("文档规模较大，已按安全上限截断预览$suffix")
+                }
+                key(webView) {
+                    AndroidView(
+                        factory = { webView },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StructuredDataWebPreviewContent(
+    file: File,
+    reloadTick: Int,
+    isJson: Boolean,
+    codeTheme: String,
+    darkTheme: Boolean,
+    onEdit: (() -> Unit)?,
+    onOpenExternal: () -> Unit,
+) {
+    val context = LocalContext.current
+    var renderState by remember(file.absolutePath, file.lastModified(), reloadTick, darkTheme, isJson) {
+        mutableStateOf<OfficeRenderState>(OfficeRenderState.Loading)
+    }
+
+    LaunchedEffect(file.absolutePath, file.lastModified(), reloadTick, darkTheme, isJson) {
+        renderState = OfficeRenderState.Loading
+        val result = try {
+            withContext(Dispatchers.IO) {
+                if (isJson) {
+                    StructuredDataPreviewRenderer.renderJsonFileHtml(file = file, darkTheme = darkTheme)
+                } else {
+                    StructuredDataPreviewRenderer.renderInteractiveCsvHtml(file = file, darkTheme = darkTheme)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
+        }
+        renderState = result.fold(
+            onSuccess = { OfficeRenderState.Ready(it) },
+            onFailure = { OfficeRenderState.Error(it.message ?: "交互预览解析失败") },
+        )
+    }
+
+    when (val state = renderState) {
+        OfficeRenderState.Loading -> {
+            LoadingPreviewIndicator(if (isJson) "正在构建交互式 JSON 树…" else "正在解析可筛选表格…")
+        }
+        is OfficeRenderState.Error -> {
+            // Graceful fallback to raw syntax-highlighted code / text preview on invalid or oversized data
+            Column(Modifier.fillMaxSize()) {
+                TruncationInfoBanner("${state.message}，已自动回退源码视图")
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    TextAndCodePreviewContent(
+                        file = file,
+                        reloadTick = reloadTick,
+                        previewType = if (isJson) FilePreviewType.CODE else FilePreviewType.PLAIN_TEXT,
+                        codeTheme = codeTheme,
+                        darkTheme = darkTheme,
+                        onEdit = onEdit,
+                        onOpenExternal = onOpenExternal,
+                    )
+                }
+            }
+        }
+        is OfficeRenderState.Ready -> {
+            val webView = remember(file.absolutePath, file.lastModified(), isJson, darkTheme) {
+                WebView(context).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    setBackgroundColor(if (darkTheme) 0xFF0F172A.toInt() else 0xFFFFFFFF.toInt())
+                    settings.apply {
+                        javaScriptEnabled = true
+                        blockNetworkLoads = true
+                        domStorageEnabled = false
+                        builtInZoomControls = true
+                        displayZoomControls = false
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        @Suppress("DEPRECATION")
+                        allowFileAccessFromFileURLs = false
+                        @Suppress("DEPRECATION")
+                        allowUniversalAccessFromFileURLs = false
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val url = request?.url?.toString() ?: return emptyStatusResponse(403, "Forbidden")
+                            return when (WorkspaceWebInterceptor.decideForOfflineOfficePreview(url)) {
+                                WorkspaceWebInterceptor.InterceptDecision.PassThrough -> null
+                                else -> emptyStatusResponse(403, "Forbidden")
+                            }
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            val url = request?.url?.toString()
+                            if (classifyOfflineNavigation(url) == WebNavigationAction.OPEN_EXTERNAL && !url.isNullOrBlank()) {
+                                openExternalLinkSafely(context, url)
+                            }
+                            return true
+                        }
+                    }
+                }
+            }
+
+            DisposableEffect(webView) {
+                onDispose { destroyWebViewSafely(webView) }
+            }
+
+            LaunchedEffect(webView, state.doc.html) {
+                awaitAttachedAndLaidOut(webView)
+                webView.loadDataWithBaseURL("about:blank", state.doc.html, "text/html", "UTF-8", null)
+            }
+
+            Column(Modifier.fillMaxSize()) {
+                if (state.doc.truncated) {
+                    val suffix = state.doc.summary.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                    TruncationInfoBanner("数据规模较大，已按安全上限截断预览$suffix")
                 }
                 key(webView) {
                     AndroidView(

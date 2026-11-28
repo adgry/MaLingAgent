@@ -418,4 +418,48 @@ class ContextBudgetAnalyzerTest {
         assertEquals(50_000L, cappedBytes)
         assertEquals(0L, ContextBudgetAnalyzer.computePinnedWorkspaceBytes(null, listOf("a.kt")))
     }
+
+    // ============ 8. Wave 8B：ToolsetProfile 有效工具数与 chat_only 零 Schema Token 预算 ============
+
+    @Test
+    fun resolveEffectiveToolCountAndAnalyzeDropToolsToZeroInChatOnlyProfile() {
+        val settings = AppSettings() // 默认全量 61 工具
+        val inheritSession = ChatSession(id = "s-inherit", toolProfile = "")
+        val lightSession = ChatSession(id = "s-light", toolProfile = ToolsetProfileId.LIGHT_OFFICE.id)
+        val chatOnlySession = ChatSession(id = "s-chat", toolProfile = ToolsetProfileId.CHAT_ONLY.id)
+
+        assertEquals(settings.enabledTools.size + 5, ContextBudgetAnalyzer.resolveEffectiveToolCount(inheritSession, settings, externalToolCount = 5))
+        assertEquals(
+            ToolsetProfiles.of(ToolsetProfileId.LIGHT_OFFICE).toolCount + 5,
+            ContextBudgetAnalyzer.resolveEffectiveToolCount(lightSession, settings, externalToolCount = 5),
+        )
+        assertEquals(0, ContextBudgetAnalyzer.resolveEffectiveToolCount(chatOnlySession, settings, externalToolCount = 5))
+
+        // 即使调用方误传全局 enabledToolCount=61，chat_only 会话也必须归零为 0 工具与 0 Schema Token
+        val chatOnlyReport = ContextBudgetAnalyzer.analyze(
+            session = chatOnlySession,
+            settings = settings,
+            systemPrompt = "你好",
+            memoryText = "",
+            enabledToolCount = 61,
+            effectiveWindow = 128_000L,
+        )
+        assertEquals(0, chatOnlyReport.enabledToolCount)
+        assertNull("chat_only must emit no tools slice", chatOnlyReport.slices.firstOrNull { it.colorKey == ContextBudgetAnalyzer.KEY_TOOLS })
+
+        val fullReport = ContextBudgetAnalyzer.analyze(
+            session = inheritSession,
+            settings = settings,
+            systemPrompt = "你好",
+            memoryText = "",
+            enabledToolCount = ContextBudgetAnalyzer.resolveEffectiveToolCount(inheritSession, settings),
+            effectiveWindow = 128_000L,
+        )
+        assertEquals(settings.enabledTools.size, fullReport.enabledToolCount)
+        assertEquals(
+            settings.enabledTools.size.toLong() * ContextBudgetAnalyzer.TOKENS_PER_TOOL_SCHEMA,
+            fullReport.slices.first { it.colorKey == ContextBudgetAnalyzer.KEY_TOOLS }.tokens,
+        )
+        assertTrue(chatOnlyReport.totalTokens < fullReport.totalTokens)
+    }
 }

@@ -10,7 +10,11 @@ import cn.adgry.maling.agent.ApprovalRequest
 import cn.adgry.maling.agent.ArenaComparisonState
 import cn.adgry.maling.agent.ArenaSlotConfig
 import cn.adgry.maling.agent.ModelArenaRunner
+import cn.adgry.maling.agent.ToolsetProfileId
+import cn.adgry.maling.agent.ToolsetProfiles
 import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.data.AssistantPreset
+import cn.adgry.maling.data.AssistantPresetRepo
 import cn.adgry.maling.data.BatchExportHelper
 import cn.adgry.maling.data.CharacterCard
 import cn.adgry.maling.data.CharacterRepo
@@ -31,6 +35,7 @@ import cn.adgry.maling.service.AgentForegroundService
 import cn.adgry.maling.tools.BuiltinTools
 import cn.adgry.maling.util.DebugLog
 import cn.adgry.maling.util.ProxySupport
+import cn.adgry.maling.util.TtsPreferencesHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -72,10 +77,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val workspaceRepo get() = appCtx.workspaceRepo
     val checkpointRepo: FileCheckpointRepo = FileCheckpointRepo(app)
     val draftRepo: DraftRepo = DraftRepo(app)
+    val assistantPresetRepo: AssistantPresetRepo = AssistantPresetRepo(app)
 
     val settings = appCtx.settingsRepo.settings
 
     private val exportJson = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
+
+    private val _assistantPresets = MutableStateFlow<List<AssistantPreset>>(AssistantPresetRepo.BUILTIN_PRESETS)
+    val assistantPresets: StateFlow<List<AssistantPreset>> = _assistantPresets
+    fun reloadAssistantPresets() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _assistantPresets.value = runCatching { assistantPresetRepo.list() }
+                .getOrDefault(AssistantPresetRepo.BUILTIN_PRESETS)
+        }
+    }
 
     private val _plugins = MutableStateFlow<List<PluginManifest>>(emptyList())
     val plugins: StateFlow<List<PluginManifest>> = _plugins
@@ -186,6 +201,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             pinnedWorkspaceFiles = cur.pinnedWorkspaceFiles,
             folder = cur.folder,
             tags = cur.tags,
+            toolProfile = cur.toolProfile,
         )
     }
 
@@ -262,6 +278,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _plugins.value = runCatching { pluginRepo.list() }.getOrDefault(emptyList())
         }
         refreshCheckpoints()
+        reloadAssistantPresets()
         viewModelScope.launch {
             engine.events.collect { ev ->
                 when (ev) {
@@ -708,6 +725,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val s = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
                 val p = runCatching { pluginRepo.list() }.getOrDefault(emptyList())
                 val c = runCatching { checkpointRepo.list() }.getOrDefault(emptyList())
+                _assistantPresets.value = runCatching { assistantPresetRepo.list() }
+                    .getOrDefault(AssistantPresetRepo.BUILTIN_PRESETS)
                 Triple(s, p, c)
             }
             initialSessionsLoaded.set(true)
@@ -1889,6 +1908,129 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** S4：保存提示词模板列表 */
     fun savePromptTemplates(templates: List<PromptTemplate>) {
         saveSettings { it.copy(promptTemplates = templates) }
+    }
+
+    // ============ W8-1 工具配置方案 ============
+
+    /** W8-1：切换当前会话的工具配置方案（纯元数据变更，严禁 bumpGen，流式期间由 mergeMeta 无损合入） */
+    fun setSessionToolProfile(profileId: String) {
+        val cur = _activeSession.value ?: return
+        val normalized = ToolsetProfileId.fromId(profileId)?.id.orEmpty()
+        if (cur.toolProfile == normalized) return
+        val updated = cur.copy(
+            toolProfile = normalized,
+            updatedAt = System.currentTimeMillis(),
+        )
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        if (runningSessionId != updated.id) {
+            saveSessionBg(updated)
+        }
+        val label = ToolsetProfileId.fromId(normalized)?.label ?: "跟随全局"
+        toast.value = "当前会话工具方案：$label"
+    }
+
+    /** W8-1：一键应用全局内置工具配置方案 */
+    fun applyGlobalToolProfile(profileId: String) {
+        val profile = ToolsetProfiles.findById(profileId) ?: return
+        saveSettings { it.copy(enabledTools = profile.tools) }
+        toast.value = "全局工具方案已切换为：${profile.id.label}（${profile.toolCount} 个工具）"
+    }
+
+    // ============ W8-2 智能体预设 ============
+
+    /** W8-2：使用指定智能体预设创建并切换到新会话 */
+    fun startWithAssistantPreset(preset: AssistantPreset) {
+        val now = System.currentTimeMillis()
+        val cleanPrompt = preset.systemPrompt.trim().ifBlank { null }
+        val cleanProfile = ToolsetProfileId.fromId(preset.toolProfile)?.id.orEmpty()
+        val cleanTemp = preset.temperature?.takeIf { it.isFinite() }?.coerceIn(0f, 2f)
+        val prefModel = preset.preferredModelId.trim().takeIf { it.isNotEmpty() }
+        val matchedProvider = prefModel?.let { modelId ->
+            latestSettings.providers.firstOrNull { it.enabled && it.enabledModels.contains(modelId) }
+        }
+        val session = ChatSession(
+            id = UUID.randomUUID().toString(),
+            title = preset.name.trim().ifBlank { "新会话" },
+            providerId = matchedProvider?.id,
+            modelId = if (matchedProvider != null) prefModel else null,
+            createdAt = now,
+            updatedAt = now,
+            systemPrompt = cleanPrompt,
+            deepThink = preset.deepThink,
+            webSearch = preset.webSearch,
+            temperature = cleanTemp,
+            toolProfile = cleanProfile,
+        )
+        explicitNewChatRequested = false
+        openSessionSeq.incrementAndGet()
+        deletedSessions.remove(session.id)
+        bumpGen(session.id)
+        _activeSession.value = session
+        updateSessionsCache(session)
+        saveSessionBg(session, refreshList = true)
+        navRequest.value = "chat"
+        toast.value = "已使用预设「${session.title}」开启新对话"
+    }
+
+    fun saveCustomAssistantPreset(preset: AssistantPreset) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { assistantPresetRepo.saveCustom(preset) }
+            res.fold(
+                onSuccess = { saved ->
+                    _assistantPresets.value = withContext(Dispatchers.IO) { assistantPresetRepo.list() }
+                    toast.value = "已保存预设「${saved.name}」"
+                },
+                onFailure = { e ->
+                    toast.value = e.message ?: "保存预设失败"
+                },
+            )
+        }
+    }
+
+    fun duplicateAssistantPreset(preset: AssistantPreset) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { assistantPresetRepo.duplicate(preset.id) }
+            res.fold(
+                onSuccess = { copy ->
+                    _assistantPresets.value = withContext(Dispatchers.IO) { assistantPresetRepo.list() }
+                    toast.value = "已复制为自定义预设「${copy.name}」"
+                },
+                onFailure = { e ->
+                    toast.value = e.message ?: "复制预设失败"
+                },
+            )
+        }
+    }
+
+    fun deleteCustomAssistantPreset(id: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { assistantPresetRepo.deleteCustom(id) }
+            res.fold(
+                onSuccess = { deleted ->
+                    if (deleted) {
+                        _assistantPresets.value = withContext(Dispatchers.IO) { assistantPresetRepo.list() }
+                        toast.value = "已删除自定义预设"
+                    }
+                },
+                onFailure = { e ->
+                    toast.value = e.message ?: "删除预设失败"
+                },
+            )
+        }
+    }
+
+    // ============ W8-5 语音朗读持久化偏好 ============
+
+    fun updateTtsPrefs(rate: Float? = null, autoRead: Boolean? = null) {
+        if (rate == null && autoRead == null) return
+        val safeRate = rate?.let { TtsPreferencesHelper.clampRate(it) }
+        saveSettings { s ->
+            s.copy(
+                ttsSpeechRate = safeRate ?: s.ttsSpeechRate,
+                ttsAutoReadReplies = autoRead ?: s.ttsAutoReadReplies,
+            )
+        }
     }
 
     fun saveSettings(transform: (AppSettings) -> AppSettings) {

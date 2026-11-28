@@ -1,10 +1,13 @@
 package cn.adgry.maling.ui.screens
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,9 +17,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,27 +30,36 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Deselect
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -62,6 +74,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -69,9 +84,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.FileCheckpoint
+import cn.adgry.maling.data.WorkspaceBatchHelper
 import cn.adgry.maling.data.WorkspaceRepo
 import cn.adgry.maling.preview.FilePreviewClassifier
 import cn.adgry.maling.ui.components.CheckpointDiffDialog
@@ -82,6 +99,7 @@ import cn.adgry.maling.ui.components.openWithExternalApp
 import cn.adgry.maling.ui.components.previewBadgeStyle
 import cn.adgry.maling.util.ChatDraftBridge
 import cn.adgry.maling.util.ChatDraftPayload
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -98,7 +116,7 @@ private data class WorkspaceRowItem(
     val badge: PreviewBadgeStyle?,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     val repo = remember { vm.workspaceRepo }
@@ -121,8 +139,18 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     var showCheckpointHistory by remember { mutableStateOf(false) }
     var inspectingCheckpoint by remember { mutableStateOf<Triple<FileCheckpoint, String, String>?>(null) }
 
+    // Wave 8B Multi-Select Batch Mode state
+    var batchMode by remember { mutableStateOf(false) }
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var batchBusy by remember { mutableStateOf(false) }
+    var batchPacking by remember { mutableStateOf(false) }
+    var confirmBatchDelete by remember { mutableStateOf(false) }
+
     val settings by vm.settings.collectAsState(initial = AppSettings())
     val checkpoints by vm.checkpoints.collectAsState()
+
+    val visiblePaths = remember(rows) { rows.map { it.entry.relativePath }.toSet() }
+    val allVisibleSelected = visiblePaths.isNotEmpty() && visiblePaths.all { it in selectedPaths }
 
     LaunchedEffect(Unit) {
         vm.refreshCheckpoints()
@@ -133,9 +161,111 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         currentDir = if (parent == currentDir) "" else parent
     }
 
+    fun exitBatchMode() {
+        if (batchBusy) return
+        batchMode = false
+        selectedPaths = emptySet()
+    }
+
+    fun toggleSelect(relPath: String) {
+        if (batchBusy) return
+        selectedPaths = if (relPath in selectedPaths) {
+            selectedPaths - relPath
+        } else {
+            selectedPaths + relPath
+        }
+    }
+
+    fun toggleSelectAllVisible() {
+        if (batchBusy || visiblePaths.isEmpty()) return
+        selectedPaths = if (allVisibleSelected) {
+            selectedPaths - visiblePaths
+        } else {
+            selectedPaths + visiblePaths
+        }
+    }
+
+    fun runBatchPackShare() {
+        if (batchBusy || selectedPaths.isEmpty()) return
+        val targets = selectedPaths.toSet()
+        batchBusy = true
+        batchPacking = true
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    val shareDir = File(context.cacheDir, "preview_share").apply { mkdirs() }
+                    WorkspaceBatchHelper.packSelectionToZip(
+                        repo = repo,
+                        relPaths = targets,
+                        outDir = shareDir,
+                    )
+                }
+                res.onSuccess { packed ->
+                    val uri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        packed.zipFile,
+                    )
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/zip"
+                        putExtra(Intent.EXTRA_SUBJECT, packed.zipFile.name)
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, "分享工作区压缩包"))
+                    }.onFailure { err ->
+                        vm.toast.value = "无法拉起系统分享：${err.message ?: "未知错误"}"
+                    }
+                    batchMode = false
+                    selectedPaths = emptySet()
+                    vm.toast.value = "已打包 ${packed.fileCount} 个文件"
+                }.onFailure { err ->
+                    vm.toast.value = "打包失败：${err.message ?: "未知错误"}"
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                batchPacking = false
+                batchBusy = false
+            }
+        }
+    }
+
+    fun runBatchDelete() {
+        if (batchBusy || selectedPaths.isEmpty()) return
+        val targets = selectedPaths.toSet()
+        batchBusy = true
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    WorkspaceBatchHelper.batchDelete(repo, targets)
+                }
+                refresh++
+                batchMode = false
+                selectedPaths = emptySet()
+                val deletedCount = result.deletedPaths.size
+                val failedCount = result.failedPaths.size
+                vm.toast.value = when {
+                    failedCount == 0 -> "已删除 $deletedCount 项"
+                    deletedCount == 0 -> "批量删除失败（$failedCount 项）"
+                    else -> "已删除 $deletedCount 项，$failedCount 项失败"
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                batchBusy = false
+            }
+        }
+    }
+
     // Subdirectory BackHandler (#7 P1 #24, #13 P0-2)
-    BackHandler(enabled = currentDir.isNotBlank()) {
+    BackHandler(enabled = currentDir.isNotBlank() && !batchMode) {
         goUpDirectory()
+    }
+    // Batch mode BackHandler takes priority over subdirectory navigation
+    BackHandler(enabled = batchMode && !batchBusy) {
+        exitBatchMode()
     }
 
     // Load directory / search & classify badges off-main-thread
@@ -200,80 +330,167 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    when {
-                        currentDir.isNotBlank() -> IconButton(onClick = { goUpDirectory() }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回上级目录")
+            if (batchMode) {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(
+                            onClick = { exitBatchMode() },
+                            enabled = !batchBusy,
+                        ) {
+                            Icon(Icons.Filled.Close, "退出多选")
                         }
-                        onBack != null -> IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回对话")
+                    },
+                    title = {
+                        Text(
+                            text = "已选 ${selectedPaths.size} 项",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    actions = {
+                        TextButton(
+                            onClick = { toggleSelectAllVisible() },
+                            enabled = !batchBusy && visiblePaths.isNotEmpty(),
+                        ) {
+                            Text(if (allVisibleSelected) "取消全选" else "全选")
                         }
-                    }
-                },
-                title = {
-                    Text(
-                        text = if (currentDir.isBlank()) "工作区" else currentDir,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                actions = {
-                    IconButton(onClick = {
-                        vm.refreshCheckpoints()
-                        showCheckpointHistory = true
-                    }) {
-                        Icon(Icons.Filled.History, "变更历史")
-                    }
-                    IconButton(onClick = { refresh++ }) {
-                        Icon(Icons.Filled.Refresh, "刷新")
-                    }
-                    // Sort menu anchored inside its own Box
-                    Box {
-                        IconButton(onClick = { showSortMenu = true }) {
-                            Icon(Icons.AutoMirrored.Filled.Sort, "排序")
+                    },
+                )
+            } else {
+                TopAppBar(
+                    navigationIcon = {
+                        when {
+                            currentDir.isNotBlank() -> IconButton(onClick = { goUpDirectory() }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回上级目录")
+                            }
+                            onBack != null -> IconButton(onClick = onBack) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回对话")
+                            }
                         }
-                        DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
-                            WorkspaceSort.entries.forEach { mode ->
+                    },
+                    title = {
+                        Text(
+                            text = if (currentDir.isBlank()) "工作区" else currentDir,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = {
+                                batchMode = true
+                                selectedPaths = emptySet()
+                            },
+                            enabled = rows.isNotEmpty(),
+                        ) {
+                            Icon(Icons.Filled.Checklist, "多选")
+                        }
+                        IconButton(onClick = {
+                            vm.refreshCheckpoints()
+                            showCheckpointHistory = true
+                        }) {
+                            Icon(Icons.Filled.History, "变更历史")
+                        }
+                        IconButton(onClick = { refresh++ }) {
+                            Icon(Icons.Filled.Refresh, "刷新")
+                        }
+                        // Sort menu anchored inside its own Box
+                        Box {
+                            IconButton(onClick = { showSortMenu = true }) {
+                                Icon(Icons.AutoMirrored.Filled.Sort, "排序")
+                            }
+                            DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                                WorkspaceSort.entries.forEach { mode ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (sortMode == mode) "✓ ${mode.label}" else mode.label,
+                                                color = if (sortMode == mode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        },
+                                        onClick = {
+                                            sortMode = mode
+                                            showSortMenu = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        // `+` DropdownMenu anchored directly inside the Box wrapping the `+` IconButton (#13 P0-7)
+                        Box {
+                            IconButton(onClick = { showNewMenu = true }) {
+                                Icon(Icons.Filled.Add, "新建")
+                            }
+                            DropdownMenu(expanded = showNewMenu, onDismissRequest = { showNewMenu = false }) {
                                 DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            if (sortMode == mode) "✓ ${mode.label}" else mode.label,
-                                            color = if (sortMode == mode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                        )
-                                    },
-                                    onClick = {
-                                        sortMode = mode
-                                        showSortMenu = false
-                                    },
+                                    text = { Text("新建文件") },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.InsertDriveFile, null, Modifier.size(18.dp)) },
+                                    onClick = { showNewMenu = false; showNewFile = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("新建文件夹") },
+                                    leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(18.dp)) },
+                                    onClick = { showNewMenu = false; showNewDir = true },
                                 )
                             }
                         }
-                    }
-                    // `+` DropdownMenu anchored directly inside the Box wrapping the `+` IconButton (#13 P0-7)
-                    Box {
-                        IconButton(onClick = { showNewMenu = true }) {
-                            Icon(Icons.Filled.Add, "新建")
-                        }
-                        DropdownMenu(expanded = showNewMenu, onDismissRequest = { showNewMenu = false }) {
-                            DropdownMenuItem(
-                                text = { Text("新建文件") },
-                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.InsertDriveFile, null, Modifier.size(18.dp)) },
-                                onClick = { showNewMenu = false; showNewFile = true },
+                    },
+                )
+            }
+        },
+        bottomBar = {
+            if (batchMode) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    tonalElevation = 3.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding(),
+                    ) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            WorkspaceBatchActionButton(
+                                icon = if (allVisibleSelected) Icons.Filled.Deselect else Icons.Filled.SelectAll,
+                                label = if (allVisibleSelected) "取消全选" else "全选",
+                                enabled = !batchBusy && visiblePaths.isNotEmpty(),
+                                onClick = { toggleSelectAllVisible() },
+                                modifier = Modifier.weight(1f),
                             )
-                            DropdownMenuItem(
-                                text = { Text("新建文件夹") },
-                                leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(18.dp)) },
-                                onClick = { showNewMenu = false; showNewDir = true },
+                            WorkspaceBatchActionButton(
+                                icon = Icons.Filled.Archive,
+                                label = if (batchPacking) "打包中…" else "打包分享",
+                                enabled = !batchBusy && selectedPaths.isNotEmpty(),
+                                loading = batchPacking,
+                                onClick = { runBatchPackShare() },
+                                modifier = Modifier.weight(1f),
+                            )
+                            WorkspaceBatchActionButton(
+                                icon = Icons.Filled.Delete,
+                                label = "批量删除",
+                                enabled = !batchBusy && selectedPaths.isNotEmpty(),
+                                tint = MaterialTheme.colorScheme.error,
+                                onClick = { confirmBatchDelete = true },
+                                modifier = Modifier.weight(1f),
                             )
                         }
                     }
-                },
-            )
+                }
+            }
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { picker.launch("*/*") }) {
-                Icon(Icons.Filled.UploadFile, "上传文件")
+            if (!batchMode) {
+                FloatingActionButton(onClick = { picker.launch("*/*") }) {
+                    Icon(Icons.Filled.UploadFile, "上传文件")
+                }
             }
         },
     ) { padding ->
@@ -286,7 +503,7 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("搜索工作区文件…") },
+                placeholder = { Text("搜索工作区文件…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
@@ -329,14 +546,22 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             } else {
                 LazyColumn(
                     Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 88.dp),
+                    contentPadding = PaddingValues(bottom = if (batchMode) 16.dp else 88.dp),
                 ) {
                     items(rows, key = { it.entry.relativePath }) { item ->
                         val e = item.entry
                         val badge = item.badge
                         var itemMenuOpen by remember(e.relativePath) { mutableStateOf(false) }
+                        val isSelected = batchMode && e.relativePath in selectedPaths
 
                         ListItem(
+                            colors = ListItemDefaults.colors(
+                                containerColor = if (isSelected) {
+                                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)
+                                } else {
+                                    Color.Transparent
+                                },
+                            ),
                             headlineContent = {
                                 Text(
                                     e.name,
@@ -433,80 +658,123 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                 }
                             },
                             trailingContent = {
-                                Box {
-                                    IconButton(onClick = { itemMenuOpen = true }) {
-                                        Icon(Icons.Filled.MoreVert, "更多操作", Modifier.size(20.dp))
-                                    }
-                                    DropdownMenu(
-                                        expanded = itemMenuOpen,
-                                        onDismissRequest = { itemMenuOpen = false },
-                                    ) {
-                                        if (!e.isDir) {
+                                if (batchMode) {
+                                    Checkbox(
+                                        checked = isSelected,
+                                        onCheckedChange = { toggleSelect(e.relativePath) },
+                                        enabled = !batchBusy,
+                                    )
+                                } else {
+                                    Box {
+                                        IconButton(onClick = { itemMenuOpen = true }) {
+                                            Icon(Icons.Filled.MoreVert, "更多操作", Modifier.size(20.dp))
+                                        }
+                                        DropdownMenu(
+                                            expanded = itemMenuOpen,
+                                            onDismissRequest = { itemMenuOpen = false },
+                                        ) {
+                                            if (!e.isDir) {
+                                                DropdownMenuItem(
+                                                    text = { Text("发送到对话 (@文件)") },
+                                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Send, null, Modifier.size(18.dp)) },
+                                                    onClick = {
+                                                        itemMenuOpen = false
+                                                        sendToChat(e)
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("复制 @引用") },
+                                                    leadingIcon = { Icon(Icons.Filled.ContentCopy, null, Modifier.size(18.dp)) },
+                                                    onClick = {
+                                                        itemMenuOpen = false
+                                                        clipboard.setText(AnnotatedString("@${e.relativePath}"))
+                                                        vm.toast.value = "已复制 @${e.relativePath}"
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("用其他应用打开") },
+                                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp)) },
+                                                    onClick = {
+                                                        itemMenuOpen = false
+                                                        openWithExternalApp(context, e.file)
+                                                    },
+                                                )
+                                            }
                                             DropdownMenuItem(
-                                                text = { Text("发送到对话 (@文件)") },
-                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Send, null, Modifier.size(18.dp)) },
+                                                text = { Text("重命名") },
+                                                leadingIcon = { Icon(Icons.Filled.DriveFileRenameOutline, null, Modifier.size(18.dp)) },
                                                 onClick = {
                                                     itemMenuOpen = false
-                                                    sendToChat(e)
+                                                    renaming = e
                                                 },
                                             )
                                             DropdownMenuItem(
-                                                text = { Text("复制 @引用") },
-                                                leadingIcon = { Icon(Icons.Filled.ContentCopy, null, Modifier.size(18.dp)) },
-                                                onClick = {
-                                                    itemMenuOpen = false
-                                                    clipboard.setText(AnnotatedString("@${e.relativePath}"))
-                                                    vm.toast.value = "已复制 @${e.relativePath}"
+                                                text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Filled.Delete,
+                                                        null,
+                                                        Modifier.size(18.dp),
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                    )
                                                 },
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("用其他应用打开") },
-                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp)) },
                                                 onClick = {
                                                     itemMenuOpen = false
-                                                    openWithExternalApp(context, e.file)
+                                                    deleting = e
                                                 },
                                             )
                                         }
-                                        DropdownMenuItem(
-                                            text = { Text("重命名") },
-                                            leadingIcon = { Icon(Icons.Filled.DriveFileRenameOutline, null, Modifier.size(18.dp)) },
-                                            onClick = {
-                                                itemMenuOpen = false
-                                                renaming = e
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("删除", color = MaterialTheme.colorScheme.error) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Filled.Delete,
-                                                    null,
-                                                    Modifier.size(18.dp),
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                )
-                                            },
-                                            onClick = {
-                                                itemMenuOpen = false
-                                                deleting = e
-                                            },
-                                        )
                                     }
                                 }
                             },
-                            modifier = Modifier.clickable {
-                                if (e.isDir) {
-                                    searchQuery = ""
-                                    currentDir = e.relativePath
-                                } else {
-                                    preview = e
-                                }
-                            },
+                            modifier = Modifier.combinedClickable(
+                                enabled = !batchBusy,
+                                onClick = {
+                                    if (batchMode) {
+                                        toggleSelect(e.relativePath)
+                                    } else if (e.isDir) {
+                                        searchQuery = ""
+                                        currentDir = e.relativePath
+                                    } else {
+                                        preview = e
+                                    }
+                                },
+                                onLongClick = {
+                                    if (!batchMode) {
+                                        batchMode = true
+                                        selectedPaths = setOf(e.relativePath)
+                                    } else {
+                                        toggleSelect(e.relativePath)
+                                    }
+                                },
+                            ),
                         )
                     }
                 }
             }
         }
+    }
+
+    if (confirmBatchDelete) {
+        val count = selectedPaths.size
+        AlertDialog(
+            onDismissRequest = { confirmBatchDelete = false },
+            title = { Text("批量删除 $count 项？") },
+            text = { Text("确定要删除选中的 $count 个文件/文件夹吗？选中的文件夹将被递归删除，此操作无法撤销。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmBatchDelete = false
+                        runBatchDelete()
+                    },
+                ) {
+                    Text("确认删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBatchDelete = false }) { Text("取消") }
+            },
+        )
     }
 
     if (showNewFile || showNewDir) {
@@ -656,6 +924,7 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     }
                 }
             },
+            onWorkspaceMutated = { refresh++ },
             onClose = { preview = null },
         )
     }
@@ -699,6 +968,49 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 refresh++
             },
             onDismiss = { inspectingCheckpoint = null },
+        )
+    }
+}
+
+@Composable
+private fun WorkspaceBatchActionButton(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    loading: Boolean = false,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+) {
+    val effectiveTint = if (enabled) tint else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+    ) {
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = effectiveTint,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = effectiveTint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

@@ -14,6 +14,7 @@ enum class FilePreviewType {
     PPTX,
     PDF,
     IMAGE,
+    ARCHIVE,
     DIFF,
     CODE,
     PLAIN_TEXT,
@@ -29,6 +30,7 @@ object FilePreviewClassifier {
     private val HTML_EXTS = setOf("html", "htm", "svg")
     private val MARKDOWN_EXTS = setOf("md", "markdown")
     private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+    private val ARCHIVE_EXTS = setOf("zip", "jar", "apk", "aar", "war", "aab", "tar", "tgz")
     private val DIFF_EXTS = setOf("diff", "patch")
     private val LEGACY_OFFICE_EXTS = setOf("doc", "xls", "ppt")
     private val PLAIN_TEXT_EXTS = setOf(
@@ -48,7 +50,7 @@ object FilePreviewClassifier {
     )
     private val BINARY_EXTS = setOf(
         "exe", "dll", "so", "dylib", "bin", "dat", "o", "a", "lib", "class", "dex", "wasm",
-        "zip", "tar", "gz", "bz2", "xz", "7z", "rar", "apk", "aab", "jar", "aar", "war",
+        "gz", "bz2", "xz", "7z", "rar",
         "sqlite", "db", "ttf", "otf", "woff", "woff2", "eot",
         "mp3", "mp4", "avi", "mkv", "mov", "wav", "flac", "ogg", "aac", "m4a", "webm",
         "ico", "psd", "ai", "eps",
@@ -92,6 +94,12 @@ object FilePreviewClassifier {
         "woff2" to "font/woff2",
         "ttf" to "font/ttf",
         "otf" to "font/otf",
+        "zip" to "application/zip",
+        "tar" to "application/x-tar",
+        "tgz" to "application/gzip",
+        "gz" to "application/gzip",
+        "apk" to "application/vnd.android.package-archive",
+        "jar" to "application/java-archive",
     )
 
     /**
@@ -110,6 +118,7 @@ object FilePreviewClassifier {
             ext == "pptx" -> return FilePreviewType.PPTX
             ext == "pdf" -> return FilePreviewType.PDF
             ext in IMAGE_EXTS -> return FilePreviewType.IMAGE
+            name.endsWith(".tar.gz") || ext in ARCHIVE_EXTS -> return FilePreviewType.ARCHIVE
             ext in LEGACY_OFFICE_EXTS -> return FilePreviewType.LEGACY_OFFICE
             ext in DIFF_EXTS -> return FilePreviewType.DIFF
             ext in BINARY_EXTS -> return FilePreviewType.BINARY
@@ -157,6 +166,7 @@ object FilePreviewClassifier {
             FilePreviewType.PPTX -> "PPTX"
             FilePreviewType.PDF -> "PDF"
             FilePreviewType.IMAGE -> cleanExt.ifBlank { "IMG" }
+            FilePreviewType.ARCHIVE -> if (cleanExt == "GZ") "TAR.GZ" else cleanExt.ifBlank { "ZIP" }
             FilePreviewType.DIFF -> "DIFF"
             FilePreviewType.CODE -> cleanExt.ifBlank { "CODE" }
             FilePreviewType.PLAIN_TEXT -> cleanExt.ifBlank { "TXT" }

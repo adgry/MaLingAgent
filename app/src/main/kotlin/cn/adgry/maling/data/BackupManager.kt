@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.EOFException
 import java.io.File
@@ -119,8 +120,12 @@ object BackupManager {
         "avatars",
     )
 
+    val BACKUP_ROOT_FILES: List<String> = listOf(
+        AssistantPresetRepo.FILE_NAME,
+    )
+
     private val ALLOWED_DIRS: Set<String> = BACKUP_DIRS.toSet()
-    private val ALLOWED_ROOT_FILES: Set<String> = setOf(MANIFEST_FILE, SETTINGS_FILE)
+    private val ALLOWED_ROOT_FILES: Set<String> = setOf(MANIFEST_FILE, SETTINGS_FILE) + BACKUP_ROOT_FILES
     private val SENSITIVE_HEADER_TOKENS = listOf("auth", "key", "token", "secret", "cookie", "pass")
 
     private val secureRandom = SecureRandom()
@@ -473,6 +478,13 @@ object BackupManager {
                     entriesToPack.add(rel to f)
                 }
         }
+        for (rootFileName in BACKUP_ROOT_FILES) {
+            val f = File(baseCanon, rootFileName)
+            if (!f.isFile || Files.isSymbolicLink(f.toPath())) continue
+            val fCanon = runCatching { f.canonicalFile }.getOrNull() ?: continue
+            if (!fCanon.path.startsWith(baseCanon.path + File.separator)) continue
+            entriesToPack.add(rootFileName to f)
+        }
         entriesToPack.sortBy { it.first }
 
         val packedFilesCount = entriesToPack.size + (if (settings != null) 1 else 0)
@@ -672,6 +684,7 @@ object BackupManager {
         val stagingDir = File(baseCanon, ".backup_stage_$suffix")
         val rollbackDir = File(baseCanon, ".backup_rollback_$suffix")
         val swappedDirs = mutableListOf<String>()
+        val swappedRootFiles = mutableListOf<String>()
 
         return try {
             val zipFile = if (encrypted) {
@@ -784,7 +797,22 @@ object BackupManager {
             val stagedDirs = BACKUP_DIRS.filter { d ->
                 File(stagingCanon, d).isDirectory || (manifest?.includedDirs?.contains(d) == true)
             }
-            if (manifest == null && parsedSettings == null && stagedDirs.isEmpty()) {
+            val stagedRootFiles = BACKUP_ROOT_FILES.filter { name ->
+                File(stagingCanon, name).isFile
+            }
+            // 预校验 assistant_presets.json，损坏时在触碰正式目录前中止
+            val stagedPresetsFile = File(stagingCanon, AssistantPresetRepo.FILE_NAME)
+            if (stagedPresetsFile.isFile) {
+                runCatching {
+                    val raw = stagedPresetsFile.readText(Charsets.UTF_8).trim()
+                    if (raw.isNotEmpty()) {
+                        json.decodeFromString(ListSerializer(AssistantPreset.serializer()), raw)
+                    }
+                }.getOrElse {
+                    throw IllegalArgumentException("备份中的 ${AssistantPresetRepo.FILE_NAME} 损坏：${it.message}")
+                }
+            }
+            if (manifest == null && parsedSettings == null && stagedDirs.isEmpty() && stagedRootFiles.isEmpty()) {
                 throw IllegalArgumentException("未在压缩包中找到可识别的码灵助手备份数据")
             }
 
@@ -829,6 +857,18 @@ object BackupManager {
                     liveDir.mkdirs()
                 }
             }
+            // 原子替换白名单根目录数据文件（如 assistant_presets.json），并记录回滚副本
+            for (fileName in stagedRootFiles) {
+                val liveFile = File(baseCanon, fileName)
+                val stagedFile = File(stagingCanon, fileName)
+                val rbFile = File(rollbackDir, fileName)
+                if (liveFile.isFile) {
+                    rbFile.parentFile?.mkdirs()
+                    liveFile.copyTo(rbFile, overwrite = true)
+                }
+                swappedRootFiles.add(fileName)
+                moveFileOrCopy(stagedFile, liveFile)
+            }
 
             if (parsedSettings != null && onRestoreSettings != null) {
                 onRestoreSettings(parsedSettings)
@@ -850,7 +890,18 @@ object BackupManager {
                 ),
             )
         } catch (e: Throwable) {
-            // 发生任意失败时自动回滚已切换的正式目录
+            // 发生任意失败时自动回滚已切换的白名单根文件与正式目录
+            for (fileName in swappedRootFiles.asReversed()) {
+                runCatching {
+                    val liveFile = File(baseCanon, fileName)
+                    val rbFile = File(rollbackDir, fileName)
+                    if (rbFile.isFile) {
+                        moveFileOrCopy(rbFile, liveFile)
+                    } else {
+                        liveFile.delete()
+                    }
+                }
+            }
             for (dirName in swappedDirs.asReversed()) {
                 runCatching {
                     val liveDir = File(baseCanon, dirName)
@@ -881,6 +932,14 @@ object BackupManager {
         if (src.renameTo(dest)) return
         src.copyRecursively(dest, overwrite = true)
         src.deleteRecursively()
+    }
+
+    private fun moveFileOrCopy(src: File, dest: File) {
+        dest.parentFile?.mkdirs()
+        if (dest.exists()) dest.delete()
+        if (src.renameTo(dest)) return
+        src.copyTo(dest, overwrite = true)
+        src.delete()
     }
 
     private fun shouldSkipDir(topDir: String, dirName: String): Boolean {

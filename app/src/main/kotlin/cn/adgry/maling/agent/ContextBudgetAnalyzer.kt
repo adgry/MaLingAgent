@@ -124,6 +124,24 @@ object ContextBudgetAnalyzer {
             ?: DEFAULT_CONTEXT_WINDOW
 
     /**
+     * W8-1：结合会话工具方案（[ChatSession.toolProfile]）与全局启用工具集，
+     * 解析实际发往模型的有效工具总数（`chat_only` 返回 0，禁用所有内置与外部工具）。
+     */
+    fun resolveEffectiveToolCount(
+        session: ChatSession,
+        settings: AppSettings,
+        externalToolCount: Int = 0,
+    ): Int {
+        val builtinCount = ToolsetProfiles.resolveEnabledTools(session.toolProfile, settings.enabledTools).size
+        val extCount = if (ToolsetProfiles.allowsExternalTools(session.toolProfile)) {
+            externalToolCount.coerceAtLeast(0)
+        } else {
+            0
+        }
+        return builtinCount + extCount
+    }
+
+    /**
      * 汇总当前会话的出站上下文预算构成。
      *
      * @param session 当前会话
@@ -161,8 +179,11 @@ object ContextBudgetAnalyzer {
         // 2. 自动注入记忆
         val memoryTokens = if (settings.autoInjectMemory) estimateTokens(memoryText) else 0L
 
-        // 3. 工具 Schema 定义开销
-        val safeToolCount = enabledToolCount.coerceAtLeast(0)
+        // 3. 工具 Schema 定义开销（W8-1：chat_only 方案立即归零；其余方案采用调用方传入的有效计数或按方案自动解析）
+        val safeToolCount = when (ToolsetProfiles.findById(session.toolProfile)?.id) {
+            ToolsetProfileId.CHAT_ONLY -> 0
+            else -> enabledToolCount.coerceAtLeast(0)
+        }
         val toolsTokens = safeToolCount * TOKENS_PER_TOOL_SCHEMA
 
         // 4. 固定注入的工作区文件

@@ -128,8 +128,12 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalView
+import cn.adgry.maling.agent.ToolsetProfiles
+import cn.adgry.maling.ui.components.ToolsetProfilePicker
 import cn.adgry.maling.util.Haptics
 import cn.adgry.maling.util.ProxySupport
+import cn.adgry.maling.util.TtsPreferencesHelper
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -763,6 +767,36 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                 Switch(checked = t.dynamicColor, onCheckedChange = { on -> save { it.copy(dynamicColor = on) } })
             },
         )
+        Spacer(Modifier.height(10.dp))
+        HorizontalDivider()
+        Spacer(Modifier.height(12.dp))
+
+        // W8-4 语音朗读（持久化语速预设 + 前台免提自动朗读）
+        val currentTtsRate = TtsPreferencesHelper.clampRate(settings.ttsSpeechRate)
+        Text("语音朗读", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(6.dp))
+        Text("默认朗读语速", style = MaterialTheme.typography.labelLarge)
+        Spacer(Modifier.height(4.dp))
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TtsPreferencesHelper.RATE_PRESETS.forEach { presetRate ->
+                FilterChip(
+                    selected = abs(currentTtsRate - presetRate) < 0.01f,
+                    onClick = { vm.updateTtsPrefs(rate = presetRate) },
+                    label = { Text(TtsPreferencesHelper.formatRate(presetRate)) },
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        ListItem(
+            headlineContent = { Text("自动朗读 AI 回复") },
+            supportingContent = { Text("对话页前台生成完成后自动播报正文（跳过纯代码与工具阻塞消息）") },
+            trailingContent = {
+                Switch(
+                    checked = settings.ttsAutoReadReplies,
+                    onCheckedChange = { on -> vm.updateTtsPrefs(autoRead = on) },
+                )
+            },
+        )
     }
 }
 
@@ -876,6 +910,24 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
     }
 
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+
+        // ============ W8-1 一键工具配置方案 ============
+        Text("工具配置方案", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "按场景一键切换全局默认工具集，精简模型上下文中的工具定义占用（也可在单会话内单独覆盖）。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
+        )
+        ToolsetProfilePicker(
+            selectedProfileId = ToolsetProfiles.inferProfile(settings.enabledTools).orEmpty(),
+            currentToolCount = settings.enabledTools.size,
+            onSelectProfile = { vm.applyGlobalToolProfile(it.id) },
+            compact = false,
+        )
+        Spacer(Modifier.height(16.dp))
+        HorizontalDivider()
+        Spacer(Modifier.height(14.dp))
 
         // ============ 本机执行环境与能力通道 ============
         Row(

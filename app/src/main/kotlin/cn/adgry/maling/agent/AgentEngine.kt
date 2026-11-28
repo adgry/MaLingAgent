@@ -198,24 +198,30 @@ class AgentEngine(
                 return
             }
 
-        // MCP 工具拉取（启用中的服务器，单服务器 8s 超时保护，透传全局代理）
-        val mcpTools = s.mcpServers.filter { it.enabled }.flatMap { cfg ->
-            try {
-                withTimeoutOrNull(8000L) {
-                    val sid = McpClient.initialize(cfg, s.globalProxyUrl).getOrNull()
-                    McpClient.listTools(cfg, sid, s.globalProxyUrl).getOrDefault(emptyList())
-                } ?: emptyList()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                emptyList()
+        // W8-1：按会话工具方案（session.toolProfile）解析生效内置工具集，chat_only 同步禁用外部 MCP/插件/自定义工具实现 0 Schema 纯对话
+        val effectiveTools = ToolsetProfiles.resolveEnabledTools(session.toolProfile, s.enabledTools)
+        val allowExternalTools = ToolsetProfiles.allowsExternalTools(session.toolProfile)
+
+        // MCP 工具拉取（仅在允许外部工具时连接启用中的服务器，单服务器 8s 超时保护，透传全局代理）
+        val mcpTools = if (allowExternalTools) {
+            s.mcpServers.filter { it.enabled }.flatMap { cfg ->
+                try {
+                    withTimeoutOrNull(8000L) {
+                        val sid = McpClient.initialize(cfg, s.globalProxyUrl).getOrNull()
+                        McpClient.listTools(cfg, sid, s.globalProxyUrl).getOrDefault(emptyList())
+                    } ?: emptyList()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    emptyList()
+                }
             }
-        }
-        val toolDefs = BuiltinTools.all.filter { s.enabledTools.contains(it.name) } +
-            cn.adgry.maling.tools.AdvancedFsTools.all.filter { s.enabledTools.contains(it.name) } +
-            cn.adgry.maling.tools.ExtraTools.all.filter { s.enabledTools.contains(it.name) } +
-            cn.adgry.maling.tools.MediaTools.all.filter { s.enabledTools.contains(it.name) } +
-            customToolDefs(s.customTools) +
+        } else emptyList()
+        val toolDefs = BuiltinTools.all.filter { effectiveTools.contains(it.name) } +
+            cn.adgry.maling.tools.AdvancedFsTools.all.filter { effectiveTools.contains(it.name) } +
+            cn.adgry.maling.tools.ExtraTools.all.filter { effectiveTools.contains(it.name) } +
+            cn.adgry.maling.tools.MediaTools.all.filter { effectiveTools.contains(it.name) } +
+            (if (allowExternalTools) customToolDefs(s.customTools) else emptyList()) +
             mcpTools.map { mt ->
                 ToolDef(
                     name = "mcp_${mt.serverId.take(8)}_${mt.name}",
@@ -241,7 +247,7 @@ class AgentEngine(
                     } ?: "ERROR: MCP 工具调用超时（${MCP_TOOL_CALL_TIMEOUT_MS / 1000}秒）"
                 }
             } +
-            BuiltinTools.pluginTools(plugins())
+            (if (allowExternalTools) BuiltinTools.pluginTools(plugins()) else emptyList())
         val toolSchemas: List<JsonObject> = toolDefs.map { t ->
             buildJsonObject {
                 put("name", t.name)

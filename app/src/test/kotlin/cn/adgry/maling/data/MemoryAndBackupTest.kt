@@ -801,4 +801,85 @@ class MemoryAndBackupTest {
             tmp.deleteRecursively()
         }
     }
+
+    // ============ Wave 8B: AssistantPresetRepo assistant_presets.json Backup, Restore & Rollback ============
+
+    @Test
+    fun backupManagerRoundTripsAssistantPresetsAndRollsBackOnFailure() = runBlocking {
+        val tmp = Files.createTempDirectory("maling_bk_presets").toFile()
+        try {
+            val srcFiles = File(tmp, "src_files").apply { mkdirs() }
+            val dstFiles = File(tmp, "dst_files").apply { mkdirs() }
+            seedFullFilesDir(srcFiles)
+
+            val srcPresetRepo = AssistantPresetRepo(File(srcFiles, AssistantPresetRepo.FILE_NAME))
+            val custom = srcPresetRepo.saveCustom(
+                AssistantPreset(
+                    id = "custom_reviewer",
+                    name = "安全审计专家",
+                    subtitle = "聚焦移动端安全与并发缺陷",
+                    iconKey = "code",
+                    systemPrompt = "逐行检查并发竞态与路径穿越。",
+                    temperature = 0.25f,
+                    toolProfile = "dev_coding",
+                    webSearch = false,
+                    deepThink = true,
+                ),
+            ).getOrThrow()
+
+            val archive = BackupManager.createBackup(
+                filesDir = srcFiles,
+                settings = sampleSettings(),
+                password = "PresetBackupPassword!8",
+                includeSecrets = true,
+            ).getOrThrow()
+            assertTrue(BackupManager.isEncrypted(archive.bytes))
+
+            val plainArchive = BackupManager.createBackup(
+                filesDir = srcFiles,
+                settings = sampleSettings(),
+                password = null,
+                includeSecrets = true,
+            ).getOrThrow()
+            assertTrue(
+                "ZIP archive must include assistant_presets.json",
+                listZipEntries(plainArchive.bytes).contains(AssistantPresetRepo.FILE_NAME),
+            )
+
+            // 1. 加密备份恢复到空目录：自定义预设完整还原
+            BackupManager.restoreBackup(
+                filesDir = dstFiles,
+                archiveBytes = archive.bytes,
+                password = "PresetBackupPassword!8",
+            ).getOrThrow()
+            val dstPresetRepo = AssistantPresetRepo(File(dstFiles, AssistantPresetRepo.FILE_NAME))
+            val restoredList = dstPresetRepo.listCustom()
+            assertEquals(1, restoredList.size)
+            assertEquals(custom.id, restoredList.first().id)
+            assertEquals("安全审计专家", restoredList.first().name)
+            assertEquals("dev_coding", restoredList.first().toolProfile)
+            assertTrue(restoredList.first().deepThink)
+
+            // 2. 原子回滚验证：目标目录原有预设在 onRestoreSettings 失败后必须完整恢复原状
+            val dstLive = File(tmp, "dst_rollback").apply { mkdirs() }
+            val livePresetRepo = AssistantPresetRepo(File(dstLive, AssistantPresetRepo.FILE_NAME))
+            livePresetRepo.saveCustom(
+                AssistantPreset(id = "keep_local", name = "本地原有预设", systemPrompt = "keep me"),
+            ).getOrThrow()
+
+            val failedRes = BackupManager.restoreBackup(
+                filesDir = dstLive,
+                archiveBytes = plainArchive.bytes,
+                password = null,
+                onRestoreSettings = { throw IOException("simulated datastore failure") },
+            )
+            assertTrue(failedRes.isFailure)
+            val afterRollback = livePresetRepo.listCustom()
+            assertEquals(1, afterRollback.size)
+            assertEquals("keep_local", afterRollback.first().id)
+            assertEquals("本地原有预设", afterRollback.first().name)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
 }
