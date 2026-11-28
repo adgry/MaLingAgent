@@ -249,6 +249,7 @@ import cn.adgry.maling.ui.components.SessionDrawerContent
 import cn.adgry.maling.ui.components.SessionOutlineSheet
 import cn.adgry.maling.ui.components.SlashCommandItem
 import cn.adgry.maling.ui.components.TableFullscreenDialog
+import cn.adgry.maling.ui.components.TurnFileDigest
 import cn.adgry.maling.ui.components.UniversalSearchDialog
 import cn.adgry.maling.ui.components.ToolsetProfilePicker
 import cn.adgry.maling.ui.components.UserBubble
@@ -698,6 +699,7 @@ fun ChatScreen(vm: AppViewModel) {
         overrideText: String? = null,
         overrideAttachments: List<ChatAttachment>? = null,
         clearComposer: Boolean = (overrideText == null),
+        oneShotReasoningEffort: String? = null,
     ): Boolean {
         val rawText = (overrideText ?: input).trim()
         val curAttachments = overrideAttachments ?: attachments
@@ -761,7 +763,7 @@ fun ChatScreen(vm: AppViewModel) {
         if (finalPayload.isBlank()) return false
         Haptics.tick(view)
         vm.clearLastRunFailure()
-        vm.send(finalPayload)
+        vm.send(finalPayload, oneShotReasoningEffort = oneShotReasoningEffort)
         if (clearComposer) {
             input = ""
             attachments = emptyList()
@@ -1199,23 +1201,25 @@ fun ChatScreen(vm: AppViewModel) {
     }
     var dismissedFollowUpLeadId by remember(sessionKey) { mutableStateOf<String?>(null) }
 
-    fun openCheckpointDiffForPath(relPath: String) {
+    fun openCheckpointDiffForPath(relPath: String, preferredCheckpointId: String? = null) {
         Haptics.tick(view)
         scope.launch {
             val norm = relPath.trim().replace('\\', '/').trimStart('/')
             val activeSid = session?.id.orEmpty()
+            val prefId = preferredCheckpointId?.takeIf { it.isNotBlank() }
             val found = withContext(Dispatchers.IO) {
                 val allCps = vm.checkpointRepo.list()
                 val matched =
-                    allCps.firstOrNull { cp ->
-                        cp.sessionId == activeSid && cp.relPath.equals(norm, ignoreCase = true)
-                    } ?: allCps.firstOrNull { cp ->
-                        cp.relPath.equals(norm, ignoreCase = true)
-                    } ?: allCps.firstOrNull { cp ->
-                        cp.sessionId == activeSid && cp.relPath.endsWith("/$norm", ignoreCase = true)
-                    } ?: allCps.firstOrNull { cp ->
-                        cp.relPath.endsWith("/$norm", ignoreCase = true)
-                    }
+                    prefId?.let { id -> allCps.firstOrNull { it.id == id } }
+                        ?: allCps.firstOrNull { cp ->
+                            cp.sessionId == activeSid && cp.relPath.equals(norm, ignoreCase = true)
+                        } ?: allCps.firstOrNull { cp ->
+                            cp.relPath.equals(norm, ignoreCase = true)
+                        } ?: allCps.firstOrNull { cp ->
+                            cp.sessionId == activeSid && cp.relPath.endsWith("/$norm", ignoreCase = true)
+                        } ?: allCps.firstOrNull { cp ->
+                            cp.relPath.endsWith("/$norm", ignoreCase = true)
+                        }
                 matched?.let { cp ->
                     val before = vm.checkpointRepo.readBeforeContent(cp.id).orEmpty()
                     val curFile = vm.workspaceRepo.resolve(cp.relPath)
@@ -1837,10 +1841,23 @@ fun ChatScreen(vm: AppViewModel) {
                         val activeProject = remember(session?.folder, settings.projects) {
                             vm.resolveProjectForSession(session)
                         }
+                        val topBarScrollInteraction = remember { MutableInteractionSource() }
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .combinedClickable(
+                                    enabled = renderItems.isNotEmpty(),
+                                    interactionSource = topBarScrollInteraction,
+                                    indication = null,
+                                    onClick = {},
+                                    onDoubleClick = {
+                                        Haptics.tick(view)
+                                        autoFollow = false
+                                        scope.launch { runCatching { listState.animateScrollToItem(0) } }
+                                    },
+                                )
                                 .padding(horizontal = 4.dp),
                         ) {
                             Column(
@@ -1855,22 +1872,14 @@ fun ChatScreen(vm: AppViewModel) {
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(10.dp))
-                                            .combinedClickable(
-                                                enabled = session != null,
-                                                onClick = {
-                                                    session?.let { cur ->
-                                                        Haptics.tick(view)
-                                                        keyboardController?.hide()
-                                                        focusManager.clearFocus()
-                                                        renamingSession = cur
-                                                    }
-                                                },
-                                                onDoubleClick = {
+                                            .clickable(enabled = session != null) {
+                                                session?.let { cur ->
                                                     Haptics.tick(view)
-                                                    autoFollow = false
-                                                    scope.launch { runCatching { listState.animateScrollToItem(0) } }
-                                                },
-                                            )
+                                                    keyboardController?.hide()
+                                                    focusManager.clearFocus()
+                                                    renamingSession = cur
+                                                }
+                                            }
                                             .padding(horizontal = 8.dp, vertical = if (activeProject != null) 2.dp else 6.dp),
                                     ) {
                                         Text(
@@ -2556,20 +2565,28 @@ fun ChatScreen(vm: AppViewModel) {
                                                         )
                                                     }
 
-                                                    // 4.6 本轮文件改动摘要条（W24：展示本轮全部文件变更 +/- 行数，点击看 Diff，一键批量回滚）
-                                                    val turnDigest = remember(
+                                                    // 4.6 本轮文件改动摘要条（W24/W25：离主线程计算本轮文件变更 +/- 行数，精准按 checkpointId 看 Diff，一键批量回滚）
+                                                    val turnDigest by produceState<TurnFileDigest?>(
+                                                        initialValue = null,
                                                         item.leadMessageId,
                                                         isTurnActive,
                                                         item.completedToolCount,
                                                         item.totalToolCount,
                                                         sessionCheckpoints,
                                                     ) {
-                                                        if (!isTurnActive) buildTurnFileDigest(item, sessionCheckpoints) else null
+                                                        if (isTurnActive || item.totalToolCount == 0) {
+                                                            value = null
+                                                        } else {
+                                                            value = withContext(Dispatchers.Default) {
+                                                                buildTurnFileDigest(item, sessionCheckpoints)
+                                                            }
+                                                        }
                                                     }
-                                                    if (turnDigest != null && turnDigest.files.isNotEmpty()) {
+                                                    val resolvedTurnDigest = turnDigest
+                                                    if (resolvedTurnDigest != null && resolvedTurnDigest.files.isNotEmpty()) {
                                                         ClaudeTurnFileDigestBar(
-                                                            digest = turnDigest,
-                                                            onOpenDiff = { relPath -> openCheckpointDiffForPath(relPath) },
+                                                            digest = resolvedTurnDigest,
+                                                            onOpenDiff = { relPath, cpId -> openCheckpointDiffForPath(relPath, cpId) },
                                                             onBatchRollback = { ids ->
                                                                 val res = vm.rollbackTurnCheckpoints(ids)
                                                                 if (res.isSuccess) {
@@ -3499,9 +3516,8 @@ fun ChatScreen(vm: AppViewModel) {
                     onPickWorkspaceFile = { fileAttachPicker.launch("*/*") },
                     onSendHighReasoning = {
                         Haptics.confirm(view)
-                        vm.setSessionReasoningEffort("high")
                         autoFollow = true
-                        submitCurrentDraft()
+                        submitCurrentDraft(oneShotReasoningEffort = "high")
                     },
                 )
             }

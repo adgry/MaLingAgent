@@ -44,19 +44,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.util.CostBudgetEvaluator
 import cn.adgry.maling.util.CostBudgetLevel
 import cn.adgry.maling.util.CostBudgetStatus
 import cn.adgry.maling.util.Haptics
 import cn.adgry.maling.util.ModelPricing
 import java.util.Locale
-
-private val BudgetMono = FontFamily.Monospace
 
 private val BUDGET_QUICK_PRESETS: List<Pair<Double, String>> = listOf(
     0.0 to "关闭",
@@ -325,7 +323,7 @@ private fun BudgetMeterRow(
             Text(
                 text = valueText,
                 style = MaterialTheme.typography.labelMedium,
-                fontFamily = BudgetMono,
+                fontFamily = LocalCodeFontFamily.current,
                 fontWeight = FontWeight.SemiBold,
                 color = if (isExceeded) {
                     MaterialTheme.colorScheme.error

@@ -52,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cn.adgry.maling.agent.AgentEngine
 import cn.adgry.maling.data.FileCheckpoint
 import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
@@ -76,6 +77,8 @@ data class TurnFileDigest(
 
 private val DIGEST_WS_PREFIX_REGEX = Regex("""^/(?:root|home/user)/workspace/""")
 private val FILE_MUTATION_TOOLS = setOf("fs_edit", "fs_patch", "fs_write", "fs_delete")
+private const val TURN_CHECKPOINT_LOWER_SLACK_MS = 2_000L
+private const val TURN_CHECKPOINT_UPPER_SLACK_MS = 5_000L
 
 private class MutableFileAggregate(
     val relativePath: String,
@@ -83,7 +86,7 @@ private class MutableFileAggregate(
     var lastOp: String,
     var addedLines: Int = 0,
     var removedLines: Int = 0,
-    var mutationCount: Int = 0,
+    var checkpointMutationCount: Int = 0,
     var maxResultTimestamp: Long = 0L,
 )
 
@@ -94,22 +97,31 @@ private fun normalizeTurnRelPath(raw: String): String =
 
 /**
  * 聚合单轮 [ChatRenderItem.AssistantTurn] 中所有已完成且未出错/未中止的文件写入类工具调用
- * (`fs_edit` / `fs_patch` / `fs_write` / `fs_delete`)，并关联该轮首次修改前对应的 [FileCheckpoint]
- * 以便单点查看 Diff 或整轮原子批量回滚。
+ * (`fs_edit` / `fs_patch` / `fs_write` / `fs_delete`)，并严格按本轮时间窗口关联
+ * 属于 [AgentEngine.CHECKPOINT_MUTATING_TOOLS] 的首次修改前 [FileCheckpoint]。
  */
 fun buildTurnFileDigest(
     turn: ChatRenderItem.AssistantTurn,
     sessionCheckpoints: List<FileCheckpoint> = emptyList(),
 ): TurnFileDigest {
     val byPath = LinkedHashMap<String, MutableFileAggregate>()
+    var earliestTurnTs = Long.MAX_VALUE
+    if (turn.anchorMessage.timestamp > 0L) {
+        earliestTurnTs = minOf(earliestTurnTs, turn.anchorMessage.timestamp)
+    }
 
     for (step in turn.processSteps) {
         if (step !is ProcessStep.ToolStep) continue
+        val stepTs = step.resultMsg?.timestamp ?: 0L
+        if (stepTs > 0L) {
+            earliestTurnTs = minOf(earliestTurnTs, stepTs)
+        }
         if (step.isRunning || step.isError || step.isAborted) continue
         val normTool = step.call.name.trim().lowercase(Locale.ROOT)
         if (normTool !in FILE_MUTATION_TOOLS) continue
 
-        val resultContent = step.resultMsg?.content.orEmpty()
+        val resultContent = step.resultMsg?.toolResult?.takeIf { it.isNotBlank() }
+            ?: step.resultMsg?.content.orEmpty()
         val preview = buildInlineToolDiffPreview(step.call.name, step.call.argsJson, resultContent)
         val relPath = preview?.relativePath?.takeIf { it.isNotBlank() } ?: run {
             val args = parseClaudeToolArgs(step.call.argsJson)
@@ -127,17 +139,25 @@ fun buildTurnFileDigest(
             )
         }
         agg.lastOp = normTool
-        agg.mutationCount += 1
+        if (normTool in AgentEngine.CHECKPOINT_MUTATING_TOOLS) {
+            agg.checkpointMutationCount += 1
+        }
         agg.addedLines += (preview?.addedLines ?: 0).coerceAtLeast(0)
         agg.removedLines += (preview?.removedLines ?: 0).coerceAtLeast(0)
-        val resTs = step.resultMsg?.timestamp ?: 0L
-        if (resTs > agg.maxResultTimestamp) {
-            agg.maxResultTimestamp = resTs
+        if (stepTs > agg.maxResultTimestamp) {
+            agg.maxResultTimestamp = stepTs
         }
     }
 
     if (byPath.isEmpty()) {
         return TurnFileDigest(files = emptyList(), totalAdded = 0, totalRemoved = 0)
+    }
+
+    val hasTurnLowerBound = earliestTurnTs != Long.MAX_VALUE
+    val turnLowerBoundMs = if (hasTurnLowerBound) {
+        (earliestTurnTs - TURN_CHECKPOINT_LOWER_SLACK_MS).coerceAtLeast(0L)
+    } else {
+        0L
     }
 
     val checkpointsByPath = sessionCheckpoints.groupBy { normalizeTurnRelPath(it.relPath).lowercase(Locale.ROOT) }
@@ -147,16 +167,25 @@ fun buildTurnFileDigest(
 
     for ((key, agg) in byPath) {
         val sortedAsc = checkpointsByPath[key].orEmpty().sortedBy { it.timestamp }
-        val earliestForTurn = if (sortedAsc.isEmpty()) {
+        val earliestForTurn = if (sortedAsc.isEmpty() || agg.checkpointMutationCount <= 0) {
             null
         } else {
-            val eligible = if (agg.maxResultTimestamp > 0L) {
-                sortedAsc.filter { it.timestamp <= agg.maxResultTimestamp + 5_000L }.ifEmpty { sortedAsc }
-            } else {
-                sortedAsc
+            val upperBoundMs = when {
+                agg.maxResultTimestamp > 0L -> agg.maxResultTimestamp + TURN_CHECKPOINT_UPPER_SLACK_MS
+                hasTurnLowerBound -> earliestTurnTs + TURN_CHECKPOINT_UPPER_SLACK_MS
+                else -> -1L
             }
-            val idx = (eligible.size - agg.mutationCount).coerceAtLeast(0)
-            eligible[idx]
+            val eligible = if (upperBoundMs >= 0L) {
+                sortedAsc.filter { it.timestamp in turnLowerBoundMs..upperBoundMs }
+            } else {
+                emptyList()
+            }
+            if (eligible.isEmpty()) {
+                null
+            } else {
+                val idx = (eligible.size - agg.checkpointMutationCount).coerceAtLeast(0)
+                eligible[idx]
+            }
         }
 
         val opLabel = when {
@@ -193,7 +222,7 @@ fun buildTurnFileDigest(
 @Composable
 fun ClaudeTurnFileDigestBar(
     digest: TurnFileDigest,
-    onOpenDiff: (String) -> Unit,
+    onOpenDiff: (relativePath: String, checkpointId: String?) -> Unit,
     onBatchRollback: (suspend (List<String>) -> Result<String>)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -203,8 +232,8 @@ fun ClaudeTurnFileDigestBar(
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val isAmoled = MaterialTheme.colorScheme.background == Color.Black
     val codeFont = LocalCodeFontFamily.current
-    val addColor = if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
-    val delColor = if (isDark) Color(0xFFF87171) else Color(0xFFDC2626)
+    val addColor = if (isDark) Color(0xFF7EE787) else Color(0xFF1A7F37)
+    val delColor = if (isDark) Color(0xFFFF7B72) else Color(0xFFCF222E)
     val containerColor = if (isAmoled) Color(0xFF10100F) else MaterialTheme.colorScheme.surfaceContainerLow
 
     var showSheet by remember { mutableStateOf(false) }
@@ -304,7 +333,7 @@ fun ClaudeTurnFileDigestBar(
 @Composable
 private fun TurnChangesSheet(
     digest: TurnFileDigest,
-    onOpenDiff: (String) -> Unit,
+    onOpenDiff: (relativePath: String, checkpointId: String?) -> Unit,
     onBatchRollback: (suspend (List<String>) -> Result<String>)?,
     onDismiss: () -> Unit,
 ) {
@@ -314,8 +343,10 @@ private fun TurnChangesSheet(
     val editorialFont = LocalEditorialFontFamily.current
     val codeFont = LocalCodeFontFamily.current
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val addColor = if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
-    val delColor = if (isDark) Color(0xFFF87171) else Color(0xFFDC2626)
+    val isAmoled = MaterialTheme.colorScheme.background == Color.Black
+    val addColor = if (isDark) Color(0xFF7EE787) else Color(0xFF1A7F37)
+    val delColor = if (isDark) Color(0xFFFF7B72) else Color(0xFFCF222E)
+    val rowSurfaceColor = if (isAmoled) Color(0xFF1A1A18) else MaterialTheme.colorScheme.surfaceContainer
 
     val rollbackIds = remember(digest) {
         digest.files.mapNotNull { it.checkpointId }.distinct()
@@ -386,7 +417,7 @@ private fun TurnChangesSheet(
                         else -> MaterialTheme.colorScheme.onPrimaryContainer
                     }
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        color = rowSurfaceColor,
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
                         modifier = Modifier
@@ -395,9 +426,12 @@ private fun TurnChangesSheet(
                             .clickable(enabled = !isRollingBack) {
                                 Haptics.tick(view)
                                 scope.launch {
-                                    runCatching { sheetState.hide() }
-                                    onDismiss()
-                                    onOpenDiff(change.relativePath)
+                                    try {
+                                        sheetState.hide()
+                                    } finally {
+                                        onDismiss()
+                                    }
+                                    onOpenDiff(change.relativePath, change.checkpointId)
                                 }
                             },
                     ) {

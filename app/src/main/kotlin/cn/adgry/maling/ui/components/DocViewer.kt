@@ -36,7 +36,6 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -50,6 +49,7 @@ import cn.adgry.maling.m3l.LocalCodeTheme
 import cn.adgry.maling.m3l.LocalMarkdownRendererTheme
 import cn.adgry.maling.m3l.MarkdownRendererTheme
 import cn.adgry.maling.m3l.MixedMarkdownLatex
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import kotlinx.coroutines.launch
 
 /** 全屏 Markdown 文档查看器：关于页与插件/技能页共用，支持沉浸状态栏同步、标题省略与代码块一键复制 */
@@ -77,7 +77,7 @@ fun DocViewerDialog(
                 Text(
                     text = block.language.ifBlank { "code" },
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = LocalCodeFontFamily.current,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

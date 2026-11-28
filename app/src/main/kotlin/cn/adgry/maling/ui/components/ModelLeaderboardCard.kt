@@ -32,18 +32,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.util.LeaderboardReport
 import cn.adgry.maling.util.LeaderboardSort
 import cn.adgry.maling.util.ModelLeaderboardAnalyzer
 import cn.adgry.maling.util.ModelPerfStats
 import cn.adgry.maling.util.ModelPricing
-
-private val LeaderboardMono = FontFamily.Monospace
 
 /**
  * Wave 8A 模型性能排行榜卡片：
@@ -86,7 +84,7 @@ fun ModelLeaderboardCard(
                     Text(
                         text = "${displayModels.size} 模型 · ${report.totalRequests} 次",
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = LeaderboardMono,
+                        fontFamily = LocalCodeFontFamily.current,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -218,7 +216,7 @@ private fun ModelLeaderboardRow(
             Text(
                 text = "#$rank",
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = LeaderboardMono,
+                fontFamily = LocalCodeFontFamily.current,
                 fontWeight = if (rank == 1) FontWeight.Bold else FontWeight.Medium,
                 color = if (rank == 1) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -238,7 +236,7 @@ private fun ModelLeaderboardRow(
                 Text(
                     text = stat.model.substringAfterLast('/'),
                     style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = LeaderboardMono,
+                    fontFamily = LocalCodeFontFamily.current,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
@@ -249,7 +247,7 @@ private fun ModelLeaderboardRow(
                 Text(
                     text = primaryMetric,
                     style = MaterialTheme.typography.labelMedium,
-                    fontFamily = LeaderboardMono,
+                    fontFamily = LocalCodeFontFamily.current,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
@@ -290,7 +288,7 @@ private fun ModelLeaderboardRow(
             Text(
                 text = metricLine,
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = LeaderboardMono,
+                fontFamily = LocalCodeFontFamily.current,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,

@@ -417,12 +417,19 @@ object BackupManager {
     ).also { if (it.isSuccess) CustomFonts.clearCache() }
 
     /**
-     * 恢复备份时标记 `claudeUiMigrated = true`（保护刚恢复的旧版主题与字体），
-     * 同时执行非破坏性启动迁移（#364 P1 #3：使恢复的 Wave 23 之前备份立刻解锁 `fs_edit` 与媒体工具，无需重启）。
+     * 恢复备份时标记历史破坏性/覆盖性迁移已完成（`claudeUiMigrated`、`permissionsMigrated`、
+     * `navImmersiveMigrated`、`jianshangMigrationDone`），保护刚恢复的旧版主题、字体、权限默认值、
+     * 导航栏位置与安全边界设置不被覆盖（#383 P2 #5）；同时仅运行纯增量工具解锁迁移
+     *（#364 P1 #3：使恢复的旧备份立刻解锁 `fs_edit` 与媒体工具，无需重启）。
      */
     internal fun prepareRestoredSettings(restored: AppSettings): AppSettings =
         SettingsRepo.applyStartupMigrations(
-            current = restored.copy(claudeUiMigrated = true),
+            current = restored.copy(
+                claudeUiMigrated = true,
+                permissionsMigrated = true,
+                navImmersiveMigrated = true,
+                jianshangMigrationDone = true,
+            ),
             hasExistingStoredSettings = false,
         ).settings
 

@@ -137,6 +137,39 @@ class CostBudgetAndBackupHardeningTest {
     }
 
     @Test
+    fun backupManagerPrepareRestoredSettingsPreservesLegacyPermissionNavAndSafetyPreferences() {
+        val legacyBackup = AppSettings(
+            enabledTools = setOf("fs_read", "fs_write"),
+            permissionDefault = "ALLOW",
+            theme = ThemePrefsData(navPosition = "bottom"),
+            safetyBoundary = true,
+            jianshangMode = false,
+            permissionsMigrated = false,
+            navImmersiveMigrated = false,
+            jianshangMigrationDone = false,
+            claudeUiMigrated = false,
+            mediaToolsMigrated = false,
+            fsEditMigrated = false,
+        )
+        val prepared = BackupManager.prepareRestoredSettings(legacyBackup)
+        // Legacy user preferences must NOT be clobbered by old one-time migrations
+        assertEquals("ALLOW", prepared.permissionDefault)
+        assertEquals("bottom", prepared.theme.navPosition)
+        assertTrue(prepared.safetyBoundary)
+        assertFalse(prepared.jianshangMode)
+        // All migration flags stamped so next cold start won't overwrite them either
+        assertTrue(prepared.permissionsMigrated)
+        assertTrue(prepared.navImmersiveMigrated)
+        assertTrue(prepared.jianshangMigrationDone)
+        assertTrue(prepared.claudeUiMigrated)
+        // Additive tool unlocks still run cleanly
+        assertTrue("fs_edit" in prepared.enabledTools)
+        assertTrue("image_generate" in prepared.enabledTools)
+        assertTrue(prepared.fsEditMigrated)
+        assertTrue(prepared.mediaToolsMigrated)
+    }
+
+    @Test
     fun sessionRepoSingleEncodeRoundTripHandlesUtf8AndBranchPruningCleanly() {
         val tmpDir = Files.createTempDirectory("maling_session_single_encode").toFile()
         try {

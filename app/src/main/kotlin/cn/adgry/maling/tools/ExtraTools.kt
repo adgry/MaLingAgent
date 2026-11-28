@@ -250,11 +250,13 @@ object ExtraTools {
         val host = validUrl.toHttpUrlOrNull()?.host?.trim()?.lowercase().orEmpty()
         if (host.isEmpty()) return true
         dnsDecisionCache[host]?.let { return it }
-        val blocked = runCatching {
+        val resolved = runCatching {
             dnsResolver(host).any { addr -> isBlockedResolvedAddressForHost(host, addr) }
-        }.getOrDefault(false)
-        dnsDecisionCache[host] = blocked
-        return blocked
+        }
+        resolved.onSuccess { blocked ->
+            dnsDecisionCache[host] = blocked
+        }
+        return resolved.getOrDefault(false)
     }
 
     /** 校验构建工具辅助路径（keystore / kernel_dir）：禁止控制字符、应用私有目录及 /proc / /sys */

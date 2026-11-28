@@ -42,6 +42,7 @@ class DigestFollowUpAndSearchTest {
         name: String,
         argsJson: String,
         resultContent: String = "OK",
+        toolResult: String? = null,
         timestamp: Long = 1000L,
         isRunning: Boolean = false,
         isError: Boolean = false,
@@ -53,6 +54,7 @@ class DigestFollowUpAndSearchTest {
             role = "tool",
             content = resultContent,
             toolCallId = id,
+            toolResult = toolResult,
             toolStatus = if (isError) ToolStatus.ERROR else ToolStatus.DONE,
             timestamp = timestamp,
         ),
@@ -154,6 +156,87 @@ class DigestFollowUpAndSearchTest {
         assertEquals("old/legacy.txt", delChange.relativePath)
         assertEquals("删除", delChange.op)
         assertEquals("cp_legacy", delChange.checkpointId)
+    }
+
+    @Test
+    fun buildTurnFileDigest_prefersToolResultForLineCounts() {
+        val step = toolStep(
+            id = "c_tr",
+            name = "fs_edit",
+            argsJson = """{"path":"src/Main.kt","old_text":"x","new_text":"y"}""",
+            resultContent = "",
+            toolResult = "OK（工作区: src/Main.kt，+5 / -2 行）",
+            timestamp = 10_000L,
+        )
+        val digest = buildTurnFileDigest(makeTurn(steps = listOf(step)))
+        assertEquals(1, digest.files.size)
+        assertEquals(5, digest.files.first().addedLines)
+        assertEquals(2, digest.files.first().removedLines)
+        assertEquals(5, digest.totalAdded)
+        assertEquals(2, digest.totalRemoved)
+    }
+
+    @Test
+    fun buildTurnFileDigest_enforcesStrictInTurnCheckpointBoundsAndMutatingTools() {
+        val editStep = toolStep(
+            id = "c_turn2",
+            name = "fs_edit",
+            argsJson = """{"path":"src/App.kt","old_text":"a","new_text":"b"}""",
+            toolResult = "OK (+1 / -1)",
+            timestamp = 20_000L,
+        )
+        val patchStep = toolStep(
+            id = "c_patch",
+            name = "fs_patch",
+            argsJson = """{"path":"src/Patched.kt","old_text":"a","new_text":"b"}""",
+            toolResult = "OK (+1 / -1)",
+            timestamp = 20_500L,
+        )
+        val turn = makeTurn(steps = listOf(editStep, patchStep))
+
+        val otherTurnCheckpoints = listOf(
+            FileCheckpoint(
+                id = "cp_turn1_old",
+                relPath = "src/App.kt",
+                toolName = "fs_edit",
+                existedBefore = true,
+                sizeBefore = 10L,
+                timestamp = 5_000L,
+            ),
+            FileCheckpoint(
+                id = "cp_turn3_future",
+                relPath = "src/App.kt",
+                toolName = "fs_edit",
+                existedBefore = true,
+                sizeBefore = 12L,
+                timestamp = 40_000L,
+            ),
+            FileCheckpoint(
+                id = "cp_patch_in_window",
+                relPath = "src/Patched.kt",
+                toolName = "fs_write",
+                existedBefore = true,
+                sizeBefore = 12L,
+                timestamp = 19_500L,
+            ),
+        )
+        val isolatedDigest = buildTurnFileDigest(turn, otherTurnCheckpoints)
+        assertEquals(2, isolatedDigest.files.size)
+        // Must never link checkpoints from Turn 1 or Turn 3, and must not link for fs_patch (non-checkpointed)
+        assertEquals(null, isolatedDigest.files[0].checkpointId)
+        assertEquals(null, isolatedDigest.files[1].checkpointId)
+
+        val withInTurnCheckpoint = otherTurnCheckpoints + FileCheckpoint(
+            id = "cp_turn2_exact",
+            relPath = "src/App.kt",
+            toolName = "fs_edit",
+            existedBefore = true,
+            sizeBefore = 11L,
+            timestamp = 19_500L,
+        )
+        val matchedDigest = buildTurnFileDigest(turn, withInTurnCheckpoint)
+        assertEquals("cp_turn2_exact", matchedDigest.files[0].checkpointId)
+        assertEquals(null, matchedDigest.files[1].checkpointId)
     }
 
     @Test

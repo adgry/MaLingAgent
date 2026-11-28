@@ -2,6 +2,7 @@ package cn.adgry.maling.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -140,14 +141,12 @@ fun ClaudeFollowUpChipsRow(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(32.dp)
+                .size(36.dp)
                 .clip(CircleShape)
-                .combinedClickable(
-                    onClick = {
-                        Haptics.tick(view)
-                        onDismiss()
-                    },
-                ),
+                .clickable {
+                    Haptics.tick(view)
+                    onDismiss()
+                },
         ) {
             Icon(
                 imageVector = Icons.Filled.Close,

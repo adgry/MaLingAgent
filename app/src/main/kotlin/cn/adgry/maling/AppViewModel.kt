@@ -585,7 +585,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (matchedAny) (sb.toString() to imagePaths.toList()) else (null to emptyList())
     }
 
-    fun send(text: String) {
+    /**
+     * 发送用户消息。
+     * Wave 25 (#382 P1 #2)：可选 `oneShotReasoningEffort`（如 `"high"`）仅对本次执行生效，
+     * 不会持久改写会话的 `reasoningEffortOverride` / `deepThink`，且对全新空会话同样生效。
+     */
+    fun send(text: String, oneShotReasoningEffort: String? = null) {
         val display = text.trim()
         if (display.isEmpty() || isRunning.value || _workflowRunState.value.isRunning) return
         stopArena()
@@ -617,7 +622,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         bumpGen(updated.id)
         saveSessionBg(updated)
         viewModelScope.launch(Dispatchers.IO) { runCatching { draftRepo.clear(updated.id) } }
-        dispatchSession(updated, display, expandMentionsForMsgId = if (display.contains('@')) userMsg.id else null)
+        dispatchSession(
+            session = updated,
+            promptText = display,
+            expandMentionsForMsgId = if (display.contains('@')) userMsg.id else null,
+            oneShotReasoningEffort = oneShotReasoningEffort,
+        )
     }
 
     /** 统一路由：按当前选中模型类型决定走媒体直通还是 Agent 循环（供 send / resend / editAndResend / regenerateWithModel 共用） */
@@ -626,6 +636,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         promptText: String,
         expandMentionsForMsgId: String? = null,
         regenerateBackup: RegenerateBackup? = null,
+        oneShotReasoningEffort: String? = null,
     ) {
         val mProvider = latestSettings.providers.find { it.id == session.providerId && it.enabled }
             ?: latestSettings.providers.firstOrNull { it.enabled }
@@ -649,7 +660,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             else ->
-                startAgent(session, expandMentionsForMsgId, regenerateBackup)
+                startAgent(
+                    session = session,
+                    expandMentionsForMsgId = expandMentionsForMsgId,
+                    regenerateBackup = regenerateBackup,
+                    oneShotReasoningEffort = oneShotReasoningEffort,
+                )
         }
     }
 
@@ -1038,10 +1054,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Wave 24 (#362 #1)：批量回滚单轮 AI 回复修改的多个工作区文件检查点（同文件按最早变更前检查点恢复，
-     * 在 `Dispatchers.IO` 串行执行并刷新检查点列表，返回简洁摘要）。
+     * Wave 24 (#362 #1) + Wave 25 (#383 P1 #3)：批量回滚单轮 AI 回复修改的多个工作区文件检查点（同文件按最早变更前检查点恢复，
+     * 在 `Dispatchers.IO` 串行执行并刷新检查点列表；运行中拒绝回滚，且任何部分/全部失败均返回 `Result.failure`）。
      */
     suspend fun rollbackTurnCheckpoints(checkpointIds: List<String>): Result<String> {
+        if (isRunning.value || _workflowRunState.value.isRunning) {
+            return Result.failure(IllegalStateException("任务执行中，请先停止后再回滚文件"))
+        }
         val uniqueIds = checkpointIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (uniqueIds.isEmpty()) {
             return Result.failure(IllegalArgumentException("没有可回滚的文件检查点"))
@@ -1074,7 +1093,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _checkpoints.value = runCatching { checkpointRepo.list() }.getOrDefault(_checkpoints.value)
                 when {
                     failures.isEmpty() -> Result.success("已恢复 $restoredCount 个文件")
-                    restoredCount > 0 -> Result.success("已恢复 $restoredCount 个文件，${failures.size} 个失败：${failures.first()}")
+                    restoredCount > 0 -> Result.failure(
+                        IllegalStateException("已恢复 $restoredCount 个文件，${failures.size} 个失败：${failures.first()}"),
+                    )
                     else -> Result.failure(IllegalStateException(failures.joinToString("；")))
                 }
             } catch (e: CancellationException) {
@@ -1152,10 +1173,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         fgsStatusPrefix: String? = null,
         fgsStepOverride: Int? = null,
         fgsStartMsOverride: Long? = null,
+        oneShotReasoningEffort: String? = null,
     ): AgentRunHandle {
         _lastRunFailure.value = null
         val startGen = sessionGen[session.id] ?: 0L
         val baseMessageCount = session.messages.size
+        val normalizedOneShotEffort = oneShotReasoningEffort
+            ?.let { normalizeReasoningEffortLevel(it).ifBlank { null } }
         val outcomeDeferred = CompletableDeferred<AgentRunOutcome>()
         lateinit var myJob: Job
         myJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
@@ -1196,8 +1220,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
+                // Wave 25 (#382 P1 #2)：仅向本次 engine.run 注入瞬时推理强度，不改写会话持久元数据
+                val sessionForRun = if (normalizedOneShotEffort != null) {
+                    finalSession.copy(
+                        reasoningEffortOverride = normalizedOneShotEffort,
+                        deepThink = false,
+                    )
+                } else {
+                    finalSession
+                }
                 engine.run(
-                    session = finalSession,
+                    session = sessionForRun,
                     checkpointRepo = checkpointRepo,
                     onStatus = { status ->
                         if (runningJob === myJob) {

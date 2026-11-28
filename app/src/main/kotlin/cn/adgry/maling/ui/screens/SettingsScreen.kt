@@ -2179,9 +2179,7 @@ private fun SkillsPage(
                                 val proxy = globalProxyUrl
                                 scope.launch {
                                     try {
-                                        val res = withContext(Dispatchers.IO) {
-                                            repo.installFromGithub(targetUrl, proxyUrl = proxy)
-                                        }
+                                        val res = repo.installFromGithubCancellable(targetUrl, proxyUrl = proxy)
                                         res.fold(
                                             onSuccess = {
                                                 reloadAsync()
