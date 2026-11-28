@@ -101,6 +101,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -118,6 +119,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
@@ -157,9 +159,12 @@ import cn.adgry.maling.preview.FilePreviewType
 import cn.adgry.maling.preview.PptxToHtmlConverter
 import cn.adgry.maling.preview.SpreadsheetToHtmlConverter
 import cn.adgry.maling.preview.WorkspaceWebInterceptor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -861,10 +866,12 @@ private fun HtmlPreviewContent(
                 onOpenExternal = onOpenExternal,
             )
         } else {
-            AndroidView(
-                factory = { webView },
-                modifier = Modifier.fillMaxSize(),
-            )
+            key(webView) {
+                AndroidView(
+                    factory = { webView },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
         if (progress in 1..99 && loadError == null) {
             LinearProgressIndicator(
@@ -979,12 +986,14 @@ private fun OfflineOfficePreviewContent(
                     val suffix = state.doc.summary.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
                     TruncationInfoBanner("文档规模较大，已按安全上限截断预览$suffix")
                 }
-                AndroidView(
-                    factory = { webView },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                )
+                key(webView) {
+                    AndroidView(
+                        factory = { webView },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    )
+                }
             }
         }
     }
@@ -1071,10 +1080,11 @@ private class PdfSessionHolder(
 
     @Volatile
     private var closed = false
+    private var nativeClosed = false
 
     suspend fun renderPage(pageIndex: Int, maxWidthPx: Int): Pair<Bitmap, Float>? = withContext(Dispatchers.IO) {
         mutex.withLock {
-            if (closed || pageIndex < 0 || pageIndex >= pageCount) return@withContext null
+            if (closed || nativeClosed || pageIndex < 0 || pageIndex >= pageCount) return@withContext null
             renderer.openPage(pageIndex).use { page ->
                 val rawWidth = page.width.coerceAtLeast(1)
                 val rawHeight = page.height.coerceAtLeast(1)
@@ -1092,9 +1102,16 @@ private class PdfSessionHolder(
         closed = true
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             mutex.withLock {
-                runCatching { renderer.close() }
-                runCatching { pfd.close() }
+                closeNativeLocked()
             }
+        }
+    }
+
+    private fun closeNativeLocked() {
+        if (!nativeClosed) {
+            nativeClosed = true
+            runCatching { renderer.close() }
+            runCatching { pfd.close() }
         }
     }
 }
@@ -1115,26 +1132,54 @@ private fun PdfPreviewContent(
         file.absolutePath,
         file.lastModified(),
     ) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                if (!file.exists() || !file.isFile) {
-                    throw IllegalArgumentException("无法打开 PDF：文件不存在")
-                }
-                val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        var openedHolder: PdfSessionHolder? = null
+        try {
+            val result = withContext(Dispatchers.IO) {
+                var pfd: ParcelFileDescriptor? = null
+                var renderer: PdfRenderer? = null
                 try {
-                    val renderer = PdfRenderer(pfd)
-                    PdfOpenState.Ready(PdfSessionHolder(pfd, renderer))
+                    if (!file.exists() || !file.isFile) {
+                        throw IllegalArgumentException("无法打开 PDF：文件不存在")
+                    }
+                    pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    if (!isActive) {
+                        throw CancellationException("PDF open cancelled after opening descriptor")
+                    }
+                    renderer = PdfRenderer(pfd)
+                    if (!isActive) {
+                        throw CancellationException("PDF open cancelled after opening renderer")
+                    }
+                    val holder = PdfSessionHolder(pfd, renderer)
+                    openedHolder = holder
+                    PdfOpenState.Ready(holder)
+                } catch (ce: CancellationException) {
+                    withContext(NonCancellable) {
+                        runCatching { renderer?.close() }
+                        runCatching { pfd?.close() }
+                    }
+                    openedHolder = null
+                    throw ce
                 } catch (err: Throwable) {
-                    runCatching { pfd.close() }
-                    throw err
+                    withContext(NonCancellable) {
+                        runCatching { renderer?.close() }
+                        runCatching { pfd?.close() }
+                    }
+                    val msg = when (err) {
+                        is SecurityException -> "此 PDF 已加密或受密码保护，请用其他应用打开"
+                        else -> "无法解析 PDF 文件：${err.message ?: "格式损坏或不支持"}"
+                    }
+                    PdfOpenState.Error(msg)
                 }
-            }.getOrElse { err ->
-                val msg = when (err) {
-                    is SecurityException -> "此 PDF 已加密或受密码保护，请用其他应用打开"
-                    else -> "无法解析 PDF 文件：${err.message ?: "格式损坏或不支持"}"
-                }
-                PdfOpenState.Error(msg)
             }
+            value = result
+            awaitDispose {
+                openedHolder?.closeInBackground()
+                openedHolder = null
+            }
+        } catch (ce: CancellationException) {
+            openedHolder?.closeInBackground()
+            openedHolder = null
+            throw ce
         }
     }
 
@@ -1199,17 +1244,17 @@ private fun PdfPagesViewer(
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .pointerInput(holder) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     do {
-                        val event = awaitPointerEvent()
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
                         val pressedCount = event.changes.count { it.pressed }
                         if (pressedCount >= 2) {
                             val zoomChange = event.calculateZoom()
                             if (zoomChange != 1f) {
                                 zoomScale = (zoomScale * zoomChange).coerceIn(1f, 2.5f)
-                                event.changes.forEach { change ->
-                                    if (change.positionChanged()) change.consume()
-                                }
+                            }
+                            event.changes.forEach { change ->
+                                if (change.positionChanged()) change.consume()
                             }
                         }
                     } while (event.changes.any { it.pressed })
