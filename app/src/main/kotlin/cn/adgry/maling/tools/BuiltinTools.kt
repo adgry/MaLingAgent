@@ -570,7 +570,7 @@ object BuiltinTools {
         fsRead, fsWrite, fsList, fsDelete, shellExec, httpRequest, appOpen, linuxExec, sshExec, sshForward,
         memorySave, memoryRead, appList, deviceInfo,
         uiSnapshot, uiTap, uiBack, uiHome, uiScroll, notify,
-        skillRead, skillList,
+        skillRead, skillList, RagTools.workspaceRagSearch,
     )
 
     /** 装配插件工具 */

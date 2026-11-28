@@ -46,6 +46,12 @@ data class ProviderConfig(
 }
 
 @Serializable
+data class FallbackRoute(
+    val providerId: String,
+    val modelId: String,
+)
+
+@Serializable
 data class ModelTestResult(
     val latencyMs: Long = -1,        // 非流式首包
     val streamOk: Boolean = false,   // 流式
@@ -63,6 +69,19 @@ data class ToolCall(
 
 @Serializable
 enum class ToolStatus { PENDING, RUNNING, AWAITING_APPROVAL, DONE, ERROR, DENIED }
+
+@Serializable
+data class MessageVersion(
+    val content: String = "",
+    val thinking: String = "",
+    val model: String = "",
+    val inputTokens: Int = 0,
+    val outputTokens: Int = 0,
+    val cachedTokens: Int = 0,
+    val firstTokenMs: Long = 0,
+    val totalMs: Long = 0,
+    val timestamp: Long = System.currentTimeMillis(),
+)
 
 @Serializable
 data class Message(
@@ -92,6 +111,8 @@ data class Message(
     val pendingApproval: PendingApproval? = null,
     val pinnedInContext: Boolean = false,
     val excludedFromContext: Boolean = false,
+    val versions: List<MessageVersion> = emptyList(),
+    val activeVersionIndex: Int = 0,
 )
 
 @Serializable
@@ -124,6 +145,9 @@ data class ChatSession(
     val folder: String = "",
     val tags: List<String> = emptyList(),
     val toolProfile: String = "",
+    val workspaceRagEnabled: Boolean = false,
+    val reasoningEffortOverride: String? = null,
+    val thinkingBudgetOverride: Int? = null,
 )
 
 // ============ 设置 ============
@@ -180,13 +204,14 @@ data class AppSettings(
     val promptTemplates: List<PromptTemplate> = emptyList(),
     val ttsSpeechRate: Float = 1.0f,
     val ttsAutoReadReplies: Boolean = false,
+    val fallbackRoutes: List<FallbackRoute> = emptyList(),
 ) {
     companion object {
         fun defaultTools(): Set<String> = setOf(
             "fs_read", "fs_write", "fs_list", "fs_delete",
             "shell_exec", "http_request", "memory_save", "memory_read",
             "app_list", "device_info", "ui_snapshot", "ui_tap", "ui_back", "ui_home", "ui_scroll", "notify",
-            "skill_read", "skill_list",
+            "skill_read", "skill_list", "workspace_rag_search",
             "fs_copy", "fs_move", "fs_mkdir", "fs_rename", "fs_grep", "fs_find",
             "fs_chmod", "fs_tail", "fs_head", "fs_stat", "fs_wc", "app_open", "linux_exec", "ssh_exec", "ssh_forward",
             "web_search", "browser_render", "image_info", "image_convert", "pipeline_run", "bg_list", "bg_kill",

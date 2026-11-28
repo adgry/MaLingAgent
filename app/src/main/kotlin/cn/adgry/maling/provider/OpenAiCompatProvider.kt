@@ -6,6 +6,7 @@ import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.util.describe
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -21,11 +22,70 @@ import java.io.IOException
 /** OpenAI 兼容协议（GLM/DeepSeek/Kimi/OpenAI/OpenRouter/Groq 等） */
 object OpenAiCompatProvider {
 
-    internal fun normalizeReasoningEffort(effort: String): String = when (effort.trim().lowercase()) {
+    private val GLM_THINKING_REGEX = Regex("""glm[-_]?(4\.[5-9]|5(?:\b|[-_.])|z1)""", RegexOption.IGNORE_CASE)
+    private const val MIN_THINKING_BUDGET = 1024
+    private const val MAX_THINKING_BUDGET = 64_000
+
+    internal fun normalizeReasoningEffort(effort: String): String = when (normalizeReasoningEffortLevel(effort)) {
+        "minimal" -> "minimal"
         "low" -> "low"
         "medium" -> "medium"
         "high", "xhigh", "max", "ultra" -> "high"
         else -> ""
+    }
+
+    /**
+     * Wave 10 多协议推理参数解析（纯函数可单测）：
+     * - 未显式指定 [effort] 且未指定正数 [thinkingBudgetOverride] 时返回空 Map，不向代理注入多余字段；
+     * - Qwen3 / QwQ：输出 `enable_thinking: true|false`（开启且带自定义预算时附带 `thinking_budget`）；
+     * - DeepSeek / GLM-4.5+ / GLM-5 / Doubao：输出 `thinking: {"type": "enabled"|"disabled"}`；
+     * - OpenAI / GPT-5+ / GPT-6+ / o 系列及通用兼容模型：开启时输出标准 `reasoning_effort`（`"off"` 时省略防代理 400）。
+     * 若上游代理不支持思考字段，AgentEngine 既有 HTTP 400 降级重试会清空思考参数并重试。
+     */
+    fun resolveThinkingPayloadParams(
+        modelId: String,
+        effort: String,
+        thinkingBudgetOverride: Int? = null,
+    ): Map<String, JsonElement> {
+        val level = normalizeReasoningEffortLevel(effort)
+        val explicitBudget = thinkingBudgetOverride?.takeIf { it > 0 }?.coerceIn(MIN_THINKING_BUDGET, MAX_THINKING_BUDGET)
+        val isExplicitOff = level == "off"
+        val isExplicitOn = !isExplicitOff && (level.isNotEmpty() || explicitBudget != null)
+        if (!isExplicitOff && !isExplicitOn) return emptyMap()
+
+        val m = modelId.trim().lowercase()
+        val isQwenThinking = m.contains("qwen3") || m.contains("qwen-3") || m.contains("qwq")
+        if (isQwenThinking) {
+            return buildMap {
+                put("enable_thinking", JsonPrimitive(isExplicitOn))
+                if (isExplicitOn && explicitBudget != null) {
+                    put("thinking_budget", JsonPrimitive(explicitBudget))
+                }
+            }
+        }
+
+        val isThinkingObjectModel = m.contains("deepseek") ||
+            m.contains("doubao") ||
+            GLM_THINKING_REGEX.containsMatchIn(m)
+        if (isThinkingObjectModel) {
+            val mode = if (isExplicitOn) "enabled" else "disabled"
+            return mapOf(
+                "thinking" to buildJsonObject {
+                    put("type", mode)
+                },
+            )
+        }
+
+        // OpenAI / GPT-5+ / GPT-6+ / o-series / Claude-via-proxy 等标准 reasoning_effort 协议
+        if (isExplicitOff) return emptyMap()
+        val openAiEffort = normalizeReasoningEffort(level).ifEmpty {
+            if (explicitBudget != null) "medium" else ""
+        }
+        return if (openAiEffort.isNotEmpty()) {
+            mapOf("reasoning_effort" to JsonPrimitive(openAiEffort))
+        } else {
+            emptyMap()
+        }
     }
 
     fun chatRequest(
@@ -38,6 +98,7 @@ object OpenAiCompatProvider {
         temperature: Float? = null,
         topP: Float? = null,
         maxTokens: Int? = null,
+        thinkingBudgetOverride: Int? = null,
     ): Request {
         val messages = turns.map { t ->
             buildJsonObject {
@@ -81,12 +142,12 @@ object OpenAiCompatProvider {
                 }
             }
         }
-        val normEffort = normalizeReasoningEffort(reasoningEffort)
+        val thinkingParams = resolveThinkingPayloadParams(model, reasoningEffort, thinkingBudgetOverride)
         val body = buildJsonObject {
             put("model", model)
             put("messages", buildJsonArray { messages.forEach { add(it) } })
             put("stream", stream)
-            if (normEffort.isNotBlank()) put("reasoning_effort", normEffort)
+            thinkingParams.forEach { (k, v) -> put(k, v) }
             if (temperature != null) put("temperature", temperature)
             if (topP != null) put("top_p", topP)
             if (maxTokens != null && maxTokens > 0) put("max_tokens", maxTokens)

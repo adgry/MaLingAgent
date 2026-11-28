@@ -119,6 +119,7 @@ object AnthropicProvider {
 
     /** thinking 预算映射（封顶防止与 max_tokens <= 64000 冲突） */
     internal fun thinkingBudget(effort: String): Int = when (effort.trim().lowercase()) {
+        "minimal", "min" -> MIN_THINKING_BUDGET
         "low" -> 2048
         "medium" -> 8192
         "high" -> 16384
@@ -128,24 +129,41 @@ object AnthropicProvider {
         else -> 8192
     }
 
-    /** 计算合法的 (maxTokens, budgetTokens?) 组合，确保 budget < maxTokens <= 64000 */
+    /**
+     * 计算合法的 (maxTokens, budgetTokens?) 组合，确保 `1024 <= budget < maxTokens <= 64000`。
+     * Wave 10：支持显式 `"off"` 关闭思考与 [thinkingBudgetOverride] 自定义预算（钳位 1024..64000）。
+     */
     internal fun resolveTokensAndBudget(
         model: String,
         reasoningEffort: String,
         requestedMaxTokens: Int?,
+        thinkingBudgetOverride: Int? = null,
     ): Pair<Int, Int?> {
         val userMax = requestedMaxTokens?.takeIf { it > 0 } ?: ModelRegistry.lookup(model).maxOutput?.takeIf { it > 0 }
-        val eff = reasoningEffort.trim()
-        if (eff.isBlank()) {
+        val eff = normalizeReasoningEffortLevel(reasoningEffort)
+        if (eff == "off") {
             val maxTok = (userMax ?: 8192).coerceIn(1, MAX_OUTPUT_CAP)
             return maxTok to null
         }
-        val rawBudget = thinkingBudget(eff).coerceIn(MIN_THINKING_BUDGET, MAX_OUTPUT_CAP - 4096)
-        val effectiveMax = (userMax?.coerceIn(2048, MAX_OUTPUT_CAP)
-            ?: (rawBudget + 8192).coerceAtMost(MAX_OUTPUT_CAP))
-            .coerceAtMost(MAX_OUTPUT_CAP)
+        val explicitBudget = thinkingBudgetOverride?.takeIf { it > 0 }
+        if (eff.isBlank() && explicitBudget == null) {
+            val maxTok = (userMax ?: 8192).coerceIn(1, MAX_OUTPUT_CAP)
+            return maxTok to null
+        }
+        val clampedOverride = explicitBudget?.coerceIn(MIN_THINKING_BUDGET, MAX_OUTPUT_CAP)
+        val rawBudget = (clampedOverride ?: thinkingBudget(eff))
+            .coerceIn(MIN_THINKING_BUDGET, MAX_OUTPUT_CAP - MIN_THINKING_BUDGET)
+        val effectiveMax = if (userMax != null) {
+            if (clampedOverride != null) {
+                maxOf(userMax, rawBudget + MIN_THINKING_BUDGET).coerceIn(2048, MAX_OUTPUT_CAP)
+            } else {
+                userMax.coerceIn(2048, MAX_OUTPUT_CAP)
+            }
+        } else {
+            (rawBudget + 8192).coerceAtMost(MAX_OUTPUT_CAP)
+        }
         val effectiveBudget = rawBudget
-            .coerceAtMost((effectiveMax - 1024).coerceAtLeast(MIN_THINKING_BUDGET))
+            .coerceAtMost((effectiveMax - MIN_THINKING_BUDGET).coerceAtLeast(MIN_THINKING_BUDGET))
             .takeIf { it < effectiveMax }
         return effectiveMax to effectiveBudget
     }
@@ -161,8 +179,14 @@ object AnthropicProvider {
         temperature: Float? = null,
         topP: Float? = null,
         maxTokens: Int? = null,
+        thinkingBudgetOverride: Int? = null,
     ): Request {
-        val (effectiveMaxTokens, effectiveBudget) = resolveTokensAndBudget(model, reasoningEffort, maxTokens)
+        val (effectiveMaxTokens, effectiveBudget) = resolveTokensAndBudget(
+            model = model,
+            reasoningEffort = reasoningEffort,
+            requestedMaxTokens = maxTokens,
+            thinkingBudgetOverride = thinkingBudgetOverride,
+        )
         val body = buildJsonObject {
             put("model", model)
             put("max_tokens", effectiveMaxTokens)

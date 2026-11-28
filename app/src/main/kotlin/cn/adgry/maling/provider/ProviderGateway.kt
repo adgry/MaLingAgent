@@ -86,10 +86,44 @@ object ProviderGateway {
         temperature: Float? = null,
         topP: Float? = null,
         maxTokens: Int? = null,
+        thinkingBudgetOverride: Int? = null,
     ): Request = when (p.type) {
-        ProviderType.OPENAI_COMPAT -> OpenAiCompatProvider.chatRequest(p, model, turns, tools, stream, reasoningEffort, temperature, topP, maxTokens)
-        ProviderType.ANTHROPIC -> AnthropicProvider.chatRequest(p, model, systemPrompt, turns, tools, stream, reasoningEffort, temperature, topP, maxTokens)
-        ProviderType.OLLAMA -> OllamaProvider.chatRequest(p, model, turns, tools, stream, reasoningEffort, temperature, topP, maxTokens)
+        ProviderType.OPENAI_COMPAT -> OpenAiCompatProvider.chatRequest(
+            p = p,
+            model = model,
+            turns = turns,
+            tools = tools,
+            stream = stream,
+            reasoningEffort = reasoningEffort,
+            temperature = temperature,
+            topP = topP,
+            maxTokens = maxTokens,
+            thinkingBudgetOverride = thinkingBudgetOverride,
+        )
+        ProviderType.ANTHROPIC -> AnthropicProvider.chatRequest(
+            p = p,
+            model = model,
+            systemPrompt = systemPrompt,
+            turns = turns,
+            tools = tools,
+            stream = stream,
+            reasoningEffort = reasoningEffort,
+            temperature = temperature,
+            topP = topP,
+            maxTokens = maxTokens,
+            thinkingBudgetOverride = thinkingBudgetOverride,
+        )
+        ProviderType.OLLAMA -> OllamaProvider.chatRequest(
+            p = p,
+            model = model,
+            turns = turns,
+            tools = tools,
+            stream = stream,
+            reasoningEffort = reasoningEffort,
+            temperature = temperature,
+            topP = topP,
+            maxTokens = maxTokens,
+        )
     }
 
     fun parseSseLine(p: ProviderConfig, line: String): List<StreamEvent> = when (p.type) {

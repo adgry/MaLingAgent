@@ -185,6 +185,7 @@ import cn.adgry.maling.data.FileCheckpoint
 import cn.adgry.maling.data.MemoryEntry
 import cn.adgry.maling.data.MemoryRepo
 import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.MessageVersionHelper
 import cn.adgry.maling.data.PromptTemplate
 import cn.adgry.maling.data.PromptVariableEngine
 import cn.adgry.maling.data.StarterRecipe
@@ -200,6 +201,7 @@ import cn.adgry.maling.m3l.LocalCodeTheme
 import cn.adgry.maling.m3l.LocalMarkdownRendererTheme
 import cn.adgry.maling.m3l.MarkdownRendererTheme
 import cn.adgry.maling.m3l.MixedMarkdownLatex
+import cn.adgry.maling.preview.ArtifactExtractor
 import cn.adgry.maling.preview.DiagramPreviewRenderer
 import cn.adgry.maling.preview.WorkspaceFileDetector
 import cn.adgry.maling.preview.WorkspaceWebInterceptor
@@ -207,6 +209,7 @@ import cn.adgry.maling.provider.ModelKind
 import cn.adgry.maling.provider.ModelMeta
 import cn.adgry.maling.provider.ModelRegistry
 import cn.adgry.maling.ui.components.ApprovalCard
+import cn.adgry.maling.ui.components.ArtifactStudioDialog
 import cn.adgry.maling.ui.components.AssistantPresetSheet
 import cn.adgry.maling.ui.components.Avatar
 import cn.adgry.maling.ui.components.ChatAttachment
@@ -220,7 +223,9 @@ import cn.adgry.maling.ui.components.DiagramPreviewDialog
 import cn.adgry.maling.ui.components.FilePreviewDialog
 import cn.adgry.maling.ui.components.ImageAnnotateDialog
 import cn.adgry.maling.ui.components.InputBar
+import cn.adgry.maling.ui.components.KnowledgeBaseSheet
 import cn.adgry.maling.ui.components.MessageContextBadges
+import cn.adgry.maling.ui.components.MessageVersionBar
 import cn.adgry.maling.ui.components.ModelArenaCard
 import cn.adgry.maling.ui.components.ModelLogo
 import cn.adgry.maling.ui.components.PinnedFilesPickerSheet
@@ -318,6 +323,8 @@ fun ChatScreen(vm: AppViewModel) {
     val arenaState by vm.arenaState.collectAsState()
     val pendingScrollTarget by vm.pendingScrollTarget.collectAsState()
     val assistantPresets by vm.assistantPresets.collectAsState()
+    val ragStats by vm.ragStats.collectAsState()
+    val ragIndexing by vm.ragIndexing.collectAsState()
 
     LaunchedEffect(settings.theme.codeTheme) {
         CodeThemeHolder.current = settings.theme.codeTheme
@@ -372,6 +379,9 @@ fun ChatScreen(vm: AppViewModel) {
     var showExportSheet by remember { mutableStateOf(false) }
     var exportSingleMsg by remember { mutableStateOf<Message?>(null) }
     var showPinnedFilesPicker by remember { mutableStateOf(false) }
+    var showKnowledgeBase by remember { mutableStateOf(false) }
+    var showArtifactStudio by remember { mutableStateOf(false) }
+    var selectedArtifactId by remember { mutableStateOf<String?>(null) }
     var reopenInspectorAfterPinnedPicker by remember { mutableStateOf(false) }
     var pendingPromptFill by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     var drawerQuery by rememberSaveable { mutableStateOf("") }
@@ -903,6 +913,30 @@ fun ChatScreen(vm: AppViewModel) {
     val toolResults = remember(messages) {
         messages.filter { it.role == "tool" && it.toolCallId != null }.associateBy { it.toolCallId!! }
     }
+    val completedArtifactKey = if (isRunning) {
+        -1
+    } else {
+        messages.fold(0) { acc, m ->
+            acc * 31 + m.id.hashCode() + m.activeVersionIndex * 17 + m.content.hashCode()
+        }
+    }
+    val sessionArtifacts = remember(session?.id, messages.size, isRunning, completedArtifactKey) {
+        if (messages.isEmpty()) {
+            emptyList()
+        } else if (isRunning) {
+            ArtifactExtractor.extractFromMessages(messages.dropLast(1))
+        } else {
+            ArtifactExtractor.extractFromMessages(messages)
+        }
+    }
+    val artifactsByMsgId = remember(sessionArtifacts) {
+        sessionArtifacts.groupBy { it.messageId }
+    }
+    LaunchedEffect(session?.id, sessionArtifacts.isEmpty()) {
+        if (showArtifactStudio && sessionArtifacts.isEmpty()) {
+            showArtifactStudio = false
+        }
+    }
 
     // 页内搜索匹配索引
     val searchMatches = remember(messages, inChatQuery, showInChatSearch) {
@@ -1389,7 +1423,41 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                     },
                     actions = {
-                        // #61 P2-F：顶栏精简为最多 2 个右侧图标（搜索 + ⋮ 溢出菜单），给会话标题与模型名充足呼吸空间
+                        if (sessionArtifacts.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier
+                                    .padding(end = 2.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable {
+                                        Haptics.tick(view)
+                                        selectedArtifactId = sessionArtifacts.lastOrNull()?.id
+                                        showArtifactStudio = true
+                                    },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.AutoAwesome,
+                                        contentDescription = "成品工作台",
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = "成品 (${sessionArtifacts.size})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                        // #61 P2-F：顶栏精简为右侧紧凑操作，给会话标题与模型名充足呼吸空间
                         IconButton(
                             onClick = {
                                 showInChatSearch = !showInChatSearch
@@ -1437,6 +1505,22 @@ fun ChatScreen(vm: AppViewModel) {
                                     text = { Text("对话大纲") },
                                     leadingIcon = { Icon(Icons.Filled.Toc, null) },
                                     onClick = { showMore = false; showOutline = true },
+                                )
+                                if (sessionArtifacts.isNotEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("成品工作台 (${sessionArtifacts.size})") },
+                                        leadingIcon = { Icon(Icons.Filled.AutoAwesome, null) },
+                                        onClick = {
+                                            showMore = false
+                                            selectedArtifactId = sessionArtifacts.lastOrNull()?.id
+                                            showArtifactStudio = true
+                                        },
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("工作区知识库") },
+                                    leadingIcon = { Icon(Icons.Filled.Description, null) },
+                                    onClick = { showMore = false; showKnowledgeBase = true },
                                 )
                                 DropdownMenuItem(
                                     text = { Text("上下文占用") },
@@ -1911,8 +1995,64 @@ fun ChatScreen(vm: AppViewModel) {
                                                     }
 
                                                     }
+                                                    val msgArtifacts = artifactsByMsgId[msg.id].orEmpty()
+                                                    if (!isStreamingAssistant && msgArtifacts.isNotEmpty()) {
+                                                        FlowRow(
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                            modifier = Modifier.padding(top = 6.dp),
+                                                        ) {
+                                                            msgArtifacts.forEach { art ->
+                                                                Surface(
+                                                                    shape = RoundedCornerShape(10.dp),
+                                                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                                                                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                                                    modifier = Modifier
+                                                                        .clip(RoundedCornerShape(10.dp))
+                                                                        .clickable {
+                                                                            Haptics.tick(view)
+                                                                            selectedArtifactId = art.id
+                                                                            showArtifactStudio = true
+                                                                        },
+                                                                ) {
+                                                                    Row(
+                                                                        verticalAlignment = Alignment.CenterVertically,
+                                                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                                                    ) {
+                                                                        Icon(
+                                                                            imageVector = Icons.Filled.AutoAwesome,
+                                                                            contentDescription = null,
+                                                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                                            modifier = Modifier.size(13.dp),
+                                                                        )
+                                                                        Text(
+                                                                            text = "查看成品 · v${art.versionNumber} · ${art.title}",
+                                                                            style = MaterialTheme.typography.labelSmall,
+                                                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                                            maxLines = 1,
+                                                                            overflow = TextOverflow.Ellipsis,
+                                                                            modifier = Modifier.widthIn(max = 220.dp),
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                     if (!isToolOnlyTurn) {
                                                         MessageStats(msg, session)
+                                                    }
+                                                    if (!isStreamingAssistant && MessageVersionHelper.versionCount(msg) > 1) {
+                                                        MessageVersionBar(
+                                                            currentIndex = msg.activeVersionIndex,
+                                                            totalCount = MessageVersionHelper.versionCount(msg),
+                                                            modelLabel = msg.model.orEmpty().substringAfterLast('/'),
+                                                            enabled = !isBusy,
+                                                            onPrev = { vm.switchMessageVersion(msg.id, -1) },
+                                                            onNext = { vm.switchMessageVersion(msg.id, +1) },
+                                                            onDeleteVersion = { vm.deleteActiveMessageVersion(msg.id) },
+                                                            modifier = Modifier.padding(top = 6.dp),
+                                                        )
                                                     }
 
                                                     // #41 P1 #4：纯工具中间轮次隐藏 7 键文本操作栏，保持简洁留白（长按仍可操作）
@@ -2536,6 +2676,17 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                         }
                     } else null,
+                    workspaceRagEnabled = session?.workspaceRagEnabled == true,
+                    onOpenKnowledgeBase = {
+                        Haptics.tick(view)
+                        showKnowledgeBase = true
+                    },
+                    sessionEffortOverride = session?.reasoningEffortOverride,
+                    thinkingBudgetOverride = session?.thinkingBudgetOverride,
+                    onSessionEffortOverride = { overrideVal ->
+                        Haptics.tick(view)
+                        vm.setSessionReasoningEffort(overrideVal)
+                    },
                 )
             }
         }
@@ -2994,7 +3145,59 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ 会话设置弹层（toolProfile 与其余参数统一为本地草稿，点击「保存设置」才提交） ============
+    // ============ W10-2 离线工作区知识库弹层 ============
+    if (showKnowledgeBase) {
+        KnowledgeBaseSheet(
+            stats = ragStats,
+            ragEnabled = session?.workspaceRagEnabled == true,
+            indexing = ragIndexing,
+            onToggleRag = { enabled ->
+                Haptics.tick(view)
+                vm.setSessionWorkspaceRagEnabled(enabled)
+            },
+            onRebuildIndex = {
+                Haptics.tick(view)
+                vm.rebuildWorkspaceRagIndex(true)
+            },
+            onTestSearch = { q -> vm.searchWorkspaceRag(q, 6) },
+            onOpenFile = { path ->
+                showKnowledgeBase = false
+                scope.launch {
+                    val resolved = withContext(Dispatchers.IO) {
+                        runCatching { vm.workspaceRepo.resolve(path) }
+                            .getOrNull()
+                            ?.takeIf { it.exists() && it.isFile }
+                    }
+                    if (resolved != null) {
+                        previewFile = resolved
+                    } else {
+                        vm.toast.value = "文件不存在：$path"
+                    }
+                }
+            },
+            onDismiss = { showKnowledgeBase = false },
+        )
+    }
+
+    // ============ W10-4 统一成品工作台（HTML / SVG / Mermaid / Markdown / Code） ============
+    if (showArtifactStudio && sessionArtifacts.isNotEmpty()) {
+        ArtifactStudioDialog(
+            artifacts = sessionArtifacts,
+            initialArtifactId = selectedArtifactId,
+            isDark = isDarkSurface,
+            onSaveToWorkspace = { art, name -> vm.saveArtifactToWorkspace(art, name) },
+            onIteratePrompt = { art ->
+                showArtifactStudio = false
+                val prefix = "请基于「${art.title}」(v${art.versionNumber}) 继续优化："
+                input = if (input.isBlank()) prefix else "$prefix\n$input"
+                Haptics.tick(view)
+            },
+            onToast = { vm.toast.value = it },
+            onDismiss = { showArtifactStudio = false },
+        )
+    }
+
+    // ============ 会话设置弹层（toolProfile 与推理覆盖统一为本地草稿，点击「保存设置」才提交） ============
     if (showSessionSettings) {
         val globalToolCount = settings.enabledTools.size + settings.customTools.count { it.enabled }
         SessionSettingsSheet(
@@ -3002,7 +3205,7 @@ fun ChatScreen(vm: AppViewModel) {
             globalEnabledTools = settings.enabledTools,
             externalToolCount = settings.customTools.count { it.enabled },
             globalToolCount = globalToolCount,
-            onSave = { temp, topP, maxTokens, sysPrompt, clearSys, toolProfile ->
+            onSave = { temp, topP, maxTokens, sysPrompt, clearSys, toolProfile, reasoningOverride, thinkingBudget ->
                 vm.updateSessionParams(
                     temperature = temp,
                     topP = topP,
@@ -3012,6 +3215,12 @@ fun ChatScreen(vm: AppViewModel) {
                 )
                 if (toolProfile != session?.toolProfile.orEmpty()) {
                     vm.setSessionToolProfile(toolProfile)
+                }
+                if (reasoningOverride != session?.reasoningEffortOverride) {
+                    vm.setSessionReasoningEffort(reasoningOverride)
+                }
+                if (thinkingBudget != session?.thinkingBudgetOverride) {
+                    vm.setSessionThinkingBudget(thinkingBudget)
                 }
                 Haptics.confirm(view)
                 vm.toast.value = "会话参数已保存"
@@ -3886,7 +4095,7 @@ private fun SessionSettingsSheet(
     globalEnabledTools: Set<String>,
     externalToolCount: Int,
     globalToolCount: Int,
-    onSave: (temperature: Float?, topP: Float?, maxTokens: Int?, systemPrompt: String?, clearSystemPrompt: Boolean, toolProfile: String) -> Unit,
+    onSave: (temperature: Float?, topP: Float?, maxTokens: Int?, systemPrompt: String?, clearSystemPrompt: Boolean, toolProfile: String, reasoningEffortOverride: String?, thinkingBudgetOverride: Int?) -> Unit,
     onInsertBoundary: () -> Unit,
     onClearBoundary: () -> Unit,
     onDismiss: () -> Unit,
@@ -3898,6 +4107,8 @@ private fun SessionSettingsSheet(
     var topPVal by remember(session?.id) { mutableStateOf(session?.topP ?: 0.95f) }
     var maxTokensVal by remember(session?.id) { mutableStateOf(session?.maxTokens) }
     var toolProfileVal by remember(session?.id) { mutableStateOf(session?.toolProfile.orEmpty()) }
+    var reasoningOverrideVal by remember(session?.id) { mutableStateOf(session?.reasoningEffortOverride) }
+    var thinkingBudgetVal by remember(session?.id) { mutableStateOf(session?.thinkingBudgetOverride) }
     val draftToolCount = remember(toolProfileVal, globalEnabledTools, externalToolCount, globalToolCount) {
         if (toolProfileVal.isBlank()) {
             globalToolCount
@@ -3993,6 +4204,58 @@ private fun SessionSettingsSheet(
 
             HorizontalDivider()
 
+            Text("本会话推理强度", style = MaterialTheme.typography.titleSmall)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf<Pair<String?, String>>(
+                    null to "跟随全局",
+                    "off" to "关",
+                    "minimal" to "极简",
+                    "low" to "低",
+                    "medium" to "中",
+                    "high" to "高",
+                    "xhigh" to "极高",
+                    "max" to "极限",
+                ).forEach { (lv, lbl) ->
+                    val sel = if (lv == null) reasoningOverrideVal == null else reasoningOverrideVal.equals(lv, ignoreCase = true)
+                    FilterChip(
+                        selected = sel,
+                        onClick = { reasoningOverrideVal = lv },
+                        label = { Text(lbl, style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+            }
+
+            Text(
+                "思考预算 (Anthropic / Qwen)：${thinkingBudgetVal?.let { if (it >= 1024 && it % 1024 == 0) "${it / 1024}k" else "$it" } ?: "默认(auto)"}",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val budgetEnabled = !reasoningOverrideVal.equals("off", ignoreCase = true)
+                listOf<Pair<Int?, String>>(
+                    null to "默认(auto)",
+                    2048 to "2k",
+                    4096 to "4k",
+                    8192 to "8k",
+                    16384 to "16k",
+                    32768 to "32k",
+                ).forEach { (budget, lbl) ->
+                    FilterChip(
+                        selected = thinkingBudgetVal == budget,
+                        enabled = budgetEnabled,
+                        onClick = { thinkingBudgetVal = budget },
+                        label = { Text(lbl, style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+            }
+
+            HorizontalDivider()
+
             Text("会话工具方案", style = MaterialTheme.typography.titleSmall)
             ToolsetProfilePicker(
                 selectedProfileId = toolProfileVal,
@@ -4036,6 +4299,8 @@ private fun SessionSettingsSheet(
                             sysPrompt.trim().ifBlank { null },
                             sysPrompt.isBlank(),
                             toolProfileVal,
+                            reasoningOverrideVal,
+                            thinkingBudgetVal,
                         )
                     },
                 ) { Text("保存设置") }

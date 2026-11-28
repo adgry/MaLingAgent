@@ -20,19 +20,32 @@ import cn.adgry.maling.data.CharacterCard
 import cn.adgry.maling.data.CharacterRepo
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.DraftRepo
+import cn.adgry.maling.data.FallbackRoute
 import cn.adgry.maling.data.FileCheckpoint
 import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.MessageVersion
+import cn.adgry.maling.data.MessageVersionHelper
 import cn.adgry.maling.data.PluginManifest
 import cn.adgry.maling.data.PromptTemplate
 import cn.adgry.maling.data.ProviderConfig
+import cn.adgry.maling.data.RagHit
+import cn.adgry.maling.data.RagIndexStats
 import cn.adgry.maling.data.ToolStatus
+import cn.adgry.maling.data.WorkspaceRagIndex
 import cn.adgry.maling.data.WorkspaceRepo
+import cn.adgry.maling.preview.ArtifactExtractor
+import cn.adgry.maling.preview.ChatArtifact
 import cn.adgry.maling.provider.MediaClient
 import cn.adgry.maling.provider.ModelKind
 import cn.adgry.maling.provider.ModelRegistry
+import cn.adgry.maling.provider.ProviderHealthChecker
+import cn.adgry.maling.provider.ProviderHealthResult
+import cn.adgry.maling.provider.ProviderHealthStatus
+import cn.adgry.maling.provider.normalizeReasoningEffortLevel
 import cn.adgry.maling.service.AgentForegroundService
 import cn.adgry.maling.tools.BuiltinTools
+import cn.adgry.maling.tools.RagTools
 import cn.adgry.maling.util.DebugLog
 import cn.adgry.maling.util.ProxySupport
 import cn.adgry.maling.util.TtsPreferencesHelper
@@ -140,6 +153,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val pendingScrollMessageId = MutableStateFlow<String?>(null)
     val pendingMemoryKey = MutableStateFlow<String?>(null)
 
+    // Wave 10：离线工作区 BM25 知识库状态与提供商健康体检矩阵
+    private val _ragStats = MutableStateFlow(RagIndexStats(0, 0, 0L))
+    val ragStats: StateFlow<RagIndexStats> = _ragStats
+    private val _ragIndexing = MutableStateFlow(false)
+    val ragIndexing: StateFlow<Boolean> = _ragIndexing
+
+    private val _providerHealthMap = MutableStateFlow<Map<String, ProviderHealthResult>>(emptyMap())
+    val providerHealthMap: StateFlow<Map<String, ProviderHealthResult>> = _providerHealthMap
+    private val _providerHealthChecking = MutableStateFlow(false)
+    val providerHealthChecking: StateFlow<Boolean> = _providerHealthChecking
+
+    private data class RegenerateBackup(
+        val priorVersions: List<MessageVersion>,
+        val priorTail: List<Message>,
+        val priorBoundaryMsgId: String?,
+    )
+
     @Volatile var runningJob: Job? = null
     @Volatile private var runningSessionId: String? = null
     val isRunning = MutableStateFlow(false)
@@ -202,6 +232,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             folder = cur.folder,
             tags = cur.tags,
             toolProfile = cur.toolProfile,
+            workspaceRagEnabled = cur.workspaceRagEnabled,
+            reasoningEffortOverride = cur.reasoningEffortOverride,
+            thinkingBudgetOverride = cur.thinkingBudgetOverride,
         )
     }
 
@@ -279,6 +312,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         refreshCheckpoints()
         reloadAssistantPresets()
+        viewModelScope.launch(Dispatchers.IO) {
+            _ragStats.value = try {
+                workspaceRagIndex().getStats()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                RagIndexStats(0, 0, 0L)
+            }
+        }
         viewModelScope.launch {
             engine.events.collect { ev ->
                 when (ev) {
@@ -419,6 +461,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         session: ChatSession,
         promptText: String,
         expandMentionsForMsgId: String? = null,
+        regenerateBackup: RegenerateBackup? = null,
     ) {
         val mProvider = latestSettings.providers.find { it.id == session.providerId && it.enabled }
             ?: latestSettings.providers.firstOrNull { it.enabled }
@@ -426,11 +469,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val kind = mModelId?.let { ModelRegistry.kindOf(it) } ?: ModelKind.CHAT
         when {
             mProvider != null && mModelId != null && (kind == ModelKind.IMAGE || kind == ModelKind.VIDEO) ->
-                sendMediaDirect(session, mProvider, mModelId, promptText)
-            mProvider != null && mModelId != null && kind == ModelKind.OTHER ->
+                sendMediaDirect(session, mProvider, mModelId, promptText, regenerateBackup)
+            mProvider != null && mModelId != null && kind == ModelKind.OTHER -> {
                 toast.value = "当前模型（$mModelId）为非聊天模型，请切换聊天或生图模型"
+                if (regenerateBackup != null && regenerateBackup.priorTail.isNotEmpty()) {
+                    val restored = session.copy(
+                        messages = session.messages + regenerateBackup.priorTail,
+                        contextBoundaryMsgId = regenerateBackup.priorBoundaryMsgId ?: session.contextBoundaryMsgId,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                    bumpGen(restored.id)
+                    if (_activeSession.value?.id == restored.id) _activeSession.value = restored
+                    updateSessionsCache(restored)
+                    saveSessionBg(restored)
+                }
+            }
             else ->
-                startAgent(session, expandMentionsForMsgId)
+                startAgent(session, expandMentionsForMsgId, regenerateBackup)
         }
     }
 
@@ -440,10 +495,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         provider: ProviderConfig,
         modelId: String,
         display: String,
+        regenerateBackup: RegenerateBackup? = null,
     ) {
         val startGen = sessionGen[session.id] ?: 0L
         lateinit var myJob: Job
         myJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            var completedReply: Message? = null
             try {
                 val reply: Message = if (ModelRegistry.kindOf(modelId) == ModelKind.VIDEO) {
                     Message(
@@ -485,15 +542,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             )
                         }
                 }
+                completedReply = if (regenerateBackup != null && regenerateBackup.priorVersions.isNotEmpty()) {
+                    MessageVersionHelper.attachNewVersion(reply, regenerateBackup.priorVersions)
+                } else {
+                    reply
+                }
                 val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                 if (genClean) {
                     val base = mergeMeta(session, latestSessionMeta(session.id))
-                    val updated = base.copy(messages = base.messages + reply, updatedAt = System.currentTimeMillis())
+                    val updated = base.copy(messages = base.messages + completedReply, updatedAt = System.currentTimeMillis())
                     if (_activeSession.value?.id == updated.id) _activeSession.value = updated
                     updateSessionsCache(updated)
                     saveSessionBg(updated)
                 }
             } catch (e: CancellationException) {
+                if (completedReply == null && regenerateBackup != null && regenerateBackup.priorTail.isNotEmpty()) {
+                    val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
+                    if (genClean) {
+                        val base = mergeMeta(session, latestSessionMeta(session.id))
+                        val restored = base.copy(
+                            messages = base.messages + regenerateBackup.priorTail,
+                            contextBoundaryMsgId = regenerateBackup.priorBoundaryMsgId ?: base.contextBoundaryMsgId,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                        if (_activeSession.value?.id == restored.id) _activeSession.value = restored
+                        updateSessionsCache(restored)
+                        saveSessionBg(restored)
+                    }
+                }
                 throw e
             } finally {
                 if (runningJob === myJob) {
@@ -535,13 +611,79 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    /** #94 P1：重新生成——若 msgId 本身是 user（如首 token 前失败/停止移除空壳），直接重发该提问；否则回退到前面最近的 user 提问 */
+    private fun buildRegenerateBackup(session: ChatSession, targetMsgId: String, userIdx: Int): RegenerateBackup? {
+        if (userIdx < 0 || userIdx + 1 >= session.messages.size) return null
+        val priorTail = session.messages.subList(userIdx + 1, session.messages.size)
+        val clickedAssistant = session.messages.firstOrNull { it.id == targetMsgId && it.role == "assistant" }
+        val oldAssistant = clickedAssistant ?: priorTail.lastOrNull { it.role == "assistant" }
+        val priorVersions = oldAssistant?.let { MessageVersionHelper.prepareRegenerateBase(it) }.orEmpty()
+        if (priorVersions.isEmpty() && priorTail.isEmpty()) return null
+        return RegenerateBackup(
+            priorVersions = priorVersions,
+            priorTail = priorTail,
+            priorBoundaryMsgId = session.contextBoundaryMsgId,
+        )
+    }
+
+    /** #94 P1 / Wave 10：重新生成——保留旧助手回复快照作为版本历史，失败或取消时无损回退原回复 */
     fun regenerateFrom(msgId: String) {
         val s = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，稍后重试"; return }
+        stopArena()
         val userIdx = resolveRegenerateUserIndex(s.messages, msgId)
         if (userIdx < 0) { toast.value = "前面没有可重发的提问"; return }
-        resendFrom(s.messages[userIdx].id)
+        val backup = buildRegenerateBackup(s, msgId, userIdx)
+        val kept = s.messages.take(userIdx + 1)
+        val rewound = s.copy(
+            messages = kept,
+            contextBoundaryMsgId = s.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
+            updatedAt = System.currentTimeMillis(),
+        )
+        _lastRunFailure.value = null
+        bumpGen(rewound.id)
+        _activeSession.value = rewound
+        updateSessionsCache(rewound)
+        saveSessionBg(rewound)
+        val targetMsg = kept.last()
+        dispatchSession(
+            rewound,
+            targetMsg.content,
+            expandMentionsForMsgId = if (targetMsg.llmContent == null && targetMsg.content.contains('@')) targetMsg.id else null,
+            regenerateBackup = backup,
+        )
+    }
+
+    /** Wave 10：切换助手消息的再生历史版本（运行/对比期间静默忽略，纯版本指针变更不 bumpGen） */
+    fun switchMessageVersion(messageId: String, delta: Int) {
+        if (isRunning.value || arenaState.value?.isRunning == true) return
+        val cur = _activeSession.value ?: return
+        val target = cur.messages.firstOrNull { it.id == messageId } ?: return
+        val switched = MessageVersionHelper.switchVersion(target, delta)
+        if (switched == target) return
+        val updated = cur.copy(
+            messages = cur.messages.map { if (it.id == messageId) switched else it },
+            updatedAt = System.currentTimeMillis(),
+        )
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+    }
+
+    /** Wave 10：删除当前激活的回复版本并切换到相邻版本（运行/对比期间静默忽略） */
+    fun deleteActiveMessageVersion(messageId: String) {
+        if (isRunning.value || arenaState.value?.isRunning == true) return
+        val cur = _activeSession.value ?: return
+        val target = cur.messages.firstOrNull { it.id == messageId } ?: return
+        val nextMsg = MessageVersionHelper.deleteActiveVersion(target)
+        if (nextMsg == target) return
+        val updated = cur.copy(
+            messages = cur.messages.map { if (it.id == messageId) nextMsg else it },
+            updatedAt = System.currentTimeMillis(),
+        )
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+        toast.value = "已删除当前回复版本"
     }
 
     /** S1：仅编辑消息文本（不触发重新发送） */
@@ -620,13 +762,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast.value = "已创建会话分支"
     }
 
-    /** B4 / #94 P1：换模型重答（切换指定 providerId/modelId 并从对应提问重新生成，支持 msgId 为 user 或 assistant） */
+    /** B4 / #94 P1 / Wave 10：换模型重答（切换指定 providerId/modelId 并保留既有回复作为可切换版本） */
     fun regenerateWithModel(msgId: String, providerId: String, modelId: String) {
         val s = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，稍后重试"; return }
         stopArena()
         val userIdx = resolveRegenerateUserIndex(s.messages, msgId)
         if (userIdx < 0) { toast.value = "前面没有可重发的提问"; return }
+        val backup = buildRegenerateBackup(s, msgId, userIdx)
         val kept = s.messages.take(userIdx + 1)
         val updated = s.copy(
             providerId = providerId,
@@ -645,6 +788,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             updated,
             targetMsg.content,
             expandMentionsForMsgId = if (targetMsg.llmContent == null && targetMsg.content.contains('@')) targetMsg.id else null,
+            regenerateBackup = backup,
         )
     }
 
@@ -727,6 +871,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val c = runCatching { checkpointRepo.list() }.getOrDefault(emptyList())
                 _assistantPresets.value = runCatching { assistantPresetRepo.list() }
                     .getOrDefault(AssistantPresetRepo.BUILTIN_PRESETS)
+                _ragStats.value = runCatching { workspaceRagIndex().getStats() }
+                    .getOrDefault(RagIndexStats(0, 0, 0L))
                 Triple(s, p, c)
             }
             initialSessionsLoaded.set(true)
@@ -742,9 +888,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun startAgent(session: ChatSession, expandMentionsForMsgId: String? = null) {
+    private fun startAgent(
+        session: ChatSession,
+        expandMentionsForMsgId: String? = null,
+        regenerateBackup: RegenerateBackup? = null,
+    ) {
         _lastRunFailure.value = null
         val startGen = sessionGen[session.id] ?: 0L
+        val baseMessageCount = session.messages.size
         lateinit var myJob: Job
         myJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             var lastSave = 0L
@@ -931,6 +1082,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 context = getApplication(),
                                 title = finalSession.title.ifBlank { "对话已完成" },
                                 snippet = snippet.ifBlank { "点击返回查看回复" },
+                            )
+                        }
+                    }
+                    // Wave 10：再生版本挂载或 0-token 失败/取消无损恢复原回复
+                    if (regenerateBackup != null) {
+                        val addedMessages = if (finalSession.messages.size > baseMessageCount) {
+                            finalSession.messages.subList(baseMessageCount, finalSession.messages.size)
+                        } else {
+                            emptyList()
+                        }
+                        val lastNewAssistant = addedMessages.lastOrNull { it.role == "assistant" }
+                        if (lastNewAssistant == null && regenerateBackup.priorTail.isNotEmpty()) {
+                            finalSession = finalSession.copy(
+                                messages = finalSession.messages + regenerateBackup.priorTail,
+                                contextBoundaryMsgId = regenerateBackup.priorBoundaryMsgId ?: finalSession.contextBoundaryMsgId,
+                            )
+                        } else if (lastNewAssistant != null && regenerateBackup.priorVersions.isNotEmpty()) {
+                            val versioned = MessageVersionHelper.attachNewVersion(
+                                lastNewAssistant,
+                                regenerateBackup.priorVersions,
+                            )
+                            finalSession = finalSession.copy(
+                                messages = finalSession.messages.map { if (it.id == lastNewAssistant.id) versioned else it },
                             )
                         }
                     }
@@ -1872,6 +2046,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteProvider(id: String) {
+        _providerHealthMap.value = _providerHealthMap.value - id
         viewModelScope.launch {
             settingsRepo.update { s -> s.copy(providers = s.providers.filter { it.id != id }) }
         }
@@ -2020,6 +2195,244 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ttsAutoReadReplies = autoRead ?: s.ttsAutoReadReplies,
             )
         }
+    }
+
+    // ============ Wave 10：工作区离线知识库、会话级推理控制、线路体检/容灾与成品落盘 ============
+
+    private fun workspaceRagIndex(): WorkspaceRagIndex = RagTools.getIndex(
+        workspaceRoot = workspaceRepo.root,
+        filesDir = getApplication<Application>().filesDir,
+    )
+
+    /** Wave 10：切换当前会话自动检索 @知识库 开关（纯元数据变更，严禁 bumpGen） */
+    fun setSessionWorkspaceRagEnabled(enabled: Boolean) {
+        val cur = _activeSession.value ?: return
+        if (cur.workspaceRagEnabled != enabled) {
+            val updated = cur.copy(
+                workspaceRagEnabled = enabled,
+                updatedAt = System.currentTimeMillis(),
+            )
+            _activeSession.value = updated
+            updateSessionsCache(updated)
+            if (runningSessionId != updated.id) {
+                saveSessionBg(updated)
+            }
+        }
+        if (enabled && _ragStats.value.indexedFileCount == 0 && !_ragIndexing.value) {
+            rebuildWorkspaceRagIndex(force = false)
+        }
+    }
+
+    /** Wave 10：在 Dispatchers.IO 重建或增量刷新离线 BM25 工作区知识库索引 */
+    fun rebuildWorkspaceRagIndex(force: Boolean = true) {
+        if (!_ragIndexing.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                val stats = withContext(Dispatchers.IO) {
+                    workspaceRagIndex().rebuildIndex(force = force)
+                }
+                _ragStats.value = stats
+                toast.value = "知识库索引完成：${stats.indexedFileCount} 个文件 · ${stats.totalChunks} 个片段"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                DebugLog.w("RAG", "rebuildWorkspaceRagIndex failed: ${e.message}", e)
+                toast.value = "知识库索引失败：${e.message ?: "未知错误"}"
+            } finally {
+                _ragIndexing.value = false
+            }
+        }
+    }
+
+    /** Wave 10：在 Dispatchers.IO 执行工作区知识库测试检索并刷新统计 */
+    suspend fun searchWorkspaceRag(query: String, topK: Int = 6): List<RagHit> = withContext(Dispatchers.IO) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return@withContext emptyList()
+        val idx = workspaceRagIndex()
+        val currentStats = try {
+            idx.getStats()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            RagIndexStats(0, 0, 0L)
+        }
+        if (currentStats.indexedFileCount == 0) {
+            val rebuilt = try {
+                idx.rebuildIndex(force = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                currentStats
+            }
+            _ragStats.value = rebuilt
+        } else {
+            _ragStats.value = currentStats
+        }
+        val hits = try {
+            idx.search(clean, topK = topK.coerceIn(1, 20))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            DebugLog.w("RAG", "searchWorkspaceRag failed: ${e.message}", e)
+            emptyList()
+        }
+        val afterStats = try {
+            idx.getStats()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            _ragStats.value
+        }
+        _ragStats.value = afterStats
+        hits
+    }
+
+    /** Wave 10：设置当前会话推理强度覆盖（null=跟随全局；非空时自动关闭旧 deepThink 避免冲突，严禁 bumpGen） */
+    fun setSessionReasoningEffort(effortOverride: String?) {
+        val cur = _activeSession.value ?: return
+        val normalized = effortOverride?.let { normalizeReasoningEffortLevel(it).ifBlank { null } }
+        val nextDeepThink = if (normalized != null) false else cur.deepThink
+        if (cur.reasoningEffortOverride == normalized && cur.deepThink == nextDeepThink) return
+        val updated = cur.copy(
+            reasoningEffortOverride = normalized,
+            deepThink = nextDeepThink,
+            updatedAt = System.currentTimeMillis(),
+        )
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        if (runningSessionId != updated.id) {
+            saveSessionBg(updated)
+        }
+    }
+
+    /** Wave 10：设置当前会话思考预算覆盖（1024..64000，null=自动默认，严禁 bumpGen） */
+    fun setSessionThinkingBudget(budgetOverride: Int?) {
+        val cur = _activeSession.value ?: return
+        val clamped = budgetOverride?.coerceIn(1024, 64_000)
+        if (cur.thinkingBudgetOverride == clamped) return
+        val updated = cur.copy(
+            thinkingBudgetOverride = clamped,
+            updatedAt = System.currentTimeMillis(),
+        )
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        if (runningSessionId != updated.id) {
+            saveSessionBg(updated)
+        }
+    }
+
+    /** Wave 10：批量并行巡检全部 API 提供商健康状态与延迟 */
+    fun checkAllProvidersHealth() {
+        if (!_providerHealthChecking.compareAndSet(false, true)) return
+        val providers = latestSettings.providers
+        val proxyUrl = latestSettings.globalProxyUrl
+        if (providers.isEmpty()) {
+            _providerHealthChecking.value = false
+            toast.value = "暂无已配置的 API 提供商"
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val results = withContext(Dispatchers.IO) {
+                    ProviderHealthChecker.checkAll(providers, globalProxyUrl = proxyUrl)
+                }
+                _providerHealthMap.value = results
+                val ok = results.values.count {
+                    it.status == ProviderHealthStatus.OK || it.status == ProviderHealthStatus.SLOW
+                }
+                val err = results.values.count {
+                    it.status == ProviderHealthStatus.AUTH_ERROR || it.status == ProviderHealthStatus.UNREACHABLE
+                }
+                toast.value = "体检完成：$ok 可用 · $err 异常"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                DebugLog.w("Health", "checkAllProvidersHealth failed: ${e.message}", e)
+                toast.value = "体检失败：${e.message ?: "未知错误"}"
+            } finally {
+                _providerHealthChecking.value = false
+            }
+        }
+    }
+
+    /** Wave 10：单点探测指定 API 提供商健康状态与延迟 */
+    fun checkSingleProviderHealth(providerId: String) {
+        val provider = latestSettings.providers.firstOrNull { it.id == providerId } ?: return
+        val proxyUrl = latestSettings.globalProxyUrl
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    ProviderHealthChecker.checkSingle(provider, globalProxyUrl = proxyUrl)
+                }
+                _providerHealthMap.value = _providerHealthMap.value + (provider.id to result)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                DebugLog.w("Health", "checkSingleProviderHealth failed id=$providerId: ${e.message}", e)
+            }
+        }
+    }
+
+    /** Wave 10：保存零 Token 自动容灾备用线路链 */
+    fun updateFallbackRoutes(routes: List<FallbackRoute>) {
+        val cleaned = routes
+            .map { FallbackRoute(it.providerId.trim(), it.modelId.trim()) }
+            .filter { it.providerId.isNotEmpty() && it.modelId.isNotEmpty() }
+            .distinct()
+        saveSettings { it.copy(fallbackRoutes = cleaned) }
+        toast.value = "已保存 ${cleaned.size} 条备用线路"
+    }
+
+    /** Wave 10：将 Artifact Studio 成品安全落盘到工作区 `artifacts/<name>`（防穿越、自动去重防覆写） */
+    fun saveArtifactToWorkspace(artifact: ChatArtifact, fileName: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val safeName = sanitizeArtifactLeafName(fileName, artifact)
+                    val artifactsDir = File(workspaceRepo.root.canonicalFile, "artifacts").apply { mkdirs() }
+                    val uniqueName = resolveUniqueArtifactFileName(artifactsDir, safeName)
+                    val relPath = "artifacts/$uniqueName"
+                    workspaceRepo.writeTextFile(relPath, artifact.content).getOrThrow()
+                    relPath
+                }
+            }
+            res.fold(
+                onSuccess = { relPath ->
+                    toast.value = "已保存到工作区：$relPath"
+                },
+                onFailure = { e ->
+                    toast.value = "保存成品失败：${e.message ?: "未知错误"}"
+                },
+            )
+        }
+    }
+
+    private fun sanitizeArtifactLeafName(rawName: String, artifact: ChatArtifact): String {
+        val fallback = ArtifactExtractor.suggestedFileName(artifact)
+        val leaf = rawName
+            .replace('\\', '/')
+            .substringAfterLast('/')
+            .filter { it.code >= 0x20 && it.code != 0x7F }
+            .replace(Regex("[:*?\"<>|]"), "_")
+            .replace("..", "_")
+            .trim()
+            .trimStart('.')
+            .take(80)
+        return if (leaf.isEmpty() || leaf == "." || leaf == "..") fallback else leaf
+    }
+
+    private fun resolveUniqueArtifactFileName(dir: File, baseName: String): String {
+        if (!File(dir, baseName).exists()) return baseName
+        val dot = baseName.lastIndexOf('.')
+        val stem = if (dot > 0) baseName.substring(0, dot) else baseName
+        val ext = if (dot > 0) baseName.substring(dot) else ""
+        var n = 2
+        while (n < 10_000) {
+            val candidate = "${stem}_$n$ext"
+            if (!File(dir, candidate).exists()) return candidate
+            n++
+        }
+        return "${stem}_${System.currentTimeMillis()}$ext"
     }
 
     fun saveSettings(transform: (AppSettings) -> AppSettings) {

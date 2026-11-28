@@ -42,6 +42,43 @@ data class ChatTurn(
 
 data class ImagePart(val mime: String, val base64: String)
 
+/** Wave 10 推理强度与自定义思考预算参数（供 Provider / Gateway / AgentEngine 透传，全部默认兼容旧调用） */
+data class LlmReasoningConfig(
+    val effort: String = "",
+    val thinkingBudgetOverride: Int? = null,
+)
+
+/** 规范化推理等级字符串（空串表示继承默认，`"off"` 表示显式关闭思考） */
+fun normalizeReasoningEffortLevel(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    null, "", "default", "auto", "inherit" -> ""
+    "off", "none", "disabled", "false", "0" -> "off"
+    "minimal", "min" -> "minimal"
+    "low" -> "low"
+    "medium", "med" -> "medium"
+    "high" -> "high"
+    "xhigh", "extra_high", "very_high" -> "xhigh"
+    "max" -> "max"
+    "ultra" -> "ultra"
+    else -> ""
+}
+
+/**
+ * 解析单次请求的生效推理强度：
+ * - 会话级 [sessionEffortOverride] 最高优先级（显式 `"off"` 可压制全局设置与旧 `deepThink`）；
+ * - 其次兼容旧 `deepThink = true`（映射 `"high"`）；
+ * - 否则继承全局 [globalEffort]。
+ */
+fun resolveEffectiveReasoningEffort(
+    sessionEffortOverride: String?,
+    sessionDeepThink: Boolean,
+    globalEffort: String,
+): String {
+    val overrideNorm = normalizeReasoningEffortLevel(sessionEffortOverride)
+    if (overrideNorm.isNotEmpty()) return overrideNorm
+    if (sessionDeepThink) return "high"
+    return normalizeReasoningEffortLevel(globalEffort)
+}
+
 sealed interface StreamEvent {
     data class Usage(val inputTokens: Long, val outputTokens: Long, val cachedTokens: Long) : StreamEvent
     data class Delta(val text: String) : StreamEvent

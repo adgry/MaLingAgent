@@ -57,6 +57,7 @@ object ToolsetProfiles {
 
     private val LIGHT_OFFICE_TOOLS: Set<String> = setOf(
         "fs_read", "fs_write", "fs_list", "fs_find", "fs_grep", "fs_mkdir", "fs_rename",
+        "workspace_rag_search",
         "web_search", "browser_render", "http_request",
         "memory_save", "memory_read", "skill_list", "skill_read",
     )
@@ -66,7 +67,8 @@ object ToolsetProfiles {
         "fs_read", "fs_write", "fs_list", "fs_delete",
         "fs_copy", "fs_move", "fs_mkdir", "fs_rename", "fs_grep", "fs_find",
         "fs_chmod", "fs_tail", "fs_head", "fs_stat", "fs_wc",
-        // 沙盒、终端、SSH、搜索、记忆与技能
+        // 工作区知识库、沙盒、终端、SSH、搜索、记忆与技能
+        "workspace_rag_search",
         "linux_exec", "shell_exec", "python_run", "node_run",
         "sandbox_pkg_install", "pipeline_run", "bg_list", "bg_kill",
         "ssh_exec", "web_search",

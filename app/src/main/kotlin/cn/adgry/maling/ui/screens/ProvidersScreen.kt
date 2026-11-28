@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -62,6 +63,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -81,6 +87,9 @@ import cn.adgry.maling.data.ProviderType
 import cn.adgry.maling.provider.ModelKind
 import cn.adgry.maling.provider.ModelRegistry
 import cn.adgry.maling.provider.ProviderGateway
+import cn.adgry.maling.provider.ProviderHealthResult
+import cn.adgry.maling.provider.ProviderHealthStatus
+import cn.adgry.maling.ui.components.FallbackRouteSheet
 import cn.adgry.maling.ui.components.ModelLogo
 import cn.adgry.maling.util.ProxySupport
 import cn.adgry.maling.util.describe
@@ -93,19 +102,73 @@ import kotlinx.coroutines.launch
 @Composable
 fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     val settings by vm.settings.collectAsState(initial = AppSettings())
+    val providerHealthMap by vm.providerHealthMap.collectAsState()
+    val providerHealthChecking by vm.providerHealthChecking.collectAsState()
+    val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
+
     var editing by remember { mutableStateOf<ProviderConfig?>(null) }
     var creating by remember { mutableStateOf(false) }
     var capsEditing by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<ProviderConfig?>(null) }
+    var showFallbackSheet by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("API 提供商") },
+                title = {
+                    Text(
+                        text = "API 提供商",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     if (onBack != null) {
                         IconButton(onClick = onBack) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+                        }
+                    }
+                },
+                actions = {
+                    TextButton(
+                        enabled = !providerHealthChecking && settings.providers.isNotEmpty(),
+                        onClick = { vm.checkAllProvidersHealth() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        if (providerHealthChecking) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("体检中", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        } else {
+                            Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("一键体检", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                    }
+                    TextButton(
+                        onClick = { showFallbackSheet = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Icon(Icons.Filled.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("备用线路", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        if (settings.fallbackRoutes.isNotEmpty()) {
+                            Spacer(Modifier.width(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                            ) {
+                                Text(
+                                    text = settings.fallbackRoutes.size.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
                         }
                     }
                 },
@@ -200,6 +263,17 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    val health = providerHealthMap[p.id]
+                                    if (health != null) {
+                                        Spacer(Modifier.height(6.dp))
+                                        ProviderHealthBadgeRow(
+                                            result = health,
+                                            isDarkTheme = isDarkTheme,
+                                            detailColor = cardSubtleColor,
+                                            enabled = !providerHealthChecking,
+                                            onPing = { vm.checkSingleProviderHealth(p.id) },
+                                        )
+                                    }
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text(
@@ -209,6 +283,13 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                     )
                                     Text("模型", style = MaterialTheme.typography.labelSmall, color = cardSubtleColor)
                                     Row {
+                                        IconButton(
+                                            enabled = !providerHealthChecking,
+                                            onClick = { vm.checkSingleProviderHealth(p.id) },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(Icons.Filled.Speed, "探测连通性", Modifier.size(18.dp))
+                                        }
                                         IconButton(onClick = { vm.setDefaultProvider(p.id) }, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Filled.CheckCircle, "设为默认", Modifier.size(18.dp))
                                         }
@@ -280,6 +361,83 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     capsEditing?.let { m ->
         ModelCapsDialog(model = m, vm = vm, onDismiss = { capsEditing = null })
+    }
+
+    if (showFallbackSheet) {
+        FallbackRouteSheet(
+            providers = settings.providers,
+            fallbackRoutes = settings.fallbackRoutes,
+            onSaveRoutes = { vm.updateFallbackRoutes(it) },
+            onDismiss = { showFallbackSheet = false },
+        )
+    }
+}
+
+@Composable
+private fun ProviderHealthBadgeRow(
+    result: ProviderHealthResult,
+    isDarkTheme: Boolean,
+    detailColor: Color,
+    enabled: Boolean,
+    onPing: () -> Unit,
+) {
+    val label = when (result.status) {
+        ProviderHealthStatus.OK -> "✓ ${result.latencyMs ?: 0}ms"
+        ProviderHealthStatus.SLOW -> "慢 ${result.latencyMs ?: 0}ms"
+        ProviderHealthStatus.AUTH_ERROR -> "密钥异常"
+        ProviderHealthStatus.UNREACHABLE -> "不可达"
+        ProviderHealthStatus.DISABLED -> "已停用"
+    }
+    val (bg, fg) = when (result.status) {
+        ProviderHealthStatus.OK -> if (isDarkTheme) {
+            Color(0xFF14532D) to Color(0xFF86EFAC)
+        } else {
+            Color(0xFFDCFCE7) to Color(0xFF166534)
+        }
+        ProviderHealthStatus.SLOW -> if (isDarkTheme) {
+            Color(0xFF78350F) to Color(0xFFFDE68A)
+        } else {
+            Color(0xFFFEF3C7) to Color(0xFF92400E)
+        }
+        ProviderHealthStatus.AUTH_ERROR, ProviderHealthStatus.UNREACHABLE ->
+            MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+        ProviderHealthStatus.DISABLED ->
+            MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val showInlineDetail = (result.status == ProviderHealthStatus.AUTH_ERROR ||
+        result.status == ProviderHealthStatus.UNREACHABLE) && result.detail.isNotBlank()
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = bg,
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(enabled = enabled, onClick = onPing),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = fg,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        }
+        if (showInlineDetail) {
+            Text(
+                text = result.detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = detailColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
     }
 }
 

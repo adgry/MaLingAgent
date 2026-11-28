@@ -891,6 +891,11 @@ fun InputBar(
     onOpenContextInspector: () -> Unit = {},
     onAnnotateAttachment: (ChatAttachment) -> Unit = {},
     onStartArena: (() -> Unit)? = null,
+    workspaceRagEnabled: Boolean = false,
+    onOpenKnowledgeBase: (() -> Unit)? = null,
+    sessionEffortOverride: String? = null,
+    thinkingBudgetOverride: Int? = null,
+    onSessionEffortOverride: ((String?) -> Unit)? = null,
 ) {
     val effortLevels = remember {
         listOf(
@@ -903,16 +908,57 @@ fun InputBar(
             "ultra" to "Ultra",
         )
     }
-    val effortShort = remember(effort) {
-        when (effort.lowercase()) {
-            "" -> "推理"
-            "low" -> "推理·Low"
-            "medium" -> "推理·Med"
-            "high" -> "推理·High"
-            "xhigh" -> "推理·xHigh"
-            "max" -> "推理·Max"
-            "ultra" -> "推理·Ultra"
-            else -> "推理·$effort"
+    val sessionEffortLevels = remember {
+        listOf<Pair<String?, String>>(
+            null to "跟随全局",
+            "off" to "关",
+            "minimal" to "极简",
+            "low" to "低",
+            "medium" to "中",
+            "high" to "高",
+            "xhigh" to "极高",
+            "max" to "极限",
+        )
+    }
+    fun shortEffortLabel(level: String): String = when (level.lowercase()) {
+        "off" -> "关"
+        "minimal" -> "极简"
+        "low" -> "低"
+        "medium" -> "中"
+        "high" -> "高"
+        "xhigh" -> "极高"
+        "max" -> "极限"
+        "ultra" -> "Ultra"
+        else -> level
+    }
+    val effortShort = remember(effort, sessionEffortOverride, thinkingBudgetOverride, onSessionEffortOverride != null) {
+        if (onSessionEffortOverride != null) {
+            val budgetTag = thinkingBudgetOverride?.takeIf { it > 0 }?.let { b ->
+                if (!sessionEffortOverride.equals("off", ignoreCase = true)) {
+                    if (b >= 1024 && b % 1024 == 0) "·${b / 1024}k" else "·$b"
+                } else {
+                    ""
+                }
+            }.orEmpty()
+            when {
+                sessionEffortOverride == null -> {
+                    val g = effort.trim().lowercase()
+                    if (g.isEmpty() || g == "off") "推理$budgetTag" else "推理·${shortEffortLabel(g)}$budgetTag"
+                }
+                sessionEffortOverride.equals("off", ignoreCase = true) -> "推理·关"
+                else -> "推理·${shortEffortLabel(sessionEffortOverride)}$budgetTag"
+            }
+        } else {
+            when (effort.lowercase()) {
+                "" -> "推理"
+                "low" -> "推理·Low"
+                "medium" -> "推理·Med"
+                "high" -> "推理·High"
+                "xhigh" -> "推理·xHigh"
+                "max" -> "推理·Max"
+                "ultra" -> "推理·Ultra"
+                else -> "推理·$effort"
+            }
         }
     }
 
@@ -1020,7 +1066,7 @@ fun InputBar(
                 }
             }
 
-            // 第二行：功能快捷条（联网搜索开关 / 提示词模板 / 推理档位展开）
+            // 第二行：功能快捷条（联网搜索开关 / @知识库 / 提示词模板 / 推理档位展开 / 上下文 / 对比）
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1056,6 +1102,36 @@ fun InputBar(
                     }
                 }
 
+                // W10-2 离线工作区知识库快捷入口（高亮表示当前会话已开启本地 BM25 检索）
+                if (onOpenKnowledgeBase != null) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (workspaceRagEnabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = if (workspaceRagEnabled) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)) else null,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { onOpenKnowledgeBase() },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Description,
+                                "工作区知识库",
+                                Modifier.size(14.dp),
+                                tint = if (workspaceRagEnabled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                if (workspaceRagEnabled) "@知识库已开" else "@知识库",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (workspaceRagEnabled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1082,11 +1158,18 @@ fun InputBar(
                     }
                 }
 
-                val effortActive = effort.isNotBlank() || reasoningExpanded
+                val effectiveEffort = if (onSessionEffortOverride != null) {
+                    sessionEffortOverride ?: effort
+                } else {
+                    effort
+                }
+                val effortEnabled = effectiveEffort.isNotBlank() && !effectiveEffort.equals("off", ignoreCase = true)
+                val effortActive = effortEnabled || reasoningExpanded
+                val effortBordered = effortEnabled || (onSessionEffortOverride != null && (sessionEffortOverride != null || thinkingBudgetOverride != null))
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = if (effortActive) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = if (effort.isNotBlank()) BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)) else null,
+                    border = if (effortBordered) BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)) else null,
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .clickable { onToggleReasoning() },
@@ -1100,7 +1183,7 @@ fun InputBar(
                             Icons.Filled.Psychology,
                             if (reasoningExpanded) "收起推理档位" else "展开推理档位",
                             Modifier.size(14.dp),
-                            tint = if (effortActive) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (effortActive) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
                             effortShort,
@@ -1183,20 +1266,43 @@ fun InputBar(
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 5.dp),
                 ) {
-                    effortLevels.forEach { (lv, label) ->
-                        val sel = effort.equals(lv, ignoreCase = true)
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
-                                .clickable { onEffort(lv) }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Text(
-                                label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                    if (onSessionEffortOverride != null) {
+                        sessionEffortLevels.forEach { (lv, label) ->
+                            val sel = if (lv == null) {
+                                sessionEffortOverride == null
+                            } else {
+                                sessionEffortOverride.equals(lv, ignoreCase = true)
+                            }
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
+                                    .clickable { onSessionEffortOverride(lv) }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    } else {
+                        effortLevels.forEach { (lv, label) ->
+                            val sel = effort.equals(lv, ignoreCase = true)
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
+                                    .clickable { onEffort(lv) }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }

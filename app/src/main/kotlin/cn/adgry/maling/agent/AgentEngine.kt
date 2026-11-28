@@ -2,19 +2,24 @@ package cn.adgry.maling.agent
 
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.FallbackRoute
 import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.data.KeyRotator
 import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
+import cn.adgry.maling.data.WorkspaceRagIndex
 import cn.adgry.maling.provider.ChatTurn
 import cn.adgry.maling.provider.ImagePart
 import cn.adgry.maling.provider.McpClient
 import cn.adgry.maling.provider.ModelRegistry
 import cn.adgry.maling.provider.ProviderGateway
 import cn.adgry.maling.provider.StreamEvent
+import cn.adgry.maling.provider.resolveEffectiveReasoningEffort
 import cn.adgry.maling.provider.streamPost
 import cn.adgry.maling.tools.BuiltinTools
+import cn.adgry.maling.tools.RagTools
 import cn.adgry.maling.util.JsonArg
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -180,7 +185,7 @@ class AgentEngine(
         onUpdate: (ChatSession) -> Unit,
     ) {
         val s = settings()
-        val provider = s.providers.find { it.id == session.providerId && it.enabled }
+        var activeProvider = s.providers.find { it.id == session.providerId && it.enabled }
             ?: s.providers.firstOrNull { it.enabled && it.enabledModels.isNotEmpty() }
             ?: run {
                 val msg = "未配置 API 提供商，请到「提供商」页添加并拉取模型"
@@ -188,8 +193,8 @@ class AgentEngine(
                 events.emit(UiEvent.Error(msg))
                 return
             }
-        val chatModels = provider.enabledModels.filter { ModelRegistry.isChatModel(it) }
-        val model = session.modelId?.takeIf { chatModels.contains(it) }
+        val chatModels = activeProvider.enabledModels.filter { ModelRegistry.isChatModel(it) }
+        var activeModel = session.modelId?.takeIf { chatModels.contains(it) }
             ?: chatModels.firstOrNull()
             ?: run {
                 val msg = "该提供商没有可用的聊天模型（生图、视频及其他非聊天模型不能作为聊天主模型）"
@@ -256,8 +261,7 @@ class AgentEngine(
             }
         }
         // 无 TOOL 能力的已知模型不携带 tools（防 400）；提前计算供提示词门控与出站工具轮次展平共用
-        val supportsTools = ModelRegistry.supportsTools(model)
-        val effectiveSchemas = if (supportsTools) toolSchemas else emptyList()
+        val supportsTools = ModelRegistry.supportsTools(activeModel)
 
         // 提示词优先级：会话角色卡/会话自定义设定 > 全局自定义（设置页导入/编辑）> 内置默认
         val builtinPrompt = builtinSystemPrompt(s.jianshangMode)
@@ -299,6 +303,26 @@ class AgentEngine(
                 }
             }
         } else ""
+        // Wave 10：会话启用 @知识库 时，基于最新用户消息执行本地离线 BM25 检索并注入带引用标注的片段
+        val workspaceRagSection = if (session.workspaceRagEnabled) {
+            val ragQuery = extractLatestUserQuery(session.messages, session.contextBoundaryMsgId)
+            if (ragQuery.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    try {
+                        buildWorkspaceRagSection(
+                            index = RagTools.getIndex(),
+                            query = ragQuery,
+                            topK = 6,
+                            maxChars = MAX_WORKSPACE_RAG_INJECT_CHARS,
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                }
+            } else ""
+        } else ""
 
         val extraSys = session.messages
             .filter { it.role == "system" && it.content.isNotBlank() }
@@ -313,10 +337,16 @@ class AgentEngine(
             webSearch = shouldInjectWebSearchGuidance(session.webSearch, effectiveTools, supportsTools),
             safetyBoundary = s.safetyBoundary,
             pinnedFilesSection = pinnedFilesSection,
+            workspaceRagSection = workspaceRagSection,
         )
 
-        val effort = if (session.deepThink) "high" else s.reasoningEffort
-        val httpClient = ProviderGateway.httpClient(provider, s.globalProxyUrl)
+        val effort = resolveEffectiveReasoningEffort(
+            sessionEffortOverride = session.reasoningEffortOverride,
+            sessionDeepThink = session.deepThink,
+            globalEffort = s.reasoningEffort,
+        )
+        val budgetOverride = session.thinkingBudgetOverride
+        var activeHttpClient = ProviderGateway.httpClient(activeProvider, s.globalProxyUrl)
 
         var current = session
         var lastToolSig = ""
@@ -349,7 +379,7 @@ class AgentEngine(
                         "user" -> {
                             val c = (m.llmContent ?: m.content)
                             // 视觉模型：把随消息发送的图片读成 base64 附带；非视觉模型仅保留文本中的图片提示
-                            val imgs = if (m.imagePaths.isNotEmpty() && ModelRegistry.lookup(model).vision) {
+                            val imgs = if (m.imagePaths.isNotEmpty() && ModelRegistry.lookup(activeModel).vision) {
                                 withContext(Dispatchers.IO) {
                                     m.imagePaths.mapNotNull { rel ->
                                         try {
@@ -388,28 +418,30 @@ class AgentEngine(
                 // #102 P1 #7 + Wave 9 (#131 P1 #4)：
                 // - allowTools=true：安全配对工具调用并归一化相邻同角色轮次；
                 // - allowTools=false（chat_only 或无工具模型）：将历史 toolCalls/tool 轮次展平为纯文本摘要，防严格后端 HTTP 400
+                var routeSchemas = if (ModelRegistry.supportsTools(activeModel)) toolSchemas else emptyList()
                 val (sanitizedConv, sanitizedPinnedIndices) = buildOutboundConvTurns(
                     rawConvTurns = rawConvTurns,
                     rawPinnedConvIndices = rawPinnedConvIndices,
-                    allowTools = effectiveSchemas.isNotEmpty(),
+                    allowTools = routeSchemas.isNotEmpty(),
                 )
-                var turns: List<ChatTurn> = listOf(ChatTurn("system", systemPrompt)) + sanitizedConv
+                var baseTurns: List<ChatTurn> = listOf(ChatTurn("system", systemPrompt)) + sanitizedConv
 
                 // 自动压缩：按会话上下文档位（覆盖或模型上限）的 65% 触发，绝不拆散 assistant(toolCalls)+tool 对且豁免钉选消息
                 if (s.autoCompact) {
                     val ctxLimit = (current.contextOverride.takeIf { it > 0 }
-                        ?: ModelRegistry.lookup(model).contextLength
+                        ?: ModelRegistry.lookup(activeModel).contextLength
                         ?: 128_000)
-                    val estTokens = estimateTurnsTokens(turns)
+                    val estTokens = estimateTurnsTokens(baseTurns)
                     if (estTokens > (ctxLimit * AUTO_COMPACT_TRIGGER_RATIO).toLong()) {
-                        turns = compactTurnsSafe(
-                            turns = turns,
+                        baseTurns = compactTurnsSafe(
+                            turns = baseTurns,
                             keepHeadGroups = 2,
                             keepTailGroups = 4,
                             pinnedConvTurnIndices = sanitizedPinnedIndices,
                         )
                     }
                 }
+                var activeTurns: List<ChatTurn> = baseTurns
 
                 val assistantId = UUID.randomUUID().toString()
                 lastAssistantId = assistantId
@@ -418,7 +450,7 @@ class AgentEngine(
                     messages = current.messages + Message(
                         id = assistantId,
                         role = "assistant",
-                        model = model,
+                        model = activeModel,
                         timestamp = System.currentTimeMillis(),
                     )
                 )
@@ -431,27 +463,35 @@ class AgentEngine(
                 var firstTokMs = 0L
                 var turnT0 = System.currentTimeMillis()
 
-                fun buildRequest(toolsList: List<JsonObject>, effortVal: String): Pair<okhttp3.Request, String> {
+                fun buildRequest(
+                    routeProvider: ProviderConfig,
+                    routeModel: String,
+                    routeTurns: List<ChatTurn>,
+                    toolsList: List<JsonObject>,
+                    effortVal: String,
+                    budgetValArg: Int?,
+                ): Pair<okhttp3.Request, String> {
                     val req = ProviderGateway.chatRequest(
-                        p = provider,
-                        model = model,
+                        p = routeProvider,
+                        model = routeModel,
                         systemPrompt = systemPrompt,
-                        turns = turns,
+                        turns = routeTurns,
                         tools = toolsList,
                         stream = true,
                         reasoningEffort = effortVal,
                         temperature = current.temperature,
                         topP = current.topP,
                         maxTokens = current.maxTokens,
+                        thinkingBudgetOverride = budgetValArg,
                     )
-                    return req to KeyRotator.lastKey(provider)
+                    return req to KeyRotator.lastKey(routeProvider)
                 }
 
                 fun consume(line: String): ChatSession {
                     val t = System.currentTimeMillis()
                     if (firstTokMs == 0L && streamState.text.isNotEmpty()) firstTokMs = t - turnT0
                     return onLine(
-                        provider = provider,
+                        provider = activeProvider,
                         line = line,
                         state = streamState,
                         assistantId = assistantId,
@@ -467,19 +507,31 @@ class AgentEngine(
                     )
                 }
 
-                // W4-7 请求与重试：0 可见 token 时针对瞬断/5xx/408/529/429 指数退避自动重试（1500ms / 3500ms）；
-                // 已输出部分内容时严禁清屏，完整保留已流出内容并触发 onFailure 供 UI 展示「继续生成」恢复条。
+                // W4-7 / Wave 10 请求、重试与零输出自动备用线路切换：
+                // - 0 可见 token 时针对瞬断/5xx/408/529/429 指数退避自动重试（1500ms / 3500ms）；
+                // - 重试耗尽或主线路致命失败且严格 0 输出（0 正文/0 思考/0 工具调用）时，按序切至 settings.fallbackRoutes；
+                // - 已输出部分内容时严禁清屏或切换线路，完整保留已流出内容并触发 onFailure 供 UI 展示「继续生成」恢复条。
+                val triedRouteKeys = linkedSetOf(activeProvider.id to activeModel)
+                var fallbackCount = 0
                 var attempt = 0
-                var toolsDropped = effectiveSchemas.isEmpty()
+                var toolsDropped = routeSchemas.isEmpty()
                 var eff = effort
+                var budgetVal = budgetOverride
                 var thinkingDropped = false
-                var (request, usedKey) = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
+                var (request, usedKey) = buildRequest(
+                    routeProvider = activeProvider,
+                    routeModel = activeModel,
+                    routeTurns = activeTurns,
+                    toolsList = if (toolsDropped) emptyList() else routeSchemas,
+                    effortVal = eff,
+                    budgetValArg = budgetVal,
+                )
 
                 streamingAssistantId = assistantId
                 while (true) {
                     coroutineContext.ensureActive()
                     val r = try {
-                        streamPost(httpClient, request) { line -> current = consume(line) }
+                        streamPost(activeHttpClient, request) { line -> current = consume(line) }
                         Result.success(Unit)
                     } catch (e: CancellationException) {
                         throw e
@@ -491,7 +543,7 @@ class AgentEngine(
                         onStatus(null)
                         cn.adgry.maling.util.DebugLog.i(
                             "LLM",
-                            "turn done: content=${streamState.text.length}ch thinking=${streamState.think.length}ch toolCalls=${streamState.toolAgg.size} model=$model tools=${if (toolsDropped) 0 else effectiveSchemas.size}",
+                            "turn done: content=${streamState.text.length}ch thinking=${streamState.think.length}ch toolCalls=${streamState.toolAgg.size} model=$activeModel tools=${if (toolsDropped) 0 else routeSchemas.size}",
                         )
                         break
                     }
@@ -507,7 +559,7 @@ class AgentEngine(
                     lastHasPartial = hasVisiblePartial
                     cn.adgry.maling.util.DebugLog.w(
                         "Agent",
-                        "request failed attempt=${attempt + 1} model=$model toolsDropped=$toolsDropped partial=$hasVisiblePartial rawTools=${streamState.toolAgg.size}: $msg",
+                        "request failed attempt=${attempt + 1} model=$activeModel toolsDropped=$toolsDropped partial=$hasVisiblePartial rawTools=${streamState.toolAgg.size}: $msg",
                         err,
                     )
 
@@ -517,6 +569,7 @@ class AgentEngine(
                         onStatus(null)
                         current = current.patch(assistantId) {
                             it.copy(
+                                model = activeModel,
                                 content = streamState.text.toString(),
                                 toolCalls = emptyList(),
                                 inputTokens = inTok,
@@ -534,21 +587,28 @@ class AgentEngine(
                         return
                     }
 
-                    // 0 可见文本但可能已收到半截 tool_call 增量：清理半截 toolCalls 再决策降级/重试/中止
-                    if (streamState.toolAgg.isNotEmpty()) {
+                    // 0 可见文本但可能已收到半截 tool_call 增量：记录用于严格零输出兜底门控，并清理消息上未完成 toolCalls
+                    val emittedToolCallCount = streamState.toolAgg.size
+                    if (emittedToolCallCount > 0) {
                         current = current.patch(assistantId) { it.copy(toolCalls = emptyList()) }
                     }
 
-                    // 0 可见 token 下的 400 兼容性降级（thinking/reasoning → tools）
-                    if (!thinkingDropped && eff.isNotBlank() && msg.contains("HTTP 400") &&
-                        (msg.contains("thinking", ignoreCase = true) || msg.contains("reasoning", ignoreCase = true))
-                    ) {
+                    // 0 可见 token 下的 400 兼容性降级（thinking/enable_thinking/thinking_budget/reasoning_effort → tools）
+                    if (shouldDropThinkingParamsOn400(msg, eff, budgetVal, thinkingDropped)) {
                         thinkingDropped = true
                         eff = ""
-                        cn.adgry.maling.util.DebugLog.w("Agent", "dropping thinking/reasoning param for $model (400) and retrying")
+                        budgetVal = null
+                        cn.adgry.maling.util.DebugLog.w("Agent", "dropping thinking/reasoning param for $activeModel (400) and retrying")
                         streamState.reset()
                         inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
-                        val rebuilt = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
+                        val rebuilt = buildRequest(
+                            routeProvider = activeProvider,
+                            routeModel = activeModel,
+                            routeTurns = activeTurns,
+                            toolsList = if (toolsDropped) emptyList() else routeSchemas,
+                            effortVal = eff,
+                            budgetValArg = budgetVal,
+                        )
                         request = rebuilt.first
                         usedKey = rebuilt.second
                         continue
@@ -556,10 +616,17 @@ class AgentEngine(
                     if (!toolsDropped && msg.contains("HTTP 400")) {
                         toolsDropped = true
                         // 去掉 tools 声明重试时，同步展平历史 toolCalls/tool 轮次，防止严格后端再次 HTTP 400
-                        turns = flattenSystemAndConvTurns(turns)
+                        activeTurns = flattenSystemAndConvTurns(activeTurns)
                         streamState.reset()
                         inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
-                        val rebuilt = buildRequest(emptyList(), eff)
+                        val rebuilt = buildRequest(
+                            routeProvider = activeProvider,
+                            routeModel = activeModel,
+                            routeTurns = activeTurns,
+                            toolsList = emptyList(),
+                            effortVal = eff,
+                            budgetValArg = budgetVal,
+                        )
                         request = rebuilt.first
                         usedKey = rebuilt.second
                         continue
@@ -571,7 +638,7 @@ class AgentEngine(
                             val delayMs = transientRetryDelayMs(attempt)
                             attempt++
                             if (decision == RetryDecision.RETRY_RATE_LIMIT) {
-                                KeyRotator.reportLimit(provider, usedKey)
+                                KeyRotator.reportLimit(activeProvider, usedKey)
                                 cn.adgry.maling.util.DebugLog.i("Agent", "rate limited — key cooled, rotating attempt=$attempt")
                                 onStatus("触发限流，切换密钥重试 $attempt/${TRANSIENT_RETRY_DELAYS_MS.size}…")
                             } else {
@@ -581,6 +648,7 @@ class AgentEngine(
                             inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
                             current = current.patch(assistantId) {
                                 it.copy(
+                                    model = activeModel,
                                     content = "",
                                     thinking = null,
                                     thinkingSignature = null,
@@ -591,14 +659,86 @@ class AgentEngine(
                             }
                             onUpdate(current)
                             kotlinx.coroutines.delay(delayMs)
-                            val rebuilt = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
+                            val rebuilt = buildRequest(
+                                routeProvider = activeProvider,
+                                routeModel = activeModel,
+                                routeTurns = activeTurns,
+                                toolsList = if (toolsDropped) emptyList() else routeSchemas,
+                                effortVal = eff,
+                                budgetValArg = budgetVal,
+                            )
                             request = rebuilt.first
                             usedKey = rebuilt.second
                         }
                         RetryDecision.ABORT_KEEP_PARTIAL, RetryDecision.ABORT_FATAL -> {
+                            // Wave 10：严格零输出故障转移（0 正文、0 思考、0 工具调用），按序切换可用备用线路
+                            val allowFailover = canAttemptFallback(
+                                emittedTextLen = streamState.text.length,
+                                emittedThinkingLen = streamState.think.length,
+                                emittedToolCallCount = emittedToolCallCount,
+                            )
+                            val nextFallback = if (allowFailover) {
+                                resolveFallbackCandidates(
+                                    fallbackRoutes = s.fallbackRoutes,
+                                    providers = s.providers,
+                                    triedRouteKeys = triedRouteKeys,
+                                ).firstOrNull()
+                            } else {
+                                null
+                            }
+                            if (nextFallback != null) {
+                                triedRouteKeys.add(nextFallback.provider.id to nextFallback.modelId)
+                                fallbackCount++
+                                activeProvider = nextFallback.provider
+                                activeModel = nextFallback.modelId
+                                activeHttpClient = ProviderGateway.httpClient(activeProvider, s.globalProxyUrl)
+                                routeSchemas = if (ModelRegistry.supportsTools(activeModel)) toolSchemas else emptyList()
+                                toolsDropped = routeSchemas.isEmpty()
+                                activeTurns = if (toolsDropped) flattenSystemAndConvTurns(baseTurns) else baseTurns
+                                attempt = 0
+                                eff = effort
+                                budgetVal = budgetOverride
+                                thinkingDropped = false
+                                streamState.reset()
+                                inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
+                                val providerLabel = activeProvider.name.ifBlank { activeProvider.id }
+                                cn.adgry.maling.util.DebugLog.w(
+                                    "Agent",
+                                    "zero-token failover #$fallbackCount -> provider=$providerLabel model=$activeModel",
+                                )
+                                onStatus("主线路异常，已自动切至 $activeModel ($providerLabel)")
+                                current = current.patch(assistantId) {
+                                    it.copy(
+                                        model = activeModel,
+                                        content = "",
+                                        thinking = null,
+                                        thinkingSignature = null,
+                                        thinkingMs = 0L,
+                                        thinkStartAt = 0L,
+                                        toolCalls = emptyList(),
+                                    )
+                                }
+                                onUpdate(current)
+                                val rebuilt = buildRequest(
+                                    routeProvider = activeProvider,
+                                    routeModel = activeModel,
+                                    routeTurns = activeTurns,
+                                    toolsList = if (toolsDropped) emptyList() else routeSchemas,
+                                    effortVal = eff,
+                                    budgetValArg = budgetVal,
+                                )
+                                request = rebuilt.first
+                                usedKey = rebuilt.second
+                                continue
+                            }
+
                             streamingAssistantId = null
                             onStatus(null)
-                            val reason = if (attempt > 0) "请求失败（已自动重试 $attempt 次）：$msg" else "请求失败：$msg"
+                            val reason = when {
+                                fallbackCount > 0 -> "请求失败（已尝试 $fallbackCount 条备用线路）：$msg"
+                                attempt > 0 -> "请求失败（已自动重试 $attempt 次）：$msg"
+                                else -> "请求失败：$msg"
+                            }
                             onFailure(reason, false, assistantId)
                             events.emit(UiEvent.Error(reason))
                             onUpdate(current)
@@ -635,9 +775,10 @@ class AgentEngine(
                 }
 
                 if (toolCalls.isEmpty()) {
-                    // 最终回答
+                    // 最终回答（显式记录实际服务模型 activeModel，供 StatsScreen / ModelPricing 精确统计）
                     current = current.patch(assistantId) {
                         it.copy(
+                            model = activeModel,
                             content = streamState.text.toString().ifBlank { "(空回复)" },
                             inputTokens = inTok,
                             outputTokens = outTok,
@@ -653,6 +794,7 @@ class AgentEngine(
 
                 current = current.patch(assistantId) {
                     it.copy(
+                        model = activeModel,
                         content = streamState.text.toString(),
                         toolCalls = toolCalls,
                         inputTokens = inTok,
@@ -1174,6 +1316,98 @@ class AgentEngine(
             return sb.toString()
         }
 
+        internal const val MAX_WORKSPACE_RAG_INJECT_CHARS = 12_000
+        internal const val WORKSPACE_RAG_CITATION_GUIDANCE =
+            "回答时如引用工作区知识库内容，请在对应句尾标注 [来源: 路径#L起-L止]"
+
+        internal data class ResolvedRoute(
+            val provider: ProviderConfig,
+            val modelId: String,
+        )
+
+        /**
+         * Wave 10：解析 0 输出故障转移的可用备用线路候选列表：
+         * - 仅保留 `provider.enabled == true`、合法聊天模型（`ModelRegistry.isChatModel`）且在 `provider.enabledModels` 中；
+         * - 跳过所有已尝试过的 `(providerId, modelId)` 并保持配置顺序去重。
+         */
+        internal fun resolveFallbackCandidates(
+            fallbackRoutes: List<FallbackRoute>,
+            providers: List<ProviderConfig>,
+            triedRouteKeys: Set<Pair<String, String>>,
+        ): List<ResolvedRoute> {
+            if (fallbackRoutes.isEmpty()) return emptyList()
+            val providerById = providers.filter { it.enabled }.associateBy { it.id }
+            val seen = HashSet<Pair<String, String>>(triedRouteKeys)
+            val out = mutableListOf<ResolvedRoute>()
+            for (route in fallbackRoutes) {
+                val pid = route.providerId.trim()
+                val mid = route.modelId.trim()
+                if (pid.isEmpty() || mid.isEmpty()) continue
+                val p = providerById[pid] ?: continue
+                if (!p.enabledModels.contains(mid)) continue
+                if (!ModelRegistry.isChatModel(mid)) continue
+                if (seen.add(pid to mid)) {
+                    out.add(ResolvedRoute(provider = p, modelId = mid))
+                }
+            }
+            return out
+        }
+
+        /** Wave 10：严格零输出门控——仅当 0 正文、0 思考、0 工具调用时允许自动切换备用线路 */
+        internal fun canAttemptFallback(
+            emittedTextLen: Int,
+            emittedThinkingLen: Int,
+            emittedToolCallCount: Int,
+        ): Boolean = emittedTextLen == 0 && emittedThinkingLen == 0 && emittedToolCallCount == 0
+
+        /** Wave 10：判断 HTTP 400 是否由上游不支持思考/推理参数触发，需剥离 effort 与 thinkingBudgetOverride 后重试 */
+        internal fun shouldDropThinkingParamsOn400(
+            errorMessage: String,
+            currentEffort: String,
+            currentBudgetOverride: Int?,
+            alreadyDropped: Boolean,
+        ): Boolean {
+            if (alreadyDropped) return false
+            val hasActiveThinkingParam = currentEffort.isNotBlank() || (currentBudgetOverride != null && currentBudgetOverride > 0)
+            if (!hasActiveThinkingParam) return false
+            if (!errorMessage.contains("HTTP 400", ignoreCase = true)) return false
+            val lower = errorMessage.lowercase()
+            return lower.contains("thinking") ||
+                lower.contains("reasoning") ||
+                lower.contains("budget_tokens") ||
+                lower.contains("enable_thinking") ||
+                lower.contains("thinking_budget")
+        }
+
+        /** Wave 10：提取当前会话有效上下文中最新一条用户消息文本作为 `@知识库` 检索查询 */
+        internal fun extractLatestUserQuery(
+            messages: List<Message>,
+            contextBoundaryMsgId: String? = null,
+        ): String {
+            val active = filterActiveContextMessages(messages, contextBoundaryMsgId)
+            val lastUser = active.lastOrNull { it.role == "user" && it.content.isNotBlank() }
+                ?: messages.lastOrNull { it.role == "user" && !it.excludedFromContext && it.content.isNotBlank() }
+            return lastUser?.content?.trim().orEmpty()
+        }
+
+        /** Wave 10：执行本地离线 BM25 工作区知识库检索并拼装带 `[来源: 路径#L起-L止]` 指引的系统提示词段落 */
+        internal fun buildWorkspaceRagSection(
+            index: WorkspaceRagIndex,
+            query: String,
+            topK: Int = 6,
+            maxChars: Int = MAX_WORKSPACE_RAG_INJECT_CHARS,
+        ): String {
+            val q = query.trim()
+            if (q.isEmpty()) return ""
+            val hits = index.search(q, topK = topK.coerceIn(1, 12))
+            if (hits.isEmpty()) return ""
+            val formatted = index.formatPromptContext(hits, maxChars = maxChars).trim()
+            if (formatted.isEmpty()) return ""
+            return "\n\n【工作区知识库自动检索（@知识库）】\n" +
+                WORKSPACE_RAG_CITATION_GUIDANCE + "\n\n" +
+                formatted
+        }
+
         /**
          * Wave 9 (#131 P1 #4)：仅当模型支持工具且生效工具集含 `skill_read` 时才注入技能目录提示，
          * 避免 `chat_only` 或关闭 `skill_read` 时仍引导模型调用不存在的技能工具。
@@ -1193,7 +1427,7 @@ class AgentEngine(
             supportsTools: Boolean = true,
         ): Boolean = webSearchEnabled && supportsTools && ("web_search" in effectiveTools)
 
-        /** 组装完整系统提示词（包含基础提示词、技能、记忆、固定工作区文件、角色卡/会话 system、前文摘要、联网指引、安全边界） */
+        /** 组装完整系统提示词（包含基础提示词、技能、记忆、固定工作区文件、工作区知识库、角色卡/会话 system、前文摘要、联网指引、安全边界） */
         internal fun buildEffectiveSystemPrompt(
             basePrompt: String,
             skillSection: String = "",
@@ -1203,11 +1437,13 @@ class AgentEngine(
             webSearch: Boolean = false,
             safetyBoundary: Boolean = false,
             pinnedFilesSection: String = "",
+            workspaceRagSection: String = "",
         ): String = buildString {
             append(basePrompt)
             if (skillSection.isNotBlank()) append(skillSection)
             if (memorySection.isNotBlank()) append(memorySection)
             if (pinnedFilesSection.isNotBlank()) append(pinnedFilesSection)
+            if (workspaceRagSection.isNotBlank()) append(workspaceRagSection)
             if (extraSessionSystem.isNotBlank()) append("\n\n").append(extraSessionSystem)
             if (!sessionSummary.isNullOrBlank()) {
                 append("\n\n【历史对话摘要】\n").append(sessionSummary.trim())

@@ -26,6 +26,7 @@ data class ContextBudgetReport(
     val cachedTokensLastTurn: Long,
     val pinnedMessageCount: Int = 0,
     val excludedMessageCount: Int = 0,
+    val workspaceRagEnabled: Boolean = false,
 )
 
 /**
@@ -41,6 +42,7 @@ object ContextBudgetAnalyzer {
     const val KEY_MEMORY = "memory"
     const val KEY_TOOLS = "tools"
     const val KEY_PINNED = "pinned"
+    const val KEY_RAG = "rag"
     const val KEY_SUMMARY = "summary"
     const val KEY_HISTORY = "history"
 
@@ -68,6 +70,10 @@ object ContextBudgetAnalyzer {
 
     /** 联网搜索指引片段的近似 Token 开销 */
     private const val WEB_SEARCH_GUIDANCE_TOKENS = 55L
+
+    /** Wave 10：@知识库引用指引与未传入实时检索正文时的保守估算开销 */
+    const val WORKSPACE_RAG_GUIDANCE_TOKENS = 42L
+    const val WORKSPACE_RAG_ESTIMATED_TOKENS = 600L
 
     /**
      * W6-4：计算实际会注入上下文的固定工作区文件总字节数。
@@ -161,6 +167,7 @@ object ContextBudgetAnalyzer {
         effectiveWindow: Long,
         pinnedWorkspaceBytes: Long = 0L,
         externalToolCount: Int? = null,
+        workspaceRagText: String = "",
     ): ContextBudgetReport {
         val maxWindow = when {
             effectiveWindow > 0L -> effectiveWindow
@@ -200,6 +207,17 @@ object ContextBudgetAnalyzer {
         val safePinnedBytes = pinnedWorkspaceBytes.coerceAtLeast(0L)
         val pinnedTokens = if (safePinnedBytes > 0L) {
             (safePinnedBytes + BYTES_PER_PINNED_TOKEN - 1L) / BYTES_PER_PINNED_TOKEN
+        } else {
+            0L
+        }
+
+        // 4.5 Wave 10：会话自动注入 @知识库 检索片段估算（未启用时为 0，100% 兼容既有统计）
+        val ragTokens = if (session.workspaceRagEnabled) {
+            if (workspaceRagText.isNotBlank()) {
+                estimateTokens(workspaceRagText) + WORKSPACE_RAG_GUIDANCE_TOKENS
+            } else {
+                WORKSPACE_RAG_ESTIMATED_TOKENS
+            }
         } else {
             0L
         }
@@ -245,6 +263,7 @@ object ContextBudgetAnalyzer {
             if (memoryTokens > 0L) add(ContextSlice(label = "长期记忆", tokens = memoryTokens, colorKey = KEY_MEMORY))
             if (toolsTokens > 0L) add(ContextSlice(label = "工具定义", tokens = toolsTokens, colorKey = KEY_TOOLS))
             if (pinnedTokens > 0L) add(ContextSlice(label = "固定文件", tokens = pinnedTokens, colorKey = KEY_PINNED))
+            if (ragTokens > 0L) add(ContextSlice(label = "知识库检索", tokens = ragTokens, colorKey = KEY_RAG))
             if (summaryTokens > 0L) add(ContextSlice(label = "历史摘要", tokens = summaryTokens, colorKey = KEY_SUMMARY))
             if (historyTokens > 0L) add(ContextSlice(label = "对话历史", tokens = historyTokens, colorKey = KEY_HISTORY))
         }
@@ -263,6 +282,7 @@ object ContextBudgetAnalyzer {
             cachedTokensLastTurn = cachedTokensLastTurn,
             pinnedMessageCount = pinnedMessageCount,
             excludedMessageCount = excludedMessageCount,
+            workspaceRagEnabled = session.workspaceRagEnabled,
         )
     }
 
