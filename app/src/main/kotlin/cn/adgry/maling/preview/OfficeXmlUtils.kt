@@ -9,6 +9,7 @@ import org.xml.sax.SAXException
 import org.xml.sax.SAXParseException
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.charset.Charset
 import java.util.Base64
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -39,9 +40,10 @@ object OfficeXmlUtils {
     const val MAX_SPREADSHEET_ROWS = 5_000
     const val MAX_SPREADSHEET_COLS = 100
     const val MAX_PPTX_SLIDES = 120
+    const val NS_RELATIONSHIPS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    const val NS_STRICT_RELATIONSHIPS = "http://purl.oclc.org/ooxml/officeDocument/relationships"
 
     private val HEX_COLOR_REGEX = Regex("^[0-9a-fA-F]{6}$")
-    private val PROLOG_DTD_OR_ENTITY_REGEX = Regex("<!\\s*(DOCTYPE|ENTITY)\\b", RegexOption.IGNORE_CASE)
 
     private val IMAGE_MIME_BY_EXT = mapOf(
         "png" to "image/png",
@@ -350,18 +352,27 @@ $bodyHtml$scriptBlock
 
     fun attr(el: Element, localName: String, preferredPrefix: String? = null): String? {
         val attrs = el.attributes
-        var fallback: String? = null
+        var prefixedFallback: String? = null
+        var unprefixedFallback: String? = null
         for (i in 0 until attrs.length) {
             val node = attrs.item(i)
             val nodeName = node.nodeName
             val local = node.localName ?: nodeName.substringAfter(':')
             if (local == localName) {
                 if (preferredPrefix == null) return node.nodeValue
+                val ns = node.namespaceURI
+                if (preferredPrefix == "r" && (ns == NS_RELATIONSHIPS || ns == NS_STRICT_RELATIONSHIPS)) {
+                    return node.nodeValue
+                }
                 if (nodeName.startsWith("$preferredPrefix:")) return node.nodeValue
-                if (fallback == null) fallback = node.nodeValue
+                if (nodeName.contains(':') || ns != null) {
+                    if (prefixedFallback == null) prefixedFallback = node.nodeValue
+                } else {
+                    if (unprefixedFallback == null) unprefixedFallback = node.nodeValue
+                }
             }
         }
-        return fallback
+        return prefixedFallback ?: unprefixedFallback
     }
 
     fun childElements(parent: Element): List<Element> {
@@ -454,38 +465,75 @@ $bodyHtml$scriptBlock
         return bytes
     }
 
-    private fun hasDtdOrEntityInProlog(bytes: ByteArray): Boolean {
-        val prefixLen = minOf(bytes.size, 64 * 1024)
-        val charset = when {
-            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
-            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
-            else -> Charsets.UTF_8
-        }
-        val head = String(bytes, 0, prefixLen, charset)
-        // 检查首个普通根元素开始前的 prolog 区域
+    internal fun hasDtdOrEntityInProlog(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        val head = String(bytes, detectXmlCharset(bytes))
         var i = 0
         while (i < head.length) {
             val lt = head.indexOf('<', i)
-            if (lt < 0) break
-            val rest = head.substring(lt, minOf(lt + 128, head.length))
+            if (lt < 0) return false
+            if (lt + 1 >= head.length) return true
+            val next = head[lt + 1]
             when {
-                rest.startsWith("<?") -> {
+                next == '?' -> {
                     val end = head.indexOf("?>", lt + 2)
-                    i = if (end >= 0) end + 2 else break
+                    if (end < 0) return true
+                    i = end + 2
                 }
-                rest.startsWith("<!--") -> {
+                head.startsWith("<!--", lt) -> {
                     val end = head.indexOf("-->", lt + 4)
-                    i = if (end >= 0) end + 3 else break
+                    if (end < 0) return true
+                    i = end + 3
                 }
-                rest.startsWith("<!") -> {
-                    if (PROLOG_DTD_OR_ENTITY_REGEX.containsMatchIn(rest)) return true
+                next == '!' -> {
+                    var pos = lt + 2
+                    while (pos < head.length && head[pos].isWhitespace()) pos++
+                    if (matchesKeywordAt(head, pos, "DOCTYPE") || matchesKeywordAt(head, pos, "ENTITY")) {
+                        return true
+                    }
                     val end = head.indexOf('>', lt + 2)
-                    i = if (end >= 0) end + 1 else break
+                    if (end < 0) return true
+                    i = end + 1
                 }
-                else -> break
+                else -> return false
             }
         }
         return false
+    }
+
+    private fun detectXmlCharset(bytes: ByteArray): Charset {
+        if (bytes.size >= 4) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            when {
+                b0 == 0x00 && b1 == 0x00 && b2 == 0xFE && b3 == 0xFF -> return Charset.forName("UTF-32BE")
+                b0 == 0xFF && b1 == 0xFE && b2 == 0x00 && b3 == 0x00 -> return Charset.forName("UTF-32LE")
+                b0 == 0x00 && b1 == 0x00 && b2 == 0x00 && b3 != 0x00 -> return Charset.forName("UTF-32BE")
+                b0 != 0x00 && b1 == 0x00 && b2 == 0x00 && b3 == 0x00 -> return Charset.forName("UTF-32LE")
+            }
+        }
+        if (bytes.size >= 2) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            when {
+                b0 == 0xFE && b1 == 0xFF -> return Charsets.UTF_16BE
+                b0 == 0xFF && b1 == 0xFE -> return Charsets.UTF_16LE
+                b0 == 0x00 && b1 != 0x00 -> return Charsets.UTF_16BE
+                b0 != 0x00 && b1 == 0x00 -> return Charsets.UTF_16LE
+            }
+        }
+        return Charsets.UTF_8
+    }
+
+    private fun matchesKeywordAt(text: String, pos: Int, keyword: String): Boolean {
+        if (pos + keyword.length > text.length) return false
+        if (!text.regionMatches(pos, keyword, 0, keyword.length, ignoreCase = true)) return false
+        val after = pos + keyword.length
+        if (after >= text.length) return true
+        val ch = text[after]
+        return !ch.isLetterOrDigit() && ch != '_' && ch != '-'
     }
 
     private fun sharedMobileCss(darkTheme: Boolean): String {

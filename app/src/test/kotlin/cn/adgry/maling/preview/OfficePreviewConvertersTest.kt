@@ -4,12 +4,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.xml.sax.SAXException
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.zip.ZipEntry
@@ -143,15 +146,10 @@ class OfficePreviewConvertersTest {
                <root>&xxe;</root>
             """.trimIndent(),
         )
-        var xxeBlocked = false
-        try {
-            val doc = OfficeXmlUtils.parseXml(xxePayload)
-            val text = doc.documentElement.textContent ?: ""
-            xxeBlocked = !text.contains("root:")
-        } catch (_: Exception) {
-            xxeBlocked = true
+        assertTrue(OfficeXmlUtils.hasDtdOrEntityInProlog(xxePayload))
+        assertThrows(SAXException::class.java) {
+            OfficeXmlUtils.parseXml(xxePayload)
         }
-        assertTrue("XXE payload must be blocked or not expanded", xxeBlocked)
 
         val zipFile = writeZip(
             "limits.zip",
@@ -311,17 +309,20 @@ class OfficePreviewConvertersTest {
             ),
         )
         val xxeResult = DocxToHtmlConverter.convert(xxeDocx)
-        if (xxeResult.isSuccess) {
-            assertFalse(xxeResult.getOrThrow().html.contains("root:"))
-        } else {
-            assertTrue(xxeResult.exceptionOrNull()?.message?.isNotBlank() == true)
-        }
+        assertTrue("XXE DOCX must be rejected", xxeResult.isFailure)
+        assertTrue(xxeResult.exceptionOrNull()?.message?.isNotBlank() == true)
 
         val corrupt = tempFolder.newFile("corrupt.docx").apply { writeBytes(byteArrayOf(1, 2, 3, 4, 5)) }
         val corruptRes = DocxToHtmlConverter.convert(corrupt)
         assertTrue(corruptRes.isFailure)
         val errMsg = corruptRes.exceptionOrNull()?.message.orEmpty()
         assertTrue(errMsg.any { it.code in 0x4E00..0x9FFF })
+
+        val corruptXlsx = tempFolder.newFile("corrupt.xlsx").apply { writeBytes(byteArrayOf(1, 2, 3, 4, 5)) }
+        val corruptXlsxRes = SpreadsheetToHtmlConverter.convertXlsx(corruptXlsx)
+        assertTrue(corruptXlsxRes.isFailure)
+        val xlsxErrMsg = corruptXlsxRes.exceptionOrNull()?.message.orEmpty()
+        assertTrue(xlsxErrMsg.any { it.code in 0x4E00..0x9FFF })
     }
 
     @Test
@@ -741,12 +742,188 @@ class OfficePreviewConvertersTest {
                 """.trimIndent().toByteArray(StandardCharsets.UTF_16BE),
             )
         }.toByteArray()
-        var utf16Blocked = false
-        try {
+        assertTrue(OfficeXmlUtils.hasDtdOrEntityInProlog(utf16Xxe))
+        assertThrows(SAXException::class.java) {
             OfficeXmlUtils.parseXml(utf16Xxe)
-        } catch (_: Exception) {
-            utf16Blocked = true
         }
-        assertTrue(utf16Blocked)
+    }
+
+    @Test
+    fun prologXxeGuardDetectsBomlessUtf16Utf32LargeCommentAndUnclosedProlog() {
+        val xxeXml = """<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>"""
+
+        val bomlessBe = xxeXml.toByteArray(StandardCharsets.UTF_16BE)
+        assertTrue("BOMless UTF-16BE XXE must be detected in prolog", OfficeXmlUtils.hasDtdOrEntityInProlog(bomlessBe))
+        assertThrows(SAXException::class.java) { OfficeXmlUtils.parseXml(bomlessBe) }
+
+        val bomlessLe = xxeXml.toByteArray(StandardCharsets.UTF_16LE)
+        assertTrue("BOMless UTF-16LE XXE must be detected in prolog", OfficeXmlUtils.hasDtdOrEntityInProlog(bomlessLe))
+        assertThrows(SAXException::class.java) { OfficeXmlUtils.parseXml(bomlessLe) }
+
+        val bomlessUtf32Be = xxeXml.toByteArray(Charset.forName("UTF-32BE"))
+        assertTrue("BOMless UTF-32BE XXE must be detected in prolog", OfficeXmlUtils.hasDtdOrEntityInProlog(bomlessUtf32Be))
+        assertThrows(SAXException::class.java) { OfficeXmlUtils.parseXml(bomlessUtf32Be) }
+
+        val bomlessUtf32Le = xxeXml.toByteArray(Charset.forName("UTF-32LE"))
+        assertTrue("BOMless UTF-32LE XXE must be detected in prolog", OfficeXmlUtils.hasDtdOrEntityInProlog(bomlessUtf32Le))
+        assertThrows(SAXException::class.java) { OfficeXmlUtils.parseXml(bomlessUtf32Le) }
+
+        val largeCommentXxe = utf8(
+            "<?xml version=\"1.0\"?><!--" + "x".repeat(70_000) + "--><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><root/>",
+        )
+        assertTrue("XXE after >64KB prolog comment must be detected", OfficeXmlUtils.hasDtdOrEntityInProlog(largeCommentXxe))
+        assertThrows(SAXException::class.java) { OfficeXmlUtils.parseXml(largeCommentXxe) }
+
+        val unclosedComment = utf8("<?xml version=\"1.0\"?><!-- unclosed comment <root/>")
+        assertTrue("Unclosed prolog comment must be rejected", OfficeXmlUtils.hasDtdOrEntityInProlog(unclosedComment))
+
+        val cleanLargeComment = utf8(
+            "<?xml version=\"1.0\"?><!--" + "y".repeat(70_000) + "--><root>safe</root>",
+        )
+        assertFalse("Safe XML after >64KB prolog comment must be allowed", OfficeXmlUtils.hasDtdOrEntityInProlog(cleanLargeComment))
+    }
+
+    @Test
+    fun docxTableHaltsWithoutPhantomRowsAtBlockLimitAndSkipsCellShadingInDarkTheme() {
+        val rowsXml = StringBuilder()
+        for (i in 1..5_005) {
+            rowsXml.append("<w:tr><w:tc><w:p><w:r><w:t>行_$i</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>值_$i</w:t></w:r></w:p></w:tc></w:tr>")
+        }
+        val hugeTableDocx = writeZip(
+            "huge_table.docx",
+            mapOf(
+                "word/document.xml" to utf8(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                       <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                         <w:body><w:tbl>$rowsXml</w:tbl></w:body>
+                       </w:document>
+                    """.trimIndent(),
+                ),
+            ),
+        )
+        val hugeRes = DocxToHtmlConverter.convert(hugeTableDocx)
+        assertTrue(hugeRes.isSuccess)
+        val hugeConverted = hugeRes.getOrThrow()
+        assertTrue(hugeConverted.truncated)
+        assertFalse("Must not emit phantom &nbsp; cells for truncated trailing rows", hugeConverted.html.contains("<td>&nbsp;</td>"))
+        assertFalse(hugeConverted.html.contains("行_5005"))
+
+        val emptyCellRows = "<w:tr><w:tc/></w:tr>".repeat(10_500)
+        val emptyTableDocx = writeZip(
+            "empty_huge_table.docx",
+            mapOf(
+                "word/document.xml" to utf8(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                       <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                         <w:body><w:tbl>$emptyCellRows</w:tbl></w:body>
+                       </w:document>
+                    """.trimIndent(),
+                ),
+            ),
+        )
+        val emptyRes = DocxToHtmlConverter.convert(emptyTableDocx)
+        assertTrue(emptyRes.isSuccess)
+        assertTrue("Empty <w:tc/> table exceeding MAX_BODY_BLOCKS must truncate", emptyRes.getOrThrow().truncated)
+
+        val shadedDocx = writeZip(
+            "shaded_table.docx",
+            mapOf(
+                "word/document.xml" to utf8(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                       <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                         <w:body>
+                           <w:tbl>
+                             <w:tr>
+                               <w:tc>
+                                 <w:tcPr><w:shd w:val="clear" w:fill="FFF2CC"/></w:tcPr>
+                                 <w:p><w:r><w:t>浅黄底色单元格</w:t></w:r></w:p>
+                               </w:tc>
+                             </w:tr>
+                           </w:tbl>
+                         </w:body>
+                       </w:document>
+                    """.trimIndent(),
+                ),
+            ),
+        )
+        val lightRes = DocxToHtmlConverter.convert(shadedDocx, darkTheme = false).getOrThrow()
+        assertTrue(lightRes.html.contains("background-color:#FFF2CC"))
+
+        val darkRes = DocxToHtmlConverter.convert(shadedDocx, darkTheme = true).getOrThrow()
+        assertFalse("Dark theme must not render light pastel cell fill behind light text", darkRes.html.contains("FFF2CC", ignoreCase = true))
+    }
+
+    @Test
+    fun xlsxAndPptxResolveNonRRelationshipPrefixesSuchAsNs0Id() {
+        val xlsxNs0 = writeZip(
+            "ns0_sheet.xlsx",
+            mapOf(
+                "xl/workbook.xml" to utf8(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                       <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                                 xmlns:ns0="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                         <sheets>
+                           <sheet name="自定义前缀表" id="99" sheetId="1" ns0:id="rIdSheetOnly"/>
+                         </sheets>
+                       </workbook>
+                    """.trimIndent(),
+                ),
+                "xl/_rels/workbook.xml.rels" to utf8(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                       <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                         <Relationship Id="rIdSheetOnly" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+                       </Relationships>
+                    """.trimIndent(),
+                ),
+                "xl/worksheets/sheet1.xml" to utf8(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                       <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                         <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ns0解析成功</t></is></c></row></sheetData>
+                       </worksheet>
+                    """.trimIndent(),
+                ),
+            ),
+        )
+        val xlsxRes = SpreadsheetToHtmlConverter.convertXlsx(xlsxNs0)
+        assertTrue(xlsxRes.isSuccess)
+        assertTrue(xlsxRes.getOrThrow().html.contains("ns0解析成功"))
+
+        val pptxNs0 = writeZip(
+            "ns0_deck.pptx",
+            mapOf(
+                "ppt/presentation.xml" to utf8(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                       <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                                       xmlns:ns0="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                         <p:sldIdLst>
+                           <p:sldId id="256" ns0:id="rIdSlideOnly"/>
+                         </p:sldIdLst>
+                         <p:sldSz cx="12192000" cy="6858000"/>
+                       </p:presentation>
+                    """.trimIndent(),
+                ),
+                "ppt/_rels/presentation.xml.rels" to utf8(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                       <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                         <Relationship Id="rIdSlideOnly" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+                       </Relationships>
+                    """.trimIndent(),
+                ),
+                "ppt/slides/slide1.xml" to utf8(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+                       <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                              xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                         <p:cSld><p:spTree><p:sp>
+                           <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                           <p:txBody><a:p><a:r><a:t>PPT自定义前缀成功</a:t></a:r></a:p></p:txBody>
+                         </p:sp></p:spTree></p:cSld>
+                       </p:sld>
+                    """.trimIndent(),
+                ),
+            ),
+        )
+        val pptxRes = PptxToHtmlConverter.convert(pptxNs0)
+        assertTrue(pptxRes.isSuccess)
+        assertTrue(pptxRes.getOrThrow().html.contains("PPT自定义前缀成功"))
     }
 }

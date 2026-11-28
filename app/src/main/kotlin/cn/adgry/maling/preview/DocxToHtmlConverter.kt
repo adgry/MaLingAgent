@@ -151,7 +151,7 @@ object DocxToHtmlConverter {
         }
 
         for (child in OfficeXmlUtils.effectiveChildElements(container)) {
-            if (ctx.blockCount >= MAX_BODY_BLOCKS) {
+            if (ctx.blockCount >= MAX_BODY_BLOCKS || ctx.contentTruncated) {
                 ctx.contentTruncated = true
                 break
             }
@@ -380,14 +380,28 @@ object DocxToHtmlConverter {
 
         for (tr in OfficeXmlUtils.effectiveChildElements(tbl)) {
             if (OfficeXmlUtils.localNameOf(tr) != "tr") continue
+            if (ctx.blockCount >= MAX_BODY_BLOCKS || ctx.contentTruncated) {
+                ctx.contentTruncated = true
+                break
+            }
+            ctx.blockCount++
+
             val trPr = OfficeXmlUtils.firstChildByLocalName(tr, "trPr")
             val isHeaderRow = trPr != null && OfficeXmlUtils.firstChildByLocalName(trPr, "tblHeader") != null
 
             val rowCells = mutableListOf<DocxCellModel>()
             var colCursor = 0
+            var rowTruncated = false
 
             for (tc in OfficeXmlUtils.effectiveChildElements(tr)) {
                 if (OfficeXmlUtils.localNameOf(tc) != "tc") continue
+                if (ctx.blockCount >= MAX_BODY_BLOCKS || ctx.contentTruncated) {
+                    ctx.contentTruncated = true
+                    rowTruncated = true
+                    break
+                }
+                ctx.blockCount++
+
                 val tcPr = OfficeXmlUtils.firstChildByLocalName(tc, "tcPr")
                 val gridSpan = tcPr?.let { OfficeXmlUtils.firstChildByLocalName(it, "gridSpan") }
                     ?.let { OfficeXmlUtils.attr(it, "val", "w")?.toIntOrNull() }
@@ -400,51 +414,64 @@ object DocxToHtmlConverter {
                     else -> VMergeState.CONTINUE
                 }
 
+                // 暗色主题跳过文档自定义单元格浅底色，确保与深色表格前景文字保持高对比度
                 val fillRaw = tcPr?.let { OfficeXmlUtils.firstChildByLocalName(it, "shd") }
                     ?.let { OfficeXmlUtils.attr(it, "fill", "w") }
-                val bgColor = OfficeXmlUtils.sanitizeHexColor(fillRaw, darkTheme = ctx.darkTheme)
-                    ?.takeUnless { ctx.darkTheme && it.equals("#FFFFFF", ignoreCase = true) }
+                val bgColor = if (ctx.darkTheme) null else OfficeXmlUtils.sanitizeHexColor(fillRaw, darkTheme = false)
 
                 val cellHtml = StringBuilder()
                 renderBlockContainer(tc, ctx, cellHtml)
+                if (ctx.contentTruncated) {
+                    rowTruncated = true
+                    break
+                }
 
-                val model = DocxCellModel(
-                    startCol = colCursor,
-                    colSpan = gridSpan,
-                    vMerge = vMerge,
-                    isHeader = isHeaderRow,
-                    bgColor = bgColor,
-                    innerHtml = cellHtml.toString().ifBlank { "&nbsp;" },
+                rowCells.add(
+                    DocxCellModel(
+                        startCol = colCursor,
+                        colSpan = gridSpan,
+                        vMerge = vMerge,
+                        isHeader = isHeaderRow,
+                        bgColor = bgColor,
+                        innerHtml = cellHtml.toString().ifBlank { "&nbsp;" },
+                    ),
                 )
+                colCursor += gridSpan
+            }
 
-                when (vMerge) {
+            if (rowTruncated) {
+                ctx.contentTruncated = true
+                break
+            }
+            if (rowCells.isEmpty()) continue
+
+            for (model in rowCells) {
+                val endCol = model.startCol + model.colSpan
+                when (model.vMerge) {
                     VMergeState.RESTART -> {
-                        for (c in colCursor until colCursor + gridSpan) {
+                        for (c in model.startCol until endCol) {
                             activeMergeByCol[c] = model
                         }
                     }
                     VMergeState.CONTINUE -> {
-                        val owner = activeMergeByCol[colCursor]
-                        if (owner != null && owner.startCol == colCursor && owner.colSpan == gridSpan) {
+                        val owner = activeMergeByCol[model.startCol]
+                        if (owner != null && owner.startCol == model.startCol && owner.colSpan == model.colSpan) {
                             owner.rowSpan++
                             model.skipped = true
                         } else {
-                            for (c in colCursor until colCursor + gridSpan) {
+                            for (c in model.startCol until endCol) {
                                 activeMergeByCol.remove(c)
                             }
                         }
                     }
                     VMergeState.NONE -> {
-                        for (c in colCursor until colCursor + gridSpan) {
+                        for (c in model.startCol until endCol) {
                             activeMergeByCol.remove(c)
                         }
                     }
                 }
-
-                rowCells.add(model)
-                colCursor += gridSpan
             }
-            if (rowCells.isNotEmpty()) rows.add(rowCells)
+            rows.add(rowCells)
         }
 
         if (rows.isEmpty()) return
