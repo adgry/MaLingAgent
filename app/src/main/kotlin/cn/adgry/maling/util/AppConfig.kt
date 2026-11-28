@@ -14,10 +14,10 @@ object AppConfig {
     const val DEFAULT_EXTERNAL_WORKSPACE = "/sdcard/MaLing"
     const val USER_AGENT_PREFIX = "MaLingAgent"
 
-    /** GitHub Release 大文件在国内网络常被 release-assets.githubusercontent.com 拦截；按顺序尝试镜像前缀。 */
+    /** GitHub Release 大文件在国内网络常被 release-assets.githubusercontent.com 拦截；并发竞速后优先选用高速镜像前缀。 */
     val UPDATE_MIRROR_PREFIXES = listOf(
-        "https://ghfast.top/",
         "https://gh-proxy.com/",
-        "https://ghproxy.net/",
+        "https://ghfast.top/",
+        "https://gh-proxy.org/",
     )
 }

@@ -6,12 +6,8 @@ import androidx.core.content.FileProvider
 import cn.adgry.maling.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -23,12 +19,15 @@ import okhttp3.Request
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URI
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
-/** 应用内 GitHub Releases 更新器：版本比对、Release 解析、流式下载、SHA-256 校验与 FileProvider 安装 */
+/** 应用内 GitHub Releases 更新器：版本比对、Release 解析、多源竞速分片下载、SHA-256 校验与 FileProvider 安装 */
 object AppUpdate {
     private val json = Json { ignoreUnknownKeys = true }
     private val sha256LineRegex = Regex("^([0-9a-fA-F]{64})(?:\\s+.*)?$")
@@ -56,6 +55,27 @@ object AppUpdate {
         val notes: String,
     )
 
+    data class UpdateConfig(
+        val proxyUrl: String = "",
+        val customMirrorUrl: String = "",
+        val sourceMode: String = "auto",
+    )
+
+    data class DownloadProgress(
+        val percent: Int,
+        val downloadedBytes: Long,
+        val totalBytes: Long,
+        val speedBytesPerSec: Long,
+        val sourceLabel: String,
+        val concurrency: Int,
+        val phase: String,
+    )
+
+    data class SourceOption(
+        val modeKey: String,
+        val label: String,
+    )
+
     sealed interface CheckResult {
         data object UpToDate : CheckResult
         data class Available(val info: ReleaseInfo) : CheckResult
@@ -65,6 +85,81 @@ object AppUpdate {
     private data class ParsedVersion(val core: List<Int>, val pre: List<String>?)
 
     private data class ReleaseAsset(val name: String, val url: String, val size: Long)
+
+    /** 校验并解析代理配置：支持空值（走系统默认）、http://host:port 或 socks5://host:port */
+    fun validateProxyUrl(raw: String): Result<Proxy?> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return Result.success(null)
+        val errMsg = "代理格式无效，请使用 http://host:port 或 socks5://host:port"
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+            ?: return Result.failure(IllegalArgumentException(errMsg))
+        val proxyType = when (uri.scheme?.lowercase(Locale.US)) {
+            "http" -> Proxy.Type.HTTP
+            "socks5" -> Proxy.Type.SOCKS
+            else -> return Result.failure(IllegalArgumentException(errMsg))
+        }
+        if (uri.rawUserInfo != null || uri.query != null || uri.fragment != null) {
+            return Result.failure(IllegalArgumentException(errMsg))
+        }
+        val path = uri.rawPath.orEmpty()
+        if (path.isNotEmpty() && path != "/") {
+            return Result.failure(IllegalArgumentException(errMsg))
+        }
+        val host = uri.host?.trim().orEmpty().removeSurrounding("[", "]")
+        val port = uri.port
+        if (host.isEmpty() || host.any { it.isWhitespace() } || port !in 1..65535) {
+            return Result.failure(IllegalArgumentException(errMsg))
+        }
+        return Result.success(Proxy(proxyType, InetSocketAddress.createUnresolved(host, port)))
+    }
+
+    /** 校验并规范化自定义镜像前缀：仅允许 https://，空串表示未启用 */
+    fun validateMirrorPrefix(raw: String): Result<String?> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return Result.success(null)
+        if (!trimmed.startsWith("https://", ignoreCase = true)) {
+            return Result.failure(IllegalArgumentException("自定义镜像必须以 https:// 开头"))
+        }
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+            ?: return Result.failure(IllegalArgumentException("自定义镜像格式无效，请输入如 https://mirror.example/"))
+        val host = uri.host?.trim().orEmpty()
+        if (host.isEmpty() || host.any { it.isWhitespace() } || uri.rawUserInfo != null || uri.query != null || uri.fragment != null) {
+            return Result.failure(IllegalArgumentException("自定义镜像格式无效，请输入如 https://mirror.example/"))
+        }
+        val normalized = ("https://" + trimmed.substring("https://".length)).trimEnd('/') + "/"
+        return Result.success(normalized)
+    }
+
+    /** 返回可供 UI 选择的更新下载线路列表 */
+    fun availableSourceOptions(customMirrorUrl: String = ""): List<SourceOption> {
+        val options = mutableListOf(
+            SourceOption("auto", "自动测速竞速"),
+            SourceOption("direct", "GitHub 直连"),
+        )
+        val customNorm = validateMirrorPrefix(customMirrorUrl).getOrNull()
+        if (customNorm != null) {
+            val host = runCatching { URI(customNorm).host }.getOrNull().orEmpty().ifBlank { customNorm }
+            options.add(SourceOption(customNorm, "自定义镜像 ($host)"))
+        }
+        AppConfig.UPDATE_MIRROR_PREFIXES.forEach { prefix ->
+            val norm = prefix.trimEnd('/') + "/"
+            if (norm != customNorm) {
+                val host = runCatching { URI(norm).host }.getOrNull().orEmpty().ifBlank { norm }
+                options.add(SourceOption(norm, host))
+            }
+        }
+        return options
+    }
+
+    internal fun buildClientForConfig(baseClient: OkHttpClient, config: UpdateConfig): Result<OkHttpClient> {
+        val proxy = validateProxyUrl(config.proxyUrl).getOrElse { return Result.failure(it) }
+        val configured = if (proxy != null) {
+            baseClient.newBuilder().proxy(proxy).build()
+        } else {
+            baseClient
+        }
+        return Result.success(configured)
+    }
 
     /** 比较远端 tag 与当前版本号（支持 v 前缀、多位数段与 SemVer 预发布段） */
     fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean {
@@ -168,9 +263,16 @@ object AppUpdate {
         }.getOrDefault(false)
     }
 
-    /** 检查 GitHub 最新 Release */
-    suspend fun checkLatest(currentVersion: String = BuildConfig.VERSION_NAME): CheckResult =
-        checkLatestFromUrl(AppConfig.RELEASE_API_URL, currentVersion)
+    /** 检查 GitHub 最新 Release（支持应用内代理配置） */
+    suspend fun checkLatest(
+        currentVersion: String = BuildConfig.VERSION_NAME,
+        config: UpdateConfig = UpdateConfig(),
+    ): CheckResult {
+        val client = buildClientForConfig(metadataClient, config).getOrElse { err ->
+            return CheckResult.Error(err.message ?: "代理配置无效")
+        }
+        return checkLatestFromUrl(AppConfig.RELEASE_API_URL, currentVersion, client)
+    }
 
     internal suspend fun checkLatestFromUrl(
         apiUrl: String,
@@ -184,7 +286,7 @@ object AppUpdate {
                 .header("User-Agent", "${AppConfig.USER_AGENT_PREFIX}/$currentVersion")
                 .get()
                 .build()
-            executeCancellable(client, req) { resp ->
+            AppUpdateDownloader.executeCancellable(client, req) { resp ->
                 when {
                     resp.code == 404 -> CheckResult.Error("暂未发布可用版本")
                     resp.code == 403 || resp.code == 429 ->
@@ -220,12 +322,16 @@ object AppUpdate {
         }
     }
 
-    /** 流式下载 APK 到 cacheDir/updates/，强制 HTTPS 并校验 SHA-256 */
+    /** 多源竞速 + 4 路分片断点续传下载 APK 到 cacheDir/updates/，强制 HTTPS 并校验 SHA-256 */
     suspend fun downloadApk(
         context: Context,
         info: ReleaseInfo,
-        onProgress: suspend (Int) -> Unit,
+        config: UpdateConfig,
+        onProgress: suspend (DownloadProgress) -> Unit,
     ): Result<File> {
+        val configuredClient = buildClientForConfig(downloadClient, config).getOrElse {
+            return Result.failure(it)
+        }
         val apkUrl = info.apkUrl?.trim().takeIf { !it.isNullOrEmpty() }
             ?: return Result.failure(IllegalStateException("当前版本未提供安装包，请使用浏览器查看 Release"))
         if (!apkUrl.startsWith("https://", ignoreCase = true)) {
@@ -235,8 +341,54 @@ object AppUpdate {
         if (shaUrl.isNotEmpty() && !shaUrl.startsWith("https://", ignoreCase = true)) {
             return Result.failure(SecurityException("仅支持通过 HTTPS 下载安装包"))
         }
+        AppUpdateDownloader.buildCandidateSources(apkUrl, shaUrl.ifEmpty { null }, config).getOrElse {
+            return Result.failure(it)
+        }
         val sanitizedInfo = info.copy(apkUrl = apkUrl, sha256Url = shaUrl.ifEmpty { null })
-        return downloadApkToDir(File(context.cacheDir, "updates"), sanitizedInfo, onProgress = onProgress)
+        return downloadApkToDir(
+            updatesDir = File(context.cacheDir, "updates"),
+            info = sanitizedInfo,
+            client = configuredClient,
+            config = config,
+            onProgress = onProgress,
+        )
+    }
+
+    /** 兼容旧版只订阅百分比的调用方 */
+    suspend fun downloadApk(
+        context: Context,
+        info: ReleaseInfo,
+        onProgress: suspend (Int) -> Unit,
+    ): Result<File> = downloadApk(context, info, UpdateConfig()) { progress ->
+        onProgress(progress.percent)
+    }
+
+    internal suspend fun downloadApkToDir(
+        updatesDir: File,
+        info: ReleaseInfo,
+        client: OkHttpClient = downloadClient,
+        userAgentVersion: String = BuildConfig.VERSION_NAME,
+        config: UpdateConfig,
+        onProgress: suspend (DownloadProgress) -> Unit,
+    ): Result<File> {
+        val apkUrl = info.apkUrl?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalStateException("当前版本未提供安装包，请使用浏览器查看 Release"))
+        val effectiveClient = if (config.proxyUrl.isNotBlank()) {
+            buildClientForConfig(client, config).getOrElse { return Result.failure(it) }
+        } else {
+            client
+        }
+        val candidates = AppUpdateDownloader.buildCandidateSources(apkUrl, info.sha256Url, config).getOrElse {
+            return Result.failure(it)
+        }
+        return AppUpdateDownloader.downloadApkWithSources(
+            updatesDir = updatesDir,
+            info = info,
+            candidateSources = candidates,
+            client = effectiveClient,
+            userAgentVersion = userAgentVersion,
+            onProgress = onProgress,
+        )
     }
 
     internal suspend fun downloadApkToDir(
@@ -245,199 +397,24 @@ object AppUpdate {
         client: OkHttpClient = downloadClient,
         userAgentVersion: String = BuildConfig.VERSION_NAME,
         onProgress: suspend (Int) -> Unit,
-    ): Result<File> = withContext(Dispatchers.IO) {
-        val apkUrl = info.apkUrl?.takeIf { it.isNotBlank() }
-            ?: return@withContext Result.failure(IllegalStateException("当前版本未提供安装包，请使用浏览器查看 Release"))
-        if (!updatesDir.exists() && !updatesDir.mkdirs() && !updatesDir.isDirectory) {
-            return@withContext Result.failure(IOException("无法创建更新缓存目录"))
-        }
-
-        val safeName = sanitizeApkFileName(info.apkName, info.tagName)
-        val updatesCanonical = updatesDir.canonicalFile
-        val destFile = File(updatesDir, safeName)
-        if (!destFile.canonicalPath.startsWith(updatesCanonical.path + File.separator)) {
-            return@withContext Result.failure(SecurityException("非法更新文件名"))
-        }
-        val tempFile = File.createTempFile("$safeName.", ".part", updatesDir)
-
-        var completed = false
-        var wroteDest = false
-        try {
-            val staleCutoffMs = System.currentTimeMillis() - 10 * 60_000L
-            updatesDir.listFiles()?.forEach { old ->
-                if (!old.isFile || old == tempFile) return@forEach
-                val isStaleApk = old.name.endsWith(".apk", ignoreCase = true)
-                val isStalePart = old.name.endsWith(".part", ignoreCase = true) && old.lastModified() < staleCutoffMs
-                if (isStaleApk || isStalePart) {
-                    old.delete()
-                }
-            }
-
-            val apkCandidates = downloadCandidates(apkUrl)
-            var lastApkError: Throwable? = null
-            var apkDownloaded = false
-            for ((index, candidate) in apkCandidates.withIndex()) {
-                try {
-                    if (index > 0) {
-                        cn.adgry.maling.util.DebugLog.i("Update", "APK 主源失败，切换镜像 ${candidate.take(90)}")
-                    }
-                    downloadToFile(client, candidate, tempFile, info.apkSizeBytes, userAgentVersion, onProgress)
-                    apkDownloaded = true
-                    break
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    lastApkError = e
-                    tempFile.delete()
-                }
-            }
-            if (!apkDownloaded) {
-                throw lastApkError ?: IOException("安装包下载失败")
-            }
-
-            val shaUrl = info.sha256Url?.takeIf { it.isNotBlank() }
-            if (shaUrl != null) {
-                var shaText: String? = null
-                var lastShaError: Throwable? = null
-                for (candidate in downloadCandidates(shaUrl)) {
-                    try {
-                        shaText = executeCancellable(client, Request.Builder()
-                            .url(candidate)
-                            .header("User-Agent", "${AppConfig.USER_AGENT_PREFIX}/$userAgentVersion")
-                            .get()
-                            .build()) { shaResp ->
-                            if (!shaResp.isSuccessful) {
-                                throw IOException("校验文件下载失败（HTTP ${shaResp.code}）")
-                            }
-                            shaResp.body?.string().orEmpty()
-                        }
-                        break
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        lastShaError = e
-                    }
-                }
-                if (shaText == null) {
-                    throw lastShaError ?: IOException("校验文件下载失败")
-                }
-                val expectedHex = parseSha256Text(shaText)
-                    ?: throw IllegalStateException("SHA-256 校验文件格式无效")
-                if (!verifySha256(tempFile, expectedHex)) {
-                    throw SecurityException("安装包 SHA-256 校验失败，已删除损坏文件")
-                }
-            }
-
-            if (destFile.exists()) destFile.delete()
-            if (!tempFile.renameTo(destFile)) {
-                wroteDest = true
-                tempFile.copyTo(destFile, overwrite = true)
-                tempFile.delete()
-            }
-            completed = true
-            onProgress(100)
-            Result.success(destFile)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: InterruptedIOException) {
-            coroutineContext.ensureActive()
-            Result.failure(IOException("安装包下载超时，请重试或使用浏览器下载", e))
-        } catch (e: Exception) {
-            coroutineContext.ensureActive()
-            Result.failure(e)
-        } finally {
-            tempFile.delete()
-            if (!completed && wroteDest) {
-                destFile.delete()
-            }
-        }
-    }
-
-    private suspend fun downloadToFile(
-        client: OkHttpClient,
-        url: String,
-        target: File,
-        fallbackSize: Long,
-        userAgentVersion: String,
-        onProgress: suspend (Int) -> Unit,
-    ) {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", "${AppConfig.USER_AGENT_PREFIX}/$userAgentVersion")
-            .get()
-            .build()
-        onProgress(0)
-        var lastReported = 0
-        executeCancellable(client, req) { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("安装包下载失败（HTTP ${resp.code}）")
-            }
-            val body = resp.body ?: throw IOException("安装包响应为空")
-            val totalBytes = body.contentLength().takeIf { it > 0L } ?: fallbackSize
-            body.byteStream().use { input ->
-                target.outputStream().buffered().use { output ->
-                    val buf = ByteArray(16 * 1024)
-                    var downloaded = 0L
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val read = input.read(buf)
-                        if (read < 0) break
-                        output.write(buf, 0, read)
-                        downloaded += read
-                        if (totalBytes > 0L) {
-                            val pct = ((downloaded * 99L) / totalBytes).toInt().coerceIn(0, 99)
-                            if (pct != lastReported) {
-                                lastReported = pct
-                                onProgress(pct)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    ): Result<File> = downloadApkToDir(
+        updatesDir = updatesDir,
+        info = info,
+        client = client,
+        userAgentVersion = userAgentVersion,
+        config = UpdateConfig(),
+    ) { progress ->
+        onProgress(progress.percent)
     }
 
     /** GitHub release 直链 + 镜像候选（镜像只接受 https 的 github.com 直链）。 */
-    internal fun downloadCandidates(originalUrl: String): List<String> {
+    internal fun downloadCandidates(originalUrl: String, config: UpdateConfig = UpdateConfig()): List<String> {
         val url = originalUrl.trim()
         if (url.isEmpty()) return emptyList()
-        val list = mutableListOf(url)
-        if (url.startsWith("https://github.com/", ignoreCase = true)) {
-            AppConfig.UPDATE_MIRROR_PREFIXES.forEach { prefix ->
-                val candidate = prefix.trimEnd('/') + "/" + url
-                if (candidate.startsWith("https://", ignoreCase = true) && candidate !in list) list.add(candidate)
-            }
-        }
-        return list
-    }
-
-    private suspend fun <T> executeCancellable(
-        client: OkHttpClient,
-        req: Request,
-        block: suspend (okhttp3.Response) -> T,
-    ): T {
-        val call = client.newCall(req)
-        val finished = AtomicBoolean(false)
-        return coroutineScope {
-            // 1-arg Job.invokeOnCompletion only fires after final completion (when blocked I/O has already returned);
-            // awaiting cancellation on Unconfined fires call.cancel() immediately when the coroutine is cancelled.
-            val cancelWatcher = launch(Dispatchers.Unconfined) {
-                try {
-                    awaitCancellation()
-                } finally {
-                    if (!finished.get()) {
-                        runCatching { call.cancel() }
-                    }
-                }
-            }
-            try {
-                coroutineContext.ensureActive()
-                call.execute().use { resp -> block(resp) }
-            } finally {
-                finished.set(true)
-                cancelWatcher.cancel()
-            }
-        }
+        return AppUpdateDownloader.buildCandidateSources(url, null, config)
+            .getOrNull()
+            ?.map { it.apkUrl }
+            ?: listOf(url)
     }
 
     /** 通过 FileProvider 构建安全的 APK 安装 Intent */

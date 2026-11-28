@@ -157,6 +157,10 @@ data class AppSettings(
     val sshUser: String = "",
     val sshPassword: String = "",
     val sshKeyPath: String = "",
+    // 应用内更新加速配置：可选代理（http:// 或 socks5://）、自定义 HTTPS 镜像前缀、线路模式（auto / direct / 镜像前缀）
+    val updateProxyUrl: String = "",
+    val updateMirrorUrl: String = "",
+    val updateSourceMode: String = "auto",
 ) {
     companion object {
         fun defaultTools(): Set<String> = setOf(

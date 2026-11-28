@@ -639,11 +639,26 @@ class AppUpdateTest {
 
     @Test
     fun downloadCandidatesAddsGitHubMirrorsOnlyForGithubUrls() {
+        assertEquals(
+            listOf("https://gh-proxy.com/", "https://ghfast.top/", "https://gh-proxy.org/"),
+            AppConfig.UPDATE_MIRROR_PREFIXES,
+        )
+        assertFalse(AppConfig.UPDATE_MIRROR_PREFIXES.any { it.contains("ghproxy.net") })
+
         val githubUrl = "https://github.com/adgry/MaLingAgent/releases/download/v1.1.1/MaLingAgent-v1.1.1-arm64-release.apk"
         val candidates = AppUpdate.downloadCandidates(githubUrl)
         assertEquals(AppConfig.UPDATE_MIRROR_PREFIXES.size + 1, candidates.size)
         assertEquals(githubUrl, candidates.first())
         assertTrue(candidates.drop(1).all { it.startsWith("https://") && it.contains("github.com/adgry/MaLingAgent") })
+
+        val directOnly = AppUpdate.downloadCandidates(githubUrl, AppUpdate.UpdateConfig(sourceMode = "direct"))
+        assertEquals(listOf(githubUrl), directOnly)
+
+        val withCustom = AppUpdate.downloadCandidates(
+            githubUrl,
+            AppUpdate.UpdateConfig(customMirrorUrl = "https://custom.mirror.example"),
+        )
+        assertEquals("https://custom.mirror.example/$githubUrl", withCustom[1])
 
         val other = AppUpdate.downloadCandidates("https://example.com/a.apk")
         assertEquals(1, other.size)
