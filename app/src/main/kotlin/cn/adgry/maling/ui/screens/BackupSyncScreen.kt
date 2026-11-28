@@ -5,7 +5,6 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -25,7 +24,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -43,10 +41,6 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,7 +53,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -73,7 +66,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -93,6 +85,10 @@ import cn.adgry.maling.data.SkillRepo
 import cn.adgry.maling.data.WebDavClient
 import cn.adgry.maling.data.WebDavConfig
 import cn.adgry.maling.data.WorkflowMacroRepo
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeFilterChip
+import cn.adgry.maling.ui.components.ClaudeTopBar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -150,7 +146,7 @@ private fun redactProxyUrlForDisplay(raw: String): String {
     return (prefix + cleanAuthority).substringBefore('?').substringBefore('#')
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BackupSyncScreen(
     vm: AppViewModel,
@@ -423,18 +419,12 @@ fun BackupSyncScreen(
     val davInsecureHttp = davUrl.isNotBlank() && davUrlErr == null && WebDavClient.isInsecureHttp(davUrl)
     val davReady = davUrl.isNotBlank() && davUrlErr == null
 
-    val cardBorder = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-    val cardColors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = { Text("备份与云同步") },
-                navigationIcon = {
-                    IconButton(onClick = { handleBackPress() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
+            ClaudeTopBar(
+                title = "备份与云同步",
+                onBack = { handleBackPress() },
             )
         },
     ) { padding ->
@@ -495,11 +485,9 @@ fun BackupSyncScreen(
                 }
 
                 // ============ Wave 12: 本地数据实时清单卡 ============
-                Card(
+                ClaudeCardSurface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
-                    colors = cardColors,
-                    border = cardBorder,
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -562,11 +550,9 @@ fun BackupSyncScreen(
                 }
 
                 // ============ Card 1: 本地备份与恢复 ============
-                Card(
+                ClaudeCardSurface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
-                    colors = cardColors,
-                    border = cardBorder,
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -677,11 +663,9 @@ fun BackupSyncScreen(
                 }
 
                 // ============ Card 2: WebDAV 云端同步 ============
-                Card(
+                ClaudeCardSurface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
-                    colors = cardColors,
-                    border = cardBorder,
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -740,14 +724,15 @@ fun BackupSyncScreen(
                             ) {
                                 WEBDAV_SERVER_PRESETS.forEach { preset ->
                                     val selected = davUrl.trim().equals(preset.urlTemplate, ignoreCase = true)
-                                    FilterChip(
+                                    ClaudeFilterChip(
                                         selected = selected,
-                                        enabled = !isBusy,
                                         onClick = {
-                                            davUrl = preset.urlTemplate
-                                            if (davRemoteDir.isBlank()) davRemoteDir = "/MaLingAgent"
+                                            if (!isBusy) {
+                                                davUrl = preset.urlTemplate
+                                                if (davRemoteDir.isBlank()) davRemoteDir = "/MaLingAgent"
+                                            }
                                         },
-                                        label = { Text(preset.label, maxLines = 1, softWrap = false) },
+                                        label = preset.label,
                                     )
                                 }
                             }
@@ -1204,10 +1189,8 @@ private fun RemoteBackupRow(
     onDownloadRestore: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    Surface(
+    ClaudeCardSurface(
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -1222,7 +1205,7 @@ private fun RemoteBackupRow(
                 Text(
                     text = item.name,
                     style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = LocalCodeFontFamily.current,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,

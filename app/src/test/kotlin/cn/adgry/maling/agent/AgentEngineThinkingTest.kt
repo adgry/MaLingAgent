@@ -201,4 +201,159 @@ class AgentEngineThinkingTest {
             buildTimelineHeaderSummary(turn, isActiveRun = false, liveElapsedSec = 0, awaitingApproval = false),
         )
     }
+
+    @Test
+    fun chunkedLargeToolCallDeltaAggregatesInPlaceLosslessly() {
+        val engine = newEngine()
+        val state = AgentEngine.StreamTurnState()
+        val assistantId = "a_large_tool"
+        var session = ChatSession(
+            id = "s4",
+            messages = listOf(Message(id = assistantId, role = "assistant")),
+        )
+        var updateCount = 0
+        var fakeNow = 50_000L
+
+        // 首帧仅建立工具 ID 与名称（立即刷写）
+        session = engine.onLine(
+            openAiProvider,
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_big","type":"function","function":{"name":"fs_write","arguments":"{\"path\":\"big.txt\",\"content\":\""}}]}}]}""",
+            state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+        )
+        val entryRef = state.toolAgg[0]!!
+        assertEquals("call_big", entryRef.id)
+        assertEquals("fs_write", entryRef.name)
+        assertEquals(1, updateCount)
+
+        // 连续流式注入 500 个 80 字符片段（40 KB），仅间隔 1ms，验证原地追加且 UI 刷写被节流
+        val chunk = "A".repeat(80)
+        for (i in 0 until 500) {
+            fakeNow += 1L
+            session = engine.onLine(
+                openAiProvider,
+                """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"$chunk"}}]}}]}""",
+                state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+            )
+        }
+        fakeNow += 1L
+        session = engine.onLine(
+            openAiProvider,
+            """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]}}]}""",
+            state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+        )
+
+        // 原地聚合未替换 ToolAggEntry 实例，且 501 次 1ms 增量下刷写次数远小于总帧数
+        assertTrue(state.toolAgg[0] === entryRef)
+        assertTrue("Expected throttled updates < 20, got $updateCount", updateCount in 2..19)
+
+        val expectedArgs = """{"path":"big.txt","content":"${"A".repeat(40_000)}"}"""
+        assertEquals(expectedArgs, entryRef.args.toString())
+
+        val settled = engine.finalizeTurnMessage(
+            msg = session.messages.single(),
+            state = state,
+            activeModel = "gpt-6",
+            toolCalls = listOf(ToolCall(id = entryRef.id, name = entryRef.name, argsJson = entryRef.args.toString())),
+            inTok = 200L,
+            outTok = 10_000L,
+            cacheTok = 0L,
+            firstTokMs = 150L,
+            totalMs = 600L,
+            nowMs = fakeNow,
+        )
+        assertEquals(expectedArgs, settled.toolCalls.single().argsJson)
+    }
+
+    @Test
+    fun throttledTextAndThinkingDeltasSettleLosslesslyOnTurnEnd() {
+        val engine = newEngine()
+        val state = AgentEngine.StreamTurnState()
+        val assistantId = "a_throttle"
+        var session = ChatSession(
+            id = "s5",
+            messages = listOf(Message(id = assistantId, role = "assistant")),
+        )
+        var updateCount = 0
+        var fakeNow = 100_000L
+
+        // 首帧思考立刻刷写（updateCount = 1），后续 10ms 内的思考增量被节流暂存
+        session = engine.onLine(
+            openAiProvider,
+            """data: {"choices":[{"delta":{"reasoning_content":"想1"}}]}""",
+            state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+        )
+        assertEquals(1, updateCount)
+        assertEquals("想1", session.messages.single().thinking)
+
+        fakeNow += 10L
+        session = engine.onLine(
+            openAiProvider,
+            """data: {"choices":[{"delta":{"reasoning_content":"想2"}}]}""",
+            state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+        )
+        assertEquals(1, updateCount) // 节流中未触发额外 patch
+        assertTrue(state.pendingFlush)
+
+        // 首帧正文切入：同时结算思考时长并把暂存的“想2”一并刷出（updateCount = 2）
+        fakeNow += 15L
+        session = engine.onLine(
+            openAiProvider,
+            """data: {"choices":[{"delta":{"content":"你"}}]}""",
+            state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+        )
+        assertEquals(2, updateCount)
+        assertEquals("想1想2", session.messages.single().thinking)
+        assertEquals(25L, session.messages.single().thinkingMs)
+        assertEquals("你", session.messages.single().content)
+
+        // 紧随其后的高频正文 token（间隔 10ms）被节流不触发 UI patch
+        fakeNow += 10L
+        session = engine.onLine(
+            openAiProvider,
+            """data: {"choices":[{"delta":{"content":"好"}}]}""",
+            state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+        )
+        fakeNow += 10L
+        session = engine.onLine(
+            openAiProvider,
+            """data: {"choices":[{"delta":{"content":"，世界"}}]}""",
+            state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+        )
+        assertEquals(2, updateCount)
+        assertEquals("你", session.messages.single().content) // 尚未到 60ms 窗口
+
+        // 到达 60ms 后刷写一次（updateCount = 3）
+        fakeNow += 50L
+        session = engine.onLine(
+            openAiProvider,
+            """data: {"choices":[{"delta":{"content":"！"}}]}""",
+            state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+        )
+        assertEquals(3, updateCount)
+        assertEquals("你好，世界！", session.messages.single().content)
+
+        // 尾帧高频增量留在缓冲中，最终由 finalizeTurnMessage 100% 无损结算
+        fakeNow += 5L
+        session = engine.onLine(
+            openAiProvider,
+            """data: {"choices":[{"delta":{"content":"完结。"}}]}""",
+            state, assistantId, session, { updateCount++ }, nowProvider = { fakeNow },
+        )
+        assertEquals(3, updateCount)
+        val settled = engine.finalizeTurnMessage(
+            msg = session.messages.single(),
+            state = state,
+            activeModel = "gpt-6-luna",
+            toolCalls = emptyList(),
+            inTok = 30L,
+            outTok = 12L,
+            cacheTok = 0L,
+            firstTokMs = 25L,
+            totalMs = 100L,
+            nowMs = fakeNow,
+        )
+        assertEquals("想1想2", settled.thinking)
+        assertEquals(25L, settled.thinkingMs)
+        assertEquals("你好，世界！完结。", settled.content)
+    }
 }

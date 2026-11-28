@@ -63,14 +63,25 @@ class AgentEngine(
 
     val events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
-    /** 单轮流式状态（保持跨行稳定，防止 thinkingMs 随正文输出持续膨胀） */
+    /** Wave 20 (#297 P1 #3)：可变原地工具参数聚合条目，彻底消除大参数流式增量下的 O(N²) StringBuilder 拷贝 */
+    internal class ToolAggEntry(
+        var id: String,
+        var name: String,
+        val args: StringBuilder = StringBuilder(),
+    )
+
+    /** 单轮流式状态（保持跨行稳定，防止 thinkingMs 随正文输出持续膨胀，并内置 60ms UI 刷写节流） */
     internal class StreamTurnState(
         val text: StringBuilder = StringBuilder(),
         val think: StringBuilder = StringBuilder(),
-        val toolAgg: LinkedHashMap<Int, Triple<String, String, StringBuilder>> = LinkedHashMap(),
+        val toolAgg: LinkedHashMap<Int, ToolAggEntry> = LinkedHashMap(),
         var thinkStartAt: Long = 0L,
         var thinkingMs: Long = 0L,
         var thinkSettled: Boolean = false,
+        var lastFlushAtMs: Long = Long.MIN_VALUE,
+        var hasFlushedText: Boolean = false,
+        var hasFlushedThink: Boolean = false,
+        var pendingFlush: Boolean = false,
     ) {
         fun settleThinking(nowMs: Long = System.currentTimeMillis()) {
             if (thinkStartAt > 0L && !thinkSettled) {
@@ -86,10 +97,14 @@ class AgentEngine(
             thinkStartAt = 0L
             thinkingMs = 0L
             thinkSettled = false
+            lastFlushAtMs = Long.MIN_VALUE
+            hasFlushedText = false
+            hasFlushedThink = false
+            pendingFlush = false
         }
     }
 
-    /** 将本轮 [StreamTurnState] 无损结算到助手消息（确保中间工具轮、最终回答轮与中断保留轮均完整保留 thinking / thinkingMs） */
+    /** 将本轮 [StreamTurnState] 无损结算到助手消息（确保中间工具轮、最终回答轮与中断保留轮均完整保留正文/thinking/thinkingMs） */
     internal fun finalizeTurnMessage(
         msg: Message,
         state: StreamTurnState,
@@ -104,6 +119,8 @@ class AgentEngine(
         fallbackBlankContent: String? = null,
     ): Message {
         state.settleThinking(nowMs)
+        state.pendingFlush = false
+        state.lastFlushAtMs = nowMs
         val settledContent = state.text.toString().let { raw ->
             if (fallbackBlankContent != null && raw.isBlank()) fallbackBlankContent else raw
         }
@@ -128,7 +145,29 @@ class AgentEngine(
     private fun ChatSession.patch(id: String, transform: (Message) -> Message): ChatSession =
         copy(messages = messages.map { if (it.id == id) transform(it) else it }, updatedAt = System.currentTimeMillis())
 
-    /** 流式消费：处理一行 SSE，更新聚合缓冲 */
+    private fun flushStreamStateToSession(
+        session: ChatSession,
+        assistantId: String,
+        state: StreamTurnState,
+        liveCalls: List<ToolCall>?,
+        nowMs: Long,
+    ): ChatSession {
+        state.lastFlushAtMs = nowMs
+        state.pendingFlush = false
+        if (state.text.isNotEmpty()) state.hasFlushedText = true
+        if (state.think.isNotEmpty()) state.hasFlushedThink = true
+        return session.patch(assistantId) { msg ->
+            msg.copy(
+                content = if (state.text.isNotEmpty()) state.text.toString() else msg.content,
+                thinking = if (state.think.isNotEmpty()) state.think.toString() else msg.thinking,
+                thinkingMs = if (state.thinkStartAt > 0L) state.thinkingMs else msg.thinkingMs,
+                thinkStartAt = if (state.thinkStartAt > 0L) state.thinkStartAt else msg.thinkStartAt,
+                toolCalls = if (!liveCalls.isNullOrEmpty()) liveCalls else msg.toolCalls,
+            )
+        }
+    }
+
+    /** 流式消费：处理一行 SSE，原地聚合缓冲并按 60ms 节流刷写 UI（首帧/工具身份变更/结算与取消必刷写，100% 无损） */
     internal fun onLine(
         provider: cn.adgry.maling.data.ProviderConfig,
         line: String,
@@ -146,16 +185,22 @@ class AgentEngine(
                 is StreamEvent.Usage -> onUsage(ev.inputTokens, ev.outputTokens, ev.cachedTokens)
                 is StreamEvent.Delta -> {
                     onFirstDelta()
+                    val now = nowProvider()
                     // 仅在思考阶段首次切入正文时结算一次 thinkingMs，后续正文 token 不再覆盖
-                    state.settleThinking(nowProvider())
+                    val settledNow = state.thinkStartAt > 0L && !state.thinkSettled
+                    state.settleThinking(now)
+                    val isFirstText = !state.hasFlushedText
                     state.text.append(ev.text)
-                    current = current.patch(assistantId) {
-                        it.copy(
-                            content = state.text.toString(),
-                            thinkingMs = if (state.thinkStartAt > 0L) state.thinkingMs else it.thinkingMs,
-                        )
+                    val shouldFlush = isFirstText ||
+                        settledNow ||
+                        state.lastFlushAtMs == Long.MIN_VALUE ||
+                        (now - state.lastFlushAtMs >= STREAM_FLUSH_INTERVAL_MS)
+                    if (shouldFlush) {
+                        current = flushStreamStateToSession(current, assistantId, state, liveCalls = null, nowMs = now)
+                        onUpdate(current)
+                    } else {
+                        state.pendingFlush = true
                     }
-                    onUpdate(current)
                 }
                 is StreamEvent.Reasoning -> {
                     if (ev.text.isEmpty()) return@forEach
@@ -165,48 +210,79 @@ class AgentEngine(
                     if (!state.thinkSettled) {
                         state.thinkingMs = (now - state.thinkStartAt).coerceIn(0L, 3_600_000L)
                     }
-                    current = current.patch(assistantId) {
-                        it.copy(
-                            thinking = state.think.toString(),
-                            thinkingMs = state.thinkingMs,
-                            thinkStartAt = state.thinkStartAt,
-                        )
+                    val isFirstThink = !state.hasFlushedThink
+                    val shouldFlush = isFirstThink ||
+                        state.lastFlushAtMs == Long.MIN_VALUE ||
+                        (now - state.lastFlushAtMs >= STREAM_FLUSH_INTERVAL_MS)
+                    if (shouldFlush) {
+                        current = flushStreamStateToSession(current, assistantId, state, liveCalls = null, nowMs = now)
+                        onUpdate(current)
+                    } else {
+                        state.pendingFlush = true
                     }
-                    onUpdate(current)
                 }
                 is StreamEvent.ToolCallDelta -> {
+                    val now = nowProvider()
                     val settledNow = state.thinkStartAt > 0L && !state.thinkSettled
-                    state.settleThinking(nowProvider())
+                    state.settleThinking(now)
                     // index 缺失时（负值）按 id 变化划分不同的工具调用
                     val key = if (ev.index >= 0) ev.index else {
                         val lastKey = state.toolAgg.keys.lastOrNull()
-                        val lastId = lastKey?.let { state.toolAgg[it]?.first }
+                        val lastId = lastKey?.let { state.toolAgg[it]?.id }
                         if (lastKey == null) 0 else if (ev.id != null && ev.id != lastId) lastKey + 1 else lastKey
                     }
-                    val ex = state.toolAgg[key]
-                    state.toolAgg[key] = Triple(
-                        ev.id ?: ex?.first ?: "call_${assistantId.take(8)}_$key",
-                        ev.name ?: ex?.second ?: "",
-                        StringBuilder(ex?.third ?: "").append(ev.argsFragment),
-                    )
-                    // 工具调用增量到达即写入消息，界面立刻显示工具卡片（不再等整条流结束）
-                    val liveCalls = state.toolAgg.values.filter { it.second.isNotBlank() }.map {
-                        ToolCall(id = it.first, name = it.second, argsJson = it.third.toString().ifBlank { "{}" })
-                    }
-                    if (liveCalls.isNotEmpty() || settledNow) {
-                        current = current.patch(assistantId) {
-                            it.copy(
-                                toolCalls = if (liveCalls.isNotEmpty()) liveCalls else it.toolCalls,
-                                thinkingMs = if (state.thinkStartAt > 0L) state.thinkingMs else it.thinkingMs,
-                            )
+                    val existing = state.toolAgg[key]
+                    var toolIdentityChanged = false
+                    val entry = if (existing == null) {
+                        toolIdentityChanged = true
+                        ToolAggEntry(
+                            id = ev.id ?: "call_${assistantId.take(8)}_$key",
+                            name = ev.name ?: "",
+                        ).also { state.toolAgg[key] = it }
+                    } else {
+                        if (!ev.id.isNullOrBlank() && ev.id != existing.id) {
+                            existing.id = ev.id
+                            toolIdentityChanged = true
                         }
-                        onUpdate(current)
+                        if (!ev.name.isNullOrBlank() && ev.name != existing.name) {
+                            existing.name = ev.name
+                            toolIdentityChanged = true
+                        }
+                        existing
+                    }
+                    if (ev.argsFragment.isNotEmpty()) {
+                        entry.args.append(ev.argsFragment)
+                    }
+                    // 新工具出现、名称就绪、思考结算或距上次刷写满 60ms 时才物化 liveCalls 通知界面
+                    val shouldFlush = settledNow ||
+                        toolIdentityChanged ||
+                        state.lastFlushAtMs == Long.MIN_VALUE ||
+                        (now - state.lastFlushAtMs >= STREAM_FLUSH_INTERVAL_MS)
+                    if (shouldFlush) {
+                        val liveCalls = state.toolAgg.values.filter { it.name.isNotBlank() }.map {
+                            ToolCall(id = it.id, name = it.name, argsJson = it.args.toString().ifBlank { "{}" })
+                        }
+                        if (liveCalls.isNotEmpty() || settledNow || state.pendingFlush) {
+                            current = flushStreamStateToSession(current, assistantId, state, liveCalls = liveCalls, nowMs = now)
+                            onUpdate(current)
+                        }
+                    } else {
+                        state.pendingFlush = true
                     }
                 }
                 is StreamEvent.ThinkingSignature -> {
                     current = current.patch(assistantId) { it.copy(thinkingSignature = (it.thinkingSignature ?: "") + ev.signature) }
                 }
-                is StreamEvent.Done -> Unit
+                is StreamEvent.Done -> {
+                    if (state.pendingFlush) {
+                        val now = nowProvider()
+                        val liveCalls = state.toolAgg.values.filter { it.name.isNotBlank() }.map {
+                            ToolCall(id = it.id, name = it.name, argsJson = it.args.toString().ifBlank { "{}" })
+                        }
+                        current = flushStreamStateToSession(current, assistantId, state, liveCalls = liveCalls, nowMs = now)
+                        onUpdate(current)
+                    }
+                }
                 is StreamEvent.Error -> throw RuntimeException(ev.throwable.message ?: "stream error", ev.throwable)
             }
         }
@@ -398,6 +474,7 @@ class AgentEngine(
         var loopStreak = 0
         var lastAssistantId: String? = null
         var streamingAssistantId: String? = null
+        var activeStreamState: StreamTurnState? = null
         var lastHasPartial = false
         val runStartMs = System.currentTimeMillis()
         try {
@@ -575,6 +652,7 @@ class AgentEngine(
                 )
 
                 streamingAssistantId = assistantId
+                activeStreamState = streamState
                 while (true) {
                     coroutineContext.ensureActive()
                     val r = try {
@@ -587,6 +665,7 @@ class AgentEngine(
                     }
                     if (r.isSuccess) {
                         streamingAssistantId = null
+                        activeStreamState = null
                         onStatus(null)
                         cn.adgry.maling.util.DebugLog.i(
                             "LLM",
@@ -613,6 +692,7 @@ class AgentEngine(
                     // 已输出部分可见内容：完整保留正文与思考，丢弃未完成的流式 toolCalls，停止重试并交由恢复条引导「继续生成」
                     if (hasVisiblePartial) {
                         streamingAssistantId = null
+                        activeStreamState = null
                         onStatus(null)
                         val nowMs = System.currentTimeMillis()
                         current = current.patch(assistantId) {
@@ -803,6 +883,7 @@ class AgentEngine(
                             }
 
                             streamingAssistantId = null
+                            activeStreamState = null
                             onStatus(null)
                             val reason = when {
                                 fallbackCount > 0 -> "请求失败（已尝试 $fallbackCount 条备用线路）：$msg"
@@ -818,8 +899,8 @@ class AgentEngine(
                     }
                 }
 
-                val rawToolCalls = streamState.toolAgg.values.filter { it.second.isNotBlank() }.map {
-                    ToolCall(id = it.first, name = it.second, argsJson = it.third.toString().ifBlank { "{}" })
+                val rawToolCalls = streamState.toolAgg.values.filter { it.name.isNotBlank() }.map {
+                    ToolCall(id = it.id, name = it.name, argsJson = it.args.toString().ifBlank { "{}" })
                 }
                 val toolCalls = sanitizeStreamedToolCalls(rawToolCalls)
                 if (toolCalls.size != rawToolCalls.size) {
@@ -836,7 +917,22 @@ class AgentEngine(
                 lastToolSig = sig
                 if (loopStreak >= 5) {
                     val reason = "连续 ${loopStreak + 1} 轮执行完全相同的工具调用（疑似死循环），已自动停止。可换种思路或调整任务描述"
-                    current = current.patch(assistantId) { it.copy(content = streamState.text.toString().ifBlank { "(死循环熔断)" }) }
+                    val loopNowMs = System.currentTimeMillis()
+                    current = current.patch(assistantId) {
+                        finalizeTurnMessage(
+                            msg = it,
+                            state = streamState,
+                            activeModel = activeModel,
+                            toolCalls = emptyList(),
+                            inTok = inTok,
+                            outTok = outTok,
+                            cacheTok = cacheTok,
+                            firstTokMs = firstTokMs,
+                            totalMs = loopNowMs - turnT0,
+                            nowMs = loopNowMs,
+                            fallbackBlankContent = "(死循环熔断)",
+                        )
+                    }
                     onUpdate(current)
                     onFailure(reason, streamState.text.isNotEmpty(), assistantId)
                     events.emit(UiEvent.Error(reason))
@@ -1035,13 +1131,27 @@ class AgentEngine(
             onFailure(limitMsg, lastHasPartial, lastAssistantId)
             events.emit(UiEvent.Error(limitMsg))
         } catch (e: CancellationException) {
-            // 中断收尾：保留已流出的部分正文；若在流式阶段被中断则丢弃未结算的半截 toolCalls，
+            // 中断收尾：先刷出节流缓冲中的部分正文与思考内容确保零丢字；若在流式阶段被中断则丢弃未结算的半截 toolCalls，
             // 并过滤掉畸形 JSON toolCalls，仅对已合法结算且未完成的工具补齐「已中断」以维持下轮请求合法
             val inFlightStreamId = streamingAssistantId
+            val inFlightState = activeStreamState
+            val cancelNowMs = System.currentTimeMillis()
             val sanitizedMsgs = current.messages.map { m ->
                 when {
-                    inFlightStreamId != null && m.id == inFlightStreamId && m.role == "assistant" ->
-                        m.copy(toolCalls = emptyList())
+                    inFlightStreamId != null && m.id == inFlightStreamId && m.role == "assistant" -> {
+                        if (inFlightState != null) {
+                            inFlightState.settleThinking(cancelNowMs)
+                            m.copy(
+                                content = inFlightState.text.toString().ifEmpty { m.content },
+                                thinking = inFlightState.think.toString().ifEmpty { m.thinking },
+                                thinkingMs = if (inFlightState.thinkStartAt > 0L) inFlightState.thinkingMs else m.thinkingMs,
+                                thinkStartAt = if (inFlightState.thinkStartAt > 0L) inFlightState.thinkStartAt else m.thinkStartAt,
+                                toolCalls = emptyList(),
+                            )
+                        } else {
+                            m.copy(toolCalls = emptyList())
+                        }
+                    }
                     m.role == "assistant" && m.toolCalls.isNotEmpty() ->
                         m.copy(toolCalls = sanitizeStreamedToolCalls(m.toolCalls))
                     m.role == "tool" && (m.toolStatus == ToolStatus.RUNNING || m.toolStatus == ToolStatus.AWAITING_APPROVAL) ->
@@ -1399,6 +1509,7 @@ class AgentEngine(
             return sb.toString()
         }
 
+        internal const val STREAM_FLUSH_INTERVAL_MS = 60L
         internal const val MAX_WORKSPACE_RAG_INJECT_CHARS = 12_000
         internal const val WORKSPACE_RAG_CITATION_GUIDANCE =
             "回答时如引用工作区知识库内容，请在对应句尾标注 [来源: 路径#L起-L止]"

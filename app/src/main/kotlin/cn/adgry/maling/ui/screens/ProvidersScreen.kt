@@ -21,11 +21,11 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -56,7 +56,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -69,7 +68,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -93,6 +91,9 @@ import cn.adgry.maling.provider.ModelRegistry
 import cn.adgry.maling.provider.ProviderGateway
 import cn.adgry.maling.provider.ProviderHealthResult
 import cn.adgry.maling.provider.ProviderHealthStatus
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeTopBar
 import cn.adgry.maling.ui.components.FallbackRouteSheet
 import cn.adgry.maling.ui.components.ModelLogo
 import cn.adgry.maling.util.ModelPricing
@@ -120,21 +121,9 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "API 提供商",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                navigationIcon = {
-                    if (onBack != null) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                        }
-                    }
-                },
+            ClaudeTopBar(
+                title = "API 提供商",
+                onBack = onBack,
                 actions = {
                     TextButton(
                         enabled = !providerHealthChecking && settings.providers.isNotEmpty(),
@@ -201,7 +190,12 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { creating = true }) {
+            FloatingActionButton(
+                onClick = { creating = true },
+                shape = CircleShape,
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ) {
                 Icon(Icons.Filled.Add, "添加提供商")
             }
         },
@@ -223,22 +217,9 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 items(settings.providers, key = { it.id }) { p ->
-                    val cardContentColor = if (p.isDefault) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    }
-                    val cardSubtleColor = if (p.isDefault) {
-                        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (p.isDefault) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surfaceContainerLow,
-                            contentColor = cardContentColor,
-                        ),
+                    val cardSubtleColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    ClaudeCardSurface(
+                        selected = p.isDefault,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { editing = p },
                     ) {
@@ -259,12 +240,13 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                             Spacer(Modifier.width(6.dp))
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),
-                                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                                                color = MaterialTheme.colorScheme.primaryContainer,
                                             ) {
                                                 Text(
                                                     "默认",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = cardContentColor,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    fontWeight = FontWeight.Medium,
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                                 )
                                             }
@@ -296,7 +278,7 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                     Text(
                                         "${p.enabledModels.size}/${p.models.size}",
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = if (p.isDefault) cardContentColor else MaterialTheme.colorScheme.primary,
+                                        color = MaterialTheme.colorScheme.primary,
                                     )
                                     Text("模型", style = MaterialTheme.typography.labelSmall, color = cardSubtleColor)
                                     Row {
@@ -315,7 +297,12 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                             }
                                         }
                                         IconButton(onClick = { vm.setDefaultProvider(p.id) }, modifier = Modifier.size(32.dp)) {
-                                            Icon(Icons.Filled.CheckCircle, "设为默认", Modifier.size(18.dp))
+                                            Icon(
+                                                Icons.Filled.CheckCircle,
+                                                "设为默认",
+                                                Modifier.size(18.dp),
+                                                tint = if (p.isDefault) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
                                         }
                                         IconButton(onClick = { deleting = p }, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp))
@@ -458,7 +445,7 @@ private fun ProviderHealthBadgeRow(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = LocalCodeFontFamily.current,
                 fontWeight = FontWeight.SemiBold,
                 color = fg,
                 maxLines = 1,
@@ -517,14 +504,10 @@ private fun ProviderPresetPickerDialog(
                 ) {
                     items(ProviderPresets.size) { i ->
                         val preset = ProviderPresets[i]
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelect(preset) },
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                            ),
+                        ClaudeCardSurface(
+                            modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
+                            onClick = { onSelect(preset) },
                         ) {
                             Column(
                                 Modifier

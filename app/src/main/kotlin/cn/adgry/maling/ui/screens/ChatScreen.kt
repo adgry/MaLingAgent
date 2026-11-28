@@ -193,6 +193,7 @@ import cn.adgry.maling.m3l.LocalCodeBlockDark
 import cn.adgry.maling.m3l.LocalCodeBlockHeader
 import cn.adgry.maling.m3l.LocalCodeTheme
 import cn.adgry.maling.m3l.LocalMarkdownRendererTheme
+import cn.adgry.maling.m3l.LocalMarkdownTableAction
 import cn.adgry.maling.m3l.MarkdownRendererTheme
 import cn.adgry.maling.m3l.MixedMarkdownLatex
 import cn.adgry.maling.preview.ArtifactExtractor
@@ -218,6 +219,8 @@ import cn.adgry.maling.ui.components.ClaudeArtifactCard
 import cn.adgry.maling.ui.components.ClaudeAssistantActionBar
 import cn.adgry.maling.ui.components.ClaudeStarburstMark
 import cn.adgry.maling.ui.components.ClaudeThoughtTimeline
+import cn.adgry.maling.ui.components.ClaudeWebSourcesStrip
+import cn.adgry.maling.ui.components.ClaudeWorkspaceFileChips
 import cn.adgry.maling.ui.components.CodeFullscreenDialog
 import cn.adgry.maling.ui.components.CodeRunResultSheet
 import cn.adgry.maling.ui.components.ContextInspectorSheet
@@ -237,12 +240,13 @@ import cn.adgry.maling.ui.components.PromptVariableFillDialog
 import cn.adgry.maling.ui.components.ReplyDiffDialog
 import cn.adgry.maling.ui.components.SessionDrawerContent
 import cn.adgry.maling.ui.components.SessionOutlineSheet
+import cn.adgry.maling.ui.components.TableFullscreenDialog
 import cn.adgry.maling.ui.components.UniversalSearchDialog
 import cn.adgry.maling.ui.components.ToolsetProfilePicker
 import cn.adgry.maling.ui.components.UserBubble
 import cn.adgry.maling.ui.components.WorkflowMacrosSheet
 import cn.adgry.maling.ui.components.WorkflowRunHudBanner
-import cn.adgry.maling.ui.components.WorkspaceFileChips
+import cn.adgry.maling.ui.components.extractTurnWebSources
 import cn.adgry.maling.ui.components.groupMessagesForDisplay
 import cn.adgry.maling.ui.components.stripMarkdownSnippet
 import cn.adgry.maling.util.AppConfig
@@ -364,6 +368,7 @@ fun ChatScreen(vm: AppViewModel) {
     var showBookmarksSheet by remember { mutableStateOf(false) }
     var dismissedBudgetDateKey by rememberSaveable { mutableStateOf("") }
     var fullscreenCodeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var fullscreenTableTarget by remember { mutableStateOf<Pair<List<String>, List<List<String>>>?>(null) }
     var adHocArtifactList by remember { mutableStateOf<List<ChatArtifact>?>(null) }
     var replyDiffTarget by remember { mutableStateOf<ReplyDiffTarget?>(null) }
     var showTemplates by remember { mutableStateOf(false) }
@@ -452,16 +457,21 @@ fun ChatScreen(vm: AppViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // W4-8 语义触觉反馈：事件边界触发（审批弹窗 / 轮次成功完成 / 失败错误）
-    var prevRunning by remember { mutableStateOf(false) }
+    // W4-8 / W20 生命周期里程碑触觉反馈（待审批到达 null -> non-null / 回复完成 true -> false / 失败错误）
+    var prevRunning by remember { mutableStateOf(isRunning) }
     LaunchedEffect(isRunning) {
         if (prevRunning && !isRunning && lastRunFailure == null) {
             Haptics.confirm(view)
         }
         prevRunning = isRunning
     }
-    LaunchedEffect(pendingApproval?.first?.toolCall?.id) {
-        if (pendingApproval != null) Haptics.longPress(view)
+    var prevApprovalId by remember { mutableStateOf(pendingApproval?.first?.toolCall?.id) }
+    val curApprovalId = pendingApproval?.first?.toolCall?.id
+    LaunchedEffect(curApprovalId) {
+        if (curApprovalId != null && curApprovalId != prevApprovalId) {
+            Haptics.longPress(view)
+        }
+        prevApprovalId = curApprovalId
     }
     LaunchedEffect(lastRunFailure?.sessionId, lastRunFailure?.reason) {
         if (lastRunFailure != null) Haptics.reject(view)
@@ -986,19 +996,46 @@ fun ChatScreen(vm: AppViewModel) {
     }
     val isCurrentSessionStreamingAssistant = isCurrentSessionRunning &&
         messages.lastOrNull()?.role == "assistant"
-    val completedArtifactMessages = remember(messages, isCurrentSessionStreamingAssistant) {
-        if (isCurrentSessionStreamingAssistant) messages.dropLast(1) else messages
+    val completedCount = if (isCurrentSessionStreamingAssistant) {
+        (messages.size - 1).coerceAtLeast(0)
+    } else {
+        messages.size
     }
-    val completedArtifactKey = remember(session?.id, isCurrentSessionStreamingAssistant, completedArtifactMessages) {
+    val lastCompletedMsg = if (completedCount > 0) messages[completedCount - 1] else null
+    val lastCompletedMsgId = lastCompletedMsg?.id
+    val lastCompletedVersion = lastCompletedMsg?.activeVersionIndex ?: 0
+    val lastCompletedContentLen = lastCompletedMsg?.content?.length ?: 0
+    val nonStreamingEditSig = if (isCurrentSessionStreamingAssistant) {
+        0
+    } else {
+        messages.fold(0) { acc, m -> acc * 31 + m.activeVersionIndex * 17 + m.content.length }
+    }
+    val completedArtifactMessages = remember(
+        session?.id,
+        completedCount,
+        lastCompletedMsgId,
+        lastCompletedVersion,
+        lastCompletedContentLen,
+        nonStreamingEditSig,
+    ) {
+        if (completedCount == messages.size) messages else messages.subList(0, completedCount).toList()
+    }
+    val completedArtifactKey = remember(
+        session?.id,
+        completedCount,
+        lastCompletedMsgId,
+        lastCompletedVersion,
+        lastCompletedContentLen,
+        nonStreamingEditSig,
+    ) {
         completedArtifactMessages.fold(0) { acc, m ->
-            acc * 31 + m.id.hashCode() + m.activeVersionIndex * 17 + m.content.hashCode()
+            acc * 31 + m.id.hashCode() + m.activeVersionIndex * 17 + m.content.length
         }
     }
     val sessionArtifacts by produceState<List<ChatArtifact>>(
         initialValue = emptyList(),
         session?.id,
-        isCurrentSessionStreamingAssistant,
-        completedArtifactMessages.size,
+        completedCount,
         completedArtifactKey,
     ) {
         val snapshot = completedArtifactMessages
@@ -1026,6 +1063,9 @@ fun ChatScreen(vm: AppViewModel) {
         }
         if (fullscreenCodeTarget != null) {
             fullscreenCodeTarget = null
+        }
+        if (fullscreenTableTarget != null) {
+            fullscreenTableTarget = null
         }
         if (replyDiffTarget != null) {
             replyDiffTarget = null
@@ -1715,12 +1755,6 @@ fun ChatScreen(vm: AppViewModel) {
                                         )
                                     }
                                 }
-                            } else if (isBusy) {
-                                Text(
-                                    text = "●",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
                             }
                         }
 
@@ -2056,11 +2090,18 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                         }
                     } else {
+                        val openMarkdownTable = remember {
+                            { headers: List<String>, rows: List<List<String>> ->
+                                Haptics.tick(view)
+                                fullscreenTableTarget = headers to rows
+                            }
+                        }
                         CompositionLocalProvider(
                             LocalCodeTheme provides settings.theme.codeTheme,
                             LocalCodeBlockDark provides isDarkSurface,
                             LocalMarkdownRendererTheme provides mdRendererTheme,
                             LocalCodeBlockHeader provides codeBlockHeader,
+                            LocalMarkdownTableAction provides openMarkdownTable,
                         ) {
                             LazyColumn(
                                 state = listState,
@@ -2242,7 +2283,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                             }
                                                         }
                                                         if (assistantFiles.isNotEmpty()) {
-                                                            WorkspaceFileChips(
+                                                            ClaudeWorkspaceFileChips(
                                                                 files = assistantFiles,
                                                                 workspaceRoot = wsRoot,
                                                                 onPreview = { previewFile = it },
@@ -2251,7 +2292,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                         }
                                                     }
 
-                                                    // 4. 极简 Claude 风格内联成品卡片（聚合整轮全部消息产生的成品）
+                                                    // 4. 极简 Claude 风格类型感知内联成品卡片 v2（聚合整轮全部消息产生的成品）
                                                     val turnArtifacts = remember(item.allMessageIds, artifactsByMsgId) {
                                                         item.allMessageIds.flatMap { artifactsByMsgId[it].orEmpty() }.distinctBy { it.id }
                                                     }
@@ -2266,10 +2307,20 @@ fun ChatScreen(vm: AppViewModel) {
                                                                 } else {
                                                                     "v${art.versionNumber}"
                                                                 }
+                                                                val artLines = remember(art.id, art.content.length) {
+                                                                    if (art.content.isEmpty()) 0 else art.content.count { it == '\n' } + 1
+                                                                }
                                                                 ClaudeArtifactCard(
                                                                     title = art.title,
                                                                     kindLabel = art.kind.displayLabel,
                                                                     versionLabel = versionText,
+                                                                    kind = art.kind,
+                                                                    lineCount = artLines,
+                                                                    onCopySource = {
+                                                                        clipboard.setText(AnnotatedString(art.content))
+                                                                        Haptics.tick(view)
+                                                                        vm.toast.value = "已复制源码 · ${art.content.length} 字"
+                                                                    },
                                                                     onClick = {
                                                                         Haptics.tick(view)
                                                                         adHocArtifactList = null
@@ -2279,6 +2330,34 @@ fun ChatScreen(vm: AppViewModel) {
                                                                 )
                                                             }
                                                         }
+                                                    }
+
+                                                    // 4.5 联网来源引用条（零外部 CDN，本地 Host 首字母暖色微标 + 完整来源弹层）
+                                                    val turnWebSources = remember(
+                                                        item.leadMessageId,
+                                                        anchorMsg.content.length,
+                                                        item.allToolCalls.size,
+                                                        item.completedToolCount,
+                                                    ) {
+                                                        extractTurnWebSources(item)
+                                                    }
+                                                    if (turnWebSources.isNotEmpty()) {
+                                                        ClaudeWebSourcesStrip(
+                                                            sources = turnWebSources,
+                                                            onOpenUrl = { rawUrl ->
+                                                                val trimmed = rawUrl.trim()
+                                                                if (trimmed.startsWith("http://", ignoreCase = true) ||
+                                                                    trimmed.startsWith("https://", ignoreCase = true)
+                                                                ) {
+                                                                    runCatching {
+                                                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)))
+                                                                    }.onFailure {
+                                                                        vm.toast.value = "无法打开链接"
+                                                                    }
+                                                                }
+                                                            },
+                                                            modifier = Modifier.padding(top = 8.dp),
+                                                        )
                                                     }
 
                                                     // 5. 极简单色图标操作栏 + 内联版本切换 + 11sp 聚合静默统计行
@@ -2733,19 +2812,37 @@ fun ChatScreen(vm: AppViewModel) {
                     )
                 }
 
-                // 粘性兜底权限审批条：只要存在待审批且当前可视流中未渲染对应内联审批卡（如切到新会话/其他会话），立刻展示审批与跳转操作
-                if (pendingReq != null && !hasInlineApprovalInActiveList) {
-                    FallbackApprovalBar(
-                        req = pendingReq,
-                        otherSessionTitle = if (isApprovalInOtherSession) runningOtherSessionTitle else null,
-                        onJumpToSession = if (isApprovalInOtherSession && activeRunningSessionId != null) {
+                // 粘性兜底权限审批条：待审批属于后台会话、未落入可视流、或当前会话已上滑离开底部时立刻展示审批与定位操作
+                if (pendingReq != null && (!hasInlineApprovalInActiveList || !nearBottom)) {
+                    val jumpToApprovalAction: (() -> Unit)? = when {
+                        isApprovalInOtherSession && activeRunningSessionId != null -> {
                             {
                                 Haptics.tick(view)
                                 val targetSid = activeRunningSessionId!!
                                 vm.chatScrollMap.remove(targetSid)
                                 vm.openSession(targetSid)
                             }
-                        } else null,
+                        }
+                        hasInlineApprovalInActiveList && !nearBottom -> {
+                            {
+                                Haptics.tick(view)
+                                autoFollow = true
+                                val matchIdx = renderItems.indexOfFirst { item ->
+                                    item is ChatRenderItem.AssistantTurn && item.allToolCalls.any { it.id == pendingReq.toolCall.id }
+                                }
+                                scope.launch {
+                                    val scrollTarget = if (matchIdx >= 0) matchIdx else bottomAnchorIndex
+                                    if (scrollTarget >= 0) runCatching { listState.animateScrollToItem(scrollTarget) }
+                                }
+                            }
+                        }
+                        else -> null
+                    }
+                    FallbackApprovalBar(
+                        req = pendingReq,
+                        otherSessionTitle = if (isApprovalInOtherSession) runningOtherSessionTitle else null,
+                        jumpLabel = if (isApprovalInOtherSession) "跳转会话" else "定位审批",
+                        onJumpToSession = jumpToApprovalAction,
                         onApproveOnce = {
                             Haptics.confirm(view)
                             vm.respondApproval(granted = true, always = false, expectedToolCallId = pendingReq.toolCall.id)
@@ -3692,6 +3789,16 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
+    // ============ W20 交互式全屏表格阅读器（列排序 / 实时过滤 / CSV·TSV 导出到工作区） ============
+    fullscreenTableTarget?.let { (headers, rows) ->
+        TableFullscreenDialog(
+            headers = headers,
+            rows = rows,
+            onDismiss = { fullscreenTableTarget = null },
+            onSaveCsv = { name, csv -> vm.saveWorkspaceTextFile(name, csv) },
+        )
+    }
+
     // ============ W10-4 / W15 统一成品工作台（HTML / SVG / Mermaid / Markdown / Code） ============
     val studioArtifacts = adHocArtifactList ?: sessionArtifacts
     if (showArtifactStudio && studioArtifacts.isNotEmpty()) {
@@ -4003,6 +4110,16 @@ fun ChatScreen(vm: AppViewModel) {
             selectedMsg = null
             selectedTurn = null
         }
+        fun dismissMsgSheetThen(action: () -> Unit) {
+            scope.launch {
+                try {
+                    msgActionSheetState.hide()
+                } finally {
+                    closeMsgSheet()
+                }
+                action()
+            }
+        }
         ModalBottomSheet(
             onDismissRequest = { closeMsgSheet() },
             sheetState = msgActionSheetState,
@@ -4043,14 +4160,12 @@ fun ChatScreen(vm: AppViewModel) {
                         closeMsgSheet()
                     }
                     SheetActionItem(Icons.Filled.SelectAll, "自由选词复制") {
-                        selectTextContent = sm.content
-                        closeMsgSheet()
+                        dismissMsgSheetThen { selectTextContent = sm.content }
                     }
                 }
                 if (sm.role == "user") {
                     SheetActionItem(Icons.Filled.Edit, "编辑并重发 / 仅修改文字", enabled = !isBusy) {
-                        editingMsg = sm
-                        closeMsgSheet()
+                        dismissMsgSheetThen { editingMsg = sm }
                     }
                     SheetActionItem(Icons.Filled.Replay, "重新发送", enabled = !isBusy) {
                         vm.resendFrom(sm.id)
@@ -4062,14 +4177,14 @@ fun ChatScreen(vm: AppViewModel) {
                         closeMsgSheet()
                     }
                     SheetActionItem(Icons.Filled.SwapHoriz, "换模型重新生成", enabled = !isBusy) {
-                        regenModelTargetMsgId = sm.id
-                        showModelPicker = true
-                        closeMsgSheet()
+                        dismissMsgSheetThen {
+                            regenModelTargetMsgId = sm.id
+                            showModelPicker = true
+                        }
                     }
                     if (MessageVersionHelper.versionCount(sm) > 1) {
                         SheetActionItem(Icons.AutoMirrored.Filled.CompareArrows, "对比历史版本") {
-                            openVersionDiffFor(sm)
-                            closeMsgSheet()
+                            dismissMsgSheetThen { openVersionDiffFor(sm) }
                         }
                     }
                     if (hasText) {
@@ -4097,9 +4212,10 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                         }
                         SheetActionItem(Icons.Filled.Share, "分享卡片 / 导出") {
-                            exportSingleMsg = sm
-                            showExportSheet = true
-                            closeMsgSheet()
+                            dismissMsgSheetThen {
+                                exportSingleMsg = sm
+                                showExportSheet = true
+                            }
                         }
                     }
                 }
@@ -5199,7 +5315,7 @@ private fun EmptyHint(
         )
         Spacer(Modifier.height(if (compact) 14.dp else 24.dp))
         LazyRow(
-            contentPadding = PaddingValues(horizontal = 20.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
@@ -5229,7 +5345,7 @@ private fun EmptyHint(
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                 }
             }
@@ -5427,6 +5543,16 @@ private fun AgentRunningCapsule(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (onClick != null) {
+                Text(
+                    text = "查看 ▸",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
             Text(
                 elapsedFormatted,
                 style = MaterialTheme.typography.labelSmall,
@@ -5459,6 +5585,7 @@ private fun AgentRunningCapsule(
 private fun FallbackApprovalBar(
     req: ApprovalRequest,
     otherSessionTitle: String?,
+    jumpLabel: String = "跳转会话",
     onJumpToSession: (() -> Unit)?,
     onApproveOnce: () -> Unit,
     onApproveSession: () -> Unit,
@@ -5503,7 +5630,7 @@ private fun FallbackApprovalBar(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                         modifier = Modifier.heightIn(min = 28.dp),
                     ) {
-                        Text("跳转会话", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                        Text(jumpLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                     }
                 }
             }

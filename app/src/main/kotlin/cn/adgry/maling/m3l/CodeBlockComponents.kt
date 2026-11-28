@@ -66,7 +66,12 @@ data class CodeBlockContent(
 
 @Composable
 @SuppressLint("ProduceStateDoesNotAssignValue")
-internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Color.Black) {
+internal fun CodeBlockView(
+    code: String,
+    info: String?,
+    primaryTint: Color = Color.Black,
+    isStreaming: Boolean = false,
+) {
     val context = LocalContext.current
     val darkCodeBlock = LocalCodeBlockDark.current
     val palette = codeBlockPalette(darkCodeBlock, primaryTint)
@@ -102,15 +107,36 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
         }
     }
     val codeTheme = LocalCodeTheme.current
+    var cachedHighlighted by remember(normalizedLanguage, darkCodeBlock, codeTheme) {
+        mutableStateOf<List<AnnotatedString>>(emptyList())
+    }
     val highlightedLines by produceState(
         initialValue = diffLines ?: codeLines.map { AnnotatedString(it) },
         codeLines,
         normalizedLanguage,
         darkCodeBlock,
-        codeTheme
+        codeTheme,
+        isStreaming,
     ) {
-        if (diffLines != null) { value = diffLines; return@produceState }
-        value = highlightCodeLinesForLanguage(codeLines, normalizedLanguage, darkCodeBlock, codeTheme, appContext)
+        if (diffLines != null) {
+            value = diffLines
+            return@produceState
+        }
+        if (isStreaming) {
+            // Keep already-highlighted unchanged prefix lines styled while debouncing TextMate (#297 P1 #6).
+            value = if (cachedHighlighted.isNotEmpty()) {
+                codeLines.mapIndexed { idx, raw ->
+                    val prev = cachedHighlighted.getOrNull(idx)
+                    if (prev != null && prev.text == raw) prev else AnnotatedString(raw)
+                }
+            } else {
+                codeLines.map { AnnotatedString(it) }
+            }
+            delay(280)
+        }
+        val fresh = highlightCodeLinesForLanguage(codeLines, normalizedLanguage, darkCodeBlock, codeTheme, appContext)
+        cachedHighlighted = fresh
+        value = fresh
     }
 
     val isAmoled = darkCodeBlock && LocalMarkdownRendererTheme.current.surface == Color.Black

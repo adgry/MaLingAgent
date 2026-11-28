@@ -2,6 +2,7 @@ package cn.adgry.maling.data
 
 import android.content.Context
 import cn.adgry.maling.util.DebugLog
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -22,7 +23,14 @@ class SessionRepo private constructor(
         maxSessionBytes = maxSessionBytes,
     )
 
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
+    // Wave 20 (#297 P1 #5)：紧凑 JSON（关闭 prettyPrint 与显式 null），向后 100% 兼容旧格式读取，体积缩小 ~40-60%
+    @OptIn(ExperimentalSerializationApi::class)
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = false
+        explicitNulls = false
+    }
     private val dir: File get() = dirProvider()
     private val sessionLocks = ConcurrentHashMap<String, ReentrantLock>()
 
@@ -79,11 +87,11 @@ class SessionRepo private constructor(
         }
     }
 
-    fun save(session: ChatSession) {
+    fun save(session: ChatSession, syncToDisk: Boolean = true) {
         val target = safeFileForId(session.id)
         val payload = json.encodeToString(ChatSession.serializer(), session)
         lockFor(session.id).withLock {
-            atomicWrite(target, payload)
+            atomicWrite(target, payload, syncToDisk = syncToDisk)
         }
     }
 
@@ -100,14 +108,16 @@ class SessionRepo private constructor(
         return s
     }
 
-    private fun atomicWrite(target: File, payload: String) {
+    private fun atomicWrite(target: File, payload: String, syncToDisk: Boolean = true) {
         val parent = target.parentFile?.apply { mkdirs() } ?: dir
         val tmp = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
         try {
             tmp.outputStream().use { fos ->
                 fos.write(payload.toByteArray(Charsets.UTF_8))
                 fos.flush()
-                runCatching { fos.fd.sync() }
+                if (syncToDisk) {
+                    runCatching { fos.fd.sync() }
+                }
             }
             if (!tmp.renameTo(target)) {
                 if (target.exists()) {

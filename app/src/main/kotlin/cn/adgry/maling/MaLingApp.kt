@@ -13,7 +13,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -42,16 +41,7 @@ class MaLingApp : Application() {
         workspaceRepo = WorkspaceRepo(this)
         BuiltinTools.init(this)
 
-        // 工作区目录 + AXS 服务同步预热
-        runCatching {
-            val first = kotlinx.coroutines.runBlocking {
-                kotlinx.coroutines.withTimeoutOrNull(1500) { settingsRepo.settings.first() }
-            }
-            first?.let {
-                cn.adgry.maling.data.WorkspaceConfig.dir = it.workspaceDir
-                ShellAccess.axsUrl = it.axsUrl
-            }
-        }
+        // Wave 20 (#297 P1 #4)：移除主线程 runBlocking 预热，由下方 Dispatchers.IO 协程异步同步工作区/AXS/SSH 配置
 
         // 后台 IO 线程执行：启动计数（每次冷启动 +1）+ 内置插件/技能预置（不阻塞主线程冷启动）
         appScope.launch {

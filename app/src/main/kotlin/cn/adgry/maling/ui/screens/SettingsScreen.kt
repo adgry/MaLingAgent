@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -28,9 +27,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -38,11 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Notes
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Accessibility
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Psychology
@@ -52,7 +45,6 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.MenuBook
-import androidx.compose.material.icons.filled.Feedback
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.BarChart
@@ -61,7 +53,6 @@ import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.School
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.filled.Construction
 import androidx.compose.material.icons.filled.Palette
@@ -69,10 +60,7 @@ import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -82,6 +70,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.graphics.vector.path
@@ -91,7 +80,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeFilterChip
+import cn.adgry.maling.ui.components.ClaudeSearchPill
+import cn.adgry.maling.ui.components.ClaudeTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -129,7 +121,6 @@ import kotlinx.coroutines.withContext
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.ButtonDefaults
@@ -207,8 +198,8 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     }
 
     Scaffold(topBar = {
-        TopAppBar(title = {
-            Text(when (page) {
+        ClaudeTopBar(
+            title = when (page) {
                 "theme" -> "主题与字体"
                 "tools" -> "工具与权限"
                 "prompt" -> "系统提示词"
@@ -216,17 +207,13 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 "skills" -> "技能"
                 "about" -> "关于"
                 else -> "设置"
-            })
-        }, navigationIcon = {
-            when {
-                page != "root" -> IconButton(onClick = { page = "root" }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                }
-                onBack != null -> IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回对话")
-                }
-            }
-        })
+            },
+            onBack = when {
+                page != "root" -> { { page = "root" } }
+                onBack != null -> onBack
+                else -> null
+            },
+        )
     }) { padding ->
         when (page) {
             "theme" -> ThemePage(vm, settings, Modifier.padding(padding))
@@ -344,32 +331,17 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
 
-                    // Wave 12：顶部快捷搜索框（支持中英文关键词秒级筛选设置项）
-                    OutlinedTextField(
+                    // Wave 20：Claude 风格无边框搜索胶囊
+                    ClaudeSearchPill(
                         value = rootSearchQuery,
                         onValueChange = { rootSearchQuery = it },
-                        placeholder = { Text("搜索设置（代理 / 预算 / 收藏 / 备份 / 更新日志…）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                        trailingIcon = {
-                            if (rootSearchQuery.isNotEmpty()) {
-                                IconButton(onClick = { rootSearchQuery = "" }) {
-                                    Icon(Icons.Filled.Close, contentDescription = "清空搜索", modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = "搜索设置（代理 / 预算 / 收藏 / 备份 / 更新日志…）",
                     )
 
                     if (!hasAnyMatch) {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
+                        ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
                             Column(
-                                modifier = Modifier.padding(24.dp),
+                                modifier = Modifier.fillMaxWidth().padding(24.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -385,16 +357,21 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         }
                     }
 
+                    val transparentListColors = ListItemDefaults.colors(containerColor = Color.Transparent)
+
                     // 主导航设置卡
                     if (filteredNavItems.isNotEmpty()) {
-                        Column(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
-                        ) {
+                        ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
                             filteredNavItems.forEachIndexed { idx, item ->
                                 if (idx > 0) {
-                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
                                 }
                                 ListItem(
+                                    colors = transparentListColors,
                                     headlineContent = { Text(item.title) },
                                     supportingContent = { Text(item.subtitle) },
                                     leadingContent = { Icon(item.icon, null) },
@@ -406,9 +383,7 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
                     // 对话行为与运行保护（A1 / B3 / 思考自动折叠）
                     if (showBehaviorCard) {
-                        Column(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
-                        ) {
+                        ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 "对话与运行",
                                 style = MaterialTheme.typography.labelLarge,
@@ -419,6 +394,7 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                             if (showAutoCollapse) {
                                 printedAny = true
                                 ListItem(
+                                    colors = transparentListColors,
                                     headlineContent = { Text("思考内容自动折叠") },
                                     supportingContent = { Text("开启后，模型思考结束将自动折叠思考过程") },
                                     trailingContent = {
@@ -430,9 +406,10 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                 )
                             }
                             if (showAutoMemory) {
-                                if (printedAny) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                if (printedAny) HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                 printedAny = true
                                 ListItem(
+                                    colors = transparentListColors,
                                     headlineContent = { Text("自动注入记忆") },
                                     supportingContent = { Text("跨会话自动将已保存的长期记忆注入系统提示词") },
                                     trailingContent = {
@@ -444,9 +421,10 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                 )
                             }
                             if (showKeepScreen) {
-                                if (printedAny) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                if (printedAny) HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                 printedAny = true
                                 ListItem(
+                                    colors = transparentListColors,
                                     headlineContent = { Text("运行时保持屏幕常亮") },
                                     supportingContent = { Text("智能体执行长任务期间防息屏休眠（适合鸿蒙卓易通）") },
                                     trailingContent = {
@@ -458,9 +436,10 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                 )
                             }
                             if (showHaptics) {
-                                if (printedAny) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                if (printedAny) HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                 val localView = LocalView.current
                                 ListItem(
+                                    colors = transparentListColors,
                                     headlineContent = { Text("触觉反馈") },
                                     supportingContent = { Text("发送消息、复制、审批与完成时提供轻柔震动反馈") },
                                     trailingContent = {
@@ -481,46 +460,44 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     // S5 全局网络代理（统一作用于 LLM / MCP / 媒体 / 插件 / 扩展 / 更新兜底）
                     if (showProxyCard) {
                         val globalProxyError = ProxySupport.validateProxyUrl(globalProxyInput)
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                                .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text("全局网络代理", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                            Text(
-                                "统一作用于 AI 提供商、MCP、插件、扩展与联网搜索（提供商若填写独立代理则优先使用独立代理）。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            OutlinedTextField(
-                                value = globalProxyInput,
-                                onValueChange = { globalProxyInput = it },
-                                label = { Text("代理地址（可选）") },
-                                placeholder = { Text("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080") },
-                                singleLine = true,
-                                isError = globalProxyError != null,
-                                supportingText = globalProxyError?.let { err -> { Text(err) } },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    enabled = globalProxyError == null && globalProxyInput.trim() != settings.globalProxyUrl,
-                                    onClick = {
-                                        val cleaned = globalProxyInput.trim()
-                                        vm.updateGlobalProxy(cleaned)
-                                        vm.toast.value = if (cleaned.isEmpty()) "已关闭全局代理" else "全局代理已保存"
-                                    },
-                                ) { Text("保存") }
-                                if (settings.globalProxyUrl.isNotBlank() || globalProxyInput.isNotBlank()) {
-                                    OutlinedButton(onClick = {
-                                        globalProxyInput = ""
-                                        vm.updateGlobalProxy("")
-                                        vm.toast.value = "已清除全局代理"
-                                    }) { Text("清除") }
+                        ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text("全局网络代理", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    "统一作用于 AI 提供商、MCP、插件、扩展与联网搜索（提供商若填写独立代理则优先使用独立代理）。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedTextField(
+                                    value = globalProxyInput,
+                                    onValueChange = { globalProxyInput = it },
+                                    label = { Text("代理地址（可选）") },
+                                    placeholder = { Text("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080") },
+                                    singleLine = true,
+                                    isError = globalProxyError != null,
+                                    supportingText = globalProxyError?.let { err -> { Text(err) } },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        enabled = globalProxyError == null && globalProxyInput.trim() != settings.globalProxyUrl,
+                                        onClick = {
+                                            val cleaned = globalProxyInput.trim()
+                                            vm.updateGlobalProxy(cleaned)
+                                            vm.toast.value = if (cleaned.isEmpty()) "已关闭全局代理" else "全局代理已保存"
+                                        },
+                                    ) { Text("保存") }
+                                    if (settings.globalProxyUrl.isNotBlank() || globalProxyInput.isNotBlank()) {
+                                        OutlinedButton(onClick = {
+                                            globalProxyInput = ""
+                                            vm.updateGlobalProxy("")
+                                            vm.toast.value = "已清除全局代理"
+                                        }) { Text("清除") }
+                                    }
                                 }
                             }
                         }
@@ -638,7 +615,7 @@ private fun ChatImportSheet(
                                     Text(
                                         text = ext,
                                         style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = LocalCodeFontFamily.current,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                                         maxLines = 1,
                                         softWrap = false,
@@ -707,24 +684,24 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         Text("界面缩放", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             listOf(0.85f to "小", 1.0f to "标准", 1.15f to "大", 1.3f to "特大").forEach { (scale, label) ->
-                androidx.compose.material3.FilterChip(
+                ClaudeFilterChip(
                     selected = t.uiScale == scale,
                     onClick = { save { it.copy(uiScale = scale) } },
-                    label = { Text(label) },
+                    label = label,
                 )
             }
         }
         var userNick by remember(t.userNick) { mutableStateOf(t.userNick) }
         var aiNick by remember(t.aiNick) { mutableStateOf(t.aiNick) }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            cn.adgry.maling.ui.components.Avatar(name = t.userNick, avatarFile = t.userAvatar, defaultColor = Color(0xFF059669), size = 44.dp)
+            cn.adgry.maling.ui.components.Avatar(name = t.userNick, avatarFile = t.userAvatar, defaultColor = MaterialTheme.colorScheme.secondary, size = 44.dp)
             Spacer(Modifier.width(10.dp))
             OutlinedTextField(value = userNick, onValueChange = { userNick = it }, label = { Text("你的昵称") }, singleLine = true, modifier = Modifier.weight(1f), textStyle = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = { save { it.copy(userNick = userNick) } }) { Text("保存") }
         }
         Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            cn.adgry.maling.ui.components.Avatar(name = t.aiNick, avatarFile = t.aiAvatar, defaultColor = Color(0xFF4F46E5), size = 44.dp)
+            cn.adgry.maling.ui.components.Avatar(name = t.aiNick, avatarFile = t.aiAvatar, defaultColor = MaterialTheme.colorScheme.primary, size = 44.dp)
             Spacer(Modifier.width(10.dp))
             OutlinedTextField(value = aiNick, onValueChange = { aiNick = it }, label = { Text("AI 昵称") }, singleLine = true, modifier = Modifier.weight(1f), textStyle = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = { save { it.copy(aiNick = aiNick) } }) { Text("保存") }
@@ -779,7 +756,7 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         Text("导航位置", style = MaterialTheme.typography.labelLarge)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 4.dp)) {
             listOf("bottom" to "底部", "rail" to "左侧", "immersive" to "沉浸").forEach { (v, label) ->
-                FilterChip(selected = t.navPosition == v, onClick = { save { it.copy(navPosition = v) } }, label = { Text(label) })
+                ClaudeFilterChip(selected = t.navPosition == v, onClick = { save { it.copy(navPosition = v) } }, label = label)
             }
         }
         if (t.navPosition == "immersive") {
@@ -964,7 +941,7 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         Spacer(Modifier.height(14.dp))
 
         // 代码块配色预览（跟随当前深浅色模式，使用统一等宽字体 LocalCodeFontFamily）
-        Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        ClaudeCardSurface(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             Column(Modifier.padding(12.dp)) {
                 Text("代码块配色预览", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(6.dp))
@@ -982,24 +959,13 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                 }
                 androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
                     listOf("github" to "GitHub", "dracula" to "Dracula", "onedark" to "One Dark", "solar" to "Solarized", "monokai" to "Monokai", "nord" to "Nord", "gruvbox" to "Gruvbox", "vscode" to "VSCode", "highcontrast" to "高对比").forEach { (v, label) ->
-                        val isSelected = t.codeTheme == v
-                        FilterChip(
-                            selected = isSelected,
+                        ClaudeFilterChip(
+                            selected = t.codeTheme == v,
                             onClick = {
                                 save { it.copy(codeTheme = v) }
                                 cn.adgry.maling.m3l.CodeThemeHolder.current = v
                             },
-                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = isSelected,
-                                selectedBorderColor = MaterialTheme.colorScheme.primary,
-                                selectedBorderWidth = 1.5.dp,
-                            ),
+                            label = label,
                         )
                     }
                 }
@@ -1010,7 +976,7 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         Text("外观模式", style = MaterialTheme.typography.titleMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
             listOf("SYSTEM" to "跟随系统", "LIGHT" to "浅色", "DARK" to "深色").forEach { (v, label) ->
-                FilterChip(selected = t.colorMode == v, onClick = { save { it.copy(colorMode = v) } }, label = { Text(label) })
+                ClaudeFilterChip(selected = t.colorMode == v, onClick = { save { it.copy(colorMode = v) } }, label = label)
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -1042,9 +1008,11 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         )
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             appFonts.forEach { (v, label) ->
+                val isSelected = t.appFont == v
                 FilterChip(
-                    selected = t.appFont == v,
+                    selected = isSelected,
                     onClick = { save { it.copy(appFont = v) } },
+                    shape = RoundedCornerShape(10.dp),
                     label = {
                         Text(
                             "Aa " + label,
@@ -1052,6 +1020,20 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                             fontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
                         )
                     },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = Color.Transparent,
+                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = isSelected,
+                        borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
+                        selectedBorderColor = MaterialTheme.colorScheme.primary,
+                        borderWidth = 0.8.dp,
+                        selectedBorderWidth = 1.5.dp,
+                    ),
                 )
             }
         }
@@ -1063,9 +1045,8 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 2.dp, bottom = 6.dp),
         )
-        Surface(
+        ClaudeCardSurface(
             shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
             modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
         ) {
             Column(
@@ -1091,9 +1072,11 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         }
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             chatFonts.forEach { (v, label) ->
+                val isSelected = t.chatFont == v
                 FilterChip(
-                    selected = t.chatFont == v,
+                    selected = isSelected,
                     onClick = { save { it.copy(chatFont = v) } },
+                    shape = RoundedCornerShape(10.dp),
                     label = {
                         Text(
                             "Aa " + label,
@@ -1101,6 +1084,20 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                             fontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
                         )
                     },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = Color.Transparent,
+                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = isSelected,
+                        borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
+                        selectedBorderColor = MaterialTheme.colorScheme.primary,
+                        borderWidth = 0.8.dp,
+                        selectedBorderWidth = 1.5.dp,
+                    ),
                 )
             }
         }
@@ -1156,10 +1153,10 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
             Spacer(Modifier.height(6.dp))
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 customFontNames.forEach { name ->
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = t.chatFont == "custom:$name",
                         onClick = { save { it.copy(chatFont = "custom:$name") } },
-                        label = { Text("Aa " + name.take(14), style = MaterialTheme.typography.labelSmall) },
+                        label = "Aa " + name.take(14),
                     )
                 }
             }
@@ -1192,10 +1189,10 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         Spacer(Modifier.height(4.dp))
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TtsPreferencesHelper.RATE_PRESETS.forEach { presetRate ->
-                FilterChip(
+                ClaudeFilterChip(
                     selected = abs(currentTtsRate - presetRate) < 0.01f,
                     onClick = { vm.updateTtsPrefs(rate = presetRate) },
-                    label = { Text(TtsPreferencesHelper.formatRate(presetRate)) },
+                    label = TtsPreferencesHelper.formatRate(presetRate),
                 )
             }
         }
@@ -1518,7 +1515,7 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
             Text(
                 "工作区: " + cn.adgry.maling.tools.BuiltinTools.workspaceRoot().absolutePath,
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = LocalCodeFontFamily.current,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
@@ -1666,17 +1663,14 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         Text("工具权限", style = MaterialTheme.typography.titleMedium)
         Text("允许：全部直接执行 · 询问（默认）：低风险直接执行，其余执行前询问 · 禁止：全部不执行。单工具的设置优先于全局默认。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         val curLevel = cn.adgry.maling.agent.PermissionLevel.parse(settings.permissionDefault).name
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-        ) {
+        ClaudeCardSurface(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
             Column(Modifier.padding(12.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     listOf("ALLOW" to "允许", "ASK" to "询问", "FORBID" to "禁止").forEach { (v, label) ->
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = curLevel == v,
                             onClick = { vm.saveSettings { s -> s.copy(permissionDefault = v) } },
-                            label = { Text(label, modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center) },
+                            label = label,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -1710,7 +1704,7 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         )
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
             listOf("" to "私有目录", AppConfig.DEFAULT_EXTERNAL_WORKSPACE to "MaLing", "/sdcard/Documents" to "Documents", "/sdcard/Download" to "Download").forEach { (v, label) ->
-                FilterChip(selected = wsInput == v, onClick = { wsInput = v }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+                ClaudeFilterChip(selected = wsInput == v, onClick = { wsInput = v }, label = label)
             }
         }
         var wsMsg by remember { mutableStateOf<String?>(null) }
@@ -1755,7 +1749,7 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         Text("无障碍与系统能力", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.padding(6.dp))
 
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), modifier = Modifier.fillMaxWidth()) {
+        ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.Accessibility, null)
@@ -1838,7 +1832,7 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
             Text("协议", style = MaterialTheme.typography.labelSmall)
             listOf("auto" to "自动", "streamable" to "Streamable", "sse" to "SSE").forEach { (v, label) ->
-                FilterChip(selected = newMcpProto == v, onClick = { newMcpProto = v }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+                ClaudeFilterChip(selected = newMcpProto == v, onClick = { newMcpProto = v }, label = label)
             }
         }
         OutlinedTextField(value = newMcpHeaders, onValueChange = { newMcpHeaders = it }, label = { Text("自定义头（可选，每行 Key: Value，如 Authorization: Bearer xxx）") }, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
@@ -1859,11 +1853,12 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         Text("自定义工具", style = MaterialTheme.typography.titleMedium)
         Text("shell 命令模板，{{参数名}} 会被 AI 填的参数替换，在沙箱或已配置的桥接通道执行", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.padding(6.dp))
+        val toolsCodeFont = LocalCodeFontFamily.current
         settings.customTools.forEach { ct ->
             ListItem(
                 overlineContent = { Text("自定义", style = MaterialTheme.typography.labelSmall) },
-                headlineContent = { Text(ct.name, fontFamily = FontFamily.Monospace) },
-                supportingContent = { Text(ct.command, maxLines = 2, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) },
+                headlineContent = { Text(ct.name, fontFamily = toolsCodeFont) },
+                supportingContent = { Text(ct.command, maxLines = 2, fontFamily = toolsCodeFont, style = MaterialTheme.typography.bodySmall) },
                 trailingContent = {
                     Row {
                         Switch(checked = ct.enabled, onCheckedChange = { on ->
@@ -1909,20 +1904,16 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         Text("内置工具", style = MaterialTheme.typography.titleMedium)
         Text("共 ${allBuiltinTools.size} 项内置能力，关闭后智能体将看不到对应工具", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(6.dp))
-        OutlinedTextField(
+        ClaudeSearchPill(
             value = toolQuery,
             onValueChange = { toolQuery = it },
-            placeholder = { Text("搜索工具名或用途…") },
-            leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
+            placeholder = "搜索工具名或用途…",
         )
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 6.dp)) {
-            FilterChip(selected = riskFilter == null, onClick = { riskFilter = null }, label = { Text("全部", style = MaterialTheme.typography.labelSmall) })
-            FilterChip(selected = riskFilter == ToolDef.Risk.LOW, onClick = { riskFilter = ToolDef.Risk.LOW }, label = { Text("低风险", style = MaterialTheme.typography.labelSmall) })
-            FilterChip(selected = riskFilter == ToolDef.Risk.MEDIUM, onClick = { riskFilter = ToolDef.Risk.MEDIUM }, label = { Text("中风险", style = MaterialTheme.typography.labelSmall) })
-            FilterChip(selected = riskFilter == ToolDef.Risk.HIGH, onClick = { riskFilter = ToolDef.Risk.HIGH }, label = { Text("高危", style = MaterialTheme.typography.labelSmall) })
+            ClaudeFilterChip(selected = riskFilter == null, onClick = { riskFilter = null }, label = "全部")
+            ClaudeFilterChip(selected = riskFilter == ToolDef.Risk.LOW, onClick = { riskFilter = ToolDef.Risk.LOW }, label = "低风险")
+            ClaudeFilterChip(selected = riskFilter == ToolDef.Risk.MEDIUM, onClick = { riskFilter = ToolDef.Risk.MEDIUM }, label = "中风险")
+            ClaudeFilterChip(selected = riskFilter == ToolDef.Risk.HIGH, onClick = { riskFilter = ToolDef.Risk.HIGH }, label = "高危")
         }
         filteredTools.forEach { tool ->
             val enabled = settings.enabledTools.contains(tool.name)
@@ -1935,7 +1926,7 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
             ListItem(
                 headlineContent = {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(tool.name, style = MaterialTheme.typography.labelLarge, fontFamily = FontFamily.Monospace)
+                        Text(tool.name, style = MaterialTheme.typography.labelLarge, fontFamily = toolsCodeFont)
                         Surface(color = riskBg, shape = RoundedCornerShape(4.dp)) {
                             Text(riskLabel, style = MaterialTheme.typography.labelSmall, color = riskFg, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
                         }
@@ -2138,22 +2129,18 @@ private fun SkillsPage(
                 .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
         ) {
             // 说明卡
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp)) {
-                    Text("技能 = AI 的说明书", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                    Text("技能 = AI 的说明书", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                     Text(
                         "SKILL.md 格式：简介常驻提示词，正文由 AI 按需读取（skill_read）。\n兼容 agentskills.io 标准，Claude Code / android-skills 生态的技能直接装。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
             // GitHub 导入卡
-            Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+            ClaudeCardSurface(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                 Column(Modifier.padding(12.dp)) {
                     Text("从 GitHub 导入", style = MaterialTheme.typography.titleSmall)
                     Text("支持 owner/repo、/tree/分支、子目录路径（取该目录 SKILL.md + 附属文件）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -2225,21 +2212,11 @@ private fun SkillsPage(
                 }
             } else {
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
+                ClaudeSearchPill(
                     value = skillSearchQuery,
                     onValueChange = { skillSearchQuery = it },
-                    placeholder = { Text("搜索技能名称或简介…") },
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (skillSearchQuery.isNotEmpty()) {
-                            IconButton(onClick = { skillSearchQuery = "" }) {
-                                Icon(Icons.Filled.Close, contentDescription = "清空搜索", modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                    placeholder = "搜索技能名称或简介…",
+                    modifier = Modifier.padding(bottom = 6.dp),
                 )
                 val filteredSkills = remember(skills, skillSearchQuery) {
                     val q = skillSearchQuery.trim().lowercase()
@@ -2264,13 +2241,9 @@ private fun SkillsPage(
                     )
                 }
                 filteredSkills.forEach { sk ->
-                    Card(
+                    ClaudeCardSurface(
+                        selected = sk.enabled,
                         onClick = { previewingSkill = sk },
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (sk.enabled) MaterialTheme.colorScheme.surfaceContainerLow
-                            else MaterialTheme.colorScheme.surfaceContainer,
-                        ),
-                        shape = MaterialTheme.shapes.medium,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
                     ) {
                         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
@@ -2698,7 +2671,7 @@ fun AboutPage(
             Text("应用信息", Modifier.fillMaxWidth().padding(start = 8.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             val c1 = MaterialTheme.colorScheme.primaryContainer
             val t1 = MaterialTheme.colorScheme.onPrimaryContainer
-            ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
+            ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
                 Column {
                     Row(
                         Modifier
@@ -2831,7 +2804,7 @@ fun AboutPage(
             Text("资源与支持", Modifier.fillMaxWidth().padding(start = 8.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             val c2 = MaterialTheme.colorScheme.tertiaryContainer
             val t2 = MaterialTheme.colorScheme.onTertiaryContainer
-            ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
+            ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
                 Column {
                     Row(Modifier.fillMaxWidth().clickable { openUri(AppConfig.REPO_URL) }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(38.dp).background(c2, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Icon(GitHubIcon, null, Modifier.size(22.dp), tint = t2) }
@@ -3503,10 +3476,7 @@ private fun PromptPage(vm: AppViewModel, settings: AppSettings, modifier: Modifi
             Text(if (showDefault) "收起内置默认提示词" else if (settings.jianshangMode) "查看内置破甲提示词" else "查看内置默认提示词")
         }
         if (showDefault) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
                 Text(
                     cn.adgry.maling.agent.builtinSystemPrompt(settings.jianshangMode) + "\n\n" + cn.adgry.maling.agent.SAFETY_BOUNDARY,
                     style = MaterialTheme.typography.bodySmall,

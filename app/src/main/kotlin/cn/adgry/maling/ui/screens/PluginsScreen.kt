@@ -20,25 +20,19 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,7 +46,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -67,12 +60,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.PluginManifest
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeFilterChip
+import cn.adgry.maling.ui.components.ClaudeSearchPill
+import cn.adgry.maling.ui.components.ClaudeTopBar
 import cn.adgry.maling.ui.components.DocViewerDialog
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.ProxySupport
@@ -119,9 +116,9 @@ private val pluginMarketBaseClient by lazy {
 private fun buildPluginHttpClient(proxyUrl: String): OkHttpClient =
     buildSafeRemoteHttpClient(pluginMarketBaseClient, proxyUrl)
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
+    val codeFont = LocalCodeFontFamily.current
     val plugins by vm.plugins.collectAsState()
     val settings by vm.settings.collectAsState(initial = AppSettings())
     var showInstall by remember { mutableStateOf(false) }
@@ -229,16 +226,11 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = { Text("插件") },
-                navigationIcon = {
-                    if (onBack != null) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                        }
-                    }
-                },
+            ClaudeTopBar(
+                title = "插件",
+                onBack = onBack,
                 actions = {
                     if (tab == 1) {
                         IconButton(
@@ -253,7 +245,12 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         },
         floatingActionButton = {
             if (tab == 0) {
-                FloatingActionButton(onClick = { showInstall = true }) {
+                FloatingActionButton(
+                    onClick = { showInstall = true },
+                    shape = CircleShape,
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ) {
                     Icon(Icons.Filled.Extension, "安装插件")
                 }
             }
@@ -261,11 +258,11 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilterChip(selected = tab == 0, onClick = { tab = 0 }, label = { Text("已安装 (${plugins.size})") })
-                FilterChip(selected = tab == 1, onClick = { tab = 1 }, label = { Text("插件市场") })
+                ClaudeFilterChip(selected = tab == 0, onClick = { tab = 0 }, label = "已安装 (${plugins.size})")
+                ClaudeFilterChip(selected = tab == 1, onClick = { tab = 1 }, label = "插件市场")
             }
 
             if (tab == 1) {
@@ -279,24 +276,12 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         Button(onClick = { loadMarket() }) { Text("重试") }
                     }
                     else -> Column(Modifier.fillMaxSize()) {
-                        OutlinedTextField(
+                        ClaudeSearchPill(
                             value = marketQuery,
                             onValueChange = { marketQuery = it },
-                            placeholder = { Text("搜索市场插件名称、作者或工具…", style = MaterialTheme.typography.bodySmall) },
-                            leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-                            trailingIcon = if (marketQuery.isNotEmpty()) {
-                                {
-                                    IconButton(onClick = { marketQuery = "" }) {
-                                        Icon(Icons.Filled.Close, "清空搜索", Modifier.size(18.dp))
-                                    }
-                                }
-                            } else null,
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodySmall,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                            placeholder = "搜索市场插件名称、作者或工具…",
+                            onClear = { marketQuery = "" },
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                         )
                         LazyColumn(
                             Modifier.fillMaxSize(),
@@ -317,50 +302,57 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                             itemsIndexed(filteredMarketItems, key = { idx, m -> "$idx:${m.id}" }) { _, m ->
                                 val installed = plugins.any { it.id == m.id }
                                 val isThisInstalling = installingMarketId == m.id.ifBlank { m.name }
-                                // Match secondary text contrast to the card's container surface (#176 #5)
-                                val cardSubtleColor = if (installed) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                } else {
-                                    MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
-                                }
-                                val cardIconTint = if (installed) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                }
-                                Card(
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = if (installed) MaterialTheme.colorScheme.surfaceContainerLowest
-                                        else MaterialTheme.colorScheme.secondaryContainer,
-                                        contentColor = if (installed) MaterialTheme.colorScheme.onSurface
-                                        else MaterialTheme.colorScheme.onSecondaryContainer,
-                                    ),
+                                ClaudeCardSurface(
                                     shape = RoundedCornerShape(16.dp),
+                                    selected = installed,
                                     onClick = { inspectingMarket = m },
                                 ) {
                                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Icon(Icons.Filled.Extension, null, Modifier.size(22.dp), tint = cardIconTint)
+                                            Icon(
+                                                Icons.Filled.Extension,
+                                                null,
+                                                Modifier.size(20.dp),
+                                                tint = MaterialTheme.colorScheme.primary,
+                                            )
                                             Spacer(Modifier.width(10.dp))
                                             Text(
                                                 m.name,
                                                 style = MaterialTheme.typography.titleMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f),
                                             )
-                                            Spacer(Modifier.width(8.dp))
+                                            if (installed) {
+                                                Spacer(Modifier.width(6.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                                ) {
+                                                    Text(
+                                                        "已安装",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                            Spacer(Modifier.width(6.dp))
                                             Text(
                                                 "v${m.version}",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = cardSubtleColor,
+                                                fontFamily = codeFont,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
                                         if (m.desc.isNotBlank()) {
                                             Text(
                                                 m.desc,
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = cardSubtleColor,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 3,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.padding(top = 4.dp),
@@ -370,7 +362,7 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                             Text(
                                                 m.author,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = cardSubtleColor,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 modifier = Modifier.padding(top = 2.dp),
                                             )
                                         }
@@ -392,17 +384,11 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                                         Text("安装")
                                                     }
                                                 }
-                                            } else {
-                                                Text(
-                                                    "✓ 已安装",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                )
                                             }
                                             TextButton(onClick = { inspectingMarket = m }) {
                                                 Text(
                                                     "查看端点",
-                                                    color = cardIconTint,
+                                                    color = MaterialTheme.colorScheme.primary,
                                                 )
                                             }
                                         }
@@ -423,39 +409,38 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             } else {
                 // Column / LazyColumn layout: doc banner NEVER overlaps the installed plugin list.
                 Column(Modifier.fillMaxSize()) {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                    ClaudeCardSurface(
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                         onClick = { showGuide = true },
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(16.dp),
+                            modifier = Modifier.padding(14.dp),
                         ) {
                             Icon(
                                 Icons.Filled.MenuBook,
                                 null,
-                                Modifier.size(32.dp),
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                Modifier.size(26.dp),
+                                tint = MaterialTheme.colorScheme.primary,
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     "插件开发文档",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
                                     "是什么 · JSON 字段说明 · 参数写法 · 模板语法 · 五条铁律 · 最小示例 · 调试流程",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             Spacer(Modifier.width(8.dp))
-                            Text("→", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                            Text("→", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
 
@@ -483,12 +468,9 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             items(plugins, key = { it.id }) { p ->
-                                Card(
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = if (p.enabled) MaterialTheme.colorScheme.surfaceContainerLow
-                                        else MaterialTheme.colorScheme.surfaceContainer,
-                                    ),
+                                ClaudeCardSurface(
                                     shape = RoundedCornerShape(14.dp),
+                                    selected = p.enabled,
                                     modifier = Modifier.fillMaxWidth(),
                                     onClick = { detail = p },
                                 ) {
@@ -597,7 +579,7 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                             color = MaterialTheme.colorScheme.primary,
                         )
                         parsedManifest.tools.forEach { t ->
-                            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+                            ClaudeCardSurface(shape = RoundedCornerShape(12.dp)) {
                                 Column(
                                     Modifier.fillMaxWidth().padding(10.dp),
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -612,7 +594,7 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                     }
                                     Text(
                                         "${t.endpoint.method} ${t.endpoint.url}",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = codeFont),
                                         color = MaterialTheme.colorScheme.primary,
                                         maxLines = 3,
                                         overflow = TextOverflow.Ellipsis,
@@ -646,7 +628,7 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                 } else {
                                     item.manifestText
                                 },
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = codeFont),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.padding(10.dp),
                             )
@@ -694,12 +676,12 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 ) {
                     if (p.description.isNotBlank()) Text(p.description, style = MaterialTheme.typography.bodyMedium)
                     p.tools.forEach { t ->
-                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+                        ClaudeCardSurface(shape = RoundedCornerShape(12.dp)) {
                             Column(Modifier.fillMaxWidth().padding(10.dp)) {
                                 Text(t.name, style = MaterialTheme.typography.labelLarge)
                                 Text(
                                     "${t.endpoint.method} ${t.endpoint.url}",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = codeFont),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,

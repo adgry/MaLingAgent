@@ -100,7 +100,8 @@ private val CONTAINER_WS_PREFIX_REGEX = Regex("""^/(?:root|home/user)/workspace/
 private val WHITESPACE_RUN_REGEX = Regex("""\s+""")
 
 private const val FULL_JSON_PARSE_MAX_CHARS = 4096
-private const val LENIENT_SCAN_MAX_CHARS = 2048
+private const val LENIENT_SCAN_MAX_CHARS = 512_000
+private const val LENIENT_VALUE_CAPTURE_MAX_CHARS = 512
 private const val PRETTY_ARGS_MAX_PARSE_CHARS = 200_000
 private const val MAX_ARG_KEY_CHARS = 64
 private const val TOOL_STEP_CACHE_MAX = 512
@@ -603,7 +604,8 @@ private fun buildToolSummaryPart(turn: ChatRenderItem.AssistantTurn): String {
 /**
  * 有界、容错的工具参数解析：
  * - 仅在参数已闭合（以 `}` 结尾）且不超过 4096 字符时进行完整 JSON 解析；
- * - 流式未闭合或超大载荷时，仅扫描前 2048 字符，支持 `\"` 转义引号与未闭合的尾部字符串值。
+ * - 流式未闭合或超大载荷（如 `fs_write` 含 10KB+ `"content"` 位于 `"path"` 之前）时，
+ *   通过 [scanJsonFieldsLenient] 原地跳过超长字符串值而不分配大缓冲区，确保尾部 `"path"` / `"command"` / `"query"` 字段 O(N) 稳定提取。
  * 返回键统一为 `Locale.ROOT` 小写。
  */
 internal fun parseClaudeToolArgs(argsJson: String): Map<String, String> {
@@ -623,7 +625,11 @@ internal fun parseClaudeToolArgs(argsJson: String): Map<String, String> {
         }.getOrNull()
         if (parsed != null) return parsed
     }
-    return scanJsonFieldsLenient(trimmed, LENIENT_SCAN_MAX_CHARS)
+    return scanJsonFieldsLenient(
+        raw = trimmed,
+        maxValueCaptureChars = LENIENT_VALUE_CAPTURE_MAX_CHARS,
+        maxScanChars = LENIENT_SCAN_MAX_CHARS,
+    )
 }
 
 private class LenientStringRead(
@@ -632,82 +638,107 @@ private class LenientStringRead(
     val closed: Boolean,
 )
 
-/** 从 `start`（开引号之后）读取 JSON 字符串并解码转义；未闭合时返回已读取部分。 */
-private fun readJsonStringLenient(s: String, start: Int): LenientStringRead {
-    val sb = StringBuilder()
-    val n = s.length
+/**
+ * 从 `start`（开引号之后）原地读取 JSON 字符串并解码转义至最多 [maxCaptureChars] 字符；
+ * 超出上限后不再分配 `StringBuilder` 缓冲，直接原地线性跳过剩余字符直至遇到未转义闭合引号 `"`，
+ * 避免 `fs_write`/`fs_edit` 超大 `content` 字段引发堆峰值或截断后续 `"path"` 键。
+ */
+private fun readJsonStringBounded(
+    s: String,
+    start: Int,
+    limitEnd: Int,
+    maxCaptureChars: Int,
+    capture: Boolean,
+): LenientStringRead {
+    val sb = if (capture && maxCaptureChars > 0) StringBuilder(minOf(64, maxCaptureChars)) else null
     var i = start
-    while (i < n) {
+    while (i < limitEnd) {
         val c = s[i]
         if (c == '"') {
-            return LenientStringRead(sb.toString(), i + 1, closed = true)
+            return LenientStringRead(sb?.toString().orEmpty(), i + 1, closed = true)
         }
+        val canAppend = sb != null && sb.length < maxCaptureChars
         if (c != '\\') {
-            sb.append(c)
+            if (canAppend) sb!!.append(c)
             i++
             continue
         }
-        if (i + 1 >= n) {
-            return LenientStringRead(sb.toString(), n, closed = false)
+        if (i + 1 >= limitEnd) {
+            return LenientStringRead(sb?.toString().orEmpty(), limitEnd, closed = false)
         }
-        when (val esc = s[i + 1]) {
-            '"' -> sb.append('"')
-            '\\' -> sb.append('\\')
-            '/' -> sb.append('/')
-            'n' -> sb.append('\n')
-            'r' -> sb.append('\r')
-            't' -> sb.append('\t')
-            'b' -> sb.append('\b')
-            'f' -> sb.append('\u000C')
-            'u' -> {
-                if (i + 6 > n) {
-                    return LenientStringRead(sb.toString(), n, closed = false)
-                }
+        val esc = s[i + 1]
+        if (esc == 'u') {
+            if (i + 6 > limitEnd) {
+                return LenientStringRead(sb?.toString().orEmpty(), limitEnd, closed = false)
+            }
+            if (canAppend) {
                 val code = s.substring(i + 2, i + 6).toIntOrNull(16)
                 if (code != null) {
-                    sb.append(code.toChar())
+                    sb!!.append(code.toChar())
                 } else {
-                    sb.append("\\u").append(s, i + 2, i + 6)
+                    sb!!.append("\\u").append(s, i + 2, i + 6)
                 }
-                i += 6
-                continue
             }
-            else -> sb.append(esc)
+            i += 6
+            continue
+        }
+        if (canAppend) {
+            when (esc) {
+                '"' -> sb!!.append('"')
+                '\\' -> sb!!.append('\\')
+                '/' -> sb!!.append('/')
+                'n' -> sb!!.append('\n')
+                'r' -> sb!!.append('\r')
+                't' -> sb!!.append('\t')
+                'b' -> sb!!.append('\b')
+                'f' -> sb!!.append('\u000C')
+                else -> sb!!.append(esc)
+            }
         }
         i += 2
     }
-    return LenientStringRead(sb.toString(), n, closed = false)
+    return LenientStringRead(sb?.toString().orEmpty(), limitEnd, closed = false)
 }
 
 /**
- * 宽松扫描（半截）JSON 文本中的 `"key": value` 字段，仅处理前 [maxChars] 个字符。
- * 字符串值完整解码转义；未闭合的尾部字符串值以已读取部分返回；嵌套对象/数组中的字段按首次出现补充。
+ * 宽松 O(N) 扫描（半截或超大）JSON 文本中的 `"key": value` 字段：
+ * - 字符串值最多捕获 [maxValueCaptureChars] 字符，超出部分原地跳过至闭合引号，零大缓冲分配；
+ * - 未闭合的尾部字符串值以已读取部分返回；嵌套对象/数组中的字段按首次出现补充。
  */
-internal fun scanJsonFieldsLenient(raw: String, maxChars: Int = LENIENT_SCAN_MAX_CHARS): Map<String, String> {
-    val s = if (raw.length > maxChars) raw.substring(0, maxChars) else raw
+internal fun scanJsonFieldsLenient(
+    raw: String,
+    maxValueCaptureChars: Int = LENIENT_VALUE_CAPTURE_MAX_CHARS,
+    maxScanChars: Int = LENIENT_SCAN_MAX_CHARS,
+): Map<String, String> {
+    val limitEnd = minOf(raw.length, maxScanChars)
     val out = LinkedHashMap<String, String>()
-    val n = s.length
     var i = 0
-    while (i < n) {
-        val q = s.indexOf('"', i)
-        if (q < 0) break
-        val keyRead = readJsonStringLenient(s, q + 1)
+    while (i < limitEnd) {
+        val q = raw.indexOf('"', i)
+        if (q < 0 || q >= limitEnd) break
+        val keyRead = readJsonStringBounded(raw, q + 1, limitEnd, maxCaptureChars = MAX_ARG_KEY_CHARS + 2, capture = true)
         if (!keyRead.closed) break
         var j = keyRead.endIndex
-        while (j < n && s[j].isWhitespace()) j++
-        if (j >= n) break
-        if (s[j] != ':') {
+        while (j < limitEnd && raw[j].isWhitespace()) j++
+        if (j >= limitEnd) break
+        if (raw[j] != ':') {
             i = keyRead.endIndex
             continue
         }
         j++
-        while (j < n && s[j].isWhitespace()) j++
-        if (j >= n) break
+        while (j < limitEnd && raw[j].isWhitespace()) j++
+        if (j >= limitEnd) break
         val key = keyRead.value.trim().lowercase(Locale.ROOT)
         val keyUsable = key.isNotEmpty() && key.length <= MAX_ARG_KEY_CHARS && key !in out
-        when (s[j]) {
+        when (raw[j]) {
             '"' -> {
-                val valueRead = readJsonStringLenient(s, j + 1)
+                val valueRead = readJsonStringBounded(
+                    s = raw,
+                    start = j + 1,
+                    limitEnd = limitEnd,
+                    maxCaptureChars = maxValueCaptureChars,
+                    capture = keyUsable,
+                )
                 if (keyUsable && valueRead.value.isNotBlank()) {
                     out[key] = valueRead.value
                 }
@@ -717,10 +748,12 @@ internal fun scanJsonFieldsLenient(raw: String, maxChars: Int = LENIENT_SCAN_MAX
             '{', '[' -> i = j + 1
             else -> {
                 var e = j
-                while (e < n && s[e] != ',' && s[e] != '}' && s[e] != ']' && !s[e].isWhitespace()) e++
-                val literal = s.substring(j, e)
-                if (keyUsable && literal.isNotEmpty() && literal != "null") {
-                    out[key] = literal
+                while (e < limitEnd && raw[e] != ',' && raw[e] != '}' && raw[e] != ']' && !raw[e].isWhitespace()) e++
+                if (keyUsable && e > j) {
+                    val literal = raw.substring(j, minOf(e, j + maxValueCaptureChars))
+                    if (literal.isNotEmpty() && literal != "null") {
+                        out[key] = literal
+                    }
                 }
                 i = if (e > j) e else j + 1
             }
@@ -760,7 +793,11 @@ internal fun formatToolArgsForDisplay(
         return sections
     }
 
-    val lenient = scanJsonFieldsLenient(trimmed, maxOf(LENIENT_SCAN_MAX_CHARS, maxValueChars * 2))
+    val lenient = scanJsonFieldsLenient(
+        raw = trimmed,
+        maxValueCaptureChars = maxValueChars + 1,
+        maxScanChars = LENIENT_SCAN_MAX_CHARS,
+    )
     if (lenient.isNotEmpty()) {
         for ((k, v) in lenient) {
             if (sections.size >= maxSections) break

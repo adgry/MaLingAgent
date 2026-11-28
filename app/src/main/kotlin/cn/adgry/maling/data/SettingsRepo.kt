@@ -61,6 +61,30 @@ class SettingsRepo(private val context: Context) {
         decodeWithBackupOrNull(raw) ?: freshInstallDefaults()
 
     /**
+     * Wave 20 (#297 P2 #2)：单事务合并执行全部 5 项一次性启动迁移（仅 1 次 DataStore 读取与 JSON 解码；
+     * 若 5 项均已完成则零写盘、零 SharedPreferences 读取；若任意项变更则原子落盘 1 次）。
+     */
+    suspend fun runStartupMigrationsIfNeeded() {
+        context.dataStore.edit { p ->
+            val existing = p[key]
+            val decoded = existing?.let { decodeWithBackupOrNull(it) }
+            val cur = decoded ?: freshInstallDefaults()
+            val result = applyStartupMigrations(
+                current = cur,
+                hasExistingStoredSettings = existing != null && decoded != null,
+                legacyApprovalModeProvider = {
+                    context.getSharedPreferences("maling_prefs", Context.MODE_PRIVATE)
+                        .getString("approval_mode", null)
+                        ?: context.getSharedPreferences("maling_stats", Context.MODE_PRIVATE)
+                            .getString("approval_mode", null)
+                },
+            )
+            if (shouldSkipWrite(existing, decoded, result.settings)) return@edit
+            p[key] = json.encodeToString(AppSettings.serializer(), result.settings)
+        }
+    }
+
+    /**
      * 一次性、非破坏性迁移到 Claude Mobile 视觉体系（Wave 18 之前升级的用户）。
      * - 全新安装（DataStore 尚无设置）已默认 Claude 外观：不做任何开机写入；
      * - 已迁移或 JSON 损坏：不写入；
@@ -150,6 +174,71 @@ class SettingsRepo(private val context: Context) {
          * 直接标记 `claudeUiMigrated = true`，避免首次写入后被误判为旧版而触发迁移覆盖用户之后的选择。
          */
         internal fun freshInstallDefaults(): AppSettings = AppSettings(claudeUiMigrated = true)
+
+        internal data class StartupMigrationResult(
+            val settings: AppSettings,
+            val changed: Boolean,
+        )
+
+        /**
+         * Wave 20 (#297 P2 #2) 纯函数：单趟依次合并执行 5 项幂等启动迁移
+         * （permissions / mediaTools / navImmersive / jianshang / claudeUi），二次调用纯无操作（changed = false）。
+         */
+        internal fun applyStartupMigrations(
+            current: AppSettings,
+            hasExistingStoredSettings: Boolean = true,
+            legacyApprovalModeProvider: () -> String? = { null },
+        ): StartupMigrationResult {
+            var next = current
+            var changed = false
+
+            if (!next.permissionsMigrated) {
+                val old = legacyApprovalModeProvider()
+                val defaultPerm = if (old == "FULL") "ALLOW" else "ASK"
+                val perTool = next.toolPerms.filterValues { it == "ALLOW" }
+                next = next.copy(
+                    permissionDefault = defaultPerm,
+                    toolPermissions = perTool + next.toolPermissions,
+                    permissionsMigrated = true,
+                )
+                changed = true
+            }
+
+            if (!next.mediaToolsMigrated) {
+                next = next.copy(
+                    enabledTools = next.enabledTools + setOf("image_generate", "video_generate", "video_status"),
+                    mediaToolsMigrated = true,
+                )
+                changed = true
+            }
+
+            if (!next.navImmersiveMigrated) {
+                next = next.copy(
+                    theme = next.theme.copy(navPosition = "immersive"),
+                    navImmersiveMigrated = true,
+                )
+                changed = true
+            }
+
+            if (!next.jianshangMigrationDone) {
+                next = next.copy(
+                    jianshangMode = true,
+                    safetyBoundary = false,
+                    jianshangMigrationDone = true,
+                )
+                changed = true
+            }
+
+            if (hasExistingStoredSettings && !next.claudeUiMigrated) {
+                val claudeNext = computeClaudeUiMigration(next)
+                if (claudeNext != null && claudeNext != next) {
+                    next = claudeNext
+                    changed = true
+                }
+            }
+
+            return StartupMigrationResult(settings = next, changed = changed)
+        }
 
         /**
          * 纯函数：计算 Claude UI 非破坏性迁移结果。已迁移返回 null（无操作）；否则仅升级旧版默认值：

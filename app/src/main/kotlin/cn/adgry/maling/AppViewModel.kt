@@ -393,7 +393,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
-        runCatching { CharacterRepo.init(getApplication()) }
         AgentForegroundService.onStopRequested = { stop() }
         AgentForegroundService.onApprovalAction = { toolCallId, approve ->
             respondApproval(granted = approve, always = false, expectedToolCallId = toolCallId)
@@ -425,23 +424,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        // 旧审批模式与历史字段一次性迁移
+        // Wave 20 (#297 P2 #2)：单事务合并执行全部 5 项一次性启动迁移（仅 1 次 DataStore 读取，已迁移零写盘）
         viewModelScope.launch {
-            runCatching { settingsRepo.migratePermissionsIfNeeded() }
-            runCatching { settingsRepo.migrateMediaToolsIfNeeded() }
-            runCatching { settingsRepo.migrateNavImmersiveIfNeeded() }
-            runCatching { settingsRepo.migrateJianshangModeIfNeeded() }
-            // Wave 19 (#280 P1 #2)：非破坏式 Claude Mobile 视觉迁移（仅升级旧默认值，保留用户显式选择的主题/动态取色/自定义字体）
             try {
-                settingsRepo.migrateClaudeUiIfNeeded()
+                settingsRepo.runStartupMigrationsIfNeeded()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                DebugLog.w("Migration", "migrateClaudeUiIfNeeded failed: ${e.message}")
+                DebugLog.w("Migration", "runStartupMigrationsIfNeeded failed: ${e.message}")
             }
         }
-        // P1 #16 & #105 P1：首屏会话列表移至后台 IO 线程加载；若冷启动通过 shortcut.NEW_CHAT 显式请求了新会话则绝不覆写为旧会话
+        // P1 #16 & #105 P1 & Wave 20 (#297 P1 #4)：角色卡目录与首屏会话列表均移至后台 IO 线程初始化
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { CharacterRepo.init(getApplication()) }
             val loaded = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
                 .filterNot { deletedSessions.contains(it.id) }
             withContext(Dispatchers.Main.immediate) {
@@ -515,7 +510,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cached = _sessions.value.firstOrNull { it.id == id }
         if (cached != null) {
             _activeSession.value = cached
-            reloadSessions()
         } else {
             viewModelScope.launch {
                 val loaded = withContext(Dispatchers.IO) { sessionRepo.get(id) }
@@ -1159,9 +1153,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val stillActive = _activeSession.value?.id == session.id
                     if (stillActive && genClean) throttledUpdate(merged)
                     val now = System.currentTimeMillis()
-                    if (now - lastSave > 1000L && genClean) {
+                    if (now - lastSave > 4500L && genClean) {
                         lastSave = now
-                        saveSessionBg(merged)
+                        saveSessionBg(merged, syncToDisk = false)
                     }
                     // W4-2：节流更新后台保活通知（工具/步骤变化立即更新，流式期间每 2s 更新一次）
                     if (runningJob === myJob) {
@@ -1566,15 +1560,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         clearArena()
     }
 
-    /** 串行化异步落盘（按 sessionId 互斥锁防并发撕裂，校验代数与删除标记防已删会话复活） */
-    private fun saveSessionBg(s: ChatSession, refreshList: Boolean = false) {
+    /** 串行化异步落盘（按 sessionId 互斥锁防并发撕裂，校验代数与删除标记防已删会话复活；流式快照可跳过 fd.sync） */
+    private fun saveSessionBg(
+        s: ChatSession,
+        refreshList: Boolean = false,
+        syncToDisk: Boolean = true,
+    ) {
         val expectedGen = sessionGen[s.id] ?: 0L
         val refreshToken = if (refreshList) sessionsRefreshGen.incrementAndGet() else 0L
         viewModelScope.launch(Dispatchers.IO) {
             saveLockFor(s.id).withLock {
                 if (deletedSessions.contains(s.id)) return@withLock
                 if ((sessionGen[s.id] ?: 0L) != expectedGen) return@withLock
-                runCatching { sessionRepo.save(s) }
+                runCatching { sessionRepo.save(s, syncToDisk = syncToDisk) }
             }
             if (refreshList && sessionsRefreshGen.get() == refreshToken) {
                 val diskList = runCatching { sessionRepo.list() }.getOrDefault(emptyList())
@@ -2779,6 +2777,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
     }
+
+    /**
+     * Wave 20 (#301 共享契约)：将文本 / CSV 文件安全落盘到工作区（遵循 `WorkspaceConfig.dir`），
+     * 严格拒绝目录穿越、绝对路径与空字符，Mutex 串行防并发重名覆盖，返回保存后的相对路径。
+     */
+    suspend fun saveWorkspaceTextFile(fileName: String, content: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            artifactSaveMutex.withLock {
+                try {
+                    val raw = fileName.trim()
+                    val normalized = raw.replace('\\', '/')
+                    if (normalized.isEmpty() || normalized.contains('\u0000') || normalized.startsWith('/')) {
+                        return@withLock Result.failure(IllegalArgumentException("非法文件名：不能为空或绝对路径"))
+                    }
+                    val segments = normalized.split('/')
+                    if (segments.any { it.isEmpty() || it == "." || it == ".." }) {
+                        return@withLock Result.failure(IllegalArgumentException("非法路径：不允许包含目录穿越"))
+                    }
+                    val dirSegments = segments.dropLast(1).map { sanitizeWorkspaceLeafName(it, fallback = "exports") }
+                    val leafName = sanitizeWorkspaceLeafName(segments.last(), fallback = "export.txt")
+                    val rootCanon = workspaceRepo.root.canonicalFile.apply { mkdirs() }
+                    val targetDir = dirSegments.fold(rootCanon) { acc, seg -> File(acc, seg) }.apply { mkdirs() }
+                    val targetDirCanon = targetDir.canonicalFile
+                    if (targetDirCanon != rootCanon && !targetDirCanon.path.startsWith(rootCanon.path + File.separator)) {
+                        return@withLock Result.failure(SecurityException("目标路径超出工作区边界"))
+                    }
+                    val uniqueName = resolveUniqueArtifactFileName(targetDirCanon, leafName)
+                    val relPath = (dirSegments + uniqueName).joinToString("/")
+                    workspaceRepo.writeTextFile(relPath, content).getOrThrow()
+                    Result.success(relPath)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Result.failure(e)
+                }
+            }
+        }
 
     /** Wave 16 (#239 P1 #2)：挂起版代码片段落盘（返回 `Result<relPath>`，不发全局 toast，供 `CodeFullscreenDialog` 本地 Snackbar 展示） */
     suspend fun saveCodeSnippetToWorkspaceSuspend(fileName: String, content: String): Result<String> =

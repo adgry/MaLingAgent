@@ -27,7 +27,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
@@ -38,9 +37,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,7 +46,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -72,7 +68,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
@@ -86,6 +81,9 @@ import cn.adgry.maling.shell.ShellAccess
 import cn.adgry.maling.shell.TermuxRuntime
 import cn.adgry.maling.term.canvas.TerminalCanvasView
 import cn.adgry.maling.term.emulator.TerminalEmulator
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.ui.components.ClaudeFilterChip
+import cn.adgry.maling.ui.components.ClaudeTopBar
 import cn.adgry.maling.util.AppConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -129,9 +127,14 @@ private fun isAgentErrorLine(line: String): Boolean =
         line.contains("✗")
 
 /** 可视化终端：Agent 工具实时活动流 + ANSI 手动沙箱终端 */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TerminalScreen(vm: AppViewModel) {
+    val codeFont = LocalCodeFontFamily.current
+    val terminalCanvasBg = if (MaterialTheme.colorScheme.background == Color.Black) {
+        Color.Black
+    } else {
+        Color(0xFF141413)
+    }
     // 双 Tab：0 = Agent 活动实时输出流 / 1 = 手动终端（VT 模拟器）
     var tab by rememberSaveable { mutableIntStateOf(1) }
     var onlyErrors by rememberSaveable { mutableStateOf(false) }
@@ -355,20 +358,11 @@ fun TerminalScreen(vm: AppViewModel) {
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "终端",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = { vm.navRequest.value = "back" }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                    }
-                },
+            ClaudeTopBar(
+                title = "终端",
+                onBack = { vm.navRequest.value = "back" },
                 actions = {
                     if (tab == 0) {
                         IconButton(
@@ -422,35 +416,25 @@ fun TerminalScreen(vm: AppViewModel) {
                 Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                FilterChip(
+                ClaudeFilterChip(
                     selected = tab == 0,
                     onClick = { tab = 0 },
-                    label = {
-                        Text(
-                            if (feed.isNotEmpty()) "Agent 活动 (${feed.size})" else "Agent 活动",
-                            maxLines = 1,
-                        )
-                    },
+                    label = if (feed.isNotEmpty()) "Agent 活动 (${feed.size})" else "Agent 活动",
                 )
-                FilterChip(
+                ClaudeFilterChip(
                     selected = tab == 1,
                     onClick = { tab = 1 },
-                    label = { Text("手动终端", maxLines = 1) },
+                    label = "手动终端",
                 )
                 if (tab == 0) {
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = onlyErrors,
                         onClick = { onlyErrors = !onlyErrors },
-                        label = {
-                            Text(
-                                if (errorCount > 0) "仅看错误 ($errorCount)" else "仅看错误",
-                                maxLines = 1,
-                            )
-                        },
+                        label = if (errorCount > 0) "仅看错误 ($errorCount)" else "仅看错误",
                     )
                 }
             }
@@ -462,7 +446,7 @@ fun TerminalScreen(vm: AppViewModel) {
                         agentListState.animateScrollToItem(displayedFeed.lastIndex)
                     }
                 }
-                Box(Modifier.weight(1f).fillMaxWidth().background(Color(0xFF0A0E14))) {
+                Box(Modifier.weight(1f).fillMaxWidth().background(terminalCanvasBg)) {
                     if (displayedFeed.isEmpty()) {
                         Text(
                             if (onlyErrors && feed.isNotEmpty()) {
@@ -471,7 +455,7 @@ fun TerminalScreen(vm: AppViewModel) {
                                 "Agent 尚未执行工具。\n在对话里让 Agent 运行命令或读写文件时，这里会实时显示它的终端输出。"
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF8B949E),
+                            color = Color(0xFFA8A69E),
                             modifier = Modifier.align(Alignment.Center).padding(24.dp),
                         )
                     } else {
@@ -485,13 +469,13 @@ fun TerminalScreen(vm: AppViewModel) {
                                 Text(
                                     line,
                                     style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = codeFont,
                                         fontSize = 12.sp,
                                     ),
                                     color = when {
                                         line.contains("] \$ ") -> Color(0xFF7EE787)
                                         isAgentErrorLine(line) -> Color(0xFFFF7B72)
-                                        else -> Color(0xFFC9D1D9)
+                                        else -> Color(0xFFECEBE6)
                                     },
                                     modifier = Modifier.fillMaxWidth().padding(vertical = 0.5.dp),
                                 )
@@ -562,7 +546,7 @@ fun TerminalScreen(vm: AppViewModel) {
                         Text(
                             text = "${fontSizeSp.toInt()}sp",
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = codeFont,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         )
@@ -570,7 +554,7 @@ fun TerminalScreen(vm: AppViewModel) {
                 }
 
                 // ANSI terminal canvas: directly observes emulator.version + persisted fontSizeSp
-                Box(Modifier.weight(1f).fillMaxWidth()) {
+                Box(Modifier.weight(1f).fillMaxWidth().background(terminalCanvasBg)) {
                     TerminalCanvasView(
                         emulator = emulator,
                         modifier = Modifier.fillMaxSize(),
@@ -726,7 +710,7 @@ fun TerminalScreen(vm: AppViewModel) {
                                                     Text(
                                                         text = snippet,
                                                         style = MaterialTheme.typography.bodyMedium,
-                                                        fontFamily = FontFamily.Monospace,
+                                                        fontFamily = codeFont,
                                                         fontWeight = FontWeight.SemiBold,
                                                     )
                                                     Text(
@@ -757,14 +741,14 @@ fun TerminalScreen(vm: AppViewModel) {
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("$ ", fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
+                    Text("$ ", fontFamily = codeFont, color = MaterialTheme.colorScheme.primary)
                     OutlinedTextField(
                         value = cmd,
                         onValueChange = { cmd = it },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         enabled = !busy && !probing,
-                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp),
+                        textStyle = TextStyle(fontFamily = codeFont, fontSize = 14.sp),
                         placeholder = {
                             Text(
                                 when {

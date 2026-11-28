@@ -277,23 +277,32 @@ fun AppRoot(vm: AppViewModel) {
                         },
                         bottomBar = {
                             if (showBottomBar) {
-                                NavigationBar {
-                                    tabs.forEachIndexed { i, t ->
-                                        NavigationBarItem(
-                                            selected = currentTabIdx == i,
-                                            onClick = { navigateToRoute(t.route) },
-                                            alwaysShowLabel = alwaysShowBottomLabels,
-                                            icon = { Icon(t.icon, contentDescription = t.label) },
-                                            label = {
-                                                Text(
-                                                    t.label,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                )
-                                            },
-                                        )
+                                Column {
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                                    )
+                                    NavigationBar(
+                                        containerColor = MaterialTheme.colorScheme.background,
+                                        tonalElevation = 0.dp,
+                                    ) {
+                                        tabs.forEachIndexed { i, t ->
+                                            NavigationBarItem(
+                                                selected = currentTabIdx == i,
+                                                onClick = { navigateToRoute(t.route) },
+                                                alwaysShowLabel = alwaysShowBottomLabels,
+                                                icon = { Icon(t.icon, contentDescription = t.label) },
+                                                label = {
+                                                    Text(
+                                                        t.label,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                    )
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }

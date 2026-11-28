@@ -1,14 +1,19 @@
 package cn.adgry.maling.m3l
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Typeface
 import android.text.util.Linkify
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -18,10 +23,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.adgry.maling.theme.LocalEditorialFontFamily
@@ -47,6 +54,9 @@ val LocalMarkdownRendererTheme = compositionLocalOf {
 
 /** The host decides how to open links. No external activity is launched by default. */
 val LocalMarkdownLinkHandler = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
+/** Optional host handler for opening interactive fullscreen/sortable Markdown tables (#299 #3). */
+val LocalMarkdownTableAction = compositionLocalOf<((headers: List<String>, rows: List<List<String>>) -> Unit)?> { null }
 
 /** Native Android [Typeface] bridged from `DcTheme` for Markwon `TextView` editorial AI prose. */
 val LocalMarkdownTypeface = staticCompositionLocalOf<Typeface?> { null }
@@ -202,7 +212,12 @@ fun MixedMarkdownLatex(
                     }
                 }
                 ContentType.CODE_BLOCK -> {
-                    CodeBlockView(code = segment.content, info = segment.info, primaryTint = theme.primary)
+                    CodeBlockView(
+                        code = segment.content,
+                        info = segment.info,
+                        primaryTint = theme.primary,
+                        isStreaming = isStreaming,
+                    )
                 }
                 ContentType.LATEX_BLOCK -> {
                     LatexBlockImage(
@@ -293,12 +308,33 @@ private fun HrView() {
     }
 }
 
+private fun formatMarkdownTableCsv(headers: List<String>, bodyRows: List<List<String>>): String {
+    fun escapeCell(raw: String): String {
+        val clean = raw.replace("\\|", "|")
+        return if (clean.contains(',') || clean.contains('"') || clean.contains('\n') || clean.contains('\r')) {
+            "\"" + clean.replace("\"", "\"\"") + "\""
+        } else {
+            clean
+        }
+    }
+    return buildString {
+        appendLine(headers.joinToString(",") { escapeCell(it) })
+        bodyRows.forEach { row ->
+            appendLine(row.joinToString(",") { escapeCell(it) })
+        }
+    }.trimEnd()
+}
+
 @Composable
 private fun MarkdownTableView(
     markdown: String,
     textColor: Color
 ) {
     val theme = LocalMarkdownRendererTheme.current
+    val isDarkTheme = LocalCodeBlockDark.current
+    val isAmoled = isDarkTheme && theme.surface == Color.Black
+    val tableAction = LocalMarkdownTableAction.current
+    val context = LocalContext.current
     val fontScale = LocalDensity.current.fontScale.coerceIn(0.8f, 2.2f)
     val rows = remember(markdown) {
         markdown.lineSequence()
@@ -315,67 +351,179 @@ private fun MarkdownTableView(
 
     if (rows.isEmpty()) return
 
-    val tableShape = RoundedCornerShape(10.dp)
-    val borderColor = theme.outlineVariant.copy(alpha = 0.58f)
-    val headerColor = theme.primary.copy(alpha = 0.12f)
     val maxColumnCount = rows.maxOf { it.size }.coerceAtLeast(1)
-    val renderedFormulaWidths = remember(markdown) { mutableStateMapOf<Int, Float>() }
-    val columnWidths = List(maxColumnCount) { columnIndex ->
-        val widestCell = rows.fold(0) { widest, row ->
-            val cellText = stripLatexForTableWidth(row.getOrNull(columnIndex).orEmpty())
-            val cellWidth = cellText.fold(0) { width, character ->
-                width + if (character.code > 0x7F) 14 else 8
-            }
-            maxOf(widest, cellWidth)
+    val headers = remember(rows, maxColumnCount) {
+        val first = rows.first()
+        List(maxColumnCount) { idx -> first.getOrNull(idx).orEmpty().replace("\\|", "|") }
+    }
+    val bodyRows = remember(rows, maxColumnCount) {
+        rows.drop(1).map { r ->
+            List(maxColumnCount) { idx -> r.getOrNull(idx).orEmpty().replace("\\|", "|") }
         }
+    }
+
+    // Memoize regex-based estimated widths independently of renderedFormulaWidths (#297 P1 #6).
+    val baseEstimatedWidths = remember(rows, maxColumnCount, fontScale) {
         val minCol = (96f * fontScale).toInt()
         val maxCol = (280f * fontScale).toInt()
-        val estimatedWidth = ((widestCell * fontScale).toInt() + 28).coerceIn(minCol, maxCol).dp
+        List(maxColumnCount) { columnIndex ->
+            val widestCell = rows.fold(0) { widest, row ->
+                val cellText = stripLatexForTableWidth(row.getOrNull(columnIndex).orEmpty())
+                val cellWidth = cellText.fold(0) { width, character ->
+                    width + if (character.code > 0x7F) 14 else 8
+                }
+                maxOf(widest, cellWidth)
+            }
+            ((widestCell * fontScale).toInt() + 28).coerceIn(minCol, maxCol).dp
+        }
+    }
+    val renderedFormulaWidths = remember(markdown) { mutableStateMapOf<Int, Float>() }
+    val columnWidths = List(maxColumnCount) { columnIndex ->
+        val estimatedWidth = baseEstimatedWidths[columnIndex]
         val renderedWidth = (renderedFormulaWidths[columnIndex] ?: 0f).dp + 28.dp
         maxOf(estimatedWidth, renderedWidth)
     }
     val tableWidth = columnWidths.fold(0.dp) { total, width -> total + width }
 
-    Box(
+    val tableShape = RoundedCornerShape(12.dp)
+    val borderColor = theme.outlineVariant.copy(alpha = 0.65f)
+    val toolbarBg = when {
+        isAmoled -> Color(0xFF0E0E0D)
+        isDarkTheme -> Color(0xFF1F1E1D)
+        else -> Color(0xFFF5F4EE)
+    }
+    val headerColor = when {
+        isAmoled -> Color(0xFF141412)
+        isDarkTheme -> Color(0xFF2B2A27)
+        else -> Color(0xFFF4F2EC)
+    }
+    val zebraRowColor = when {
+        isAmoled -> Color(0xFF090908)
+        isDarkTheme -> Color(0xFF2A2927)
+        else -> Color(0xFFFBF9F4)
+    }
+    val mutedColor = textColor.copy(alpha = 0.62f)
+    var copiedCsv by remember(markdown) { mutableStateOf(false) }
+    LaunchedEffect(copiedCsv) {
+        if (copiedCsv) {
+            delay(1500)
+            copiedCsv = false
+        }
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
+            .clip(tableShape)
+            .border(BorderStroke(0.7.dp, borderColor), tableShape)
+            .background(theme.surface)
     ) {
-        Column(
+        // Compact Claude table utility bar: dimensions + Copy CSV + Fullscreen Sort
+        Row(
             modifier = Modifier
-                .then(if (maxColumnCount == 1) Modifier.fillMaxWidth() else Modifier.width(tableWidth))
-                .clip(tableShape)
-                .border(BorderStroke(1.dp, borderColor), tableShape)
+                .fillMaxWidth()
+                .background(toolbarBg)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            rows.forEachIndexed { rowIndex, cells ->
-                Row(modifier = Modifier.height(IntrinsicSize.Min)) {
-                    // Pad ragged rows to maxColumnCount so table borders stay aligned.
-                    for (columnIndex in 0 until maxColumnCount) {
-                        val cell = cells.getOrNull(columnIndex).orEmpty()
-                        Box(
-                            modifier = Modifier
-                                .then(if (maxColumnCount == 1) Modifier.fillMaxWidth() else Modifier.width(columnWidths[columnIndex]))
-                                .fillMaxHeight()
-                                .background(if (rowIndex == 0) headerColor else theme.surface)
-                                .border(BorderStroke(0.5.dp, borderColor))
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            val cellText = cell.replace("\\|", "|").let {
-                                if (rowIndex == 0 && it.isNotBlank() && !it.startsWith("**")) "**$it**" else it
-                            }
-                            if (cellText.isNotEmpty()) {
-                                MixedMarkdownLatex(
-                                    text = cellText,
-                                    textColor = textColor,
-                                    compact = true,
-                                    onLatexWidthMeasured = { width ->
-                                        val previous = renderedFormulaWidths[columnIndex] ?: 0f
-                                        if (width > previous) {
-                                            renderedFormulaWidths[columnIndex] = width
+            BasicText(
+                text = "${bodyRows.size} 行 · $maxColumnCount 列",
+                style = TextStyle(color = mutedColor, fontSize = 11.sp),
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(theme.outlineVariant.copy(alpha = 0.25f))
+                    .clickable {
+                        val csv = formatMarkdownTableCsv(headers, bodyRows)
+                        runCatching {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("table.csv", csv))
+                        }
+                        copiedCsv = true
+                    }
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                BasicText(
+                    text = if (copiedCsv) "已复制 CSV" else "复制 CSV",
+                    style = TextStyle(
+                        color = if (copiedCsv) theme.primary else textColor.copy(alpha = 0.78f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                )
+            }
+            if (tableAction != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(theme.primary.copy(alpha = 0.14f))
+                        .clickable { tableAction(headers, bodyRows) }
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    BasicText(
+                        text = "全屏排序",
+                        style = TextStyle(
+                            color = theme.primary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(0.5.dp)
+                .background(borderColor)
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+        ) {
+            Column(
+                modifier = Modifier
+                    .then(if (maxColumnCount == 1) Modifier.fillMaxWidth() else Modifier.width(tableWidth))
+            ) {
+                rows.forEachIndexed { rowIndex, cells ->
+                    val rowBg = when {
+                        rowIndex == 0 -> headerColor
+                        rowIndex % 2 == 0 -> zebraRowColor
+                        else -> theme.surface
+                    }
+                    Row(modifier = Modifier.height(IntrinsicSize.Min)) {
+                        // Pad ragged rows to maxColumnCount so table borders stay aligned.
+                        for (columnIndex in 0 until maxColumnCount) {
+                            val cell = cells.getOrNull(columnIndex).orEmpty()
+                            Box(
+                                modifier = Modifier
+                                    .then(if (maxColumnCount == 1) Modifier.fillMaxWidth() else Modifier.width(columnWidths[columnIndex]))
+                                    .fillMaxHeight()
+                                    .background(rowBg)
+                                    .border(BorderStroke(0.5.dp, borderColor.copy(alpha = 0.75f)))
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                val cellText = cell.replace("\\|", "|").let {
+                                    if (rowIndex == 0 && it.isNotBlank() && !it.startsWith("**")) "**$it**" else it
+                                }
+                                if (cellText.isNotEmpty()) {
+                                    MixedMarkdownLatex(
+                                        text = cellText,
+                                        textColor = textColor,
+                                        compact = true,
+                                        onLatexWidthMeasured = { width ->
+                                            val previous = renderedFormulaWidths[columnIndex] ?: 0f
+                                            if (width > previous) {
+                                                renderedFormulaWidths[columnIndex] = width
+                                            }
                                         }
-                                    }
-                                )
+                                    )
+                                }
                             }
                         }
                     }

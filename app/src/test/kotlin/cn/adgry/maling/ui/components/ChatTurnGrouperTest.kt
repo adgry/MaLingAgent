@@ -261,6 +261,16 @@ class ChatTurnGrouperTest {
         val hugeParsed = parseClaudeToolArgs(hugePayload)
         assertEquals("config/app.json", hugeParsed["path"])
 
+        // Wave 20 #297 P1 #1: oversized 10KB "content" BEFORE "path" skips value in-place so tail "path" is still extracted
+        val hugeContentFirst = """{"content":"${"line with \"quotes\"\n".repeat(600)}","path":"src/App.kt"}"""
+        assertTrue(hugeContentFirst.length > 10_000)
+        val tailPathParsed = parseClaudeToolArgs(hugeContentFirst)
+        assertEquals("src/App.kt", tailPathParsed["path"])
+        val stepFromHuge = formatClaudeToolStep(ToolCall("huge_tail", "fs_write", hugeContentFirst))
+        assertEquals("正在编写", stepFromHuge.first)
+        assertEquals("已编写", stepFromHuge.second)
+        assertTrue(stepFromHuge.third.endsWith("App.kt"))
+
         // Bounded cache cap check (never exceeds 512 entries)
         repeat(600) { i ->
             formatClaudeToolStep(ToolCall("cache_$i", "fs_read", """{"path":"f_$i.kt"}"""))

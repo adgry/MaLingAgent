@@ -83,6 +83,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -355,6 +359,10 @@ private fun ThoughtTimelineRow(
 ) {
     val railColor = MaterialTheme.colorScheme.outlineVariant
     val accentColor = MaterialTheme.colorScheme.primary
+    val codeFont = LocalCodeFontFamily.current
+    val boldColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
+    val codeBg = MaterialTheme.colorScheme.surfaceContainerHigh
+    val codeFg = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.90f)
     val dotColor = if (step.isStreaming) {
         accentColor
     } else {
@@ -400,7 +408,11 @@ private fun ThoughtTimelineRow(
                 val liveDisplayText = remember(step.text) {
                     sliceTailSafe(step.text, LIVE_PEEK_TAIL_CHARS)
                 }
-                LaunchedEffect(liveDisplayText.length, followPeekBottom) {
+                val styledLiveText = remember(liveDisplayText, boldColor, codeBg, codeFg, codeFont) {
+                    formatThoughtInlineMarkdown(liveDisplayText, boldColor, codeBg, codeFg, codeFont)
+                }
+                // 以完整 step.text.length 作为触发键，确保超过 4,000 字截窗后仍能持续自动滚动到底部
+                LaunchedEffect(step.text.length, followPeekBottom) {
                     if (followPeekBottom && !liveScroll.isScrollInProgress) {
                         liveScroll.scrollTo(liveScroll.maxValue)
                     }
@@ -412,7 +424,7 @@ private fun ThoughtTimelineRow(
                         .verticalScroll(liveScroll),
                 ) {
                     Text(
-                        text = liveDisplayText,
+                        text = styledLiveText,
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontSize = 13.5.sp,
                             lineHeight = 21.sp,
@@ -430,9 +442,12 @@ private fun ThoughtTimelineRow(
                         sliceHeadSafe(step.text, MAX_THOUGHT_DISPLAY_CHARS)
                     }
                 }
+                val styledThought = remember(displayText, boldColor, codeBg, codeFg, codeFont) {
+                    formatThoughtInlineMarkdown(displayText, boldColor, codeBg, codeFg, codeFont)
+                }
                 SelectionContainer {
                     Text(
-                        text = displayText,
+                        text = styledThought,
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontSize = 13.5.sp,
                             lineHeight = 21.sp,
@@ -664,6 +679,32 @@ private fun ToolStepTimelineRow(
                     )
                 } else {
                     Spacer(Modifier.weight(1f))
+                }
+                val webSourceCount = remember(step.call.name, resultText, step.isRunning, step.isError, step.isAborted) {
+                    if (!step.isRunning && !step.isError && !step.isAborted &&
+                        step.call.name.trim().equals("web_search", ignoreCase = true) &&
+                        !resultText.isNullOrBlank()
+                    ) {
+                        countWebSourcesInResult(resultText)
+                    } else {
+                        0
+                    }
+                }
+                if (webSourceCount > 0) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            text = "找到 $webSourceCount 条来源",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
                 }
                 if (step.isAborted) {
                     Spacer(Modifier.width(6.dp))
@@ -1044,6 +1085,67 @@ private fun InlineTimelineApprovalCard(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * 轻量 O(N) 思考段落内联 Markdown 渲染：解析 `**加粗小标题**` 与 `` `行内代码` ``，未闭合符号按原文保留，零回溯风险。
+ */
+internal fun formatThoughtInlineMarkdown(
+    text: String,
+    boldColor: Color,
+    codeBg: Color,
+    codeFg: Color,
+    codeFont: FontFamily,
+): AnnotatedString {
+    if (text.isEmpty() || (!text.contains("**") && !text.contains('`'))) {
+        return AnnotatedString(text)
+    }
+    return buildAnnotatedString {
+        val n = text.length
+        var i = 0
+        while (i < n) {
+            if (text[i] == '`') {
+                val endTick = text.indexOf('`', startIndex = i + 1)
+                if (endTick > i + 1 && !text.substring(i + 1, endTick).contains('\n')) {
+                    val codeSpan = text.substring(i + 1, endTick)
+                    val s = length
+                    append(codeSpan)
+                    addStyle(
+                        SpanStyle(
+                            fontFamily = codeFont,
+                            background = codeBg,
+                            color = codeFg,
+                            fontSize = 12.5.sp,
+                        ),
+                        s,
+                        length,
+                    )
+                    i = endTick + 1
+                    continue
+                }
+            }
+            if (i + 1 < n && text[i] == '*' && text[i + 1] == '*') {
+                val endBold = text.indexOf("**", startIndex = i + 2)
+                if (endBold > i + 2 && (endBold - i) <= 240 && !text.substring(i + 2, endBold).contains('\n')) {
+                    val boldSpan = text.substring(i + 2, endBold)
+                    val s = length
+                    append(boldSpan)
+                    addStyle(
+                        SpanStyle(
+                            fontWeight = FontWeight.SemiBold,
+                            color = boldColor,
+                        ),
+                        s,
+                        length,
+                    )
+                    i = endBold + 2
+                    continue
+                }
+            }
+            append(text[i])
+            i++
         }
     }
 }

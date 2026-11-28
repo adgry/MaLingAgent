@@ -5,7 +5,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,9 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
@@ -38,15 +35,10 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Psychology
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,7 +50,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -74,7 +65,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,6 +72,11 @@ import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.MemoryEntry
 import cn.adgry.maling.data.MemoryRepo
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeFilterChip
+import cn.adgry.maling.ui.components.ClaudeSearchPill
+import cn.adgry.maling.ui.components.ClaudeTopBar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -306,7 +301,6 @@ private fun sanitizeImportedMemoryKey(rawHeading: String): String? {
     return MemoryRepo.validateKey(cleaned).getOrNull()
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MemoryVaultScreen(
     vm: AppViewModel,
@@ -482,18 +476,12 @@ fun MemoryVaultScreen(
         }
     }
 
-    val cardBorder = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-    val cardColors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = { Text("长期记忆库", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = {
-                    IconButton(onClick = ::handleBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
+            ClaudeTopBar(
+                title = "长期记忆库",
+                onBack = ::handleBack,
                 actions = {
                     IconButton(
                         enabled = !busy,
@@ -553,11 +541,9 @@ fun MemoryVaultScreen(
                     val overBudget = totalBytes > budget || hasBudgetOverflow
                     val ratio = (totalBytes.toFloat() / budget.toFloat()).coerceIn(0f, 1f)
 
-                    Card(
+                    ClaudeCardSurface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(18.dp),
-                        colors = cardColors,
-                        border = cardBorder,
                     ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
@@ -637,21 +623,11 @@ fun MemoryVaultScreen(
                 // 2. 搜索框 + 排序切换芯片
                 item(key = "search_and_sort") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
+                        ClaudeSearchPill(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text("搜索记忆键名或内容…") },
-                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                            trailingIcon = {
-                                if (searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { searchQuery = "" }) {
-                                        Icon(Icons.Filled.Close, contentDescription = "清除搜索")
-                                    }
-                                }
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = "搜索记忆键名或内容…",
+                            onClear = { searchQuery = "" },
                         )
                         Row(
                             modifier = Modifier
@@ -660,10 +636,10 @@ fun MemoryVaultScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             MemorySortMode.entries.forEach { mode ->
-                                FilterChip(
+                                ClaudeFilterChip(
                                     selected = sortMode == mode,
                                     onClick = { sortMode = mode },
-                                    label = { Text(mode.label, maxLines = 1) },
+                                    label = mode.label,
                                 )
                             }
                         }
@@ -684,11 +660,9 @@ fun MemoryVaultScreen(
                     }
                 } else if (filteredEntries.isEmpty()) {
                     item(key = "empty") {
-                        Card(
+                        ClaudeCardSurface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(18.dp),
-                            colors = cardColors,
-                            border = cardBorder,
                         ) {
                             Column(
                                 modifier = Modifier
@@ -742,8 +716,6 @@ fun MemoryVaultScreen(
                             entry = entry,
                             injectStatus = effectiveInjectStatus,
                             busy = busy,
-                            cardColors = cardColors,
-                            cardBorder = cardBorder,
                             onCopy = {
                                 scope.launch {
                                     clipboard.setClipEntry(
@@ -951,8 +923,6 @@ private fun MemoryEntryCard(
     entry: MemoryEntry,
     injectStatus: MemoryInjectStatus,
     busy: Boolean,
-    cardColors: androidx.compose.material3.CardColors,
-    cardBorder: BorderStroke,
     onCopy: () -> Unit,
     onEdit: () -> Unit,
     onRename: () -> Unit,
@@ -976,13 +946,10 @@ private fun MemoryEntryCard(
         MemoryInjectStatus.TRUNCATED -> "自动注入·截断"
         MemoryInjectStatus.ON_DEMAND -> "仅按需"
     }
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = !busy, onClick = onEdit),
+    ClaudeCardSurface(
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        colors = cardColors,
-        border = cardBorder,
+        onClick = if (!busy) onEdit else null,
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -996,7 +963,7 @@ private fun MemoryEntryCard(
                 Text(
                     text = entry.key,
                     style = MaterialTheme.typography.titleSmall,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = LocalCodeFontFamily.current,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
@@ -1161,7 +1128,7 @@ private fun MemoryEditorDialog(
                         Text(
                             text = keyInput,
                             style = MaterialTheme.typography.labelLarge,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = LocalCodeFontFamily.current,
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         )

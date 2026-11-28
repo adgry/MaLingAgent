@@ -14,16 +14,24 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-/** 调试日志：filesDir/logs 下的环形文件日志（两个文件，各最多 512KB），Logcat 与落盘前均脱敏，可导出 zip */
+/** 调试日志：filesDir/logs 下的环形文件日志（两个文件，各最多 512KB），Logcat 与落盘前均脱敏，落盘全异步零阻塞主线程，可导出 zip */
 object DebugLog {
 
     private const val MAX_BYTES = 512L * 1024
     private const val MAX_MSG = 4000
 
     @Volatile private var dir: File? = null
+    @Volatile private var syncWritesForTest: Boolean = false
+    private val fileLock = Any()
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "DebugLog-IO").apply { isDaemon = true }
+    }
     private val timeFmt = ThreadLocal.withInitial { SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US) }
 
     // 脱敏规则：覆盖 Bearer/Basic、Google(Gemini) API Key、GitHub PAT/Token、OpenAI/Anthropic sk-、常见键值凭据
@@ -36,12 +44,53 @@ object DebugLog {
     private val keyValue = Regex("(?i)(api[_-]?key|authorization|token|password|secret)(\\s*[\"':=]+\\s*)(?:(bearer|basic)\\s+)?[^\\s,\"'}\\]&]+")
 
     fun init(context: Context) {
-        dir = File(context.filesDir, "logs").apply { mkdirs() }
+        syncWritesForTest = false
+        val logDir = File(context.filesDir, "logs")
+        dir = logDir
+        runCatching {
+            ioExecutor.execute {
+                synchronized(fileLock) {
+                    runCatching { logDir.mkdirs() }
+                }
+            }
+        }
         i("App", "start v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} Android ${android.os.Build.VERSION.RELEASE}")
     }
 
-    internal fun initForTest(logDir: File?) {
+    internal fun initForTest(logDir: File?, async: Boolean = false) {
+        syncWritesForTest = logDir != null && !async
         dir = logDir?.apply { mkdirs() }
+    }
+
+    /** 等待后台单线程日志写入队列排空（供导出/读取/清理与单元测试协调） */
+    internal fun flush(timeoutMs: Long = 2000L) {
+        runCatching {
+            ioExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /** 读取最近日志文本（先排空后台队列再持锁读取，线程安全） */
+    fun readRecent(maxChars: Int = 64_000): String {
+        val d = dir ?: return ""
+        flush()
+        return synchronized(fileLock) {
+            runCatching {
+                val f = File(d, "debug.log")
+                if (!f.isFile) return@runCatching ""
+                val text = f.readText(Charsets.UTF_8)
+                if (text.length <= maxChars) text else text.takeLast(maxChars)
+            }.getOrDefault("")
+        }
+    }
+
+    /** 清空日志文件（先排空队列再持锁删除，避免与在途追加竞态） */
+    fun clear() {
+        val d = dir ?: return
+        flush()
+        synchronized(fileLock) {
+            runCatching { File(d, "debug.log").delete() }
+            runCatching { File(d, "debug.1.log").delete() }
+        }
     }
 
     internal fun formatThrowable(t: Throwable): String {
@@ -74,7 +123,6 @@ object DebugLog {
         return "$safeMsg\n$safeTrace"
     }
 
-    @Synchronized
     private fun write(level: String, tag: String, msg: String, t: Throwable?) {
         val safePayload = prepareLogPayload(msg, t)
         // P0-9：先脱敏再写入 Android Logcat（不把未脱敏的 Throwable 原文传给 Log）
@@ -86,19 +134,35 @@ object DebugLog {
             }
         }
         val d = dir ?: return
-        runCatching {
-            val f = File(d, "debug.log")
-            if (f.length() > MAX_BYTES) {
-                val old = File(d, "debug.1.log")
-                old.delete()
-                f.renameTo(old)
+        val nowMs = System.currentTimeMillis()
+        if (syncWritesForTest) {
+            appendToDisk(d, nowMs, level, tag, safePayload)
+        } else {
+            runCatching {
+                ioExecutor.execute {
+                    appendToDisk(d, nowMs, level, tag, safePayload)
+                }
             }
-            val line = buildString {
-                append(timeFmt.get()!!.format(Date())).append(' ').append(level).append('/').append(tag).append(": ")
-                append(safePayload)
-                append('\n')
+        }
+    }
+
+    private fun appendToDisk(d: File, nowMs: Long, level: String, tag: String, safePayload: String) {
+        synchronized(fileLock) {
+            runCatching {
+                if (!d.exists()) d.mkdirs()
+                val f = File(d, "debug.log")
+                if (f.length() > MAX_BYTES) {
+                    val old = File(d, "debug.1.log")
+                    old.delete()
+                    f.renameTo(old)
+                }
+                val line = buildString {
+                    append(timeFmt.get()!!.format(Date(nowMs))).append(' ').append(level).append('/').append(tag).append(": ")
+                    append(safePayload)
+                    append('\n')
+                }
+                f.appendText(line, Charsets.UTF_8)
             }
-            f.appendText(line, Charsets.UTF_8)
         }
     }
 
@@ -119,6 +183,7 @@ object DebugLog {
     /** 导出 zip：logs/、crash/、info.txt、settings_summary.txt（均已脱敏，不含密钥原文） */
     suspend fun exportZip(context: Context, out: OutputStream) = withContext(Dispatchers.IO) {
         val summary = settingsSummary()
+        flush()
         ZipOutputStream(out.buffered()).use { zip ->
             fun addText(name: String, text: String) {
                 zip.putNextEntry(ZipEntry(name))
@@ -133,9 +198,11 @@ object DebugLog {
                 appendLine("abi: ${android.os.Build.SUPPORTED_ABIS.joinToString()}")
             })
             addText("settings_summary.txt", summary)
-            listOf("logs", "crash").forEach { sub ->
-                File(context.filesDir, sub).listFiles()?.sortedBy { it.name }?.forEach { f ->
-                    if (f.isFile) runCatching { addText("$sub/${f.name}", f.readText()) }
+            synchronized(fileLock) {
+                listOf("logs", "crash").forEach { sub ->
+                    File(context.filesDir, sub).listFiles()?.sortedBy { it.name }?.forEach { f ->
+                        if (f.isFile) runCatching { addText("$sub/${f.name}", f.readText()) }
+                    }
                 }
             }
         }

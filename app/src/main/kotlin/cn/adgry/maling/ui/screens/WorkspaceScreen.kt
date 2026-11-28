@@ -23,9 +23,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -42,7 +42,6 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -50,7 +49,6 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -63,7 +61,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -94,6 +91,8 @@ import cn.adgry.maling.data.WorkspaceRepo
 import cn.adgry.maling.preview.FilePreviewClassifier
 import cn.adgry.maling.ui.components.CheckpointDiffDialog
 import cn.adgry.maling.ui.components.CheckpointHistorySheet
+import cn.adgry.maling.ui.components.ClaudeSearchPill
+import cn.adgry.maling.ui.components.ClaudeTopBar
 import cn.adgry.maling.ui.components.FilePreviewDialog
 import cn.adgry.maling.ui.components.PreviewBadgeStyle
 import cn.adgry.maling.ui.components.cleanupExpiredShareFiles
@@ -118,7 +117,7 @@ private data class WorkspaceRowItem(
     val badge: PreviewBadgeStyle?,
 )
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     val repo = remember { vm.workspaceRepo }
@@ -370,7 +369,8 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             if (batchMode) {
-                TopAppBar(
+                ClaudeTopBar(
+                    title = "已选 ${selectedPaths.size} 项",
                     navigationIcon = {
                         IconButton(
                             onClick = { exitBatchMode() },
@@ -378,13 +378,6 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         ) {
                             Icon(Icons.Filled.Close, "退出多选")
                         }
-                    },
-                    title = {
-                        Text(
-                            text = "已选 ${selectedPaths.size} 项",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     },
                     actions = {
                         TextButton(
@@ -396,23 +389,12 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     },
                 )
             } else {
-                TopAppBar(
-                    navigationIcon = {
-                        when {
-                            currentDir.isNotBlank() -> IconButton(onClick = { goUpDirectory() }) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回上级目录")
-                            }
-                            onBack != null -> IconButton(onClick = onBack) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回对话")
-                            }
-                        }
-                    },
-                    title = {
-                        Text(
-                            text = if (currentDir.isBlank()) "工作区" else currentDir,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                ClaudeTopBar(
+                    title = if (currentDir.isBlank()) "工作区" else currentDir,
+                    onBack = when {
+                        currentDir.isNotBlank() -> { { goUpDirectory() } }
+                        onBack != null -> onBack
+                        else -> null
                     },
                     actions = {
                         IconButton(
@@ -494,9 +476,13 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         },
         bottomBar = {
             if (batchMode) {
+                val batchBarBg = if (MaterialTheme.colorScheme.background == Color.Black) {
+                    Color(0xFF0E0E0D)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerLow
+                }
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    tonalElevation = 3.dp,
+                    color = batchBarBg,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -504,7 +490,10 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                             .fillMaxWidth()
                             .navigationBarsPadding(),
                     ) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                        )
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -542,7 +531,12 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         },
         floatingActionButton = {
             if (!batchMode) {
-                FloatingActionButton(onClick = { picker.launch("*/*") }) {
+                FloatingActionButton(
+                    onClick = { picker.launch("*/*") },
+                    shape = CircleShape,
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ) {
                     Icon(Icons.Filled.UploadFile, "上传文件")
                 }
             }
@@ -553,25 +547,13 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            // S3 Search bar + current sort summary
-            OutlinedTextField(
+            // S3 Search pill
+            ClaudeSearchPill(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("搜索工作区文件…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Filled.Close, "清空搜索", Modifier.size(18.dp))
-                        }
-                    }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                textStyle = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                placeholder = "搜索工作区文件…",
+                onClear = { searchQuery = "" },
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
             )
 
             if (rows.isEmpty()) {

@@ -22,21 +22,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.School
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,7 +39,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -60,12 +52,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.SkillRepo
 import cn.adgry.maling.provider.await
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeFilterChip
+import cn.adgry.maling.ui.components.ClaudeSearchPill
+import cn.adgry.maling.ui.components.ClaudeTopBar
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.ProxySupport
 import kotlinx.coroutines.CancellationException
@@ -329,9 +325,9 @@ private fun normalizeExtKey(raw: String): String =
  * 扩展页：在线扩展清单 → 搜索/筛选/详情预览 → 下载安装到技能/插件目录 → AI 可调用
  * 扩展源 JSON 规范：[{ "name", "type": "skill|plugin", "desc", "url", "size" }]
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
+    val codeFont = LocalCodeFontFamily.current
     val installedPlugins by vm.plugins.collectAsState()
     var installedSkillKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var entries by remember { mutableStateOf<List<ExtEntry>>(emptyList()) }
@@ -511,16 +507,11 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = { Text("扩展") },
-                navigationIcon = {
-                    if (onBack != null) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                        }
-                    }
-                },
+            ClaudeTopBar(
+                title = "扩展",
+                onBack = onBack,
                 actions = {
                     IconButton(onClick = { scope.launch { load(sourceUrl) } }, enabled = !loading) {
                         Icon(Icons.Filled.Refresh, "刷新")
@@ -536,7 +527,8 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     onValueChange = { sourceUrl = it },
                     label = { Text("扩展源 URL") },
                     singleLine = true,
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = codeFont),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(6.dp))
@@ -547,53 +539,42 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             }
             Spacer(Modifier.height(8.dp))
 
-            // Compact search box + type/installed filter chips
-            OutlinedTextField(
+            // Compact search pill + type/installed filter chips
+            ClaudeSearchPill(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("搜索扩展名称、简介或来源…", style = MaterialTheme.typography.bodySmall) },
-                leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-                trailingIcon = if (searchQuery.isNotEmpty()) {
-                    {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Filled.Close, "清空搜索", Modifier.size(18.dp))
-                        }
-                    }
-                } else null,
-                singleLine = true,
-                textStyle = MaterialTheme.typography.bodySmall,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
+                placeholder = "搜索扩展名称、简介或来源…",
+                onClear = { searchQuery = "" },
             )
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilterChip(
+                ClaudeFilterChip(
                     selected = filterType == "all",
                     onClick = { filterType = "all" },
-                    label = { Text("全部 (${entries.size})", style = MaterialTheme.typography.labelSmall) },
+                    label = "全部 (${entries.size})",
                 )
-                FilterChip(
+                ClaudeFilterChip(
                     selected = filterType == "skill",
                     onClick = { filterType = "skill" },
-                    label = { Text("技能 ($skillCount)", style = MaterialTheme.typography.labelSmall) },
+                    label = "技能 ($skillCount)",
                 )
-                FilterChip(
+                ClaudeFilterChip(
                     selected = filterType == "plugin",
                     onClick = { filterType = "plugin" },
-                    label = { Text("插件 ($pluginCount)", style = MaterialTheme.typography.labelSmall) },
+                    label = "插件 ($pluginCount)",
                 )
-                FilterChip(
+                ClaudeFilterChip(
                     selected = filterType == "installed",
                     onClick = { filterType = "installed" },
-                    label = { Text("已安装 ($installedCount)", style = MaterialTheme.typography.labelSmall) },
+                    label = "已安装 ($installedCount)",
                 )
             }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
 
             message?.let {
                 Text(
@@ -643,10 +624,10 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         if (hostPath.isNotEmpty()) add(hostPath)
                     }
 
-                    Card(
+                    ClaudeCardSurface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        selected = isInstalled,
                         onClick = { inspecting = e },
                     ) {
                         Row(
@@ -713,7 +694,7 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                 if (metaParts.isNotEmpty()) {
                                     Text(
                                         metaParts.joinToString(" · "),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = codeFont),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -845,7 +826,7 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         formatExtSize(item.size)?.let { sz ->
                             Text(
                                 sz,
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = codeFont),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
@@ -878,7 +859,7 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         ) {
                             Text(
                                 item.url.ifBlank { "（未提供链接）" },
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = codeFont),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.padding(8.dp),
                             )
@@ -952,7 +933,7 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         ) {
                             Text(
                                 text = if (raw.length > 4000) raw.take(4000) + "\n…（已截断，共 ${raw.length} 字符）" else raw,
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = codeFont),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.padding(10.dp),
                             )

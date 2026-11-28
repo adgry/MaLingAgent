@@ -40,6 +40,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Notifications
@@ -118,6 +120,7 @@ import cn.adgry.maling.agent.ApprovalRequest
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
+import cn.adgry.maling.preview.ArtifactKind
 import cn.adgry.maling.preview.WorkspaceFileDetector
 import cn.adgry.maling.theme.LocalCodeFontFamily
 import coil.compose.AsyncImage
@@ -882,7 +885,7 @@ fun ApprovalCard(
     }
 }
 
-// ============ W18 Claude Mobile 极简内联成品卡片 ============
+// ============ W18/W20 Claude Mobile 类型感知内联成品卡片 v2（类型图标 + 行数元数据 + 复制源码 + 预览微胶囊） ============
 @Composable
 fun ClaudeArtifactCard(
     title: String,
@@ -890,16 +893,32 @@ fun ClaudeArtifactCard(
     versionLabel: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    kind: ArtifactKind = ArtifactKind.CODE,
+    lineCount: Int = 0,
+    onCopySource: (() -> Unit)? = null,
 ) {
-    val subtitle = remember(kindLabel, versionLabel) {
-        listOf(kindLabel.trim(), versionLabel.trim(), "点击打开成品画布")
+    val kindIcon = when (kind) {
+        ArtifactKind.HTML -> Icons.Filled.Language
+        ArtifactKind.MERMAID -> Icons.Filled.AccountTree
+        ArtifactKind.SVG -> Icons.Filled.Brush
+        ArtifactKind.MARKDOWN -> Icons.Filled.Description
+        ArtifactKind.CODE -> Icons.Filled.Code
+    }
+    val isVisualKind = kind == ArtifactKind.HTML || kind == ArtifactKind.SVG || kind == ArtifactKind.MERMAID
+    val subtitle = remember(kindLabel, versionLabel, lineCount) {
+        listOf(
+            kindLabel.trim(),
+            versionLabel.trim(),
+            if (lineCount > 0) "$lineCount 行" else "",
+        )
             .filter { it.isNotEmpty() }
             .joinToString(" · ")
+            .ifBlank { "点击打开成品画布" }
     }
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
         tonalElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
@@ -908,10 +927,10 @@ fun ClaudeArtifactCard(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 13.dp, vertical = 11.dp),
+                .padding(start = 12.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
         ) {
             Box(
                 contentAlignment = Alignment.Center,
@@ -921,7 +940,7 @@ fun ClaudeArtifactCard(
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Description,
+                    imageVector = kindIcon,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(18.dp),
@@ -947,12 +966,138 @@ fun ClaudeArtifactCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Icon(
-                imageVector = Icons.Filled.ChevronRight,
-                contentDescription = "打开成品",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                modifier = Modifier.size(18.dp),
-            )
+            if (onCopySource != null) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onCopySource),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ContentCopy,
+                        contentDescription = "复制源码",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            if (isVisualKind) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant),
+                    tonalElevation = 0.dp,
+                ) {
+                    Text(
+                        text = "预览",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    )
+                }
+            } else {
+                Icon(
+                    imageVector = Icons.Filled.ChevronRight,
+                    contentDescription = "打开成品",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+// ============ W20 Claude Mobile 暖石色工作区文件附件胶囊（替代偏冷淡紫徽章，零主线程 stat I/O） ============
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ClaudeWorkspaceFileChips(
+    files: List<File>,
+    workspaceRoot: File,
+    onPreview: (File) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (files.isEmpty()) return
+    val codeFont = LocalCodeFontFamily.current
+    val duplicateNames = remember(files) {
+        files.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
+    }
+    val displayNames by produceState<Map<String, String>>(
+        initialValue = emptyMap(),
+        files,
+        duplicateNames,
+        workspaceRoot.absolutePath,
+    ) {
+        value = if (duplicateNames.isEmpty()) {
+            emptyMap()
+        } else {
+            withContext(Dispatchers.IO) {
+                val rootCanon = runCatching { workspaceRoot.canonicalFile }.getOrNull() ?: return@withContext emptyMap()
+                files.filter { it.name in duplicateNames }.associate { f ->
+                    val label = runCatching { f.canonicalFile.relativeTo(rootCanon).invariantSeparatorsPath }
+                        .getOrElse { f.name }
+                    f.absolutePath to label
+                }
+            }
+        }
+    }
+
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        files.forEach { file ->
+            val extBadge = remember(file.name) {
+                file.extension.trim().uppercase(Locale.ROOT).take(5).ifBlank { "FILE" }
+            }
+            val displayName = displayNames[file.absolutePath] ?: file.name
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                tonalElevation = 0.dp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onPreview(file) },
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(5.dp))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = extBadge,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = codeFont,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Text(
+                        text = displayName,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 200.dp),
+                    )
+                }
+            }
         }
     }
 }

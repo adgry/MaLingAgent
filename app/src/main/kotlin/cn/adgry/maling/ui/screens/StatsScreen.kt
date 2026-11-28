@@ -21,19 +21,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -48,7 +39,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -57,6 +47,10 @@ import cn.adgry.maling.BuildConfig
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.provider.ModelRegistry
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeFilterChip
+import cn.adgry.maling.ui.components.ClaudeTopBar
 import cn.adgry.maling.ui.components.CostBudgetCard
 import cn.adgry.maling.ui.components.ModelLeaderboardCard
 import cn.adgry.maling.util.CostBudgetEvaluator
@@ -76,8 +70,6 @@ import java.time.temporal.TemporalAdjusters
 import java.util.Calendar
 import java.util.Locale
 import java.util.TreeMap
-
-private val Mono = FontFamily.Monospace
 
 /** 聚合数据（从会话 JSON 全量统计） */
 data class FullStats(
@@ -139,7 +131,7 @@ private data class InitialStatsBundle(
     val settingsSnapshot: AppSettings,
 )
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun StatsScreen(
     vm: AppViewModel,
@@ -413,50 +405,50 @@ fun StatsScreen(
             // 周期选择（支持横向滚动防窄屏溢出）
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 listOf("每日", "每周", "每月", "每年", "累计").forEachIndexed { i, label ->
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = period == i,
                         onClick = { period = i },
-                        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                        label = label,
                     )
                 }
             }
 
-            // 总览卡
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+            // 总览卡（克制暖调发丝线卡片，突出数字而非满屏高饱和色块）
+            ClaudeCardSurface {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Text(
                         "Token 使用",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(
                             fmtTok(fIn + fOut),
                             style = MaterialTheme.typography.displaySmall,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            color = MaterialTheme.colorScheme.primary,
                         )
                         Text(
                             "  tokens",
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(8.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         StatSmall("请求", "$fReq")
                         StatSmall("工具调用", "$fTools")
                         StatSmall("缓存命中", if (fIn > 0) "${fCached * 100 / fIn}%" else "-")
                     }
                     if (fCost > 0.0) {
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(6.dp))
                         Text(
                             "周期费用 ≈ ${ModelPricing.formatCost(fCost)}（按公开价目估算）",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -464,13 +456,13 @@ fun StatsScreen(
 
             // 缓存节省 + 输出（跟随当前所选周期）
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Card(Modifier.weight(1f)) {
+                ClaudeCardSurface(Modifier.weight(1f)) {
                     Column(Modifier.padding(12.dp)) {
                         Text("缓存节省", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(fmtTok(fCached), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cachedAccent)
                     }
                 }
-                Card(Modifier.weight(1f)) {
+                ClaudeCardSurface(Modifier.weight(1f)) {
                     Column(Modifier.padding(12.dp)) {
                         Text("周期输出", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(fmtTok(fOut), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = outputAccent)
@@ -480,19 +472,19 @@ fun StatsScreen(
 
             // 连续/峰值
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Card(Modifier.weight(1f)) {
+                ClaudeCardSurface(Modifier.weight(1f)) {
                     Column(Modifier.padding(12.dp)) {
                         Text("当前连续", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("${st.curStreak} 天", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     }
                 }
-                Card(Modifier.weight(1f)) {
+                ClaudeCardSurface(Modifier.weight(1f)) {
                     Column(Modifier.padding(12.dp)) {
                         Text("最长连续", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("${st.maxStreak} 天", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     }
                 }
-                Card(Modifier.weight(1f)) {
+                ClaudeCardSurface(Modifier.weight(1f)) {
                     Column(Modifier.padding(12.dp)) {
                         Text("单日峰值", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(fmtTok(st.peakDayTokens), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.tertiary)
@@ -517,7 +509,7 @@ fun StatsScreen(
             )
 
             // Token 构成（0 token 显示干净空态而非 100% 3色条）
-            Card {
+            ClaudeCardSurface {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Text("Token 构成", style = MaterialTheme.typography.titleSmall)
                     Spacer(Modifier.height(8.dp))
@@ -528,7 +520,7 @@ fun StatsScreen(
                                 .fillMaxWidth()
                                 .height(14.dp)
                                 .clip(RoundedCornerShape(7.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
@@ -564,7 +556,7 @@ fun StatsScreen(
             }
 
             // 最近 7 天统计
-            Card {
+            ClaudeCardSurface {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     val cal = Calendar.getInstance()
                     cal.add(Calendar.DAY_OF_YEAR, -6)
@@ -610,7 +602,7 @@ fun StatsScreen(
             }
 
             // 活跃热力图（近 53 周）
-            Card {
+            ClaudeCardSurface {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("消息热力图", style = MaterialTheme.typography.titleSmall)
@@ -761,7 +753,7 @@ fun StatsScreen(
             )
 
             // 设备与应用信息
-            Card {
+            ClaudeCardSurface {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Text("设备信息", style = MaterialTheme.typography.titleSmall)
                     Spacer(Modifier.height(4.dp))
@@ -780,14 +772,11 @@ fun StatsScreen(
     if (showTopBar) {
         Scaffold(
             modifier = modifier,
+            containerColor = MaterialTheme.colorScheme.background,
             topBar = {
-                TopAppBar(
-                    title = { Text("使用统计") },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                        }
-                    },
+                ClaudeTopBar(
+                    title = "使用统计",
+                    onBack = onBack,
                 )
             },
         ) { padding ->
@@ -802,7 +791,7 @@ fun StatsScreen(
 private fun InfoRow(label: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
         Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-        Text(value, style = MaterialTheme.typography.bodySmall, fontFamily = Mono)
+        Text(value, style = MaterialTheme.typography.bodySmall, fontFamily = LocalCodeFontFamily.current)
     }
 }
 
@@ -811,8 +800,8 @@ private fun FullStats.freshInputOf(fIn: Long, fCached: Long) = (fIn - fCached).c
 @Composable
 private fun StatSmall(label: String, value: String) {
     Column(Modifier.padding(vertical = 2.dp)) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f))
-        Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
     }
 }
 
