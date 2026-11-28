@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -39,6 +40,19 @@ class WorkspaceProTest {
         val typeFlag: Char = '0',
         val linkName: String = "",
     )
+
+    private fun buildPaxRecord(key: String, value: String): ByteArray {
+        val body = " $key=$value\n".toByteArray(StandardCharsets.UTF_8)
+        var totalLen = body.size + 1
+        while (true) {
+            val digits = totalLen.toString().length
+            val candidate = digits + body.size
+            if (candidate == totalLen) break
+            totalLen = candidate
+        }
+        val prefix = totalLen.toString().toByteArray(StandardCharsets.US_ASCII)
+        return prefix + body
+    }
 
     private fun buildTarBytes(entries: List<TarSpec>): ByteArray {
         val out = ByteArrayOutputStream()
@@ -147,7 +161,63 @@ class WorkspaceProTest {
     }
 
     @Test
-    fun archiveInspectorBlocksZipSlipTarSlipSymlinksAndBombCaps() {
+    fun archiveInspectorParsesUtf8CjkPaxHeadersInTarAndTarGz() {
+        val tmpDir = Files.createTempDirectory("maling_arch_pax").toFile()
+        try {
+            val payload = "2026年度财务摘要：营收增长 35%\n".toByteArray(StandardCharsets.UTF_8)
+            val paxBytes = buildPaxRecord("uname", "中文开发者") +
+                buildPaxRecord("path", "年度报告/财务汇总_2026.txt") +
+                buildPaxRecord("size", payload.size.toString()) +
+                buildPaxRecord("mtime", "1700000000.5")
+
+            // Direct byte-offset PAX parser check
+            val parsedPax = ArchiveInspector.parsePaxAttributes(paxBytes)
+            assertEquals("中文开发者", parsedPax["uname"])
+            assertEquals("年度报告/财务汇总_2026.txt", parsedPax["path"])
+            assertEquals(payload.size.toString(), parsedPax["size"])
+
+            // End-to-end TAR and TAR.GZ with CJK PAX + subsequent GNU 'L' longname (must not inherit PAX size!)
+            val longNameTarget = "sub/extra_long_after_pax.txt"
+            val longNamePayload = "ok-after-pax".toByteArray(StandardCharsets.UTF_8)
+            val tarBytes = buildTarBytes(
+                listOf(
+                    TarSpec("PaxHeaders.0/fallback", data = paxBytes, typeFlag = 'x'),
+                    TarSpec("fallback_ascii.txt", data = payload, typeFlag = '0'),
+                    TarSpec("PaxHeaders.0/sizeonly", data = buildPaxRecord("size", longNamePayload.size.toString()), typeFlag = 'x'),
+                    TarSpec("././@LongLink", data = (longNameTarget + "\u0000").toByteArray(StandardCharsets.UTF_8), typeFlag = 'L'),
+                    TarSpec("truncated_name", data = longNamePayload, typeFlag = '0'),
+                ),
+            )
+            val tarFile = File(tmpDir, "cn_pax.tar").apply { writeBytes(tarBytes) }
+            val tgzFile = File(tmpDir, "cn_pax.tar.gz").apply {
+                GZIPOutputStream(outputStream()).use { it.write(tarBytes) }
+            }
+
+            for (arch in listOf(tarFile, tgzFile)) {
+                val listing = ArchiveInspector.listEntries(arch).getOrThrow()
+                val names = listing.entries.map { it.name }.toSet()
+                assertTrue("CJK PAX path must be listed cleanly: $names", "年度报告/财务汇总_2026.txt" in names)
+                assertTrue("GNU 'L' after PAX must keep intact name: $names", longNameTarget in names)
+
+                val peek = ArchiveInspector.peekTextEntry(arch, "年度报告/财务汇总_2026.txt").getOrThrow()
+                assertEquals("2026年度财务摘要：营收增长 35%\n", peek.text)
+
+                val outDir = File(tmpDir, "ext_${arch.name}")
+                val ext = ArchiveInspector.extractToDirectory(arch, outDir).getOrThrow()
+                assertEquals(2, ext.extractedFiles)
+                assertEquals(
+                    "2026年度财务摘要：营收增长 35%\n",
+                    File(outDir, "年度报告/财务汇总_2026.txt").readText(StandardCharsets.UTF_8),
+                )
+                assertEquals("ok-after-pax", File(outDir, longNameTarget).readText(StandardCharsets.UTF_8))
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun archiveInspectorBlocksZipSlipTarSlipSymlinksSpecialTypesBase256OverflowAndBombCaps() {
         val tmpDir = Files.createTempDirectory("maling_arch_sec").toFile()
         try {
             val sentinel = File(tmpDir, "escaped.txt")
@@ -164,7 +234,21 @@ class WorkspaceProTest {
             writeZip(evilZip2, listOf("/etc/passwd" to "pwn".toByteArray()))
             assertTrue(ArchiveInspector.extractToDirectory(evilZip2, File(tmpDir, "dest2")).exceptionOrNull() is SecurityException)
 
-            // Tar-Slip & TAR symlink/hardlink rejection
+            // Partial dir-entry rollback into a PRE-EXISTING directory (#131 P2 #10)
+            val preExistingDir = File(tmpDir, "pre_existing_dir").apply { mkdirs() }
+            val dirThenSlipZip = File(tmpDir, "dir_then_slip.zip")
+            writeZip(
+                dirThenSlipZip,
+                listOf(
+                    "a/b/c/" to ByteArray(0),
+                    "../../escaped.txt" to "pwn".toByteArray(),
+                ),
+            )
+            val rDirRollback = ArchiveInspector.extractToDirectory(dirThenSlipZip, preExistingDir)
+            assertTrue(rDirRollback.exceptionOrNull() is SecurityException)
+            assertFalse("Intermediate created parent dirs must be rolled back", File(preExistingDir, "a").exists())
+
+            // Tar-Slip & TAR symlink/hardlink & special typeFlag rejection ('3', '4', '6', 'S')
             val evilTarSlip = File(tmpDir, "slip.tar").apply {
                 writeBytes(buildTarBytes(listOf(TarSpec("../escaped.txt", "pwn".toByteArray()))))
             }
@@ -175,10 +259,49 @@ class WorkspaceProTest {
             val evilTarLink = File(tmpDir, "link.tar").apply {
                 writeBytes(buildTarBytes(listOf(TarSpec("badlink", typeFlag = '2', linkName = "/etc/passwd"))))
             }
-            val rTarLink = ArchiveInspector.extractToDirectory(evilTarLink, File(tmpDir, "dest4"))
-            assertTrue("TAR symlink must be rejected", rTarLink.exceptionOrNull() is SecurityException)
-            val linkPeek = ArchiveInspector.peekTextEntry(evilTarLink, "badlink")
-            assertTrue("Peeking TAR symlink must fail with SecurityException", linkPeek.exceptionOrNull() is SecurityException)
+            assertTrue("TAR symlink must be rejected", ArchiveInspector.extractToDirectory(evilTarLink, File(tmpDir, "dest4")).exceptionOrNull() is SecurityException)
+            assertTrue("Peeking TAR symlink must fail with SecurityException", ArchiveInspector.peekTextEntry(evilTarLink, "badlink").exceptionOrNull() is SecurityException)
+
+            for (specialFlag in listOf('3', '4', '6', 'S')) {
+                val specialTar = File(tmpDir, "special_$specialFlag.tar").apply {
+                    writeBytes(buildTarBytes(listOf(TarSpec("dev_$specialFlag", "x".toByteArray(), typeFlag = specialFlag))))
+                }
+                assertTrue(
+                    "TAR special typeFlag '$specialFlag' must be rejected on extract",
+                    ArchiveInspector.extractToDirectory(specialTar, File(tmpDir, "dest_sp_$specialFlag")).exceptionOrNull() is SecurityException,
+                )
+                assertTrue(
+                    "TAR special typeFlag '$specialFlag' must be rejected on peek",
+                    ArchiveInspector.peekTextEntry(specialTar, "dev_$specialFlag").exceptionOrNull() is SecurityException,
+                )
+            }
+
+            // Base-256 validation (valid positive, negative 0xFF, >63-bit overflow)
+            val validB256 = ByteArray(12).apply {
+                this[0] = 0x80.toByte()
+                this[10] = 0x01
+                this[11] = 0x00
+            }
+            assertEquals(256L, ArchiveInspector.parseTarOctalOrBase256(validB256, 0, 12))
+
+            val negB256 = ByteArray(12) { 0xFF.toByte() }
+            try {
+                ArchiveInspector.parseTarOctalOrBase256(negB256, 0, 12)
+                fail("Negative base-256 must throw SecurityException")
+            } catch (_: SecurityException) {
+                // expected
+            }
+
+            val overflowB256 = ByteArray(12).apply {
+                this[0] = 0x80.toByte()
+                this[1] = 0x01
+            }
+            try {
+                ArchiveInspector.parseTarOctalOrBase256(overflowB256, 0, 12)
+                fail("Overflowing base-256 must throw SecurityException")
+            } catch (_: SecurityException) {
+                // expected
+            }
 
             // Entry count cap
             val manyZip = File(tmpDir, "many.zip")
@@ -186,7 +309,7 @@ class WorkspaceProTest {
             val rCount = ArchiveInspector.extractToDirectory(manyZip, File(tmpDir, "dest5"), maxEntries = 5)
             assertTrue(rCount.exceptionOrNull() is SecurityException)
 
-            // Uncompressed total bytes cap + compression-ratio bomb cap (with partial-file rollback check)
+            // ZIP byte cap + ratio bomb cap + rollback
             val bombZip = File(tmpDir, "bomb.zip")
             writeZip(bombZip, listOf("zeros.txt" to ByteArray(300 * 1024) { 'A'.code.toByte() }))
             val existingDest = File(tmpDir, "dest6").apply { mkdirs() }
@@ -201,6 +324,16 @@ class WorkspaceProTest {
                 maxCompressionRatio = 10.0,
             )
             assertTrue("High compression ratio bomb must be rejected", rRatio.exceptionOrNull() is SecurityException)
+
+            // TAR.GZ bomb caps across listEntries AND peekTextEntry (#131 P0 #2)
+            val bigTarBytes = buildTarBytes(listOf(TarSpec("zeros.bin", ByteArray(512 * 1024) { 'A'.code.toByte() })))
+            val tgzBomb = File(tmpDir, "bomb.tar.gz").apply {
+                GZIPOutputStream(outputStream()).use { it.write(bigTarBytes) }
+            }
+            val rListBomb = ArchiveInspector.listEntries(tgzBomb, maxCompressionRatio = 10.0)
+            assertTrue("TAR.GZ listEntries must block gzip ratio bomb", rListBomb.exceptionOrNull() is SecurityException)
+            val rPeekBomb = ArchiveInspector.peekTextEntry(tgzBomb, "missing.txt", maxCompressionRatio = 10.0)
+            assertTrue("TAR.GZ peekTextEntry must block gzip ratio bomb", rPeekBomb.exceptionOrNull() is SecurityException)
         } finally {
             tmpDir.deleteRecursively()
         }
@@ -209,38 +342,58 @@ class WorkspaceProTest {
     // ============ 2. StructuredDataPreviewRenderer: JSON & CSV Nonce-CSP Offline HTML ============
 
     @Test
-    fun structuredDataRendererProducesNonceCspZeroUnsafeInlineZeroCdnHtmlForJsonAndCsv() {
+    fun structuredDataRendererProducesNonceCspZeroUnsafeInlineZeroCdnHtmlWithWave9Hardening() {
         val tmpDir = Files.createTempDirectory("maling_struct_html").toFile()
         try {
-            val xssJson = """{"name":"</script><img src=x onerror=alert(1)>","items":[{"score":98.5,"ok":true}]}"""
+            val xssJson = """{"database":{"host":"127.0.0.1"},"name":"</script><img src=x onerror=alert(1)>","items":[{"score":98.5,"ok":true}]}"""
             val jsonRes1 = StructuredDataPreviewRenderer.renderJsonHtml(xssJson, darkTheme = true).getOrThrow()
             val jsonRes2 = StructuredDataPreviewRenderer.renderJsonHtml(xssJson, darkTheme = false).getOrThrow()
 
             val cspScriptNonce = Regex("script-src 'nonce-([0-9a-f]{32})'")
             val cspStyleNonce = Regex("style-src 'nonce-([0-9a-f]{32})'")
 
+            // Verify Wave 9 JSON features (lazy build, depth cap, ancestorMatched, verified offscreen copy)
+            assertTrue(jsonRes1.html.contains("MAX_DEPTH = 48"))
+            assertTrue(jsonRes1.html.contains("ensureChildrenBuilt"))
+            assertTrue(jsonRes1.html.contains("ancestorMatched"))
+            assertTrue(jsonRes1.html.contains("offscreen-copy"))
+            assertTrue(jsonRes1.html.contains("（复制失败）"))
+
             // Invalid JSON & oversized JSON fail cleanly
             assertTrue(StructuredDataPreviewRenderer.renderJsonHtml("{bad json", darkTheme = false).isFailure)
             val oversizedJson = """{"pad":"${"a".repeat(1200)}"}"""
             assertTrue(StructuredDataPreviewRenderer.renderJsonHtml(oversizedJson, darkTheme = false, maxBytes = 1024).isFailure)
 
-            // UTF-8 RFC-4180 CSV with XSS cell + GB18030 Chinese CSV
+            // UTF-8 RFC-4180 CSV with XSS cell + negative currency + long model ID
             val csvUtf8 = File(tmpDir, "report.csv").apply {
                 writeText(
-                    "Name,Score,Note\n\"Alice, A.\",98.5,\"</script><svg/onload=alert(1)>\"\nBob,42,\"Line1\nLine2\"\n",
+                    "Model,Delta,Note\n\"deepseek-v4-1-flash-1017\",-\$12.50,\"</script><svg/onload=alert(1)>\"\nBob,-¥100,\"Line1\nLine2\"\n",
                     StandardCharsets.UTF_8,
                 )
             }
             val csvRes = StructuredDataPreviewRenderer.renderInteractiveCsvHtml(csvUtf8, ',', darkTheme = true).getOrThrow()
             assertTrue(csvRes.summary.contains("2 行"))
+            assertTrue(csvRes.html.contains("PAGE_SIZE = 200"))
+            assertTrue(csvRes.html.contains("setTimeout"))
+            assertTrue(csvRes.html.contains("white-space: nowrap"))
+            assertTrue(csvRes.html.contains("^(-?)[\\x24¥€£+]"))
 
+            // GB18030 CSV whose Chinese characters start AFTER 64 KB (#131 P1 #5)
             val gb18030 = Charset.forName("GB18030")
-            val csvGb = File(tmpDir, "cn_gbk.csv").apply {
-                writeBytes("姓名,城市\n张三,深圳\n".toByteArray(gb18030))
-            }
+            val asciiPrefix = "col1,col2\n" + "row_ascii,12345\n".repeat(4_500) // > 70 KB ASCII
+            val lateGbBytes = (asciiPrefix + "深圳,财务报表\n").toByteArray(gb18030)
+            assertTrue(lateGbBytes.size > 64 * 1024)
+            val lateDecoded = StructuredDataPreviewRenderer.decodeUtf8OrGb18030(lateGbBytes)
+            assertTrue("GB18030 text starting after 64 KB must decode without mojibake", lateDecoded.contains("深圳,财务报表"))
+
+            // Truncated UTF-8 mid-CJK-char trims cleanly without mis-falling back to GB18030
+            val utf8Full = "标题,内容\n测试,深圳成功".toByteArray(StandardCharsets.UTF_8)
+            val cutMidChar = utf8Full.copyOf(utf8Full.size - 1) // drops last byte of '功' (3-byte UTF-8)
+            val trimmedUtf8 = StructuredDataPreviewRenderer.decodeUtf8OrGb18030(cutMidChar, cutMidChar.size, truncatedAtEnd = true)
+            assertTrue("Truncated UTF-8 must keep clean UTF-8 prefix", trimmedUtf8.contains("深圳成"))
+
+            val csvGb = File(tmpDir, "cn_gbk.csv").apply { writeBytes(lateGbBytes) }
             val gbRes = StructuredDataPreviewRenderer.renderInteractiveCsvHtml(csvGb, ',', darkTheme = false).getOrThrow()
-            val gbDecodedText = StructuredDataPreviewRenderer.decodeUtf8OrGb18030(csvGb.readBytes())
-            assertTrue("GB18030 Chinese text must decode cleanly", gbDecodedText.contains("深圳"))
 
             for (doc in listOf(jsonRes1.html, jsonRes2.html, csvRes.html, gbRes.html)) {
                 assertFalse("Must have ZERO 'unsafe-inline'", doc.contains("'unsafe-inline'", ignoreCase = true))
@@ -283,6 +436,31 @@ class WorkspaceProTest {
             runCatching {
                 Files.createSymbolicLink(File(wsRoot, "evil_link.txt").toPath(), outsideFile.toPath())
             }
+
+            // Case-collision entry naming must preserve both distinct files (#131 P1 #6)
+            val used = HashSet<String>()
+            assertEquals("README.md", WorkspaceBatchHelper.allocateUniqueEntryName("README.md", used))
+            assertEquals("readme_2.md", WorkspaceBatchHelper.allocateUniqueEntryName("readme.md", used))
+
+            // On case-sensitive filesystems (Android ext4/f2fs / Linux), verify both files survive in ZIP
+            val caseDir = File(wsRoot, "case_test").apply { mkdirs() }
+            File(caseDir, "README.md").writeText("UPPER")
+            val lower = File(caseDir, "readme.md")
+            if (!lower.exists()) {
+                lower.writeText("lower")
+                val casePack = WorkspaceBatchHelper.packSelectionToZip(
+                    repo = repo,
+                    relPaths = setOf("case_test"),
+                    outDir = shareOutDir,
+                    archiveName = "case_pair.zip",
+                ).getOrThrow()
+                assertEquals(2, casePack.fileCount)
+                ZipFile(casePack.zipFile).use { zf ->
+                    val names = zf.entries().asSequence().map { it.name }.toSet()
+                    assertEquals(2, names.size)
+                }
+            }
+            caseDir.deleteRecursively()
 
             // Pack selected file + directory + symlink (symlink & traversal must be ignored)
             val packRes = WorkspaceBatchHelper.packSelectionToZip(

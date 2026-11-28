@@ -255,22 +255,28 @@ class AgentEngine(
                 put("parameters", t.parameters)
             }
         }
+        // 无 TOOL 能力的已知模型不携带 tools（防 400）；提前计算供提示词门控与出站工具轮次展平共用
+        val supportsTools = ModelRegistry.supportsTools(model)
+        val effectiveSchemas = if (supportsTools) toolSchemas else emptyList()
 
         // 提示词优先级：会话角色卡/会话自定义设定 > 全局自定义（设置页导入/编辑）> 内置默认
         val builtinPrompt = builtinSystemPrompt(s.jianshangMode)
         val basePrompt = session.systemPrompt?.takeIf { it.isNotBlank() } ?: s.customSystemPrompt.ifBlank { builtinPrompt }
-        val skillSection = withContext(Dispatchers.IO) {
-            try {
-                val repo = cn.adgry.maling.data.SkillRepo(BuiltinTools.appContext())
-                val list = repo.list().filter { it.enabled }
-                if (list.isEmpty()) "" else "\n\n已安装技能（调用 skill_read 工具获取某个技能的详细用法）：\n" +
-                    list.joinToString("\n") { "- ${it.name}: ${it.description.take(120)}" }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                ""
+        // Wave 9 (#131 P1 #4)：仅当生效工具集含 skill_read 且模型支持工具时注入技能列表
+        val skillSection = if (shouldInjectSkillSection(effectiveTools, supportsTools)) {
+            withContext(Dispatchers.IO) {
+                try {
+                    val repo = cn.adgry.maling.data.SkillRepo(BuiltinTools.appContext())
+                    val list = repo.list().filter { it.enabled }
+                    if (list.isEmpty()) "" else "\n\n已安装技能（调用 skill_read 工具获取某个技能的详细用法）：\n" +
+                        list.joinToString("\n") { "- ${it.name}: ${it.description.take(120)}" }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    ""
+                }
             }
-        }
+        } else ""
         val memorySection = if (s.autoInjectMemory) {
             withContext(Dispatchers.IO) {
                 try {
@@ -304,7 +310,7 @@ class AgentEngine(
             memorySection = memorySection,
             extraSessionSystem = extraSys,
             sessionSummary = session.summary,
-            webSearch = session.webSearch,
+            webSearch = shouldInjectWebSearchGuidance(session.webSearch, effectiveTools, supportsTools),
             safetyBoundary = s.safetyBoundary,
             pinnedFilesSection = pinnedFilesSection,
         )
@@ -379,9 +385,14 @@ class AgentEngine(
                         }
                     }
                 }
-                val sanitizedGroups = groupTurnAtomsWithPins(rawConvTurns, rawPinnedConvIndices)
-                // #102 P1 #7：excludedFromContext 可能造成相邻同角色轮次（如 user/user），先做角色交替归一化再送入模型
-                val (sanitizedConv, sanitizedPinnedIndices) = normalizeGroupsWithPins(sanitizedGroups)
+                // #102 P1 #7 + Wave 9 (#131 P1 #4)：
+                // - allowTools=true：安全配对工具调用并归一化相邻同角色轮次；
+                // - allowTools=false（chat_only 或无工具模型）：将历史 toolCalls/tool 轮次展平为纯文本摘要，防严格后端 HTTP 400
+                val (sanitizedConv, sanitizedPinnedIndices) = buildOutboundConvTurns(
+                    rawConvTurns = rawConvTurns,
+                    rawPinnedConvIndices = rawPinnedConvIndices,
+                    allowTools = effectiveSchemas.isNotEmpty(),
+                )
                 var turns: List<ChatTurn> = listOf(ChatTurn("system", systemPrompt)) + sanitizedConv
 
                 // 自动压缩：按会话上下文档位（覆盖或模型上限）的 65% 触发，绝不拆散 assistant(toolCalls)+tool 对且豁免钉选消息
@@ -399,10 +410,6 @@ class AgentEngine(
                         )
                     }
                 }
-
-                // 无 TOOL 能力的已知模型不携带 tools（防 400）
-                val supportsTools = ModelRegistry.supportsTools(model)
-                val effectiveSchemas = if (supportsTools) toolSchemas else emptyList()
 
                 val assistantId = UUID.randomUUID().toString()
                 lastAssistantId = assistantId
@@ -548,6 +555,8 @@ class AgentEngine(
                     }
                     if (!toolsDropped && msg.contains("HTTP 400")) {
                         toolsDropped = true
+                        // 去掉 tools 声明重试时，同步展平历史 toolCalls/tool 轮次，防止严格后端再次 HTTP 400
+                        turns = flattenSystemAndConvTurns(turns)
                         streamState.reset()
                         inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
                         val rebuilt = buildRequest(emptyList(), eff)
@@ -1165,6 +1174,25 @@ class AgentEngine(
             return sb.toString()
         }
 
+        /**
+         * Wave 9 (#131 P1 #4)：仅当模型支持工具且生效工具集含 `skill_read` 时才注入技能目录提示，
+         * 避免 `chat_only` 或关闭 `skill_read` 时仍引导模型调用不存在的技能工具。
+         */
+        internal fun shouldInjectSkillSection(
+            effectiveTools: Set<String>,
+            supportsTools: Boolean = true,
+        ): Boolean = supportsTools && ("skill_read" in effectiveTools)
+
+        /**
+         * Wave 9 (#131 P1 #4)：仅当会话开启联网搜索、模型支持工具且生效工具集含 `web_search` 时，
+         * 才向系统提示词注入联网工具调用指引。
+         */
+        internal fun shouldInjectWebSearchGuidance(
+            webSearchEnabled: Boolean,
+            effectiveTools: Set<String>,
+            supportsTools: Boolean = true,
+        ): Boolean = webSearchEnabled && supportsTools && ("web_search" in effectiveTools)
+
         /** 组装完整系统提示词（包含基础提示词、技能、记忆、固定工作区文件、角色卡/会话 system、前文摘要、联网指引、安全边界） */
         internal fun buildEffectiveSystemPrompt(
             basePrompt: String,
@@ -1305,6 +1333,115 @@ class AgentEngine(
                 }
             }
             return out to pinnedIndices
+        }
+
+        /**
+         * Wave 9 (#131 P1 #4)：构造出站对话轮次。
+         * - `allowTools == true`：保持结构化 `assistant(toolCalls)` + `tool` 原子配对组并归一化交替角色；
+         * - `allowTools == false`（如切换至 `chat_only`、无工具模型或 400 降级去工具）：将历史 `toolCalls`
+         *   与 `role="tool"` 展平为纯文本摘要轮次，绝不向无 `tools` 声明的请求发送 `tool_use`/`tool_result`
+         *   块，彻底避免 Anthropic/严格 OpenAI 兼容后端 HTTP 400，同时保留用户图片与钉选索引。
+         */
+        internal fun buildOutboundConvTurns(
+            rawConvTurns: List<ChatTurn>,
+            rawPinnedConvIndices: Set<Int> = emptySet(),
+            allowTools: Boolean = true,
+        ): Pair<List<ChatTurn>, Set<Int>> {
+            if (allowTools) {
+                val sanitizedGroups = groupTurnAtomsWithPins(rawConvTurns, rawPinnedConvIndices)
+                return normalizeGroupsWithPins(sanitizedGroups)
+            }
+            return flattenConvTurnsToPlainText(rawConvTurns, rawPinnedConvIndices)
+        }
+
+        /**
+         * 将包含历史工具调用与工具结果的对话轮次展平为纯文本 `user`/`assistant` 轮次（保留图片与钉选标记），
+         * 清除所有 `toolCalls`、`role="tool"` 及 `thinkingSignature`，并通过 [normalizeGroupsWithPins] 保证严格交替。
+         */
+        internal fun flattenConvTurnsToPlainText(
+            rawConvTurns: List<ChatTurn>,
+            rawPinnedConvIndices: Set<Int> = emptySet(),
+        ): Pair<List<ChatTurn>, Set<Int>> {
+            val flat = mutableListOf<ChatTurn>()
+            val flatPinned = HashSet<Int>()
+
+            for ((idx, turn) in rawConvTurns.withIndex()) {
+                val isPinned = idx in rawPinnedConvIndices
+                when (turn.role) {
+                    "user" -> {
+                        if (turn.content.isNotBlank() || turn.images.isNotEmpty()) {
+                            if (isPinned) flatPinned.add(flat.size)
+                            flat.add(ChatTurn(role = "user", content = turn.content, images = turn.images))
+                        }
+                    }
+                    "assistant" -> {
+                        val baseText = turn.content.trim()
+                        val callLine = if (turn.toolCalls.isNotEmpty()) {
+                            val summary = turn.toolCalls.joinToString(", ") { tc ->
+                                val argsBrief = tc.argsJson.replace('\n', ' ').trim().take(120)
+                                "${tc.name}($argsBrief)"
+                            }
+                            "[历史工具调用: $summary]"
+                        } else {
+                            ""
+                        }
+                        val combined = listOf(baseText, callLine).filter { it.isNotEmpty() }.joinToString("\n")
+                        if (combined.isNotEmpty()) {
+                            if (flat.lastOrNull()?.role == "assistant") {
+                                val lastIdx = flat.lastIndex
+                                val prev = flat[lastIdx]
+                                flat[lastIdx] = prev.copy(
+                                    content = prev.content + "\n\n" + combined,
+                                    toolCalls = emptyList(),
+                                    thinking = null,
+                                    thinkingSignature = null,
+                                )
+                                if (isPinned) flatPinned.add(lastIdx)
+                            } else {
+                                if (isPinned) flatPinned.add(flat.size)
+                                flat.add(
+                                    ChatTurn(
+                                        role = "assistant",
+                                        content = combined,
+                                        toolCalls = emptyList(),
+                                        thinking = null,
+                                        thinkingSignature = null,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    "tool" -> {
+                        val resRaw = turn.content.trim()
+                        val resBrief = if (resRaw.isEmpty()) "(空)" else resRaw.take(400)
+                        val toolLabel = turn.name?.takeIf { it.isNotBlank() } ?: "tool"
+                        val line = "[历史工具结果 $toolLabel: $resBrief]"
+                        if (flat.lastOrNull()?.role == "assistant") {
+                            val lastIdx = flat.lastIndex
+                            val prev = flat[lastIdx]
+                            flat[lastIdx] = prev.copy(
+                                content = prev.content + "\n" + line,
+                                toolCalls = emptyList(),
+                                thinking = null,
+                                thinkingSignature = null,
+                            )
+                            if (isPinned) flatPinned.add(lastIdx)
+                        }
+                        // 孤立 tool 轮次（前面无 assistant）直接跳过，避免生成无效出站轮次
+                    }
+                }
+            }
+
+            val singleGroups = flat.mapIndexed { idx, t -> listOf(t) to (idx in flatPinned) }
+            return normalizeGroupsWithPins(singleGroups)
+        }
+
+        /** 保留 system 轮次并将对话轮次中的历史工具调用/结果展平为纯文本（供 400 去工具降级重试使用） */
+        internal fun flattenSystemAndConvTurns(turns: List<ChatTurn>): List<ChatTurn> {
+            val systemTurns = turns.filter { it.role == "system" }
+            val convTurns = turns.filter { it.role != "system" }
+            val (flattened, _) = flattenConvTurnsToPlainText(convTurns)
+            return systemTurns + flattened
         }
 
         /**

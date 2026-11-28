@@ -122,14 +122,16 @@ fun StatsScreen(
     var period by remember { mutableIntStateOf(4) } // 0日 1周 2月 3年 4累计
     var sortBy by remember { mutableStateOf(LeaderboardSort.USAGE) }
     var leaderboardReport by remember { mutableStateOf<LeaderboardReport?>(null) }
+    var leaderboardComputedPeriod by remember { mutableIntStateOf(-1) }
 
     // Read-only: MaLingApp.onCreate() increments launch_count ONCE per cold start in "stats" prefs.
     val launches = remember(context) {
         context.getSharedPreferences("stats", Context.MODE_PRIVATE).getInt("launch_count", 1).coerceAtLeast(1)
     }
 
-    LaunchedEffect(sessionsFlow.size, activeSessionFlow?.messages?.size) {
-        val (sessions, computed) = withContext(Dispatchers.IO) {
+    LaunchedEffect(sessionsFlow.size, activeSessionFlow?.messages?.size, activeSessionFlow?.updatedAt) {
+        val targetPeriod = period
+        val (sessions, computed, initialLeaderboard) = withContext(Dispatchers.IO) {
             val sessions = vm.sessionRepo.list()
             val byDay = TreeMap<Long, DayUsage>()
             val byModel = HashMap<String, ModelUsage>()
@@ -210,20 +212,44 @@ fun StatsScreen(
                 val t = it.input + it.output
                 if (t > peak) peak = t
             }
-            sessions to FullStats(byDay, byModel, total, sessions.size, inTok, outTok, cacheTok, peak, cur, maxS, tools)
+            val days = ModelLeaderboardAnalyzer.periodDaysForIndex(targetPeriod)
+            val now = System.currentTimeMillis()
+            val periodStartMs = ModelLeaderboardAnalyzer.localMidnightCutoffMs(days, now).takeIf { it > 0L }
+            val report = ModelLeaderboardAnalyzer.analyze(
+                sessions = sessions,
+                periodDays = days,
+                nowMs = now,
+                sortBy = LeaderboardSort.USAGE,
+                sinceMs = periodStartMs,
+            )
+            Triple(
+                sessions,
+                FullStats(byDay, byModel, total, sessions.size, inTok, outTok, cacheTok, peak, cur, maxS, tools),
+                report,
+            )
         }
         loadedSessions = sessions
+        leaderboardReport = initialLeaderboard
+        leaderboardComputedPeriod = targetPeriod
         stats = computed
     }
 
-    LaunchedEffect(loadedSessions, period, sortBy) {
+    LaunchedEffect(loadedSessions, period) {
+        if (stats == null || leaderboardComputedPeriod == period) return@LaunchedEffect
+        val targetPeriod = period
         leaderboardReport = withContext(Dispatchers.IO) {
+            val days = ModelLeaderboardAnalyzer.periodDaysForIndex(targetPeriod)
+            val now = System.currentTimeMillis()
+            val periodStartMs = ModelLeaderboardAnalyzer.localMidnightCutoffMs(days, now).takeIf { it > 0L }
             ModelLeaderboardAnalyzer.analyze(
                 sessions = loadedSessions,
-                periodDays = ModelLeaderboardAnalyzer.periodDaysForIndex(period),
-                sortBy = sortBy,
+                periodDays = days,
+                nowMs = now,
+                sortBy = LeaderboardSort.USAGE,
+                sinceMs = periodStartMs,
             )
         }
+        leaderboardComputedPeriod = targetPeriod
     }
 
     @Composable

@@ -1,6 +1,7 @@
 package cn.adgry.maling.util
 
 import cn.adgry.maling.data.ChatSession
+import java.util.Calendar
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -63,7 +64,29 @@ object ModelLeaderboardAnalyzer {
     }
 
     /**
+     * Wave 9 (#132 P1 #7)：计算与 StatsScreen 顶部 KPI 卡片一致的本地日历零点起算时间戳：
+     * - `periodDays <= 0`（累计）返回 `0L`；
+     * - `periodDays == 1`（每日）返回本地今天 00:00:00.000；
+     * - `periodDays > 1`（如 7/30/365）返回 `(periodDays - 1)` 天前的本地 00:00:00.000。
+     */
+    fun localMidnightCutoffMs(periodDays: Int, nowMs: Long = System.currentTimeMillis()): Long {
+        if (periodDays <= 0) return 0L
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (periodDays > 1) {
+                add(Calendar.DAY_OF_YEAR, -(periodDays - 1))
+            }
+        }
+        return cal.timeInMillis
+    }
+
+    /**
      * Aggregates assistant messages across [sessions] within [periodDays] (`1/7/30/365`, or `<=0` for all time),
+     * or strictly at `timestamp >= sinceMs` when [sinceMs] is provided (passing `0L` or `<= 0L` includes all time),
      * computes per-model latency/speed/cache/cost metrics, resolves multi-model winner badges (only when
      * `>= 2` models have valid metrics), and sorts by [sortBy].
      */
@@ -72,8 +95,13 @@ object ModelLeaderboardAnalyzer {
         periodDays: Int = -1,
         nowMs: Long = System.currentTimeMillis(),
         sortBy: LeaderboardSort = LeaderboardSort.USAGE,
+        sinceMs: Long? = null,
     ): LeaderboardReport {
-        val cutoffMs = if (periodDays > 0) (nowMs - periodDays.toLong() * DAY_MS).coerceAtLeast(0L) else Long.MIN_VALUE
+        val cutoffMs = when {
+            sinceMs != null -> if (sinceMs > 0L) sinceMs else Long.MIN_VALUE
+            periodDays > 0 -> (nowMs - periodDays.toLong() * DAY_MS).coerceAtLeast(0L)
+            else -> Long.MIN_VALUE
+        }
         val buckets = LinkedHashMap<String, ModelAccumulator>()
 
         for (session in sessions) {
@@ -87,7 +115,7 @@ object ModelLeaderboardAnalyzer {
                 if (!hasUsage) continue
 
                 val msgTs = if (msg.timestamp > 0L) msg.timestamp else session.updatedAt
-                if (periodDays > 0 && msgTs < cutoffMs) continue
+                if (cutoffMs != Long.MIN_VALUE && msgTs < cutoffMs) continue
 
                 val modelName = msg.model?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackModel ?: "未知"
                 val acc = buckets.getOrPut(modelName) { ModelAccumulator(modelName) }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,13 +43,16 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -70,6 +74,8 @@ import cn.adgry.maling.preview.ArchiveListing
 import cn.adgry.maling.preview.ArchivePeekResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -100,6 +106,8 @@ fun ArchivePreviewContent(
     onExtracted: (String) -> Unit,
     onToast: (String) -> Unit,
     modifier: Modifier = Modifier,
+    reloadTick: Int = 0,
+    onBusyChanged: (Boolean) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
@@ -107,15 +115,34 @@ fun ArchivePreviewContent(
     var query by remember(file.absolutePath) { mutableStateOf("") }
     var extracting by remember(file.absolutePath) { mutableStateOf(false) }
     var peekState by remember(file.absolutePath) { mutableStateOf<EntryPeekUiState?>(null) }
+    var peekJob by remember(file.absolutePath) { mutableStateOf<Job?>(null) }
+    var peekToken by remember(file.absolutePath) { mutableLongStateOf(0L) }
+
+    fun dismissPeek() {
+        peekToken += 1L
+        peekJob?.cancel()
+        peekJob = null
+        peekState = null
+    }
+
+    DisposableEffect(file.absolutePath) {
+        onDispose {
+            peekJob?.cancel()
+            peekJob = null
+            onBusyChanged(false)
+        }
+    }
 
     val loadState by produceState<ArchiveLoadUiState>(
         initialValue = ArchiveLoadUiState.Loading,
         file.absolutePath,
-        file.lastModified(),
+        reloadTick,
     ) {
         value = ArchiveLoadUiState.Loading
         val res = try {
-            withContext(Dispatchers.IO) { ArchiveInspector.listEntries(file) }
+            withContext(Dispatchers.IO) {
+                ArchiveInspector.listEntries(file, isCancelled = { !isActive })
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (err: Throwable) {
@@ -130,26 +157,35 @@ fun ArchivePreviewContent(
     fun triggerExtract() {
         if (extracting) return
         extracting = true
+        onBusyChanged(true)
         scope.launch {
-            val res = try {
-                withContext(Dispatchers.IO) {
-                    ArchiveInspector.extractToWorkspaceSubdir(file, workspaceRoot)
+            try {
+                val res = try {
+                    withContext(Dispatchers.IO) {
+                        ArchiveInspector.extractToWorkspaceSubdir(
+                            archiveFile = file,
+                            workspaceRoot = workspaceRoot,
+                            isCancelled = { !isActive },
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Result.failure(err)
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Throwable) {
-                Result.failure(err)
+                res.fold(
+                    onSuccess = { extracted ->
+                        onToast("已解压 ${extracted.extractedFiles} 个文件到 ${extracted.relativeDirName}")
+                        onExtracted(extracted.relativeDirName)
+                    },
+                    onFailure = { err ->
+                        onToast("解压失败：${err.message ?: "未知错误"}")
+                    },
+                )
+            } finally {
+                extracting = false
+                onBusyChanged(false)
             }
-            extracting = false
-            res.fold(
-                onSuccess = { extracted ->
-                    onToast("已解压 ${extracted.extractedFiles} 个文件到 ${extracted.relativeDirName}")
-                    onExtracted(extracted.relativeDirName)
-                },
-                onFailure = { err ->
-                    onToast("解压失败：${err.message ?: "未知错误"}")
-                },
-            )
         }
     }
 
@@ -159,17 +195,24 @@ fun ArchivePreviewContent(
             onToast("为安全起见，不支持预览压缩包内的符号链接条目")
             return
         }
+        peekJob?.cancel()
+        val token = ++peekToken
         peekState = EntryPeekUiState.Loading(entry.name)
-        scope.launch {
+        peekJob = scope.launch {
             val res = try {
                 withContext(Dispatchers.IO) {
-                    ArchiveInspector.peekTextEntry(file, entry.name)
+                    ArchiveInspector.peekTextEntry(
+                        archiveFile = file,
+                        entryName = entry.name,
+                        isCancelled = { !isActive },
+                    )
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
                 Result.failure(err)
             }
+            if (peekToken != token) return@launch
             peekState = res.fold(
                 onSuccess = { EntryPeekUiState.Ready(it) },
                 onFailure = { EntryPeekUiState.Error(entry.name, it.message ?: "无法预览此条目") },
@@ -234,6 +277,7 @@ fun ArchivePreviewContent(
             Column(
                 modifier = modifier
                     .fillMaxSize()
+                    .imePadding()
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -334,7 +378,7 @@ fun ArchivePreviewContent(
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    color = LocalContentColor.current,
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text("正在安全解压…")
@@ -466,7 +510,7 @@ fun ArchivePreviewContent(
             is EntryPeekUiState.Error -> currentPeek.entryName.substringAfterLast('/')
         }
         AlertDialog(
-            onDismissRequest = { peekState = null },
+            onDismissRequest = { dismissPeek() },
             title = {
                 Text(
                     text = dialogTitle.ifBlank { "条目预览" },
@@ -543,7 +587,7 @@ fun ArchivePreviewContent(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { peekState = null }) { Text("关闭") }
+                TextButton(onClick = { dismissPeek() }) { Text("关闭") }
             },
             dismissButton = {
                 val readyText = (currentPeek as? EntryPeekUiState.Ready)

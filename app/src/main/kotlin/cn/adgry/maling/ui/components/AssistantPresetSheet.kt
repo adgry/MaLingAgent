@@ -33,12 +33,15 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notes
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -75,6 +78,7 @@ private val PresetMono = FontFamily.Monospace
 private val TEMP_OPTIONS: List<Pair<Float?, String>> = listOf(
     null to "默认",
     0.2f to "0.2",
+    0.3f to "0.3",
     0.4f to "0.4",
     0.7f to "0.7",
     1.0f to "1.0",
@@ -202,8 +206,7 @@ fun AssistantPresetSheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .heightIn(max = 460.dp),
+                        .weight(1f, fill = false),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (customList.isNotEmpty()) {
@@ -407,38 +410,57 @@ private fun AssistantPresetCard(
                 }
             }
 
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            var menuExpanded by remember(preset.id) { mutableStateOf(false) }
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(34.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = "预设操作",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                ) {
                     if (onEdit != null) {
-                        IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
-                            Icon(
-                                imageVector = Icons.Filled.Edit,
-                                contentDescription = "编辑预设",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-                    IconButton(onClick = onDuplicate, modifier = Modifier.size(32.dp)) {
-                        Icon(
-                            imageVector = Icons.Filled.ContentCopy,
-                            contentDescription = "复制为自定义预设",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
+                        DropdownMenuItem(
+                            text = { Text("编辑预设") },
+                            leadingIcon = { Icon(Icons.Filled.Edit, null, Modifier.size(18.dp)) },
+                            onClick = {
+                                menuExpanded = false
+                                onEdit()
+                            },
                         )
                     }
+                    DropdownMenuItem(
+                        text = { Text("复制为自定义预设") },
+                        leadingIcon = { Icon(Icons.Filled.ContentCopy, null, Modifier.size(18.dp)) },
+                        onClick = {
+                            menuExpanded = false
+                            onDuplicate()
+                        },
+                    )
                     if (onDelete != null) {
-                        IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
-                            Icon(
-                                imageVector = Icons.Filled.Delete,
-                                contentDescription = "删除预设",
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
+                        DropdownMenuItem(
+                            text = { Text("删除预设", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Delete,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            },
+                        )
                     }
                 }
             }
@@ -539,13 +561,30 @@ private fun AssistantPresetEditorDialog(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                val effectiveTempOptions = remember(temperature) {
+                    val cur = temperature
+                    val hasMatch = cur == null || TEMP_OPTIONS.any { (opt, _) ->
+                        opt != null && kotlin.math.abs(opt - cur) < 0.01f
+                    }
+                    if (hasMatch || cur == null) {
+                        TEMP_OPTIONS
+                    } else {
+                        val customEntry = cur to String.format(Locale.US, "%.1f", cur)
+                        listOf(TEMP_OPTIONS.first()) + (TEMP_OPTIONS.drop(1) + customEntry).sortedBy { it.first ?: 0f }
+                    }
+                }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    TEMP_OPTIONS.forEach { (tempVal, label) ->
+                    effectiveTempOptions.forEach { (tempVal, label) ->
+                        val isSelected = if (tempVal == null) {
+                            temperature == null
+                        } else {
+                            temperature != null && kotlin.math.abs(temperature!! - tempVal) < 0.01f
+                        }
                         FilterChip(
-                            selected = temperature == tempVal,
+                            selected = isSelected,
                             onClick = { temperature = tempVal },
                             label = { Text(label, style = MaterialTheme.typography.labelSmall, fontFamily = PresetMono) },
                         )

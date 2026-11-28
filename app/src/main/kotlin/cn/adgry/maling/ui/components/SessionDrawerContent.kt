@@ -124,6 +124,7 @@ fun SessionDrawerContent(
     onBatchMoveFolder: ((sessionIds: Set<String>, targetFolder: String) -> Unit)? = null,
     onBatchExportZip: ((selectedSessions: List<ChatSession>) -> Unit)? = null,
     onBatchDelete: ((sessionIds: Set<String>) -> Unit)? = null,
+    onBatchModeChanged: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
@@ -158,6 +159,10 @@ fun SessionDrawerContent(
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var pendingExportExit by remember { mutableStateOf(false) }
     var sawExportBusy by remember { mutableStateOf(false) }
+
+    LaunchedEffect(batchMode) {
+        onBatchModeChanged?.invoke(batchMode)
+    }
 
     // 批量模式下优先拦截返回键退出批量选择，而非直接关闭整个抽屉
     BackHandler(enabled = batchMode && !batchExportBusy) {

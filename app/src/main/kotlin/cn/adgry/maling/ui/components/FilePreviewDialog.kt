@@ -477,6 +477,8 @@ fun FilePreviewDialog(
     }
 
     var showSource by remember(file.absolutePath, reloadTick, previewType) { mutableStateOf(false) }
+    var structuredFallback by remember(file.absolutePath, reloadTick, previewType) { mutableStateOf(false) }
+    var archiveExtracting by remember(file.absolutePath) { mutableStateOf(false) }
     var showOverflow by remember { mutableStateOf(false) }
     var isOpeningExternal by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -554,6 +556,7 @@ fun FilePreviewDialog(
         file.extension.equals("json", ignoreCase = true)
     val isInteractiveStructured = isInteractiveJson || previewType == FilePreviewType.CSV
     val supportsSourceToggle = !isEditing &&
+        !structuredFallback &&
         (FilePreviewClassifier.supportsSourceToggle(previewType) || isInteractiveJson)
     val subtitleText = remember(badge.label, fileSizeBytes, relativePath, isEditing, isDirty, editorText) {
         if (isEditing) {
@@ -582,10 +585,16 @@ fun FilePreviewDialog(
         }
     }
 
+    fun handleDismissOrClose() {
+        when {
+            archiveExtracting -> Toast.makeText(context, "正在解压，请稍候…", Toast.LENGTH_SHORT).show()
+            isEditing -> requestExitEdit(closeDialogAfter = false)
+            else -> onClose()
+        }
+    }
+
     Dialog(
-        onDismissRequest = {
-            if (isEditing) requestExitEdit(closeDialogAfter = false) else onClose()
-        },
+        onDismissRequest = { handleDismissOrClose() },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
@@ -603,8 +612,8 @@ fun FilePreviewDialog(
             }
         }
 
-        BackHandler(enabled = isEditing) {
-            requestExitEdit(closeDialogAfter = false)
+        BackHandler(enabled = isEditing || archiveExtracting) {
+            handleDismissOrClose()
         }
 
         Surface(
@@ -616,9 +625,7 @@ fun FilePreviewDialog(
                 topBar = {
                     TopAppBar(
                         navigationIcon = {
-                            IconButton(onClick = {
-                                if (isEditing) requestExitEdit(closeDialogAfter = false) else onClose()
-                            }) {
+                            IconButton(onClick = { handleDismissOrClose() }) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                             }
                         },
@@ -831,6 +838,8 @@ fun FilePreviewDialog(
                             ArchivePreviewContent(
                                 file = file,
                                 workspaceRoot = effectiveWorkspaceRoot,
+                                reloadTick = reloadTick,
+                                onBusyChanged = { archiveExtracting = it },
                                 onExtracted = { _ -> onWorkspaceMutated?.invoke() },
                                 onToast = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() },
                             )
@@ -844,6 +853,7 @@ fun FilePreviewDialog(
                                 darkTheme = darkTheme,
                                 onEdit = if (canEdit) ({ enterEditMode() }) else null,
                                 onOpenExternal = triggerExternalOpen,
+                                onFallbackChanged = { structuredFallback = it },
                             )
                         }
                         previewType == FilePreviewType.DOCX ||
@@ -1322,14 +1332,16 @@ private fun StructuredDataWebPreviewContent(
     darkTheme: Boolean,
     onEdit: (() -> Unit)?,
     onOpenExternal: () -> Unit,
+    onFallbackChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
-    var renderState by remember(file.absolutePath, file.lastModified(), reloadTick, darkTheme, isJson) {
+    var renderState by remember(file.absolutePath, reloadTick, darkTheme, isJson) {
         mutableStateOf<OfficeRenderState>(OfficeRenderState.Loading)
     }
 
-    LaunchedEffect(file.absolutePath, file.lastModified(), reloadTick, darkTheme, isJson) {
+    LaunchedEffect(file.absolutePath, reloadTick, darkTheme, isJson) {
         renderState = OfficeRenderState.Loading
+        onFallbackChanged(false)
         val result = try {
             withContext(Dispatchers.IO) {
                 if (isJson) {
@@ -1344,8 +1356,14 @@ private fun StructuredDataWebPreviewContent(
             Result.failure(err)
         }
         renderState = result.fold(
-            onSuccess = { OfficeRenderState.Ready(it) },
-            onFailure = { OfficeRenderState.Error(it.message ?: "交互预览解析失败") },
+            onSuccess = {
+                onFallbackChanged(false)
+                OfficeRenderState.Ready(it)
+            },
+            onFailure = {
+                onFallbackChanged(true)
+                OfficeRenderState.Error(it.message ?: "交互预览解析失败")
+            },
         )
     }
 
@@ -1355,8 +1373,16 @@ private fun StructuredDataWebPreviewContent(
         }
         is OfficeRenderState.Error -> {
             // Graceful fallback to raw syntax-highlighted code / text preview on invalid or oversized data
-            Column(Modifier.fillMaxSize()) {
-                TruncationInfoBanner("${state.message}，已自动回退源码视图")
+            val cleanReason = state.message
+                .replace(Regex("[，,]?\\s*请(?:使用|切换)源码视图查看?"), "")
+                .trimEnd('，', ',', '。', ' ')
+            val bannerText = if (cleanReason.isNotBlank()) {
+                "$cleanReason，已自动展示源码视图"
+            } else {
+                "交互预览不可用，已自动展示源码视图"
+            }
+            Column(Modifier.fillMaxSize().imePadding()) {
+                TruncationInfoBanner(bannerText)
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     TextAndCodePreviewContent(
                         file = file,
@@ -1371,7 +1397,7 @@ private fun StructuredDataWebPreviewContent(
             }
         }
         is OfficeRenderState.Ready -> {
-            val webView = remember(file.absolutePath, file.lastModified(), isJson, darkTheme) {
+            val webView = remember(file.absolutePath, reloadTick, isJson, darkTheme) {
                 WebView(context).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1428,7 +1454,7 @@ private fun StructuredDataWebPreviewContent(
                 webView.loadDataWithBaseURL("about:blank", state.doc.html, "text/html", "UTF-8", null)
             }
 
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().imePadding()) {
                 if (state.doc.truncated) {
                     val suffix = state.doc.summary.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
                     TruncationInfoBanner("数据规模较大，已按安全上限截断预览$suffix")

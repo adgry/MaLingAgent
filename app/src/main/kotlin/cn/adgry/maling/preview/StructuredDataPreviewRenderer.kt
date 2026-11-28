@@ -3,13 +3,12 @@ package cn.adgry.maling.preview
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStreamWriter
+import java.io.Writer
 import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
@@ -17,12 +16,12 @@ import java.security.SecureRandom
 import java.util.Base64
 
 /**
- * Wave 8A 离线交互式结构化数据（JSON / CSV / TSV）HTML5 渲染器。
+ * Wave 8A / Wave 9 离线交互式结构化数据（JSON / CSV / TSV）HTML5 渲染器。
  *
  * - 100% 离线零 CDN，每次渲染生成独立 128-bit `SecureRandom` CSP `'nonce-...'`，**零 `'unsafe-inline'`**；
  * - 原始数据通过 `<script id="ml-data-b64" type="application/octet-stream">` Base64 传入，彻底杜绝 `</script>` 注入；
- * - JSON 模式：可折叠树、键/值实时搜索过滤、全部展开/折叠、点击复制 JSONPath（`$.a[0].b`）；
- * - CSV/TSV 模式：UTF-8 / BOM / GB18030 自动识别 + RFC-4180 状态机解析 + 实时行过滤 + 列头点击智能数值/字典排序（▲/▼）+ 冻结表头。
+ * - JSON 模式：延迟构建折叠子树 + 递归深度保护（`MAX_DEPTH = 48`）+ `try/catch` 兜底 + 匹配父键时保留全部子项可见 + 离屏复制校验；
+ * - CSV/TSV 模式：全片严格 UTF-8 / BOM / GB18030 自动识别 + RFC-4180 状态机解析 + 180ms 防抖筛选 + 200 行分页渲染 + 负数货币数值排序 + 单行标识防断词。
  */
 object StructuredDataPreviewRenderer {
 
@@ -61,16 +60,16 @@ object StructuredDataPreviewRenderer {
     ): Result<ConvertedHtml> = runCatching {
         require(file.isFile) { "JSON 文件不存在：${file.name}" }
         val limit = maxBytes.coerceAtLeast(1024)
-        val bytes = readBoundedBytes(file, limit + 1)
-        if (bytes.size > limit) {
+        val read = readBounded(file, limit)
+        if (read.truncated) {
             throw IllegalArgumentException("JSON 文件超过 ${limit / 1024} KB 交互树上限，请使用源码视图查看")
         }
-        val text = decodeUtf8OrGb18030(bytes)
+        val text = decodeUtf8OrGb18030(read.bytes, read.length, truncatedAtEnd = false)
         renderJsonHtml(text, darkTheme = darkTheme, maxBytes = limit, title = file.name).getOrThrow()
     }
 
     /**
-     * 将 JSON 文本渲染为带折叠树、搜索过滤与点击复制 JSONPath 的离线交互式 HTML。
+     * 将 JSON 文本渲染为带延迟折叠树、搜索过滤与点击复制 JSONPath 的离线交互式 HTML。
      */
     fun renderJsonHtml(
         rawJson: String,
@@ -105,7 +104,7 @@ object StructuredDataPreviewRenderer {
     }
 
     /**
-     * 将 `.csv` / `.tsv` 文件解析（UTF-8 / BOM / GB18030 自动识别 + RFC-4180）并渲染为可实时筛选与列排序的离线 HTML。
+     * 将 `.csv` / `.tsv` 文件解析（全片严格 UTF-8 / BOM / GB18030 自动识别 + RFC-4180）并渲染为可筛选、分页与列排序的离线 HTML。
      */
     fun renderInteractiveCsvHtml(
         file: File,
@@ -120,10 +119,8 @@ object StructuredDataPreviewRenderer {
         } else {
             delimiter
         }
-        val rawBytes = readBoundedBytes(file, MAX_CSV_RAW_BYTES + 1)
-        val rawTruncated = rawBytes.size > MAX_CSV_RAW_BYTES
-        val usableBytes = if (rawTruncated) rawBytes.copyOf(MAX_CSV_RAW_BYTES) else rawBytes
-        val decodedText = decodeUtf8OrGb18030(usableBytes)
+        val read = readBounded(file, MAX_CSV_RAW_BYTES)
+        val decodedText = decodeUtf8OrGb18030(read.bytes, read.length, truncatedAtEnd = read.truncated)
         val safeMaxRows = maxRows.coerceAtLeast(1)
         val parsed = parseRfc4180(
             text = decodedText,
@@ -131,7 +128,7 @@ object StructuredDataPreviewRenderer {
             maxRows = safeMaxRows + 1,
             maxCols = maxCols.coerceAtLeast(1),
         )
-        val truncated = rawTruncated || parsed.truncated
+        val truncated = read.truncated || parsed.truncated
 
         val headerRow = parsed.rows.firstOrNull().orEmpty()
         val dataRows = if (parsed.rows.size > 1) parsed.rows.drop(1) else emptyList()
@@ -140,28 +137,15 @@ object StructuredDataPreviewRenderer {
             headerRow.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: "列 ${idx + 1}"
         }
 
-        val payloadJson = buildJsonObject {
-            put("headers", buildJsonArray { normalizedHeaders.forEach { add(JsonPrimitive(it)) } })
-            put(
-                "rows",
-                buildJsonArray {
-                    dataRows.forEach { row ->
-                        add(
-                            buildJsonArray {
-                                for (c in 0 until colCount) {
-                                    add(JsonPrimitive(row.getOrNull(c).orEmpty()))
-                                }
-                            },
-                        )
-                    }
-                },
-            )
-            put("truncated", truncated)
-        }.toString()
+        val dataB64 = encodeCsvPayloadBase64(
+            headers = normalizedHeaders,
+            dataRows = dataRows,
+            colCount = colCount,
+            truncated = truncated,
+        )
 
         val summary = "${dataRows.size} 行数据 · $colCount 列" + if (truncated) "（已截断）" else ""
         val nonce = generateCspNonce()
-        val dataB64 = Base64.getEncoder().encodeToString(payloadJson.toByteArray(StandardCharsets.UTF_8))
         val html = applyThemeTokens(CSV_HTML_TEMPLATE, darkTheme)
             .replace("__CSP_NONCE__", nonce)
             .replace("__TITLE__", escapeHtml(file.name))
@@ -171,56 +155,180 @@ object StructuredDataPreviewRenderer {
         ConvertedHtml(html = html, truncated = truncated, summary = summary)
     }
 
-    private fun readBoundedBytes(file: File, maxBytes: Int): ByteArray {
-        val baos = ByteArrayOutputStream(minOf(maxBytes, 32_768))
-        val buf = ByteArray(8192)
+    private data class BoundedRead(
+        val bytes: ByteArray,
+        val length: Int,
+        val truncated: Boolean,
+    )
+
+    /** 无冗余 `copyOf` / 翻倍扩容的有界读取，尽量按精确文件长度一次性分配。 */
+    private fun readBounded(file: File, maxBytes: Int): BoundedRead {
+        val fileLen = file.length()
+        if (fileLen in 1L..maxBytes.toLong()) {
+            val expected = fileLen.toInt()
+            val buf = ByteArray(expected)
+            var off = 0
+            var truncated = false
+            file.inputStream().buffered().use { input ->
+                while (off < expected) {
+                    val n = input.read(buf, off, expected - off)
+                    if (n < 0) break
+                    off += n
+                }
+                if (off == expected && input.read() >= 0) {
+                    truncated = true
+                }
+            }
+            return BoundedRead(bytes = buf, length = off, truncated = truncated)
+        }
+        val cap = minOf(maxBytes, if (fileLen > 0L) minOf(fileLen, maxBytes.toLong()).toInt() else 32_768)
+        val baos = ByteArrayOutputStream(cap)
+        val chunk = ByteArray(8192)
         var total = 0
+        var truncated = false
         file.inputStream().buffered().use { input ->
             while (total < maxBytes) {
-                val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                val n = input.read(chunk, 0, minOf(chunk.size, maxBytes - total))
                 if (n < 0) break
-                baos.write(buf, 0, n)
+                baos.write(chunk, 0, n)
                 total += n
             }
+            if (total == maxBytes && input.read() >= 0) {
+                truncated = true
+            }
         }
-        return baos.toByteArray()
+        val out = baos.toByteArray()
+        return BoundedRead(bytes = out, length = out.size, truncated = truncated)
     }
 
-    /** 优先严格 UTF-8 解码（支持 BOM），若遇非法 UTF-8 字节序列自动回退至 GB18030（兼容中文 Excel 导出）。 */
-    internal fun decodeUtf8OrGb18030(bytes: ByteArray): String {
-        if (bytes.isEmpty()) return ""
-        val hasUtf8Bom = bytes.size >= 3 &&
+    /** 流式直接将 CSV JSON 负载编码为 Base64，避免构建数十万 `JsonPrimitive` AST 与多份大字符串拷贝。 */
+    private fun encodeCsvPayloadBase64(
+        headers: List<String>,
+        dataRows: List<List<String>>,
+        colCount: Int,
+        truncated: Boolean,
+    ): String {
+        val baos = ByteArrayOutputStream(minOf(maxOf(dataRows.size * colCount * 12, 1024), 4 * 1024 * 1024))
+        Base64.getEncoder().wrap(baos).use { b64Out ->
+            OutputStreamWriter(b64Out, StandardCharsets.UTF_8).buffered().use { w ->
+                w.write("{\"headers\":[")
+                for (i in headers.indices) {
+                    if (i > 0) w.append(',')
+                    writeJsonString(w, headers[i])
+                }
+                w.write("],\"rows\":[")
+                for (r in dataRows.indices) {
+                    if (r > 0) w.append(',')
+                    val row = dataRows[r]
+                    w.append('[')
+                    for (c in 0 until colCount) {
+                        if (c > 0) w.append(',')
+                        writeJsonString(w, row.getOrNull(c).orEmpty())
+                    }
+                    w.append(']')
+                }
+                w.write("],\"truncated\":")
+                w.write(if (truncated) "true}" else "false}")
+                w.flush()
+            }
+        }
+        return baos.toString(StandardCharsets.US_ASCII.name())
+    }
+
+    private fun writeJsonString(w: Writer, s: String) {
+        w.append('"')
+        for (i in 0 until s.length) {
+            when (val ch = s[i]) {
+                '"' -> w.write("\\\"")
+                '\\' -> w.write("\\\\")
+                '\b' -> w.write("\\b")
+                '\u000C' -> w.write("\\f")
+                '\n' -> w.write("\\n")
+                '\r' -> w.write("\\r")
+                '\t' -> w.write("\\t")
+                '\u2028' -> w.write("\\u2028")
+                '\u2029' -> w.write("\\u2029")
+                else -> {
+                    val code = ch.code
+                    if (code < 0x20) {
+                        w.write("\\u00")
+                        w.append(HEX_CHARS[(code ushr 4) and 0x0F])
+                        w.append(HEX_CHARS[code and 0x0F])
+                    } else {
+                        w.append(ch)
+                    }
+                }
+            }
+        }
+        w.append('"')
+    }
+
+    /**
+     * 优先对完整有效切片执行严格 UTF-8 校验（支持 BOM，且在 [truncatedAtEnd] 时安全裁去尾部半个多字节序列），
+     * 若整片中任意位置（含 64 KB 之后）出现非法 UTF-8 序列则回退至 GB18030（兼容中文 Excel 导出）。
+     */
+    internal fun decodeUtf8OrGb18030(
+        bytes: ByteArray,
+        length: Int = bytes.size,
+        truncatedAtEnd: Boolean = false,
+    ): String {
+        val len = length.coerceIn(0, bytes.size)
+        if (len == 0) return ""
+        val hasUtf8Bom = len >= 3 &&
             bytes[0] == 0xEF.toByte() &&
             bytes[1] == 0xBB.toByte() &&
             bytes[2] == 0xBF.toByte()
         if (hasUtf8Bom) {
-            return String(bytes, 3, bytes.size - 3, StandardCharsets.UTF_8)
+            val end = trimTrailingIncompleteUtf8(bytes, 3, len, truncatedAtEnd)
+            return String(bytes, 3, (end - 3).coerceAtLeast(0), StandardCharsets.UTF_8)
         }
-        val probeLen = minOf(bytes.size, 64 * 1024)
-        var checkLen = probeLen
-        if (probeLen < bytes.size && checkLen > 4) {
-            var cont = 0
-            while (cont < 3 && checkLen > 0 && ((bytes[checkLen - 1].toInt() and 0xC0) == 0x80)) {
-                checkLen--
-                cont++
-            }
-            if (checkLen > 0 && ((bytes[checkLen - 1].toInt() and 0x80) != 0)) {
-                checkLen--
-            }
+        val utf8End = trimTrailingIncompleteUtf8(bytes, 0, len, truncatedAtEnd)
+        if (isValidUtf8(bytes, 0, utf8End)) {
+            return String(bytes, 0, utf8End, StandardCharsets.UTF_8)
         }
-        val isUtf8 = runCatching {
+        val gb = runCatching { Charset.forName("GB18030") }.getOrElse { StandardCharsets.UTF_8 }
+        return String(bytes, 0, len, gb)
+    }
+
+    private fun trimTrailingIncompleteUtf8(bytes: ByteArray, offset: Int, end: Int, truncatedAtEnd: Boolean): Int {
+        if (!truncatedAtEnd || end <= offset) return end
+        var i = end - 1
+        var contCount = 0
+        while (i >= offset && contCount < 3 && (bytes[i].toInt() and 0xC0) == 0x80) {
+            i--
+            contCount++
+        }
+        if (i < offset) return end
+        val lead = bytes[i].toInt() and 0xFF
+        val expectedLen = when {
+            (lead and 0x80) == 0 -> 1
+            (lead and 0xE0) == 0xC0 -> 2
+            (lead and 0xF0) == 0xE0 -> 3
+            (lead and 0xF8) == 0xF0 -> 4
+            else -> return end
+        }
+        val actualLen = end - i
+        return if (actualLen < expectedLen) i else end
+    }
+
+    /** 常数额外内存（16 KB 复写缓冲）流式验证整片 UTF-8 合法性。 */
+    private fun isValidUtf8(bytes: ByteArray, offset: Int, length: Int): Boolean {
+        if (length <= 0) return true
+        return runCatching {
             val dec = StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-            dec.decode(ByteBuffer.wrap(bytes, 0, checkLen))
-            true
+            val inBuf = ByteBuffer.wrap(bytes, offset, length)
+            val outBuf = CharBuffer.allocate(8192)
+            while (true) {
+                outBuf.clear()
+                val cr = dec.decode(inBuf, outBuf, true)
+                if (cr.isError) return@runCatching false
+                if (cr.isUnderflow) break
+            }
+            outBuf.clear()
+            !dec.flush(outBuf).isError
         }.getOrDefault(false)
-
-        if (isUtf8) {
-            return String(bytes, StandardCharsets.UTF_8)
-        }
-        val gb = runCatching { Charset.forName("GB18030") }.getOrElse { StandardCharsets.UTF_8 }
-        return String(bytes, gb)
     }
 
     internal data class CsvParsed(
@@ -412,6 +520,11 @@ object StructuredDataPreviewRenderer {
     flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 12px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  .offscreen-copy {
+    position: fixed; top: -9999px; left: -9999px; width: 1px; height: 1px;
+    opacity: 0; pointer-events: none;
+  }
+  .errbox { padding: 16px; color: var(--z); font-size: 13px; }
 </style>
 </head>
 <body>
@@ -429,6 +542,15 @@ object StructuredDataPreviewRenderer {
 <script id="ml-data-b64" type="application/octet-stream">__DATA_B64__</script>
 <script nonce="__CSP_NONCE__">
 (function() {
+  var MAX_DEPTH = 48;
+  var MAX_EXPAND_ALL = 2500;
+  var treeEl = document.getElementById('tree');
+  var metaEl = document.getElementById('meta');
+  var pathEl = document.getElementById('jpath');
+  var baseSummary = metaEl.textContent;
+  var currentPath = '$';
+  var currentQuery = '';
+
   function decodeB64(str) {
     var bin = atob((str || '').trim());
     var arr = new Uint8Array(bin.length);
@@ -439,36 +561,47 @@ object StructuredDataPreviewRenderer {
   function esc(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
-  function copyText(txt) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(txt).catch(function() { legacyCopy(txt); });
-    } else {
-      legacyCopy(txt);
-    }
-  }
   function legacyCopy(txt) {
+    var ta = null;
     try {
-      var ta = document.createElement('textarea');
+      ta = document.createElement('textarea');
+      ta.className = 'offscreen-copy';
+      ta.setAttribute('readonly', '');
       ta.value = txt;
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand('copy');
+      var ok = !!(document.execCommand && document.execCommand('copy'));
       document.body.removeChild(ta);
-    } catch (e) {}
+      return ok;
+    } catch (e) {
+      try { if (ta && ta.parentNode) ta.parentNode.removeChild(ta); } catch (ignored) {}
+      return false;
+    }
   }
-
-  var rootData = JSON.parse(decodeB64(document.getElementById('ml-data-b64').textContent));
-  var treeEl = document.getElementById('tree');
-  var metaEl = document.getElementById('meta');
-  var pathEl = document.getElementById('jpath');
-  var currentPath = '$';
-
+  function copyText(txt, onDone) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(
+        function() { onDone(true); },
+        function() { onDone(legacyCopy(txt)); }
+      );
+    } else {
+      onDone(legacyCopy(txt));
+    }
+  }
+  function copyAndReport(path) {
+    currentPath = path;
+    pathEl.textContent = path;
+    copyText(path, function(ok) {
+      if (currentPath === path) {
+        pathEl.textContent = path + (ok ? '（已复制）' : '（复制失败）');
+      }
+    });
+  }
   function formatPath(parent, key, isArr) {
     if (isArr) return parent + '[' + key + ']';
     if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return parent + '.' + key;
     return parent + '["' + String(key).replace(/"/g, '\\"') + '"]';
   }
-
   function renderPrimitive(val) {
     if (val === null) return '<span class="jz">null</span>';
     var t = typeof val;
@@ -476,6 +609,49 @@ object StructuredDataPreviewRenderer {
     if (t === 'number') return '<span class="jn">' + esc(val) + '</span>';
     if (t === 'boolean') return '<span class="jb">' + String(val) + '</span>';
     return esc(String(val));
+  }
+
+  function valueMatchesQuery(val, q, depth) {
+    if (depth >= MAX_DEPTH || val === null || typeof val !== 'object') {
+      return String(val).toLowerCase().indexOf(q) >= 0;
+    }
+    if (Array.isArray(val)) {
+      for (var i = 0; i < val.length; i++) {
+        if (String(i).indexOf(q) >= 0 || valueMatchesQuery(val[i], q, depth + 1)) return true;
+      }
+      return false;
+    }
+    var ks = Object.keys(val);
+    for (var k = 0; k < ks.length; k++) {
+      var kn = ks[k];
+      if (kn.toLowerCase().indexOf(q) >= 0 || valueMatchesQuery(val[kn], q, depth + 1)) return true;
+    }
+    return false;
+  }
+
+  function ensureChildrenBuilt(wrap) {
+    if (wrap._built || !wrap._hasKids) return;
+    wrap._built = true;
+    var val = wrap._val;
+    var isArr = wrap._isArr;
+    var path = wrap._path;
+    var depth = wrap._depth;
+    var children = wrap._children;
+    if (isArr) {
+      for (var i = 0; i < val.length; i++) {
+        children.appendChild(buildNode(i, val[i], formatPath(path, i, true), depth + 1, true));
+      }
+    } else {
+      var keys = wrap._keys || Object.keys(val);
+      for (var k = 0; k < keys.length; k++) {
+        var kn = keys[k];
+        children.appendChild(buildNode(kn, val[kn], formatPath(path, kn, false), depth + 1, false));
+      }
+    }
+    var closer = document.createElement('div');
+    closer.className = 'row';
+    closer.innerHTML = '<span class="tw"></span><span>' + (isArr ? ']' : '}') + '</span>';
+    children.appendChild(closer);
   }
 
   function buildNode(key, val, path, depth, isArrItem) {
@@ -488,9 +664,17 @@ object StructuredDataPreviewRenderer {
     row.setAttribute('data-path', path);
 
     var keyHtml = key === null ? '' : (isArrItem ? '<span class="cnt">[' + esc(key) + ']</span> ' : '<span class="jk">"' + esc(key) + '"</span>: ');
-    if (isObj) {
-      var keys = isArr ? val : Object.keys(val);
-      var count = keys.length;
+    if (isObj && depth >= MAX_DEPTH) {
+      var cappedCount = isArr ? val.length : Object.keys(val).length;
+      row.innerHTML = '<span class="tw">·</span><span>' + keyHtml + (isArr ? '[… ' : '{… ') +
+        '<span class="cnt">' + cappedCount + (isArr ? ' 项' : ' 键') + ' · 达最大深度 ' + MAX_DEPTH + '</span>' + (isArr ? ']' : '}') + '</span>';
+      wrap.appendChild(row);
+      wrap._hasKids = false;
+      wrap._searchText = (key === null ? '' : String(key)).toLowerCase();
+      row.addEventListener('click', function() { copyAndReport(path); });
+    } else if (isObj) {
+      var keys = isArr ? null : Object.keys(val);
+      var count = isArr ? val.length : keys.length;
       var openBrace = isArr ? '[' : '{';
       var closeBrace = isArr ? ']' : '}';
       var collapsed = depth >= 2 && count > 0;
@@ -501,35 +685,35 @@ object StructuredDataPreviewRenderer {
 
       var children = document.createElement('div');
       children.className = collapsed ? 'children hidden' : 'children';
-      if (count > 0) {
-        if (isArr) {
-          for (var i = 0; i < val.length; i++) {
-            children.appendChild(buildNode(i, val[i], formatPath(path, i, true), depth + 1, true));
-          }
-        } else {
-          for (var k = 0; k < keys.length; k++) {
-            var kn = keys[k];
-            children.appendChild(buildNode(kn, val[kn], formatPath(path, kn, false), depth + 1, false));
-          }
-        }
-        var closer = document.createElement('div');
-        closer.className = 'row';
-        closer.innerHTML = '<span class="tw"></span><span>' + closeBrace + '</span>';
-        children.appendChild(closer);
-      }
       wrap.appendChild(children);
+
       wrap._children = children;
       wrap._tw = row.querySelector('.tw');
       wrap._cb = row.querySelector('.cb');
       wrap._hasKids = count > 0;
+      wrap._built = false;
+      wrap._val = val;
+      wrap._keys = keys;
+      wrap._isArr = isArr;
+      wrap._path = path;
+      wrap._depth = depth;
+      wrap._ancestorMatched = false;
       wrap._searchText = (key === null ? '' : String(key)).toLowerCase();
 
+      if (!collapsed && count > 0) {
+        ensureChildrenBuilt(wrap);
+      }
+
       row.addEventListener('click', function() {
-        currentPath = path;
-        pathEl.textContent = path + '（已复制）';
-        copyText(path);
+        copyAndReport(path);
         if (wrap._hasKids) {
           var hide = !children.classList.contains('hidden');
+          if (!hide) {
+            ensureChildrenBuilt(wrap);
+            if (currentQuery.length > 0) {
+              applyFilter(wrap, currentQuery, wrap._ancestorMatched);
+            }
+          }
           children.classList.toggle('hidden', hide);
           wrap._tw.textContent = hide ? '▸' : '▾';
           if (wrap._cb) wrap._cb.classList.toggle('hidden', !hide);
@@ -540,63 +724,102 @@ object StructuredDataPreviewRenderer {
       wrap.appendChild(row);
       wrap._hasKids = false;
       wrap._searchText = ((key === null ? '' : String(key)) + ' ' + String(val)).toLowerCase();
-      row.addEventListener('click', function() {
-        currentPath = path;
-        pathEl.textContent = path + '（已复制）';
-        copyText(path);
-      });
+      row.addEventListener('click', function() { copyAndReport(path); });
     }
     wrap._row = row;
     return wrap;
   }
 
-  var rootEl = buildNode(null, rootData, '$', 0, false);
-  treeEl.appendChild(rootEl);
-
-  function setAllCollapsed(node, collapse) {
-    if (node._hasKids && node._children) {
-      node._children.classList.toggle('hidden', collapse);
-      if (node._tw) node._tw.textContent = collapse ? '▸' : '▾';
-      if (node._cb) node._cb.classList.toggle('hidden', !collapse);
+  function setAllCollapsed(node, collapse, budget) {
+    if (!node._hasKids || !node._children) return;
+    if (!collapse) {
+      if (budget.count >= MAX_EXPAND_ALL) {
+        budget.capped = true;
+        return;
+      }
+      ensureChildrenBuilt(node);
+      budget.count += 1;
+    }
+    node._children.classList.toggle('hidden', collapse);
+    if (node._tw) node._tw.textContent = collapse ? '▸' : '▾';
+    if (node._cb) node._cb.classList.toggle('hidden', !collapse);
+    if (node._built) {
       var kids = node._children.children;
       for (var i = 0; i < kids.length; i++) {
-        if (kids[i]._row) setAllCollapsed(kids[i], collapse);
+        if (kids[i]._row) setAllCollapsed(kids[i], collapse, budget);
       }
     }
   }
 
-  function applyFilter(node, q) {
+  function applyFilter(node, q, ancestorMatched) {
     var selfMatch = q.length > 0 && node._searchText && node._searchText.indexOf(q) >= 0;
+    var effectiveAncestor = !!ancestorMatched || selfMatch;
+    node._ancestorMatched = !!ancestorMatched;
     if (node._row) node._row.classList.toggle('hit', selfMatch);
+
     var childHits = 0;
     if (node._hasKids && node._children) {
-      var kids = node._children.children;
-      for (var i = 0; i < kids.length; i++) {
-        if (kids[i]._row) childHits += applyFilter(kids[i], q);
-      }
-      if (q.length > 0 && childHits > 0) {
-        node._children.classList.remove('hidden');
-        if (node._tw) node._tw.textContent = '▾';
-        if (node._cb) node._cb.classList.add('hidden');
+      if (q.length === 0) {
+        if (node._built) {
+          var clearKids = node._children.children;
+          for (var c = 0; c < clearKids.length; c++) {
+            if (clearKids[c]._row) applyFilter(clearKids[c], '', false);
+          }
+        }
+      } else {
+        if (!node._built && valueMatchesQuery(node._val, q, node._depth)) {
+          ensureChildrenBuilt(node);
+        }
+        if (node._built) {
+          var kids = node._children.children;
+          for (var i = 0; i < kids.length; i++) {
+            if (kids[i]._row) childHits += applyFilter(kids[i], q, effectiveAncestor);
+          }
+          if (childHits > 0) {
+            node._children.classList.remove('hidden');
+            if (node._tw) node._tw.textContent = '▾';
+            if (node._cb) node._cb.classList.add('hidden');
+          }
+        }
       }
     }
-    var visible = q.length === 0 || selfMatch || childHits > 0;
+    var visible = q.length === 0 || !!ancestorMatched || selfMatch || childHits > 0;
     node.classList.toggle('hidden', !visible);
     return (selfMatch ? 1 : 0) + childHits;
   }
 
-  document.getElementById('exp').addEventListener('click', function() { setAllCollapsed(rootEl, false); });
-  document.getElementById('col').addEventListener('click', function() { setAllCollapsed(rootEl, true); });
-  document.getElementById('cpy').addEventListener('click', function() {
-    copyText(currentPath);
-    pathEl.textContent = currentPath + '（已复制）';
-  });
-  var baseSummary = metaEl.textContent;
-  document.getElementById('q').addEventListener('input', function(ev) {
-    var q = String(ev.target.value || '').trim().toLowerCase();
-    var hits = applyFilter(rootEl, q);
-    metaEl.textContent = q ? (baseSummary + ' · 命中 ' + hits + ' 处') : baseSummary;
-  });
+  try {
+    var rootData = JSON.parse(decodeB64(document.getElementById('ml-data-b64').textContent));
+    var rootEl = buildNode(null, rootData, '$', 0, false);
+    treeEl.appendChild(rootEl);
+
+    document.getElementById('exp').addEventListener('click', function() {
+      var budget = { count: 0, capped: false };
+      setAllCollapsed(rootEl, false, budget);
+      metaEl.textContent = budget.capped
+        ? (baseSummary + ' · 节点较多，已安全展开前 ' + MAX_EXPAND_ALL + ' 层节点')
+        : baseSummary;
+    });
+    document.getElementById('col').addEventListener('click', function() {
+      setAllCollapsed(rootEl, true, { count: 0, capped: false });
+      metaEl.textContent = baseSummary;
+    });
+    document.getElementById('cpy').addEventListener('click', function() {
+      copyAndReport(currentPath);
+    });
+    var qTimer = null;
+    document.getElementById('q').addEventListener('input', function(ev) {
+      var raw = String(ev.target.value || '');
+      clearTimeout(qTimer);
+      qTimer = setTimeout(function() {
+        currentQuery = raw.trim().toLowerCase();
+        var hits = applyFilter(rootEl, currentQuery, false);
+        metaEl.textContent = currentQuery ? (baseSummary + ' · 命中 ' + hits + ' 处') : baseSummary;
+      }, 120);
+    });
+  } catch (err) {
+    treeEl.innerHTML = '<div class="errbox">交互 JSON 树渲染失败：' + esc(err && err.message ? err.message : String(err)) + '</div>';
+  }
 })();
 </script>
 </body>
@@ -637,6 +860,7 @@ object StructuredDataPreviewRenderer {
     border: 1px solid var(--border); background: var(--surface-alt);
     color: var(--text); font-size: 12px; cursor: pointer;
   }
+  .btn:disabled { opacity: 0.45; cursor: default; }
   .meta { font-size: 11.5px; color: var(--muted); width: 100%; }
   .wrap { flex: 1; overflow: auto; -webkit-overflow-scrolling: touch; }
   table { border-collapse: separate; border-spacing: 0; min-width: 100%; font-size: 12.5px; }
@@ -650,12 +874,21 @@ object StructuredDataPreviewRenderer {
   thead th.sorted { color: var(--accent); }
   tbody td {
     padding: 7px 10px; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border);
-    vertical-align: top; max-width: 320px; word-break: break-word;
+    vertical-align: top; white-space: nowrap;
     font-variant-numeric: tabular-nums;
+  }
+  tbody td.wrap-cell {
+    white-space: pre-wrap; min-width: 220px; max-width: 360px; overflow-wrap: break-word;
   }
   tbody tr:nth-child(even) { background: var(--surface); }
   .rownum { color: var(--muted); text-align: right; white-space: nowrap; user-select: none; }
   .empty { padding: 28px; text-align: center; color: var(--muted); font-size: 13px; }
+  .pager {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px; background: var(--surface); border-top: 1px solid var(--border);
+    font-size: 12px; color: var(--muted);
+  }
+  .hidden { display: none; }
 </style>
 </head>
 <body>
@@ -668,9 +901,15 @@ object StructuredDataPreviewRenderer {
   <table id="tbl"><thead id="th"></thead><tbody id="tb"></tbody></table>
   <div id="empty" class="empty"></div>
 </div>
+<div id="pager" class="pager hidden">
+  <button id="prev" class="btn" type="button">上一页</button>
+  <span id="pageinfo">第 1 / 1 页</span>
+  <button id="next" class="btn" type="button">下一页</button>
+</div>
 <script id="ml-data-b64" type="application/octet-stream">__DATA_B64__</script>
 <script nonce="__CSP_NONCE__">
 (function() {
+  var PAGE_SIZE = 200;
   function decodeB64(str) {
     var bin = atob((str || '').trim());
     var arr = new Uint8Array(bin.length);
@@ -682,89 +921,125 @@ object StructuredDataPreviewRenderer {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
   function parseNum(s) {
-    var t = String(s || '').trim().replace(/^[\x24¥€£+]/, '').replace(/%$/, '').replace(/,/g, '');
+    var t = String(s || '').trim().replace(/^(-?)[\x24¥€£+]/, '$1').replace(/%$/, '').replace(/,/g, '');
     if (!t || !/^-?\d+(?:\.\d+)?$/.test(t)) return null;
     var n = parseFloat(t);
     return isNaN(n) ? null : n;
   }
 
-  var payload = JSON.parse(decodeB64(document.getElementById('ml-data-b64').textContent));
-  var headers = payload.headers || [];
-  var allRows = (payload.rows || []).map(function(r, i) { return { idx: i + 1, cells: r, hay: r.join('\t').toLowerCase() }; });
-  var sortCol = -1;
-  var sortDir = 0; // 0=none, 1=asc, -1=desc
-  var query = '';
-
   var thEl = document.getElementById('th');
   var tbEl = document.getElementById('tb');
   var metaEl = document.getElementById('meta');
   var emptyEl = document.getElementById('empty');
+  var pagerEl = document.getElementById('pager');
+  var prevBtn = document.getElementById('prev');
+  var nextBtn = document.getElementById('next');
+  var pageInfoEl = document.getElementById('pageinfo');
 
-  function renderHead() {
-    var html = '<tr><th class="rownum">#</th>';
-    for (var c = 0; c < headers.length; c++) {
-      var indicator = sortCol === c ? (sortDir === 1 ? ' ▲' : ' ▼') : '';
-      var cls = sortCol === c ? ' class="sorted"' : '';
-      html += '<th' + cls + ' data-col="' + c + '">' + esc(headers[c]) + indicator + '</th>';
-    }
-    html += '</tr>';
-    thEl.innerHTML = html;
-    var ths = thEl.querySelectorAll('th[data-col]');
-    for (var i = 0; i < ths.length; i++) {
-      (function(el) {
-        el.addEventListener('click', function() {
-          var col = parseInt(el.getAttribute('data-col'), 10);
-          if (sortCol !== col) { sortCol = col; sortDir = 1; }
-          else if (sortDir === 1) { sortDir = -1; }
-          else { sortCol = -1; sortDir = 0; }
-          render();
-        });
-      })(ths[i]);
-    }
-  }
+  try {
+    var payload = JSON.parse(decodeB64(document.getElementById('ml-data-b64').textContent));
+    var headers = payload.headers || [];
+    var allRows = (payload.rows || []).map(function(r, i) { return { idx: i + 1, cells: r, hay: r.join('\t').toLowerCase() }; });
+    var sortCol = -1;
+    var sortDir = 0;
+    var query = '';
+    var page = 0;
+    var filterTimer = null;
 
-  function render() {
-    renderHead();
-    var filtered = query ? allRows.filter(function(r) { return r.hay.indexOf(query) >= 0; }) : allRows.slice();
-    if (sortCol >= 0 && sortDir !== 0) {
-      filtered.sort(function(a, b) {
-        var av = a.cells[sortCol] || '';
-        var bv = b.cells[sortCol] || '';
-        var an = parseNum(av);
-        var bn = parseNum(bv);
-        var cmp = (an !== null && bn !== null) ? (an - bn) : av.localeCompare(bv, 'zh-CN');
-        return cmp * sortDir;
-      });
-    }
-    metaEl.textContent = '显示 ' + filtered.length + ' / ' + allRows.length + ' 行 · ' + headers.length + ' 列' + (payload.truncated ? '（已截断）' : '');
-    if (filtered.length === 0) {
-      tbEl.innerHTML = '';
-      emptyEl.textContent = query ? '未找到匹配行' : '表格无数据行';
-      return;
-    }
-    emptyEl.textContent = '';
-    var parts = [];
-    for (var r = 0; r < filtered.length; r++) {
-      var row = filtered[r];
-      var tr = '<tr><td class="rownum">' + row.idx + '</td>';
+    function renderHead() {
+      var html = '<tr><th class="rownum">#</th>';
       for (var c = 0; c < headers.length; c++) {
-        tr += '<td>' + esc(row.cells[c] || '') + '</td>';
+        var indicator = sortCol === c ? (sortDir === 1 ? ' ▲' : ' ▼') : '';
+        var cls = sortCol === c ? ' class="sorted"' : '';
+        html += '<th' + cls + ' data-col="' + c + '">' + esc(headers[c]) + indicator + '</th>';
       }
-      tr += '</tr>';
-      parts.push(tr);
+      html += '</tr>';
+      thEl.innerHTML = html;
+      var ths = thEl.querySelectorAll('th[data-col]');
+      for (var i = 0; i < ths.length; i++) {
+        (function(el) {
+          el.addEventListener('click', function() {
+            var col = parseInt(el.getAttribute('data-col'), 10);
+            if (sortCol !== col) { sortCol = col; sortDir = 1; }
+            else if (sortDir === 1) { sortDir = -1; }
+            else { sortCol = -1; sortDir = 0; }
+            page = 0;
+            render();
+          });
+        })(ths[i]);
+      }
     }
-    tbEl.innerHTML = parts.join('');
-  }
 
-  document.getElementById('q').addEventListener('input', function(ev) {
-    query = String(ev.target.value || '').trim().toLowerCase();
+    function render() {
+      renderHead();
+      var filtered = query ? allRows.filter(function(r) { return r.hay.indexOf(query) >= 0; }) : allRows.slice();
+      if (sortCol >= 0 && sortDir !== 0) {
+        filtered.sort(function(a, b) {
+          var av = a.cells[sortCol] || '';
+          var bv = b.cells[sortCol] || '';
+          var an = parseNum(av);
+          var bn = parseNum(bv);
+          var cmp = (an !== null && bn !== null) ? (an - bn) : av.localeCompare(bv, 'zh-CN');
+          return cmp * sortDir;
+        });
+      }
+      var totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+      if (page >= totalPages) page = totalPages - 1;
+      if (page < 0) page = 0;
+      var start = page * PAGE_SIZE;
+      var end = Math.min(filtered.length, start + PAGE_SIZE);
+
+      var pageSuffix = totalPages > 1 ? (' · 第 ' + (page + 1) + '/' + totalPages + ' 页') : '';
+      metaEl.textContent = '显示 ' + filtered.length + ' / ' + allRows.length + ' 行 · ' + headers.length + ' 列' + pageSuffix + (payload.truncated ? '（已截断）' : '');
+      pagerEl.classList.toggle('hidden', totalPages <= 1);
+      pageInfoEl.textContent = '第 ' + (page + 1) + ' / ' + totalPages + ' 页（第 ' + (filtered.length ? (start + 1) : 0) + '–' + end + ' 行）';
+      prevBtn.disabled = page <= 0;
+      nextBtn.disabled = page >= totalPages - 1;
+
+      if (filtered.length === 0) {
+        tbEl.innerHTML = '';
+        emptyEl.textContent = query ? '未找到匹配行' : '表格无数据行';
+        return;
+      }
+      emptyEl.textContent = '';
+      var parts = [];
+      for (var r = start; r < end; r++) {
+        var row = filtered[r];
+        var tr = '<tr><td class="rownum">' + row.idx + '</td>';
+        for (var c = 0; c < headers.length; c++) {
+          var cell = row.cells[c] || '';
+          var wrapLong = cell.indexOf('\n') >= 0 || (cell.length > 64 && cell.indexOf(' ') >= 0);
+          tr += (wrapLong ? '<td class="wrap-cell">' : '<td>') + esc(cell) + '</td>';
+        }
+        tr += '</tr>';
+        parts.push(tr);
+      }
+      tbEl.innerHTML = parts.join('');
+    }
+
+    document.getElementById('q').addEventListener('input', function(ev) {
+      var raw = String(ev.target.value || '');
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(function() {
+        query = raw.trim().toLowerCase();
+        page = 0;
+        render();
+      }, 180);
+    });
+    document.getElementById('rst').addEventListener('click', function() {
+      sortCol = -1; sortDir = 0; page = 0;
+      render();
+    });
+    prevBtn.addEventListener('click', function() {
+      if (page > 0) { page--; render(); }
+    });
+    nextBtn.addEventListener('click', function() {
+      page++; render();
+    });
     render();
-  });
-  document.getElementById('rst').addEventListener('click', function() {
-    sortCol = -1; sortDir = 0;
-    render();
-  });
-  render();
+  } catch (err) {
+    emptyEl.textContent = '表格预览渲染失败：' + (err && err.message ? err.message : String(err));
+  }
 })();
 </script>
 </body>

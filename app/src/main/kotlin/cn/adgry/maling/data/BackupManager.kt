@@ -106,6 +106,8 @@ object BackupManager {
     const val MAX_ENTRY_COUNT = 2000
     const val MAX_UNCOMPRESSED_BYTES = 100L * 1024L * 1024L // 100 MB
     const val MAX_ENCRYPTED_BYTES = 120L * 1024L * 1024L // 120 MB
+    const val MAX_MANIFEST_JSON_BYTES = 256L * 1024L // 256 KB
+    const val MAX_CONFIG_JSON_BYTES = 4L * 1024L * 1024L // 4 MB
 
     private const val MANIFEST_FILE = "manifest.json"
     private const val SETTINGS_FILE = "settings.json"
@@ -745,12 +747,22 @@ object BackupManager {
                         if (!outCanon.path.startsWith(stagingCanon.path + File.separator)) {
                             throw SecurityException("检测到非法备份路径（Zip-Slip）：${entry.name}")
                         }
+                        val entryMaxBytes = when (safeRel) {
+                            MANIFEST_FILE -> MAX_MANIFEST_JSON_BYTES
+                            SETTINGS_FILE, AssistantPresetRepo.FILE_NAME -> MAX_CONFIG_JSON_BYTES
+                            else -> Long.MAX_VALUE
+                        }
+                        var entryBytes = 0L
                         outFile.parentFile?.mkdirs()
                         outFile.outputStream().buffered(IO_BUFFER_SIZE).use { os ->
                             while (true) {
                                 val n = zin.read(buf)
                                 if (n < 0) break
                                 totalExtracted += n
+                                entryBytes += n
+                                if (entryBytes > entryMaxBytes) {
+                                    throw SecurityException(formatJsonSizeLimitMessage(safeRel, entryMaxBytes))
+                                }
                                 if (totalExtracted > maxUncompressedBytes) {
                                     throw SecurityException(
                                         "备份包解压总大小超过安全限制（最大 ${maxUncompressedBytes / (1024 * 1024)}MB）",
@@ -771,11 +783,12 @@ object BackupManager {
                 }
             }
 
-            // 预解析 manifest.json 与 settings.json（任何损坏都在触碰正式目录前中止）
+            // 预解析 manifest.json 与 settings.json（任何越限或损坏都在触碰正式目录前中止）
             val manifestFile = File(stagingCanon, MANIFEST_FILE)
             val manifest = if (manifestFile.isFile) {
+                val rawManifest = readBoundedJsonText(manifestFile, MAX_MANIFEST_JSON_BYTES, MANIFEST_FILE)
                 runCatching {
-                    json.decodeFromString(BackupManifest.serializer(), manifestFile.readText(Charsets.UTF_8))
+                    json.decodeFromString(BackupManifest.serializer(), rawManifest)
                 }.getOrElse {
                     throw IllegalArgumentException("备份清单 manifest.json 损坏：${it.message}")
                 }
@@ -785,8 +798,9 @@ object BackupManager {
 
             val settingsFile = File(stagingCanon, SETTINGS_FILE)
             val parsedSettings = if (settingsFile.isFile) {
+                val rawSettings = readBoundedJsonText(settingsFile, MAX_CONFIG_JSON_BYTES, SETTINGS_FILE)
                 runCatching {
-                    json.decodeFromString(AppSettings.serializer(), settingsFile.readText(Charsets.UTF_8))
+                    json.decodeFromString(AppSettings.serializer(), rawSettings)
                 }.getOrElse {
                     throw IllegalArgumentException("备份中的 settings.json 损坏：${it.message}")
                 }
@@ -800,16 +814,20 @@ object BackupManager {
             val stagedRootFiles = BACKUP_ROOT_FILES.filter { name ->
                 File(stagingCanon, name).isFile
             }
-            // 预校验 assistant_presets.json，损坏时在触碰正式目录前中止
+            // 预校验 assistant_presets.json，越限或损坏均在触碰正式目录前中止
             val stagedPresetsFile = File(stagingCanon, AssistantPresetRepo.FILE_NAME)
             if (stagedPresetsFile.isFile) {
-                runCatching {
-                    val raw = stagedPresetsFile.readText(Charsets.UTF_8).trim()
-                    if (raw.isNotEmpty()) {
-                        json.decodeFromString(ListSerializer(AssistantPreset.serializer()), raw)
+                val rawPresets = readBoundedJsonText(
+                    stagedPresetsFile,
+                    MAX_CONFIG_JSON_BYTES,
+                    AssistantPresetRepo.FILE_NAME,
+                ).trim()
+                if (rawPresets.isNotEmpty()) {
+                    runCatching {
+                        json.decodeFromString(ListSerializer(AssistantPreset.serializer()), rawPresets)
+                    }.getOrElse {
+                        throw IllegalArgumentException("备份中的 ${AssistantPresetRepo.FILE_NAME} 损坏：${it.message}")
                     }
-                }.getOrElse {
-                    throw IllegalArgumentException("备份中的 ${AssistantPresetRepo.FILE_NAME} 损坏：${it.message}")
                 }
             }
             if (manifest == null && parsedSettings == null && stagedDirs.isEmpty() && stagedRootFiles.isEmpty()) {
@@ -919,6 +937,23 @@ object BackupManager {
             runCatching { stagingDir.deleteRecursively() }
             runCatching { rollbackDir.deleteRecursively() }
         }
+    }
+
+    private fun formatJsonSizeLimitMessage(displayName: String, maxBytes: Long): String {
+        val limitText = if (maxBytes >= 1024L * 1024L) {
+            "${maxBytes / (1024L * 1024L)}MB"
+        } else {
+            "${maxBytes / 1024L}KB"
+        }
+        return "备份中的 $displayName 体积超过安全限制（最大 $limitText）"
+    }
+
+    /** Wave 9 (#131 P1 #8)：在调用 readText() 前强校验单 JSON 文件大小上限，防止恶意超大配置触发 OOM */
+    internal fun readBoundedJsonText(file: File, maxBytes: Long, displayName: String): String {
+        if (file.length() > maxBytes) {
+            throw SecurityException(formatJsonSizeLimitMessage(displayName, maxBytes))
+        }
+        return file.readText(Charsets.UTF_8)
     }
 
     private fun countMatchingFiles(dir: File, predicate: (File) -> Boolean): Int {

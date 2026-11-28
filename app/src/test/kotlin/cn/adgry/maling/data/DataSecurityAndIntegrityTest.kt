@@ -596,4 +596,64 @@ class DataSecurityAndIntegrityTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    // ============ Wave 9 P0 #3: Symlink-Safe WorkspaceRepo.delete ============
+
+    @Test
+    fun workspaceRepoDeleteUnlinksInternalSymlinkWithoutTouchingTargetAndNeverFollowsExternalSymlink() {
+        val tmpDir = Files.createTempDirectory("maling_ws_symlink_del").toFile()
+        val externalDir = Files.createTempDirectory("maling_ws_external_target").toFile()
+        try {
+            val wsRoot = File(tmpDir, "workspace").apply { mkdirs() }
+            val repo = WorkspaceRepo(wsRoot)
+
+            // (a) Internal symlink: sub/link -> real_dir
+            val realDir = File(wsRoot, "real_dir").apply { mkdirs() }
+            val realFile = File(realDir, "precious.txt").apply { writeText("keep-me") }
+            val subDir = File(wsRoot, "sub").apply { mkdirs() }
+            val internalLink = subDir.toPath().resolve("link")
+            Files.createSymbolicLink(internalLink, realDir.toPath())
+
+            // Deleting through an intermediate symlink ("sub/link/precious.txt") must be refused
+            assertFalse(repo.delete("sub/link/precious.txt"))
+            assertTrue("Target file must survive intermediate symlink delete attempt", realFile.isFile)
+
+            // Deleting the internal symlink itself must remove ONLY sub/link and preserve real_dir + its files
+            assertTrue(repo.delete("sub/link"))
+            assertFalse("Symlink sub/link should be unlinked", Files.isSymbolicLink(internalLink))
+            assertFalse("Symlink sub/link should no longer exist", Files.exists(internalLink, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            assertTrue("Target directory real_dir must remain intact", realDir.isDirectory)
+            assertTrue("Target file real_dir/precious.txt must remain intact", realFile.isFile)
+            assertEquals("keep-me", realFile.readText(Charsets.UTF_8))
+
+            // (b) Directory containing an external symlink: sub/escape -> externalTempDir
+            val externalFile = File(externalDir, "outside_secret.txt").apply { writeText("never-delete") }
+            val externalNested = File(externalDir, "nested").apply { mkdirs() }
+            val externalNestedFile = File(externalNested, "data.txt").apply { writeText("safe") }
+            val localFile = File(subDir, "local.txt").apply { writeText("removable") }
+            val escapeLink = subDir.toPath().resolve("escape")
+            Files.createSymbolicLink(escapeLink, externalDir.toPath())
+
+            // Also include a broken/dangling symlink inside sub/
+            val danglingLink = subDir.toPath().resolve("dangling")
+            Files.createSymbolicLink(danglingLink, File(tmpDir, "does_not_exist").toPath())
+
+            assertTrue("Deleting sub/ containing external & dangling symlinks must succeed", repo.delete("sub"))
+            assertFalse("sub/ directory should be removed", subDir.exists())
+            assertFalse("sub/local.txt should be removed", localFile.exists())
+            assertTrue("External target directory must remain untouched", externalDir.isDirectory)
+            assertTrue("External target file must remain untouched", externalFile.isFile)
+            assertEquals("never-delete", externalFile.readText(Charsets.UTF_8))
+            assertTrue("External nested file must remain untouched", externalNestedFile.isFile)
+
+            // Direct dangling symlink removal at root level
+            val rootDangling = wsRoot.toPath().resolve("broken_link")
+            Files.createSymbolicLink(rootDangling, File(tmpDir, "missing_target").toPath())
+            assertTrue("Deleting a direct dangling symlink must succeed", repo.delete("broken_link"))
+            assertFalse(Files.exists(rootDangling, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        } finally {
+            tmpDir.deleteRecursively()
+            externalDir.deleteRecursively()
+        }
+    }
 }

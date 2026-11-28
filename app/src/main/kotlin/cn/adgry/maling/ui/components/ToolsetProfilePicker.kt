@@ -121,7 +121,12 @@ fun ToolsetProfilePicker(
             val hintText = when {
                 activeProfile != null -> {
                     val schemaStr = ContextBudgetAnalyzer.formatTokenCount(activeProfile.estimatedSchemaTokens)
-                    "${activeProfile.id.subtitle}（${activeProfile.toolCount} 工具 · 约 $schemaStr tok）"
+                    val extCount = (currentToolCount - activeProfile.toolCount).coerceAtLeast(0)
+                    if (activeProfile.allowExternalTools && extCount > 0) {
+                        "${activeProfile.id.subtitle}（${activeProfile.toolCount} 内置 + $extCount 外部工具 · 约 $schemaStr+ tok）"
+                    } else {
+                        "${activeProfile.id.subtitle}（${activeProfile.toolCount} 内置工具 · 约 $schemaStr tok）"
+                    }
                 }
                 else -> "当前使用全局自定义工具集（共 $currentToolCount 个工具）"
             }
@@ -148,6 +153,7 @@ fun ToolsetProfilePicker(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailedToolsetProfileCard(
     profile: ToolsetProfile,
@@ -203,9 +209,10 @@ private fun DetailedToolsetProfileCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = profile.id.label,
@@ -224,6 +231,8 @@ private fun DetailedToolsetProfileCard(
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = ProfileMono,
                             color = titleColor,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }

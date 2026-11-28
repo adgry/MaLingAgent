@@ -50,9 +50,9 @@ object TtsPreferencesHelper {
      * Determines whether [latestAssistant] should be spoken automatically when a turn completes.
      *
      * Blocks:
-     * - disabled setting, non-resumed screen, active streaming run, or missing session
+     * - disabled setting, non-resumed screen, active streaming run, run failure/stop, or missing session
      * - non-assistant messages, pending tool approval turns, or already-read message IDs
-     * - blank, code/image-only (no speakable prose), tool-only, or local error messages
+     * - blank, code/image-only (no speakable prose), tool-only, empty-reply, or local error messages
      */
     fun shouldAutoRead(
         autoReadEnabled: Boolean,
@@ -61,8 +61,9 @@ object TtsPreferencesHelper {
         sessionId: String?,
         latestAssistant: Message?,
         lastAutoReadMsgId: String?,
+        hasRunFailure: Boolean = false,
     ): Boolean {
-        if (!autoReadEnabled || !isScreenResumed || isRunning) return false
+        if (!autoReadEnabled || !isScreenResumed || isRunning || hasRunFailure) return false
         if (sessionId.isNullOrBlank()) return false
         val msg = latestAssistant ?: return false
         if (msg.role != "assistant") return false
@@ -80,7 +81,7 @@ object TtsPreferencesHelper {
         return true
     }
 
-    /** Heuristic filter preventing TTS from reading local error/abort status placeholders aloud. */
+    /** Heuristic filter preventing TTS from reading local error/abort/empty status placeholders aloud. */
     fun isLikelyErrorMessage(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return true
@@ -92,6 +93,8 @@ object TtsPreferencesHelper {
             trimmed.startsWith("请求失败") ||
             trimmed.startsWith("网络错误") ||
             trimmed.startsWith("生成失败") ||
-            trimmed.startsWith("已停止生成")
+            trimmed.startsWith("已停止生成") ||
+            trimmed.startsWith("（模型未返回正文") ||
+            trimmed.startsWith("(模型未返回正文")
     }
 }

@@ -160,6 +160,7 @@ object ContextBudgetAnalyzer {
         enabledToolCount: Int,
         effectiveWindow: Long,
         pinnedWorkspaceBytes: Long = 0L,
+        externalToolCount: Int? = null,
     ): ContextBudgetReport {
         val maxWindow = when {
             effectiveWindow > 0L -> effectiveWindow
@@ -168,21 +169,30 @@ object ContextBudgetAnalyzer {
         }
 
         // 1. 系统提示：基础提示词 + 会话内 system 消息（如角色卡设定） + 可选联网/安全边界片段
+        val effectiveTools = ToolsetProfiles.resolveEnabledTools(session.toolProfile, settings.enabledTools)
         val extraSystemTokens = session.messages
             .asSequence()
             .filter { it.role == "system" && it.content.isNotBlank() }
             .sumOf { estimateTokens(it.content) }
         val safetyTokens = if (settings.safetyBoundary) estimateTokens(SAFETY_BOUNDARY) else 0L
-        val webSearchTokens = if (session.webSearch) WEB_SEARCH_GUIDANCE_TOKENS else 0L
+        val webSearchTokens = if (session.webSearch && ("web_search" in effectiveTools)) WEB_SEARCH_GUIDANCE_TOKENS else 0L
         val systemTokens = estimateTokens(systemPrompt) + extraSystemTokens + safetyTokens + webSearchTokens
 
         // 2. 自动注入记忆
         val memoryTokens = if (settings.autoInjectMemory) estimateTokens(memoryText) else 0L
 
-        // 3. 工具 Schema 定义开销（W8-1：chat_only 方案立即归零；其余方案采用调用方传入的有效计数或按方案自动解析）
-        val safeToolCount = when (ToolsetProfiles.findById(session.toolProfile)?.id) {
-            ToolsetProfileId.CHAT_ONLY -> 0
-            else -> enabledToolCount.coerceAtLeast(0)
+        // 3. 工具 Schema 定义开销（Wave 9 #131 P2 #9：所有已知 ToolsetProfileId 均按方案统一解析工具数，
+        //    防止调用方误传全局 settings.enabledTools.size；仅在 toolProfile 留空/未识别时沿用 enabledToolCount）
+        val resolvedProfile = ToolsetProfiles.findById(session.toolProfile)
+        val safeToolCount = if (resolvedProfile != null) {
+            val extCount = externalToolCount ?: settings.customTools.count { it.enabled }
+            resolveEffectiveToolCount(
+                session = session,
+                settings = settings,
+                externalToolCount = extCount,
+            )
+        } else {
+            enabledToolCount.coerceAtLeast(0)
         }
         val toolsTokens = safeToolCount * TOKENS_PER_TOOL_SCHEMA
 

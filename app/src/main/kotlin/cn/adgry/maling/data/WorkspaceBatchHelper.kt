@@ -106,7 +106,7 @@ object WorkspaceBatchHelper {
             if (canon == rootCanon || !canon.path.startsWith(rootPrefix)) return
             val rel = runCatching { canon.relativeTo(rootCanon).invariantSeparatorsPath }.getOrNull() ?: return
             if (rel.isEmpty() || rel.split('/').any { it.isEmpty() || it == "." || it == ".." }) return
-            val key = rel.lowercase(Locale.ROOT)
+            val key = canon.path
             if (key in collected) return
             if (collected.size >= fileLimit) {
                 throw SecurityException("选中打包文件数超过上限（$fileLimit 个）")
@@ -244,7 +244,7 @@ object WorkspaceBatchHelper {
         return if (leaf.lowercase(Locale.ROOT).endsWith(".zip")) leaf else "$leaf.zip"
     }
 
-    private fun allocateUniqueEntryName(relPath: String, usedLower: MutableSet<String>): String {
+    internal fun allocateUniqueEntryName(relPath: String, usedLower: MutableSet<String>): String {
         val clean = relPath.replace('\\', '/').trimStart('/')
         require(!clean.contains("..") && clean.isNotEmpty()) { "非法 ZIP 路径：$relPath" }
         if (usedLower.add(clean.lowercase(Locale.ROOT))) return clean

@@ -1939,28 +1939,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ============ W8-2 智能体预设 ============
 
-    /** W8-2：使用指定智能体预设创建并切换到新会话 */
+    /** W8-2 / Wave 9 (#131 P2 #12)：使用指定智能体预设创建并切换到新会话（同步停止并清空 Arena、消费 pendingContext） */
     fun startWithAssistantPreset(preset: AssistantPreset) {
-        val now = System.currentTimeMillis()
-        val cleanPrompt = preset.systemPrompt.trim().ifBlank { null }
-        val cleanProfile = ToolsetProfileId.fromId(preset.toolProfile)?.id.orEmpty()
-        val cleanTemp = preset.temperature?.takeIf { it.isFinite() }?.coerceIn(0f, 2f)
-        val prefModel = preset.preferredModelId.trim().takeIf { it.isNotEmpty() }
-        val matchedProvider = prefModel?.let { modelId ->
-            latestSettings.providers.firstOrNull { it.enabled && it.enabledModels.contains(modelId) }
-        }
-        val session = ChatSession(
-            id = UUID.randomUUID().toString(),
-            title = preset.name.trim().ifBlank { "新会话" },
-            providerId = matchedProvider?.id,
-            modelId = if (matchedProvider != null) prefModel else null,
-            createdAt = now,
-            updatedAt = now,
-            systemPrompt = cleanPrompt,
-            deepThink = preset.deepThink,
-            webSearch = preset.webSearch,
-            temperature = cleanTemp,
-            toolProfile = cleanProfile,
+        clearArena()
+        _lastRunFailure.value = null
+        val consumedContext = pendingContext.takeIf { it > 0 } ?: 0
+        if (pendingContext > 0) pendingContext = 0
+        val session = buildSessionFromAssistantPreset(
+            preset = preset,
+            providers = latestSettings.providers,
+            pendingContext = consumedContext,
+            nowMs = System.currentTimeMillis(),
         )
         explicitNewChatRequested = false
         openSessionSeq.incrementAndGet()
@@ -2047,6 +2036,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private val LEADING_MENTION_REGEX = Regex("^(?:\\s*@[^\\s]+)+[\\s,，、:：\\-—]*")
+
+        /** Wave 9 (#131 P2 #12)：纯 JVM 构造预设新会话（消费 pendingContext，规范化温度/工具方案/偏好模型） */
+        internal fun buildSessionFromAssistantPreset(
+            preset: AssistantPreset,
+            providers: List<ProviderConfig>,
+            pendingContext: Int = 0,
+            nowMs: Long = System.currentTimeMillis(),
+            sessionId: String = UUID.randomUUID().toString(),
+        ): ChatSession {
+            val cleanPrompt = preset.systemPrompt.trim().ifBlank { null }
+            val cleanProfile = ToolsetProfileId.fromId(preset.toolProfile)?.id.orEmpty()
+            val cleanTemp = preset.temperature?.takeIf { it.isFinite() }?.coerceIn(0f, 2f)
+            val prefModel = preset.preferredModelId.trim().takeIf { it.isNotEmpty() }
+            val matchedProvider = prefModel?.let { modelId ->
+                providers.firstOrNull { it.enabled && it.enabledModels.contains(modelId) }
+            }
+            return ChatSession(
+                id = sessionId,
+                title = preset.name.trim().ifBlank { "新会话" },
+                providerId = matchedProvider?.id,
+                modelId = if (matchedProvider != null) prefModel else null,
+                createdAt = nowMs,
+                updatedAt = nowMs,
+                contextOverride = if (pendingContext > 0) pendingContext else 0,
+                systemPrompt = cleanPrompt,
+                deepThink = preset.deepThink,
+                webSearch = preset.webSearch,
+                temperature = cleanTemp,
+                toolProfile = cleanProfile,
+            )
+        }
 
         /** #105 P1：冷启动 IO 列表返回时，仅在当前无活跃会话且未显式通过 shortcut/openSession(null) 新建对话时自动选中首条历史 */
         internal fun shouldAutoSelectFirstLoadedSession(

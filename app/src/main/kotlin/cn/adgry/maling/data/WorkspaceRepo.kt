@@ -11,6 +11,7 @@ import java.nio.charset.CodingErrorAction
 import java.nio.file.FileVisitOption
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
@@ -163,11 +164,125 @@ class WorkspaceRepo private constructor(
     fun readImage(e: Entry): android.graphics.Bitmap? =
         android.graphics.BitmapFactory.decodeFile(e.file.absolutePath)
 
-    /** 安全删除工作区子文件/子目录：禁止删除空路径、"."、"../" 或工作区根目录本身 */
+    /**
+     * 解析工作区子路径但不解引用末尾符号链接（且拒绝穿过任何中间目录符号链接与穿越段），
+     * 专供安全删除使用，避免误删软链指向的工作区内/外真实目标。
+     */
+    private fun resolveStrictChildNoFollowLeaf(relPath: String): Path? {
+        val trimmed = relPath.trim()
+        if (trimmed.isEmpty() || trimmed.contains('\u0000')) return null
+        var stripped = trimmed.replace('\\', '/')
+        while (stripped.startsWith("./")) {
+            stripped = stripped.removePrefix("./")
+        }
+        stripped = stripped.trimStart('/').trimEnd('/')
+        if (stripped.isEmpty()) return null
+
+        val segments = stripped.split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) {
+            return null
+        }
+
+        val rootCanon = root.canonicalFile
+        val rootPath = rootCanon.toPath()
+        val rootPrefix = if (rootCanon.path.endsWith(File.separator)) rootCanon.path else rootCanon.path + File.separator
+
+        var current = rootCanon
+        for (i in 0 until segments.size - 1) {
+            val next = File(current, segments[i])
+            if (Files.isSymbolicLink(next.toPath())) {
+                return null
+            }
+            val nextCanon = runCatching { next.canonicalFile }.getOrNull() ?: return null
+            if (!nextCanon.path.startsWith(rootPrefix)) {
+                return null
+            }
+            current = nextCanon
+        }
+
+        val parentCanon = runCatching { current.canonicalFile }.getOrNull() ?: return null
+        if (parentCanon != rootCanon && !parentCanon.path.startsWith(rootPrefix)) {
+            return null
+        }
+
+        val leafPath = parentCanon.toPath().resolve(segments.last()).normalize()
+        if (leafPath == rootPath || !leafPath.startsWith(rootPath)) {
+            return null
+        }
+        return leafPath
+    }
+
+    /**
+     * 安全删除工作区子文件/子目录/符号链接：
+     * - 禁止删除空路径、"."、"../" 或工作区根目录本身
+     * - 末尾是符号链接时仅移除链接本身，绝不删除其指向的目标
+     * - 目录递归删除使用 Files.walkFileTree(emptySet())，绝不跟随内部符号链接删除外部目录
+     */
     fun delete(relPath: String): Boolean {
-        val target = resolveStrictChild(relPath) ?: return false
-        if (!target.exists()) return false
-        return target.deleteRecursively()
+        val leafPath = resolveStrictChildNoFollowLeaf(relPath) ?: return false
+        val rootCanon = root.canonicalFile
+        val rootPrefix = if (rootCanon.path.endsWith(File.separator)) rootCanon.path else rootCanon.path + File.separator
+
+        if (Files.isSymbolicLink(leafPath)) {
+            return runCatching { Files.deleteIfExists(leafPath) }.getOrDefault(false)
+        }
+        if (!Files.exists(leafPath, LinkOption.NOFOLLOW_LINKS)) {
+            return false
+        }
+        val leafCanon = runCatching { leafPath.toFile().canonicalFile }.getOrNull() ?: return false
+        if (leafCanon == rootCanon || !leafCanon.path.startsWith(rootPrefix)) {
+            return false
+        }
+
+        if (!Files.isDirectory(leafPath, LinkOption.NOFOLLOW_LINKS)) {
+            return runCatching { Files.deleteIfExists(leafPath) }.getOrDefault(false)
+        }
+
+        var allDeleted = true
+        val walkOk = runCatching {
+            Files.walkFileTree(
+                leafPath,
+                emptySet<FileVisitOption>(),
+                Int.MAX_VALUE,
+                object : SimpleFileVisitor<Path>() {
+                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (attrs.isSymbolicLink || Files.isSymbolicLink(dir)) {
+                            if (!runCatching { Files.deleteIfExists(dir) }.getOrDefault(false)) {
+                                allDeleted = false
+                            }
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        val dirCanon = runCatching { dir.toFile().canonicalFile }.getOrNull()
+                        if (dirCanon == null || !dirCanon.path.startsWith(rootPrefix)) {
+                            allDeleted = false
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (!runCatching { Files.deleteIfExists(file) }.getOrDefault(false)) {
+                            allDeleted = false
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                        if (exc != null) allDeleted = false
+                        if (!runCatching { Files.deleteIfExists(dir) }.getOrDefault(false)) {
+                            allDeleted = false
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                        allDeleted = false
+                        return FileVisitResult.CONTINUE
+                    }
+                },
+            )
+        }.isSuccess
+        return walkOk && allDeleted && !Files.exists(leafPath, LinkOption.NOFOLLOW_LINKS)
     }
 
     fun read(relPath: String): String {

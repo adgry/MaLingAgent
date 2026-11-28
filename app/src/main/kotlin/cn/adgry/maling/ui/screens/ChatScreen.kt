@@ -139,6 +139,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -377,7 +378,9 @@ fun ChatScreen(vm: AppViewModel) {
     var drawerFolder by rememberSaveable { mutableStateOf<String?>(null) }
     var drawerTag by rememberSaveable { mutableStateOf<String?>(null) }
     var drawerPinnedOnly by rememberSaveable { mutableStateOf(false) }
+    var drawerBatchMode by remember { mutableStateOf(false) }
     var batchExportBusy by remember { mutableStateOf(false) }
+    var userStoppedActiveRun by remember { mutableStateOf(false) }
 
     val wsRoot = remember(settings.workspaceDir) { vm.workspaceRepo.root }
 
@@ -439,6 +442,8 @@ fun ChatScreen(vm: AppViewModel) {
             draftSessionIds = withContext(Dispatchers.IO) {
                 runCatching { vm.draftRepo.draftSessionIds() }.getOrDefault(emptySet())
             }
+        } else {
+            drawerBatchMode = false
         }
     }
 
@@ -801,30 +806,98 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    var lastAutoReadMsgId by remember(session?.id) {
-        mutableStateOf(if (isRunning) null else TtsPreferencesHelper.initialLastAutoReadId(session))
-    }
+    // W8-5 / W9 严格按当前会话「运行中 -> 正常完成」边沿触发自动朗读：
+    // 切换历史会话、删除/回退暴露旧消息、主动停止、中断报错、或后台完成均静默推进游标绝不误播
     val latestAssistantMsg = messages.lastOrNull { it.role == "assistant" }
-    LaunchedEffect(
-        isBusy,
-        latestAssistantMsg?.id,
-        latestAssistantMsg?.content?.length,
-        settings.ttsAutoReadReplies,
-        isScreenResumed,
-        session?.id,
-    ) {
+    val latestAssistantSig = latestAssistantMsg?.let {
+        Triple(it.id, it.content.length, it.thinking?.length ?: 0)
+    }
+    var lastAutoReadMsgId by remember(session?.id) {
+        val freshShell = isRunning && latestAssistantMsg != null &&
+            latestAssistantMsg.totalMs == 0L &&
+            latestAssistantMsg.outputTokens == 0L &&
+            latestAssistantMsg.content.isEmpty()
+        mutableStateOf(if (freshShell) null else TtsPreferencesHelper.initialLastAutoReadId(session))
+    }
+    var wasThisSessionRunning by remember(session?.id) {
+        val freshShell = isRunning && latestAssistantMsg != null &&
+            latestAssistantMsg.totalMs == 0L &&
+            latestAssistantMsg.outputTokens == 0L &&
+            latestAssistantMsg.content.isEmpty()
+        mutableStateOf(freshShell)
+    }
+    var prevMsgCountForAutoRead by remember(session?.id) { mutableIntStateOf(messages.size) }
+    var prevAssistantSig by remember(session?.id) { mutableStateOf(latestAssistantSig) }
+    var autoReadEdgeTick by remember(session?.id) { mutableIntStateOf(0) }
+
+    val updatedAutoReadEnabled by rememberUpdatedState(settings.ttsAutoReadReplies)
+    val updatedIsResumed by rememberUpdatedState(isScreenResumed)
+    val updatedIsBusy by rememberUpdatedState(isBusy)
+    val updatedLatestAssistant by rememberUpdatedState(latestAssistantMsg)
+    val updatedLastRunFailure by rememberUpdatedState(lastRunFailure)
+    val updatedSessionId by rememberUpdatedState(session?.id)
+
+    LaunchedEffect(session?.id, isRunning, messages.size, latestAssistantSig) {
+        val shrunk = messages.size < prevMsgCountForAutoRead
+        val grewOrStreamed = messages.size > prevMsgCountForAutoRead || latestAssistantSig != prevAssistantSig
+        prevMsgCountForAutoRead = messages.size
+        prevAssistantSig = latestAssistantSig
+
+        when {
+            shrunk -> {
+                // 删除或回退消息：静默更新游标，绝不朗读被暴露出的历史回复
+                wasThisSessionRunning = false
+                userStoppedActiveRun = false
+                lastAutoReadMsgId = latestAssistantMsg?.id
+            }
+            isRunning -> {
+                if (grewOrStreamed) {
+                    wasThisSessionRunning = true
+                    userStoppedActiveRun = false
+                }
+            }
+            wasThisSessionRunning -> {
+                // 仅捕获当前浏览会话从 running -> idle 的完成边沿
+                wasThisSessionRunning = false
+                autoReadEdgeTick++
+            }
+            else -> {
+                // 非运行态下的静默变更（如编辑/恢复）仅推进游标不播报
+                lastAutoReadMsgId = latestAssistantMsg?.id
+            }
+        }
+    }
+
+    LaunchedEffect(session?.id, autoReadEdgeTick) {
+        if (autoReadEdgeTick <= 0) return@LaunchedEffect
+        // 等待 AppViewModel.finally 完成 _lastRunFailure 与最终消息落定，且不被其变更取消
+        delay(60L)
+        val curLatest = updatedLatestAssistant
+        val sid = updatedSessionId
+        val failureForThisSession = updatedLastRunFailure?.let { it.sessionId == sid || sid == null } == true
+        val hasFailure = userStoppedActiveRun || failureForThisSession
+        userStoppedActiveRun = false
+
+        if (!updatedIsResumed || updatedIsBusy || hasFailure) {
+            // 后台完成、主动停止或报错中断：静默推进游标，切回前台也不补播
+            lastAutoReadMsgId = curLatest?.id
+            return@LaunchedEffect
+        }
         if (TtsPreferencesHelper.shouldAutoRead(
-                autoReadEnabled = settings.ttsAutoReadReplies,
-                isScreenResumed = isScreenResumed,
-                isRunning = isBusy,
-                sessionId = session?.id,
-                latestAssistant = latestAssistantMsg,
+                autoReadEnabled = updatedAutoReadEnabled,
+                isScreenResumed = updatedIsResumed,
+                isRunning = updatedIsBusy,
+                sessionId = sid,
+                latestAssistant = curLatest,
                 lastAutoReadMsgId = lastAutoReadMsgId,
+                hasRunFailure = hasFailure,
             )
         ) {
-            val target = latestAssistantMsg ?: return@LaunchedEffect
+            val target = curLatest ?: return@LaunchedEffect
             lastAutoReadMsgId = target.id
             ttsSpeaker.speak(target.id, target.content)
+        } else {
+            lastAutoReadMsgId = curLatest?.id
         }
     }
     val toolResults = remember(messages) {
@@ -1230,36 +1303,39 @@ fun ChatScreen(vm: AppViewModel) {
                                 deletedSessionsForUndo = removed
                             }
                         },
+                        onBatchModeChanged = { drawerBatchMode = it },
                         modifier = Modifier.weight(1f),
                     )
-                    HorizontalDivider()
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                scope.launch { drawerState.close() }
-                                showAssistantPresets = true
-                            }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.AutoAwesome,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = "智能体预设",
-                            style = MaterialTheme.typography.titleSmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = "${assistantPresets.size} 个方案",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                    if (!drawerBatchMode) {
+                        HorizontalDivider()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    scope.launch { drawerState.close() }
+                                    showAssistantPresets = true
+                                }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "智能体预设",
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "${assistantPresets.size} 个方案",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
                     }
                 }
@@ -2201,6 +2277,7 @@ fun ChatScreen(vm: AppViewModel) {
                         statusLabel = statusLabel,
                         onStop = {
                             Haptics.tick(view)
+                            userStoppedActiveRun = true
                             vm.stop()
                         },
                     )
@@ -2380,7 +2457,12 @@ fun ChatScreen(vm: AppViewModel) {
                     },
                     onStop = {
                         Haptics.tick(view)
-                        if (isArenaRunning) vm.stopArena() else vm.stop()
+                        if (isArenaRunning) {
+                            vm.stopArena()
+                        } else {
+                            userStoppedActiveRun = true
+                            vm.stop()
+                        }
                     },
                     running = isBusy,
                     modelId = curModelId,
@@ -2887,12 +2969,10 @@ fun ChatScreen(vm: AppViewModel) {
 
     // ============ W8-2 智能体预设抽屉 ============
     if (showAssistantPresets) {
-        val curProfile = session?.toolProfile.orEmpty()
-        val curToolCount = ToolsetProfiles.resolveEnabledTools(curProfile, settings.enabledTools).size +
-            if (ToolsetProfiles.allowsExternalTools(curProfile)) settings.customTools.count { it.enabled } else 0
+        val globalToolCount = settings.enabledTools.size + settings.customTools.count { it.enabled }
         AssistantPresetSheet(
             presets = assistantPresets,
-            currentToolCount = curToolCount,
+            currentToolCount = globalToolCount,
             onLaunchPreset = { preset ->
                 Haptics.confirm(view)
                 showAssistantPresets = false
@@ -2914,19 +2994,15 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ 会话设置弹层 ============
+    // ============ 会话设置弹层（toolProfile 与其余参数统一为本地草稿，点击「保存设置」才提交） ============
     if (showSessionSettings) {
-        val curProfile = session?.toolProfile.orEmpty()
-        val curToolCount = ToolsetProfiles.resolveEnabledTools(curProfile, settings.enabledTools).size +
-            if (ToolsetProfiles.allowsExternalTools(curProfile)) settings.customTools.count { it.enabled } else 0
+        val globalToolCount = settings.enabledTools.size + settings.customTools.count { it.enabled }
         SessionSettingsSheet(
             session = session,
-            currentToolCount = curToolCount,
-            onSelectToolProfile = { profileId ->
-                Haptics.tick(view)
-                vm.setSessionToolProfile(profileId)
-            },
-            onSave = { temp, topP, maxTokens, sysPrompt, clearSys ->
+            globalEnabledTools = settings.enabledTools,
+            externalToolCount = settings.customTools.count { it.enabled },
+            globalToolCount = globalToolCount,
+            onSave = { temp, topP, maxTokens, sysPrompt, clearSys, toolProfile ->
                 vm.updateSessionParams(
                     temperature = temp,
                     topP = topP,
@@ -2934,6 +3010,9 @@ fun ChatScreen(vm: AppViewModel) {
                     systemPrompt = sysPrompt,
                     clearSystemPrompt = clearSys,
                 )
+                if (toolProfile != session?.toolProfile.orEmpty()) {
+                    vm.setSessionToolProfile(toolProfile)
+                }
                 Haptics.confirm(view)
                 vm.toast.value = "会话参数已保存"
                 showSessionSettings = false
@@ -3804,9 +3883,10 @@ private fun PromptTemplatesSheet(
 @Composable
 private fun SessionSettingsSheet(
     session: ChatSession?,
-    currentToolCount: Int,
-    onSelectToolProfile: (String) -> Unit,
-    onSave: (temperature: Float?, topP: Float?, maxTokens: Int?, systemPrompt: String?, clearSystemPrompt: Boolean) -> Unit,
+    globalEnabledTools: Set<String>,
+    externalToolCount: Int,
+    globalToolCount: Int,
+    onSave: (temperature: Float?, topP: Float?, maxTokens: Int?, systemPrompt: String?, clearSystemPrompt: Boolean, toolProfile: String) -> Unit,
     onInsertBoundary: () -> Unit,
     onClearBoundary: () -> Unit,
     onDismiss: () -> Unit,
@@ -3817,6 +3897,15 @@ private fun SessionSettingsSheet(
     var useCustomTopP by remember(session?.id) { mutableStateOf(session?.topP != null) }
     var topPVal by remember(session?.id) { mutableStateOf(session?.topP ?: 0.95f) }
     var maxTokensVal by remember(session?.id) { mutableStateOf(session?.maxTokens) }
+    var toolProfileVal by remember(session?.id) { mutableStateOf(session?.toolProfile.orEmpty()) }
+    val draftToolCount = remember(toolProfileVal, globalEnabledTools, externalToolCount, globalToolCount) {
+        if (toolProfileVal.isBlank()) {
+            globalToolCount
+        } else {
+            ToolsetProfiles.resolveEnabledTools(toolProfileVal, globalEnabledTools).size +
+                if (ToolsetProfiles.allowsExternalTools(toolProfileVal)) externalToolCount else 0
+        }
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -3906,12 +3995,12 @@ private fun SessionSettingsSheet(
 
             Text("会话工具方案", style = MaterialTheme.typography.titleSmall)
             ToolsetProfilePicker(
-                selectedProfileId = session?.toolProfile.orEmpty(),
-                currentToolCount = currentToolCount,
-                onSelectProfile = { onSelectToolProfile(it.id) },
+                selectedProfileId = toolProfileVal,
+                currentToolCount = draftToolCount,
+                onSelectProfile = { toolProfileVal = it.id },
                 compact = true,
                 allowInheritOption = true,
-                onSelectInherit = { onSelectToolProfile("") },
+                onSelectInherit = { toolProfileVal = "" },
             )
 
             HorizontalDivider()
@@ -3946,6 +4035,7 @@ private fun SessionSettingsSheet(
                             maxTokensVal,
                             sysPrompt.trim().ifBlank { null },
                             sysPrompt.isBlank(),
+                            toolProfileVal,
                         )
                     },
                 ) { Text("保存设置") }

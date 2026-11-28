@@ -95,6 +95,7 @@ import cn.adgry.maling.ui.components.CheckpointDiffDialog
 import cn.adgry.maling.ui.components.CheckpointHistorySheet
 import cn.adgry.maling.ui.components.FilePreviewDialog
 import cn.adgry.maling.ui.components.PreviewBadgeStyle
+import cn.adgry.maling.ui.components.cleanupExpiredShareFiles
 import cn.adgry.maling.ui.components.openWithExternalApp
 import cn.adgry.maling.ui.components.previewBadgeStyle
 import cn.adgry.maling.util.ChatDraftBridge
@@ -133,7 +134,7 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     var deleting by remember { mutableStateOf<WorkspaceRepo.Entry?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
     var showNewMenu by remember { mutableStateOf(false) }
-    var showSortMenu by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
     var showNewFile by remember { mutableStateOf(false) }
     var showNewDir by remember { mutableStateOf(false) }
     var showCheckpointHistory by remember { mutableStateOf(false) }
@@ -151,6 +152,16 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     val visiblePaths = remember(rows) { rows.map { it.entry.relativePath }.toSet() }
     val allVisibleSelected = visiblePaths.isNotEmpty() && visiblePaths.all { it in selectedPaths }
+
+    // Prune off-screen selections whenever visible rows change so invisible files can never be deleted (#132 P0 #1)
+    LaunchedEffect(visiblePaths, batchMode) {
+        if (batchMode && selectedPaths.isNotEmpty()) {
+            val pruned = selectedPaths.intersect(visiblePaths)
+            if (pruned.size != selectedPaths.size) {
+                selectedPaths = pruned
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         vm.refreshCheckpoints()
@@ -179,21 +190,26 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     fun toggleSelectAllVisible() {
         if (batchBusy || visiblePaths.isEmpty()) return
         selectedPaths = if (allVisibleSelected) {
-            selectedPaths - visiblePaths
+            emptySet()
         } else {
-            selectedPaths + visiblePaths
+            visiblePaths
         }
     }
 
     fun runBatchPackShare() {
         if (batchBusy || selectedPaths.isEmpty()) return
-        val targets = selectedPaths.toSet()
+        val targets = selectedPaths.intersect(visiblePaths)
+        if (targets.isEmpty()) {
+            selectedPaths = emptySet()
+            return
+        }
         batchBusy = true
         batchPacking = true
         scope.launch {
             try {
                 val res = withContext(Dispatchers.IO) {
                     val shareDir = File(context.cacheDir, "preview_share").apply { mkdirs() }
+                    cleanupExpiredShareFiles(shareDir)
                     WorkspaceBatchHelper.packSelectionToZip(
                         repo = repo,
                         relPaths = targets,
@@ -214,12 +230,13 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     }
                     runCatching {
                         context.startActivity(Intent.createChooser(shareIntent, "分享工作区压缩包"))
+                    }.onSuccess {
+                        batchMode = false
+                        selectedPaths = emptySet()
+                        vm.toast.value = "已打包 ${packed.fileCount} 个文件"
                     }.onFailure { err ->
                         vm.toast.value = "无法拉起系统分享：${err.message ?: "未知错误"}"
                     }
-                    batchMode = false
-                    selectedPaths = emptySet()
-                    vm.toast.value = "已打包 ${packed.fileCount} 个文件"
                 }.onFailure { err ->
                     vm.toast.value = "打包失败：${err.message ?: "未知错误"}"
                 }
@@ -234,7 +251,11 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     fun runBatchDelete() {
         if (batchBusy || selectedPaths.isEmpty()) return
-        val targets = selectedPaths.toSet()
+        val targets = selectedPaths.intersect(visiblePaths)
+        if (targets.isEmpty()) {
+            selectedPaths = emptySet()
+            return
+        }
         batchBusy = true
         scope.launch {
             try {
@@ -263,9 +284,13 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     BackHandler(enabled = currentDir.isNotBlank() && !batchMode) {
         goUpDirectory()
     }
-    // Batch mode BackHandler takes priority over subdirectory navigation
-    BackHandler(enabled = batchMode && !batchBusy) {
-        exitBatchMode()
+    // Batch mode BackHandler stays active even during batchBusy so Back never pops screen mid-IO (#132 P0 #1)
+    BackHandler(enabled = batchMode) {
+        if (batchBusy) {
+            vm.toast.value = "正在执行批量操作，请稍候…"
+        } else {
+            exitBatchMode()
+        }
     }
 
     // Load directory / search & classify badges off-main-thread
@@ -385,37 +410,6 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         ) {
                             Icon(Icons.Filled.Checklist, "多选")
                         }
-                        IconButton(onClick = {
-                            vm.refreshCheckpoints()
-                            showCheckpointHistory = true
-                        }) {
-                            Icon(Icons.Filled.History, "变更历史")
-                        }
-                        IconButton(onClick = { refresh++ }) {
-                            Icon(Icons.Filled.Refresh, "刷新")
-                        }
-                        // Sort menu anchored inside its own Box
-                        Box {
-                            IconButton(onClick = { showSortMenu = true }) {
-                                Icon(Icons.AutoMirrored.Filled.Sort, "排序")
-                            }
-                            DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
-                                WorkspaceSort.entries.forEach { mode ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                if (sortMode == mode) "✓ ${mode.label}" else mode.label,
-                                                color = if (sortMode == mode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                            )
-                                        },
-                                        onClick = {
-                                            sortMode = mode
-                                            showSortMenu = false
-                                        },
-                                    )
-                                }
-                            }
-                        }
                         // `+` DropdownMenu anchored directly inside the Box wrapping the `+` IconButton (#13 P0-7)
                         Box {
                             IconButton(onClick = { showNewMenu = true }) {
@@ -431,6 +425,52 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                     text = { Text("新建文件夹") },
                                     leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(18.dp)) },
                                     onClick = { showNewMenu = false; showNewDir = true },
+                                )
+                            }
+                        }
+                        // Fold secondary TopAppBar actions into overflow `⋮` so directory titles stay legible (#132 P2 #11)
+                        Box {
+                            IconButton(onClick = { showOverflowMenu = true }) {
+                                Icon(Icons.Filled.MoreVert, "更多")
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                            ) {
+                                WorkspaceSort.entries.forEach { mode ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (sortMode == mode) "✓ ${mode.label}" else mode.label,
+                                                color = if (sortMode == mode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(Icons.AutoMirrored.Filled.Sort, null, Modifier.size(18.dp))
+                                        },
+                                        onClick = {
+                                            sortMode = mode
+                                            showOverflowMenu = false
+                                        },
+                                    )
+                                }
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("变更历史") },
+                                    leadingIcon = { Icon(Icons.Filled.History, null, Modifier.size(18.dp)) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        vm.refreshCheckpoints()
+                                        showCheckpointHistory = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("刷新") },
+                                    leadingIcon = { Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp)) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        refresh++
+                                    },
                                 )
                             }
                         }
@@ -756,13 +796,27 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     }
 
     if (confirmBatchDelete) {
-        val count = selectedPaths.size
+        val sortedTargets = selectedPaths.intersect(visiblePaths).sorted()
+        val count = sortedTargets.size
+        val previewTargets = buildString {
+            append("确定要删除以下 ")
+            append(count)
+            append(" 项吗？文件夹将被递归删除，此操作无法撤销：\n\n")
+            sortedTargets.take(6).forEachIndexed { idx, path ->
+                if (idx > 0) append('\n')
+                append("• ").append(path)
+            }
+            if (sortedTargets.size > 6) {
+                append("\n… 等共 ").append(count).append(" 项")
+            }
+        }
         AlertDialog(
             onDismissRequest = { confirmBatchDelete = false },
             title = { Text("批量删除 $count 项？") },
-            text = { Text("确定要删除选中的 $count 个文件/文件夹吗？选中的文件夹将被递归删除，此操作无法撤销。") },
+            text = { Text(previewTargets) },
             confirmButton = {
                 TextButton(
+                    enabled = count > 0,
                     onClick = {
                         confirmBatchDelete = false
                         runBatchDelete()
