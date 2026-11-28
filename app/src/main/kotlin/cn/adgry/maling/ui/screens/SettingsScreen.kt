@@ -124,7 +124,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalView
+import cn.adgry.maling.util.Haptics
 import cn.adgry.maling.util.ProxySupport
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -138,6 +142,25 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     BackHandler(enabled = page != "root") {
         page = "root"
+    }
+
+    LaunchedEffect(Unit) {
+        vm.settingsPageRequest.collect { req ->
+            if (req != null) {
+                page = req
+                vm.settingsPageRequest.value = null
+            }
+        }
+    }
+
+    // A1 / A2 独立顶栏全屏子页（自带 Scaffold + TopAppBar + BackHandler）
+    if (page == "memory") {
+        MemoryVaultScreen(vm = vm, onBack = { page = "root" })
+        return
+    }
+    if (page == "backup") {
+        BackupSyncScreen(vm = vm, onBack = { page = "root" })
+        return
     }
 
     // 聊天记录导入：RikkaHub zip / Chatbox JSON / 通用 messages JSON，SAF 权限加 runCatching 兼容卓易通
@@ -183,14 +206,6 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             }
         })
     }) { padding ->
-        LaunchedEffect(Unit) {
-            vm.settingsPageRequest.collect { req ->
-                if (req != null) {
-                    page = req
-                    vm.settingsPageRequest.value = null
-                }
-            }
-        }
         when (page) {
             "theme" -> ThemePage(vm, settings, Modifier.padding(padding))
             "tools" -> ToolsPermPage(vm, settings, Modifier.padding(padding))
@@ -214,6 +229,20 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
                 ) {
+                    ListItem(
+                        headlineContent = { Text("长期记忆库") },
+                        supportingContent = { Text("查看与编辑 AI 跨会话记住的偏好与背景") },
+                        leadingContent = { Icon(Icons.Filled.Psychology, null) },
+                        modifier = Modifier.clickable { page = "memory" },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("备份与云同步") },
+                        supportingContent = { Text("AES-256 加密本地备份 · WebDAV 云同步恢复") },
+                        leadingContent = { Icon(Icons.Filled.CloudUpload, null) },
+                        modifier = Modifier.clickable { page = "backup" },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     ListItem(
                         headlineContent = { Text("技能 Skills") },
                         supportingContent = { Text("SKILL.md 技能包 · 安装/开关/删除") },
@@ -317,6 +346,23 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                             Switch(
                                 checked = settings.keepScreenOnWhileRunning,
                                 onCheckedChange = { on -> vm.updateKeepScreenOn(on) },
+                            )
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    val localView = LocalView.current
+                    var hapticsEnabled by remember(ctx) { mutableStateOf(Haptics.isEnabled(ctx)) }
+                    ListItem(
+                        headlineContent = { Text("触觉反馈") },
+                        supportingContent = { Text("发送消息、复制、审批与完成时提供轻柔震动反馈") },
+                        trailingContent = {
+                            Switch(
+                                checked = hapticsEnabled,
+                                onCheckedChange = { on ->
+                                    hapticsEnabled = on
+                                    Haptics.setEnabled(ctx, on)
+                                    if (on) Haptics.tick(localView)
+                                },
                             )
                         },
                     )
@@ -477,7 +523,7 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         }
         if (t.navPosition == "immersive") {
             Text(
-                "沉浸模式：仅对话页隐藏导航栏，可通过会话抽屉底部入口前往工作区、提供商、终端与设置",
+                "沉浸模式：仅对话页隐藏导航栏，可通过对话页顶栏右上角菜单前往工作区、提供商、终端与设置，其它页面仍显示导航栏与返回键",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1561,6 +1607,7 @@ private fun SkillsPage(vm: AppViewModel, modifier: Modifier = Modifier, onBack: 
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         floatingActionButton = {
             androidx.compose.material3.ExtendedFloatingActionButton(
                 onClick = { picker.launch("*/*") },

@@ -58,8 +58,9 @@ object ModelRegistry {
         ),
 
         // ===== OpenAI =====
+        ModelRule(keywords = listOf("gpt-6"), meta = ModelMeta(T, vision = T, reasoning = T, contextLength = 1_048_576)),
+        ModelRule(keywords = listOf("gpt-5"), meta = ModelMeta(T, vision = T, reasoning = T)),
         ModelRule(keywords = listOf("gpt-4o", "gpt-4.1", "gpt-4-turbo"), meta = ModelMeta(T, vision = T)),
-        ModelRule(keywords = listOf("gpt-5", "gpt-6"), meta = ModelMeta(T, vision = T, reasoning = T)),
         ModelRule(keywords = listOf("o1", "o3", "o4"), meta = ModelMeta(T, vision = T, reasoning = T)),
         ModelRule(keywords = listOf("gpt-oss"), meta = ModelMeta(T, reasoning = T)),
         ModelRule(keywords = listOf("gpt-3.5"), meta = ModelMeta(T)),
@@ -78,8 +79,10 @@ object ModelRegistry {
 
         // ===== DeepSeek =====
         ModelRule(keywords = listOf("deepseek-coder"), meta = ModelMeta(F)), // 旧 coder 不支持
-        ModelRule(keywords = listOf("deepseek-chat", "deepseek-v3"), meta = ModelMeta(T)),
-        ModelRule(keywords = listOf("deepseek-reasoner", "deepseek-r1"), meta = ModelMeta(T, reasoning = T)),
+        ModelRule(keywords = listOf("deepseek-v4"), meta = ModelMeta(T, reasoning = T, contextLength = 1_048_576)),
+        ModelRule(keywords = listOf("deepseek-v3"), meta = ModelMeta(T, reasoning = T, contextLength = 131_072)),
+        ModelRule(keywords = listOf("deepseek-reasoner", "deepseek-r1"), meta = ModelMeta(T, reasoning = T, contextLength = 131_072)),
+        ModelRule(keywords = listOf("deepseek-chat", "deepseek"), meta = ModelMeta(T, contextLength = 131_072)),
 
         // ===== 智谱 GLM =====
         ModelRule(keywords = listOf("glm-4v", "glm-5v", "glm-6v"), meta = ModelMeta(T, vision = T)),

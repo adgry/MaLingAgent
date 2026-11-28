@@ -11,6 +11,9 @@ import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.CharacterCard
 import cn.adgry.maling.data.CharacterRepo
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.DraftRepo
+import cn.adgry.maling.data.FileCheckpoint
+import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.PluginManifest
 import cn.adgry.maling.data.PromptTemplate
@@ -42,6 +45,14 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 
+/** W4-1 失败/中断恢复信息（驱动聊天页底部内联「继续生成 / 重试 / 换模型」恢复条） */
+data class AgentFailureInfo(
+    val sessionId: String,
+    val reason: String,
+    val hasPartialOutput: Boolean,
+    val msgId: String? = null,
+)
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val appCtx = app as MaLingApp
@@ -49,6 +60,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val sessionRepo get() = appCtx.sessionRepo
     val pluginRepo get() = appCtx.pluginRepo
     val workspaceRepo get() = appCtx.workspaceRepo
+    val checkpointRepo: FileCheckpointRepo = FileCheckpointRepo(app)
+    val draftRepo: DraftRepo = DraftRepo(app)
 
     val settings = appCtx.settingsRepo.settings
 
@@ -69,6 +82,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
         }
     }
+
+    private val _checkpoints = MutableStateFlow<List<FileCheckpoint>>(emptyList())
+    val checkpoints: StateFlow<List<FileCheckpoint>> = _checkpoints
+    fun refreshCheckpoints() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _checkpoints.value = runCatching { checkpointRepo.list() }.getOrDefault(emptyList())
+        }
+    }
+
+    private val _lastRunFailure = MutableStateFlow<AgentFailureInfo?>(null)
+    val lastRunFailure: StateFlow<AgentFailureInfo?> = _lastRunFailure
+    fun clearLastRunFailure() {
+        _lastRunFailure.value = null
+    }
+
+    private val _retryStatus = MutableStateFlow<String?>(null)
+    val retryStatus: StateFlow<String?> = _retryStatus
 
     private val _activeSession = MutableStateFlow<ChatSession?>(null)
     val activeSession: StateFlow<ChatSession?> = _activeSession
@@ -148,9 +178,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { settingsRepo.migrateNavImmersiveIfNeeded() }
             runCatching { settingsRepo.migrateJianshangModeIfNeeded() }
         }
-        // 首屏初始化会话列表供 AppRoot 立即恢复上次会话；插件列表走后台 IO
+        // 首屏初始化会话列表供 AppRoot 立即恢复上次会话；插件与检查点列表走后台 IO
         _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
         reloadPlugins()
+        refreshCheckpoints()
         viewModelScope.launch {
             engine.events.collect { ev ->
                 when (ev) {
@@ -162,6 +193,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openSession(id: String?) {
+        if (_lastRunFailure.value?.sessionId != id) {
+            _lastRunFailure.value = null
+        }
         if (id == null) {
             val s = ChatSession(
                 id = UUID.randomUUID().toString(),
@@ -266,10 +300,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             updatedAt = System.currentTimeMillis(),
         )
         deletedSessions.remove(updated.id)
+        _lastRunFailure.value = null
         _activeSession.value = updated
         updateSessionsCache(updated)
         bumpGen(updated.id)
         saveSessionBg(updated)
+        viewModelScope.launch(Dispatchers.IO) { runCatching { draftRepo.clear(updated.id) } }
         dispatchSession(updated, display, expandMentionsForMsgId = if (display.contains('@')) userMsg.id else null)
     }
 
@@ -504,13 +540,95 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    /** W4-1：在失败或中断保留部分内容后继续生成（追加轻量续写轮次并清除恢复条） */
+    fun continueLastTurn() {
+        val cur = _activeSession.value ?: return
+        if (isRunning.value) {
+            toast.value = "回复进行中，请稍候"
+            return
+        }
+        _lastRunFailure.value = null
+        val hasProvider = latestSettings.providers.any { it.enabled && (it.enabledModels.isNotEmpty() || !cur.modelId.isNullOrBlank()) }
+        if (!hasProvider) {
+            toast.value = "未配置可用 API 提供商，请先到「提供商」页添加并启用模型"
+            return
+        }
+        val prompt = "请紧接着刚才未完成的内容继续输出，不要重复已输出的部分。"
+        val userMsg = Message(
+            id = UUID.randomUUID().toString(),
+            role = "user",
+            content = prompt,
+            timestamp = System.currentTimeMillis(),
+        )
+        val updated = cur.copy(
+            messages = cur.messages + userMsg,
+            updatedAt = System.currentTimeMillis(),
+        )
+        deletedSessions.remove(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        bumpGen(updated.id)
+        saveSessionBg(updated)
+        startAgent(updated)
+    }
+
+    /** A5：将工作区文件回滚到指定检查点 */
+    fun rollbackCheckpoint(checkpointId: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                checkpointRepo.rollback(workspaceRepo.root, checkpointId)
+            }
+            res.fold(
+                onSuccess = { msg ->
+                    toast.value = msg
+                    refreshCheckpoints()
+                },
+                onFailure = { e ->
+                    toast.value = "回滚失败：${e.message ?: "未知错误"}"
+                },
+            )
+        }
+    }
+
+    /** A5：清空全部文件变更检查点 */
+    fun clearCheckpoints() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { checkpointRepo.clearAll() }
+            _checkpoints.value = emptyList()
+            toast.value = "已清空文件变更检查点"
+        }
+    }
+
+    /** 恢复备份或全量刷新后重载会话、插件、角色卡与检查点数据 */
+    fun reloadAllData() {
+        viewModelScope.launch {
+            val (loadedSessions, loadedPlugins, loadedCheckpoints) = withContext(Dispatchers.IO) {
+                runCatching { CharacterRepo.init(getApplication()) }
+                val s = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
+                val p = runCatching { pluginRepo.list() }.getOrDefault(emptyList())
+                val c = runCatching { checkpointRepo.list() }.getOrDefault(emptyList())
+                Triple(s, p, c)
+            }
+            deletedSessions.clear()
+            _sessions.value = loadedSessions
+            _plugins.value = loadedPlugins
+            _checkpoints.value = loadedCheckpoints
+            val curId = _activeSession.value?.id
+            _activeSession.value = curId?.let { id -> loadedSessions.firstOrNull { it.id == id } }
+                ?: loadedSessions.firstOrNull()
+            _lastRunFailure.value = null
+        }
+    }
+
     private fun startAgent(session: ChatSession, expandMentionsForMsgId: String? = null) {
+        _lastRunFailure.value = null
         val startGen = sessionGen[session.id] ?: 0L
         lateinit var myJob: Job
         myJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             var lastSave = 0L
             var finalSession = session
             var wasCancelled = false
+            var runFailed = false
             try {
                 // 若含 @引用，在 IO 线程展开工作区附件内容，不阻塞主线程
                 if (expandMentionsForMsgId != null) {
@@ -530,7 +648,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
-                engine.run(finalSession) { s ->
+                engine.run(
+                    session = finalSession,
+                    checkpointRepo = checkpointRepo,
+                    onStatus = { status ->
+                        if (runningJob === myJob) {
+                            _retryStatus.value = status
+                            if (!status.isNullOrBlank()) toast.value = status
+                        }
+                    },
+                    onFailure = { reason, hasPartialOutput, msgId ->
+                        runFailed = true
+                        if (!deletedSessions.contains(session.id)) {
+                            _lastRunFailure.value = AgentFailureInfo(
+                                sessionId = session.id,
+                                reason = reason,
+                                hasPartialOutput = hasPartialOutput,
+                                msgId = msgId,
+                            )
+                        }
+                    },
+                    onCheckpointCaptured = { refreshCheckpoints() },
+                ) { s ->
                     val merged = mergeMeta(s, _activeSession.value?.takeIf { it.id == s.id })
                     finalSession = merged
                     val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
@@ -546,7 +685,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 wasCancelled = true
                 throw e
             } catch (e: Exception) {
-                toast.value = "请求失败: " + (e.message ?: "未知错误").take(80)
+                runFailed = true
+                val errMsg = "请求失败: " + (e.message ?: "未知错误").take(80)
+                toast.value = errMsg
+                if (!deletedSessions.contains(session.id)) {
+                    val lastAsst = finalSession.messages.lastOrNull { it.role == "assistant" }
+                    val hasPartial = lastAsst != null &&
+                        (lastAsst.content.isNotBlank() || !lastAsst.thinking.isNullOrBlank() || lastAsst.toolCalls.isNotEmpty())
+                    _lastRunFailure.value = AgentFailureInfo(
+                        sessionId = session.id,
+                        reason = errMsg,
+                        hasPartialOutput = hasPartial,
+                        msgId = lastAsst?.id,
+                    )
+                }
             } finally {
                 // P0-5 修复：仅当当前任务仍是活跃 runningJob 时才清理运行态，避免 Stop→Send 后旧任务覆写新任务状态
                 if (runningJob === myJob) {
@@ -554,12 +706,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     runningSessionId = null
                     isRunning.value = false
                     _pendingApproval.value = null
+                    _retryStatus.value = null
                 }
                 val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                 if (genClean) {
                     finalSession = mergeMeta(finalSession, _activeSession.value?.takeIf { it.id == finalSession.id })
                     if (wasCancelled) {
-                        // 用户主动停止：保留已流出的部分文本；若首 token 前即停止（纯空壳消息）则移除空壳，不写入误导性报错
+                        // 用户主动停止：保留已流出的部分文本/工具并激活继续生成恢复条；若首 token 前即停止（纯空壳）则移除空壳
+                        val last = finalSession.messages.lastOrNull()
+                        if (last != null && last.role == "assistant" &&
+                            last.content.isBlank() && last.toolCalls.isEmpty() &&
+                            last.thinking.isNullOrBlank() && last.toolResult.isNullOrBlank()
+                        ) {
+                            finalSession = finalSession.copy(messages = finalSession.messages.dropLast(1))
+                        } else {
+                            val lastAsst = finalSession.messages.lastOrNull { it.role == "assistant" }
+                            if (lastAsst != null) {
+                                _lastRunFailure.value = AgentFailureInfo(
+                                    sessionId = finalSession.id,
+                                    reason = "已停止生成，可继续输出或重试本轮",
+                                    hasPartialOutput = lastAsst.content.isNotBlank() || !lastAsst.thinking.isNullOrBlank() || lastAsst.toolCalls.isNotEmpty(),
+                                    msgId = lastAsst.id,
+                                )
+                            }
+                        }
+                    } else if (runFailed) {
+                        // 失败场景：若有部分输出则完整保留；若为 0 token 空壳则移除空壳（底部恢复条已展示原因与重试入口）
                         val last = finalSession.messages.lastOrNull()
                         if (last != null && last.role == "assistant" &&
                             last.content.isBlank() && last.toolCalls.isEmpty() &&
@@ -568,7 +740,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             finalSession = finalSession.copy(messages = finalSession.messages.dropLast(1))
                         }
                     } else {
-                        // 非取消场景的空回复兜底
+                        // 正常完成但返回空回复兜底
                         runCatching {
                             val last = finalSession.messages.lastOrNull { it.role == "assistant" }
                             if (last != null && last.content.isBlank() && last.toolCalls.isEmpty() &&
@@ -600,6 +772,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runningSessionId = null
         job?.cancel()
         _pendingApproval.value = null
+        _retryStatus.value = null
         isRunning.value = false
         // 会话结束：清工具会话授权（下次重新审批）
         engine.engineSessionAllows.clear()
@@ -969,7 +1142,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(updated)
     }
 
-    /** P0-4：删除会话前标记已删、递增代数并取消该会话上运行中的任务，杜绝已删会话复活 */
+    /** P0-4：删除会话前标记已删、递增代数并取消该会话上运行中的任务，同时清理关联草稿与失败条 */
     fun deleteSession(id: String) {
         deletedSessions.add(id)
         bumpGen(id)
@@ -979,11 +1152,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (_activeSession.value?.id == id) {
             _activeSession.value = null
         }
+        if (_lastRunFailure.value?.sessionId == id) {
+            _lastRunFailure.value = null
+        }
         _sessions.value = _sessions.value.filter { it.id != id }
         viewModelScope.launch(Dispatchers.IO) {
             saveLockFor(id).withLock {
                 runCatching { sessionRepo.delete(id) }
             }
+            runCatching { draftRepo.clear(id) }
             _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
         }
     }

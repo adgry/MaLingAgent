@@ -2,6 +2,7 @@ package cn.adgry.maling.m3l
 
 import cn.adgry.maling.preview.DocxToHtmlConverter
 import cn.adgry.maling.preview.SpreadsheetToHtmlConverter
+import cn.adgry.maling.util.ModelPricing
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -182,5 +183,115 @@ class M3lRenderingTest {
         assertTrue(html.contains("研发部"))
         assertTrue(html.contains("中文测试正常"))
         assertFalse(html.contains("\uFFFD"))
+    }
+
+    @Test
+    fun numberedListPrefixedFencesAndIndentedFencesDoNotDesyncOrStripGenerics() {
+        // Exact real-API payload from deepseek-v4-1-flash-1017 (#41 P0 #1)
+        val payload = """
+            2. ```kotlin
+            fun <T> box(x: Map<String, List<T>>): List<String> = emptyList()
+            ```
+            3. ```bash
+            printf '%s\n' "${'$'}name" | tr '[:lower:]' '[:upper:]'
+            ```
+        """.trimIndent()
+
+        val segments = splitContent(payload, allowUnclosedCodeFence = true)
+        val codeBlocks = segments.filter { it.type == ContentType.CODE_BLOCK }
+        assertEquals(2, codeBlocks.size)
+        assertEquals("kotlin", codeBlocks[0].info)
+        assertEquals("fun <T> box(x: Map<String, List<T>>): List<String> = emptyList()", codeBlocks[0].content)
+        assertEquals("bash", codeBlocks[1].info)
+        assertTrue(codeBlocks[1].content.contains("printf '%s\\n'"))
+        assertFalse(codeBlocks[1].content.contains("3. ```"))
+
+        // Preceding numbered prefixes should stay as clean markdown markers above each code block.
+        val mdMarkers = segments.filter { it.type == ContentType.MARKDOWN }.map { it.content.trim() }
+        assertEquals(listOf("2.", "3."), mdMarkers)
+
+        // Bullet-prefixed and 4-space indented fences inside list items also parse & dedent cleanly.
+        val indentedPayload = """
+            - Example:
+                ```kotlin
+                val list: List<String> = listOf("a")
+                ```
+        """.trimIndent()
+        val indSegs = splitContent(indentedPayload, allowUnclosedCodeFence = true)
+        val indCode = indSegs.filter { it.type == ContentType.CODE_BLOCK }
+        assertEquals(1, indCode.size)
+        assertEquals("kotlin", indCode[0].info)
+        assertEquals("val list: List<String> = listOf(\"a\")", indCode[0].content)
+    }
+
+    @Test
+    fun numberedListPrefixedGfmTablePreservesHeaderAlignmentWithoutShiftingColumns() {
+        // Exact real-API payload reproduced on both deepseek-v4-1-flash-1017 & gpt-6-luna (#41 P0 #2)
+        val payload = """
+            1. | Item | Description | Spec |
+            |---|---|---|
+            | A | Compact | 1M |
+        """.trimIndent()
+
+        val segments = splitContent(payload, allowUnclosedCodeFence = true)
+        assertEquals(2, segments.size)
+        assertEquals(ContentType.MARKDOWN, segments[0].type)
+        assertEquals("1.", segments[0].content.trim())
+        assertEquals(ContentType.TABLE, segments[1].type)
+
+        val tableLines = segments[1].content.lines().filter { it.isNotBlank() }
+        assertEquals("| Item | Description | Spec |", tableLines[0].trim())
+        assertFalse(tableLines[0].contains("1."))
+        assertEquals("| A | Compact | 1M |", tableLines[2].trim())
+    }
+
+    @Test
+    fun escapeNonHtmlAngleBracketsProtectsGenericsWhileKeepingGenuineHtmlAndInlineCode() {
+        val prose = "Signature fun <T> box(x: Map<String, List<T>>): List<String> and Pair<A, B> and List<S>."
+        val escaped = escapeNonHtmlAngleBrackets(prose)
+        assertTrue(escaped.contains("&lt;T>"))
+        assertTrue(escaped.contains("Map&lt;String, List&lt;T>>"))
+        assertTrue(escaped.contains("List&lt;String>"))
+        assertTrue(escaped.contains("Pair&lt;A, B>"))
+        assertTrue(escaped.contains("List&lt;S>"))
+
+        // Genuine HTML formatting tags, autolinks, inline code spans, and spaced comparisons stay intact.
+        val mixed = "<b>Bold</b> x<sup>2</sup> <a href=\"https://example.com\">link</a> <https://example.com> `List<String>` a < b && c > d"
+        val escapedMixed = escapeNonHtmlAngleBrackets(mixed)
+        assertTrue(escapedMixed.contains("<b>Bold</b>"))
+        assertTrue(escapedMixed.contains("x<sup>2</sup>"))
+        assertTrue(escapedMixed.contains("<a href=\"https://example.com\">link</a>"))
+        assertTrue(escapedMixed.contains("<https://example.com>"))
+        assertTrue(escapedMixed.contains("`List<String>`"))
+        assertTrue(escapedMixed.contains("a < b && c > d"))
+    }
+
+    @Test
+    fun modelPricingEstimatesFrontierCostsAndFormatsCompactly() {
+        val dsCost = ModelPricing.estimateCostUsd(
+            model = "deepseek-v4-1-flash-1017",
+            inputTokens = 100_000L,
+            cachedTokens = 80_000L,
+            outputTokens = 10_000L,
+        )
+        assertTrue(dsCost > 0.0)
+        // Cached discount means cost with 80% cache hit is strictly lower than 0% cache hit.
+        val dsNoCache = ModelPricing.estimateCostUsd(
+            model = "deepseek-v4-1-flash-1017",
+            inputTokens = 100_000L,
+            cachedTokens = 0L,
+            outputTokens = 10_000L,
+        )
+        assertTrue(dsCost < dsNoCache)
+
+        val gpt6Cost = ModelPricing.estimateCostUsd("gpt-6-luna", 50_000L, 0L, 5_000L)
+        assertTrue(gpt6Cost > 0.0)
+        assertEquals(0.0, ModelPricing.estimateCostUsd("unknown-local-model", 10_000L, 0L, 5_000L), 0.00001)
+
+        assertEquals("$0.00", ModelPricing.formatCost(0.0))
+        assertEquals("<$0.0001", ModelPricing.formatCost(0.00003))
+        assertEquals("$0.0042", ModelPricing.formatCost(0.0042))
+        assertEquals("$0.125", ModelPricing.formatCost(0.125))
+        assertEquals("$1.48", ModelPricing.formatCost(1.48))
     }
 }

@@ -1,0 +1,992 @@
+package cn.adgry.maling.ui.screens
+
+import android.content.Context
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.PrivacyTip
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import cn.adgry.maling.AppViewModel
+import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.data.BackupManager
+import cn.adgry.maling.data.RemoteBackupItem
+import cn.adgry.maling.data.RestoreResult
+import cn.adgry.maling.data.WebDavClient
+import cn.adgry.maling.data.WebDavConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+
+private class PendingRestorePayload(
+    val sourceLabel: String,
+    val bytes: ByteArray,
+    val encrypted: Boolean,
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BackupSyncScreen(
+    vm: AppViewModel,
+    onBack: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings by vm.settings.collectAsState(initial = AppSettings())
+
+    // 本地备份状态
+    var localPassword by remember { mutableStateOf("") }
+    var localPasswordVisible by remember { mutableStateOf(false) }
+    var includeSecrets by remember { mutableStateOf(true) }
+
+    // WebDAV 配置与云端列表状态
+    var davUrl by remember { mutableStateOf("") }
+    var davUser by remember { mutableStateOf("") }
+    var davPass by remember { mutableStateOf("") }
+    var davPassVisible by remember { mutableStateOf(false) }
+    var davRemoteDir by remember { mutableStateOf("/MaLingAgent") }
+    var remoteBackups by remember { mutableStateOf<List<RemoteBackupItem>>(emptyList()) }
+    var remoteListLoaded by remember { mutableStateOf(false) }
+    var deletingRemoteItem by remember { mutableStateOf<RemoteBackupItem?>(null) }
+
+    // 通用状态与弹窗
+    var busyMessage by remember { mutableStateOf<String?>(null) }
+    var statusBanner by remember { mutableStateOf<Pair<Boolean, String>?>(null) } // isError to message
+    var pendingRestore by remember { mutableStateOf<PendingRestorePayload?>(null) }
+    var restorePasswordInput by remember { mutableStateOf("") }
+    var restorePasswordVisible by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) { WebDavClient.loadConfig(ctx) }
+        davUrl = loaded.url
+        davUser = loaded.username
+        davPass = loaded.password
+        davRemoteDir = loaded.remoteDir.ifBlank { "/MaLingAgent" }
+    }
+
+    fun currentDavConfig(): WebDavConfig = WebDavConfig(
+        url = davUrl.trim(),
+        username = davUser.trim(),
+        password = davPass,
+        remoteDir = davRemoteDir.trim().ifBlank { "/MaLingAgent" },
+    )
+
+    fun formatRestoreMessage(r: RestoreResult): String = buildString {
+        append("恢复成功（")
+        append(if (r.encrypted) "加密包" else "明文包")
+        append("）：")
+        append("${r.sessionsCount} 个会话 · ${r.memoriesCount} 条记忆 · ")
+        append("${r.skillsCount} 个技能 · ${r.pluginsCount} 个插件 · ${r.charactersCount} 张角色卡")
+        if (r.settingsRestored) {
+            append(if (r.includeSecrets) " · 设置已同步" else " · 设置已同步（不含密钥）")
+        }
+    }
+
+    fun executeRestore(payload: PendingRestorePayload, password: String?) {
+        busyMessage = "正在校验并原子恢复数据…"
+        statusBanner = null
+        scope.launch {
+            if (vm.isRunning.value) {
+                vm.stop()
+            }
+            val result = withContext(Dispatchers.IO) {
+                BackupManager.restoreBackupToApp(
+                    context = ctx,
+                    settingsRepo = vm.settingsRepo,
+                    archiveBytes = payload.bytes,
+                    password = password,
+                )
+            }
+            if (result.isSuccess) {
+                vm.reloadAllData()
+                val summaryMsg = formatRestoreMessage(result.getOrThrow())
+                pendingRestore = null
+                restorePasswordInput = ""
+                statusBanner = false to summaryMsg
+                vm.toast.value = "备份恢复完成"
+            } else {
+                val errMsg = result.exceptionOrNull()?.message ?: "恢复失败"
+                statusBanner = true to errMsg
+                vm.toast.value = errMsg
+            }
+            busyMessage = null
+        }
+    }
+
+    // SAF 导出本地备份
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busyMessage = "正在打包并导出本地备份…"
+        statusBanner = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                BackupManager.createBackupFromApp(
+                    context = ctx,
+                    settingsRepo = vm.settingsRepo,
+                    password = localPassword.ifEmpty { null },
+                    includeSecrets = includeSecrets,
+                ).mapCatching { archive ->
+                    ctx.contentResolver.openOutputStream(uri)?.use { os ->
+                        os.write(archive.bytes)
+                        os.flush()
+                    } ?: error("无法写入目标文件")
+                    archive.summary
+                }
+            }
+            busyMessage = null
+            res.fold(
+                onSuccess = { s ->
+                    val modeText = if (s.encrypted) "AES-256-GCM 已加密" else "明文 ZIP"
+                    val secretText = if (s.includeSecrets) "含密钥" else "已脱敏"
+                    val msg = "本地备份已导出：${s.filesCount} 个文件 · ${formatBackupBytes(s.totalBytes)}（$modeText · $secretText）"
+                    statusBanner = false to msg
+                    vm.toast.value = "本地备份导出成功"
+                },
+                onFailure = { e ->
+                    val msg = "导出失败：${e.message ?: "未知错误"}"
+                    statusBanner = true to msg
+                    vm.toast.value = msg
+                },
+            )
+        }
+    }
+
+    // SAF 导入本地备份
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busyMessage = "正在读取备份文件…"
+        statusBanner = null
+        scope.launch {
+            val readRes = withContext(Dispatchers.IO) {
+                readUriBytesCapped(ctx, uri, BackupManager.MAX_ENCRYPTED_BYTES)
+            }
+            busyMessage = null
+            readRes.fold(
+                onSuccess = { bytes ->
+                    val enc = BackupManager.isEncrypted(bytes)
+                    val zip = BackupManager.isPlainZip(bytes)
+                    if (!enc && !zip) {
+                        val msg = "无效的备份文件（仅支持 .mlbak 或 .zip 备份）"
+                        statusBanner = true to msg
+                        vm.toast.value = msg
+                    } else {
+                        restorePasswordInput = if (enc) localPassword else ""
+                        restorePasswordVisible = false
+                        pendingRestore = PendingRestorePayload(
+                            sourceLabel = "本地备份（${formatBackupBytes(bytes.size.toLong())}）",
+                            bytes = bytes,
+                            encrypted = enc,
+                        )
+                    }
+                },
+                onFailure = { e ->
+                    val msg = "读取文件失败：${e.message ?: "未知错误"}"
+                    statusBanner = true to msg
+                    vm.toast.value = msg
+                },
+            )
+        }
+    }
+
+    val isBusy = busyMessage != null
+    val davUrlErr = if (davUrl.isNotBlank()) WebDavClient.validateUrl(davUrl) else null
+    val davInsecureHttp = davUrl.isNotBlank() && davUrlErr == null && WebDavClient.isInsecureHttp(davUrl)
+    val davReady = davUrl.isNotBlank() && davUrlErr == null
+
+    val cardBorder = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+    val cardColors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("备份与云同步") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+        ) {
+            if (busyMessage != null) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = busyMessage.orEmpty(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                // 操作状态提示卡
+                statusBanner?.let { (isErr, msg) ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isErr) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isErr) Icons.Filled.Warning else Icons.Filled.CheckCircle,
+                                contentDescription = null,
+                                tint = if (isErr) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isErr) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                    }
+                }
+
+                // ============ Card 1: 本地备份与恢复 ============
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = cardColors,
+                    border = cardBorder,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.PrivacyTip,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                "本地备份与恢复",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        Text(
+                            "打包设置、全部会话、角色卡、长期记忆、技能、插件、自定义字体与头像（自动排除缓存、日志与 Linux 沙箱根文件系统）。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        OutlinedTextField(
+                            value = localPassword,
+                            onValueChange = { localPassword = it },
+                            label = { Text("备份加密密码（可选）") },
+                            placeholder = { Text("留空导出明文 .zip；填写则 AES-256-GCM 加密 .mlbak") },
+                            singleLine = true,
+                            visualTransformation = if (localPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { localPasswordVisible = !localPasswordVisible }) {
+                                    Icon(
+                                        if (localPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (localPasswordVisible) "隐藏密码" else "显示密码",
+                                    )
+                                }
+                            },
+                            supportingText = {
+                                Text(
+                                    if (localPassword.isNotEmpty()) {
+                                        "已启用 PBKDF2 + AES-256-GCM 强加密（云端上传也会复用此密码）"
+                                    } else {
+                                        "未设置密码：将以标准 ZIP 格式打包（若包含 API 密钥建议设置密码）"
+                                    },
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "包含 API 密钥与凭证",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    "关闭后将自动移除提供商 API Key、轮转密钥、SSH 密码及敏感鉴权头",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked = includeSecrets,
+                                onCheckedChange = { includeSecrets = it },
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Button(
+                                enabled = !isBusy,
+                                onClick = {
+                                    val defaultName = BackupManager.defaultBackupFileName(
+                                        encrypted = localPassword.isNotEmpty(),
+                                    )
+                                    exportBackupLauncher.launch(defaultName)
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("导出备份")
+                            }
+                            OutlinedButton(
+                                enabled = !isBusy,
+                                onClick = { importBackupLauncher.launch(arrayOf("*/*")) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("导入恢复")
+                            }
+                        }
+                    }
+                }
+
+                // ============ Card 2: WebDAV 云端同步 ============
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = cardColors,
+                    border = cardBorder,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Public,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                "WebDAV 云端同步",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        Text(
+                            "支持坚果云、Nextcloud、Alist、群晖等标准 WebDAV 服务。上传时自动遵循上方加密密码与密钥选项。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        if (settings.globalProxyUrl.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "已自动复用全局代理：${settings.globalProxyUrl}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = davUrl,
+                            onValueChange = { davUrl = it },
+                            label = { Text("服务器地址") },
+                            placeholder = { Text("https://dav.jianguoyun.com/dav/") },
+                            singleLine = true,
+                            isError = davUrlErr != null,
+                            supportingText = {
+                                when {
+                                    davUrlErr != null -> Text(davUrlErr)
+                                    davInsecureHttp -> Text(
+                                        "当前使用明文 HTTP，建议优先改用 HTTPS 防止账号与数据泄露",
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    else -> Text("推荐使用 https:// 开头的 WebDAV 根地址")
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        OutlinedTextField(
+                            value = davUser,
+                            onValueChange = { davUser = it },
+                            label = { Text("用户名") },
+                            placeholder = { Text("账号 / 邮箱") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        OutlinedTextField(
+                            value = davPass,
+                            onValueChange = { davPass = it },
+                            label = { Text("密码 / 应用专用密码") },
+                            singleLine = true,
+                            visualTransformation = if (davPassVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { davPassVisible = !davPassVisible }) {
+                                    Icon(
+                                        if (davPassVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (davPassVisible) "隐藏密码" else "显示密码",
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        OutlinedTextField(
+                            value = davRemoteDir,
+                            onValueChange = { davRemoteDir = it },
+                            label = { Text("远端目录") },
+                            placeholder = { Text("/MaLingAgent") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                enabled = !isBusy,
+                                onClick = {
+                                    val cfg = currentDavConfig()
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) { WebDavClient.saveConfig(ctx, cfg) }
+                                        vm.toast.value = if (res.isSuccess) "WebDAV 配置已保存" else "保存失败：${res.exceptionOrNull()?.message}"
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("保存配置")
+                            }
+                            OutlinedButton(
+                                enabled = !isBusy && davReady,
+                                onClick = {
+                                    val cfg = currentDavConfig()
+                                    busyMessage = "正在测试 WebDAV 连接…"
+                                    statusBanner = null
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { WebDavClient.saveConfig(ctx, cfg) }
+                                        val res = WebDavClient.testConnection(cfg, settings.globalProxyUrl)
+                                        busyMessage = null
+                                        res.fold(
+                                            onSuccess = { msg ->
+                                                statusBanner = false to msg
+                                                vm.toast.value = "WebDAV 连接成功"
+                                            },
+                                            onFailure = { e ->
+                                                val msg = e.message ?: "连接失败"
+                                                statusBanner = true to msg
+                                                vm.toast.value = msg
+                                            },
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("测试连接")
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                enabled = !isBusy && davReady,
+                                onClick = {
+                                    val cfg = currentDavConfig()
+                                    val pwd = localPassword.ifEmpty { null }
+                                    busyMessage = "正在打包并上传至 WebDAV…"
+                                    statusBanner = null
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { WebDavClient.saveConfig(ctx, cfg) }
+                                        val packRes = withContext(Dispatchers.IO) {
+                                            BackupManager.createBackupFromApp(
+                                                context = ctx,
+                                                settingsRepo = vm.settingsRepo,
+                                                password = pwd,
+                                                includeSecrets = includeSecrets,
+                                            )
+                                        }
+                                        val archive = packRes.getOrElse { e ->
+                                            busyMessage = null
+                                            val msg = "打包失败：${e.message ?: "未知错误"}"
+                                            statusBanner = true to msg
+                                            vm.toast.value = msg
+                                            return@launch
+                                        }
+                                        val fileName = BackupManager.defaultBackupFileName(
+                                            encrypted = archive.summary.encrypted,
+                                            nowMs = archive.summary.createdAt,
+                                        )
+                                        val upRes = WebDavClient.uploadBytes(
+                                            config = cfg,
+                                            remoteFileName = fileName,
+                                            bytes = archive.bytes,
+                                            proxyUrl = settings.globalProxyUrl,
+                                        )
+                                        if (upRes.isSuccess) {
+                                            val listRes = WebDavClient.listBackups(cfg, settings.globalProxyUrl)
+                                            if (listRes.isSuccess) {
+                                                remoteBackups = listRes.getOrDefault(emptyList())
+                                                remoteListLoaded = true
+                                            }
+                                            val msg = "已上传至云端：$fileName（${formatBackupBytes(archive.summary.totalBytes)}）"
+                                            statusBanner = false to msg
+                                            vm.toast.value = "云端备份上传成功"
+                                        } else {
+                                            val msg = upRes.exceptionOrNull()?.message ?: "上传失败"
+                                            statusBanner = true to msg
+                                            vm.toast.value = msg
+                                        }
+                                        busyMessage = null
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("立即上传备份")
+                            }
+                            OutlinedButton(
+                                enabled = !isBusy && davReady,
+                                onClick = {
+                                    val cfg = currentDavConfig()
+                                    busyMessage = "正在拉取云端备份列表…"
+                                    statusBanner = null
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { WebDavClient.saveConfig(ctx, cfg) }
+                                        val res = WebDavClient.listBackups(cfg, settings.globalProxyUrl)
+                                        busyMessage = null
+                                        res.fold(
+                                            onSuccess = { list ->
+                                                remoteBackups = list
+                                                remoteListLoaded = true
+                                                statusBanner = false to if (list.isEmpty()) {
+                                                    "云端目录暂无备份文件"
+                                                } else {
+                                                    "已获取 ${list.size} 个云端备份"
+                                                }
+                                            },
+                                            onFailure = { e ->
+                                                val msg = e.message ?: "获取列表失败"
+                                                statusBanner = true to msg
+                                                vm.toast.value = msg
+                                            },
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("云端备份列表")
+                            }
+                        }
+
+                        // 云端备份列表展示
+                        if (remoteListLoaded) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                            Text(
+                                "云端备份列表（${remoteBackups.size}）",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            if (remoteBackups.isEmpty()) {
+                                Text(
+                                    "当前远端目录下暂无 .mlbak / .zip 备份文件。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    remoteBackups.forEach { item ->
+                                        RemoteBackupRow(
+                                            item = item,
+                                            enabled = !isBusy,
+                                            onDownloadRestore = {
+                                                val cfg = currentDavConfig()
+                                                busyMessage = "正在下载 ${item.name}…"
+                                                statusBanner = null
+                                                scope.launch {
+                                                    val dlRes = WebDavClient.downloadBytes(
+                                                        config = cfg,
+                                                        remoteFileName = item.name,
+                                                        proxyUrl = settings.globalProxyUrl,
+                                                    )
+                                                    busyMessage = null
+                                                    dlRes.fold(
+                                                        onSuccess = { bytes ->
+                                                            val enc = BackupManager.isEncrypted(bytes)
+                                                            val zip = BackupManager.isPlainZip(bytes)
+                                                            if (!enc && !zip) {
+                                                                val msg = "云端文件不是有效的码灵助手备份：${item.name}"
+                                                                statusBanner = true to msg
+                                                                vm.toast.value = msg
+                                                            } else {
+                                                                restorePasswordInput = if (enc) localPassword else ""
+                                                                restorePasswordVisible = false
+                                                                pendingRestore = PendingRestorePayload(
+                                                                    sourceLabel = "云端备份 ${item.name}（${formatBackupBytes(bytes.size.toLong())}）",
+                                                                    bytes = bytes,
+                                                                    encrypted = enc,
+                                                                )
+                                                            }
+                                                        },
+                                                        onFailure = { e ->
+                                                            val msg = e.message ?: "下载失败"
+                                                            statusBanner = true to msg
+                                                            vm.toast.value = msg
+                                                        },
+                                                    )
+                                                }
+                                            },
+                                            onDelete = { deletingRemoteItem = item },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+
+    // 导入 / 下载恢复确认对话框（加密备份自动要求输入解密密码）
+    pendingRestore?.let { payload ->
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) pendingRestore = null },
+            title = { Text(if (payload.encrypted) "解密并恢复备份" else "确认恢复备份") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "来源：${payload.sourceLabel}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "恢复操作将覆盖当前设备上的设置、会话、长期记忆、角色卡、技能与插件数据（如备份失败会自动回滚保护原数据）。确定继续吗？",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (payload.encrypted) {
+                        OutlinedTextField(
+                            value = restorePasswordInput,
+                            onValueChange = { restorePasswordInput = it },
+                            label = { Text("解密密码") },
+                            placeholder = { Text("请输入打包时设置的加密密码") },
+                            singleLine = true,
+                            visualTransformation = if (restorePasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { restorePasswordVisible = !restorePasswordVisible }) {
+                                    Icon(
+                                        if (restorePasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (restorePasswordVisible) "隐藏密码" else "显示密码",
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy && (!payload.encrypted || restorePasswordInput.isNotEmpty()),
+                    onClick = {
+                        executeRestore(
+                            payload = payload,
+                            password = if (payload.encrypted) restorePasswordInput else null,
+                        )
+                    },
+                ) {
+                    Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("确认恢复")
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !isBusy, onClick = { pendingRestore = null }) { Text("取消") }
+            },
+        )
+    }
+
+    // 删除云端备份确认对话框
+    deletingRemoteItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { deletingRemoteItem = null },
+            title = { Text("删除云端备份") },
+            text = { Text("确定从 WebDAV 服务器删除「${item.name}」吗？此操作不可撤销。") },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    onClick = {
+                        val cfg = currentDavConfig()
+                        deletingRemoteItem = null
+                        busyMessage = "正在删除云端备份 ${item.name}…"
+                        scope.launch {
+                            val delRes = WebDavClient.deleteBackup(cfg, item.name, settings.globalProxyUrl)
+                            if (delRes.isSuccess) {
+                                remoteBackups = remoteBackups.filterNot { it.name == item.name }
+                                vm.toast.value = "已删除云端备份：${item.name}"
+                            } else {
+                                vm.toast.value = delRes.exceptionOrNull()?.message ?: "删除失败"
+                            }
+                            busyMessage = null
+                        }
+                    },
+                ) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingRemoteItem = null }) { Text("取消") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun RemoteBackupRow(
+    item: RemoteBackupItem,
+    enabled: Boolean,
+    onDownloadRestore: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (item.encrypted) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    },
+                ) {
+                    Text(
+                        text = if (item.encrypted) "加密" else "明文",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (item.encrypted) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = buildString {
+                        append(formatBackupBytes(item.sizeBytes))
+                        if (item.lastModified.isNotBlank()) {
+                            append(" · ").append(item.lastModified)
+                        }
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    enabled = enabled,
+                    onClick = onDownloadRestore,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("下载恢复", style = MaterialTheme.typography.labelMedium)
+                }
+                IconButton(
+                    enabled = enabled,
+                    onClick = onDelete,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = "删除云端备份",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun readUriBytesCapped(context: Context, uri: Uri, maxBytes: Long): Result<ByteArray> = runCatching {
+    context.contentResolver.openInputStream(uri)?.use { ins ->
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = ins.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw SecurityException("所选备份文件超过安全限制（最大 ${maxBytes / (1024 * 1024)}MB）")
+            }
+            out.write(buf, 0, n)
+        }
+        out.toByteArray()
+    } ?: error("无法打开所选文件")
+}
+
+private fun formatBackupBytes(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+}

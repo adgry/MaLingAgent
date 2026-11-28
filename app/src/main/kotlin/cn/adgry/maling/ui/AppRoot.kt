@@ -124,7 +124,7 @@ fun AppRoot(vm: AppViewModel) {
                         if (!nav.popBackStack()) navigateToRoute("chat")
                     }
                     "terminal" -> runCatching { nav.navigate("terminal") { launchSingleTop = true } }
-                    "stats", "about", "skills", "theme", "tools", "prompt", "proxy" -> {
+                    "stats", "about", "skills", "theme", "tools", "prompt", "proxy", "memory", "backup" -> {
                         vm.settingsPageRequest.value = req
                         navigateToRoute("settings")
                     }

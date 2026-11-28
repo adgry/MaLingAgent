@@ -1,0 +1,235 @@
+package cn.adgry.maling.data
+
+import android.content.Context
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/** 单条长期记忆（对应 filesDir/memory/<key>.md） */
+data class MemoryEntry(
+    val key: String,
+    val content: String,
+    val sizeBytes: Long,
+    val updatedAt: Long,
+)
+
+/**
+ * 长期记忆仓库：与 BuiltinTools(memory_save / memory_read) 和 AgentEngine(loadMemoryContext)
+ * 共用同一目录 `filesDir/memory/<key>.md`，支持安全键名校验、原子落盘、检索与 Markdown 导出。
+ */
+class MemoryRepo(private val dir: File) {
+
+    constructor(context: Context) : this(File(context.filesDir, "memory"))
+
+    private val lock = ReentrantLock()
+
+    val rootDir: File get() = dir
+
+    /** 列出全部有效记忆条目，按最近更新倒序、键名升序排列（与 AgentEngine 自动注入顺序一致） */
+    fun list(): List<MemoryEntry> = lock.withLock {
+        if (!dir.isDirectory) return emptyList()
+        dir.listFiles { f ->
+            f.isFile && f.extension.equals("md", ignoreCase = true) && !f.name.startsWith(".")
+        }?.mapNotNull { file ->
+            val key = file.nameWithoutExtension
+            if (validateKey(key).isFailure) return@mapNotNull null
+            runCatching {
+                val content = file.readText(Charsets.UTF_8)
+                MemoryEntry(
+                    key = key,
+                    content = content,
+                    sizeBytes = file.length(),
+                    updatedAt = file.lastModified(),
+                )
+            }.getOrNull()
+        }?.sortedWith(compareByDescending<MemoryEntry> { it.updatedAt }.thenBy { it.key })
+            ?: emptyList()
+    }
+
+    /** 读取指定键名的记忆条目；键名非法或不存在时安全返回 null */
+    fun read(key: String): MemoryEntry? = lock.withLock {
+        val file = resolveFile(key).getOrNull() ?: return null
+        if (!file.isFile) return null
+        runCatching {
+            MemoryEntry(
+                key = file.nameWithoutExtension,
+                content = file.readText(Charsets.UTF_8),
+                sizeBytes = file.length(),
+                updatedAt = file.lastModified(),
+            )
+        }.getOrNull()
+    }
+
+    /** 保存或更新记忆条目（原子写盘） */
+    fun save(key: String, content: String): Result<MemoryEntry> = lock.withLock {
+        runCatching {
+            val safeKey = validateKey(key).getOrThrow()
+            dir.mkdirs()
+            val target = resolveFile(safeKey).getOrThrow()
+            atomicWrite(target, content)
+            MemoryEntry(
+                key = safeKey,
+                content = content,
+                sizeBytes = target.length(),
+                updatedAt = target.lastModified(),
+            )
+        }
+    }
+
+    /** 重命名记忆条目（目标键已存在时拒绝覆盖以防误删） */
+    fun rename(oldKey: String, newKey: String): Result<MemoryEntry> = lock.withLock {
+        runCatching {
+            val safeOld = validateKey(oldKey).getOrThrow()
+            val safeNew = validateKey(newKey).getOrThrow()
+            val oldFile = resolveFile(safeOld).getOrThrow()
+            if (!oldFile.isFile) {
+                throw IllegalArgumentException("原记忆不存在：$safeOld")
+            }
+            if (safeOld == safeNew) {
+                return@runCatching MemoryEntry(
+                    key = safeOld,
+                    content = oldFile.readText(Charsets.UTF_8),
+                    sizeBytes = oldFile.length(),
+                    updatedAt = oldFile.lastModified(),
+                )
+            }
+            val newFile = resolveFile(safeNew).getOrThrow()
+            val sameCanonical = runCatching { oldFile.canonicalFile == newFile.canonicalFile }.getOrDefault(false)
+            if (!sameCanonical && newFile.exists()) {
+                throw IllegalArgumentException("目标记忆键已存在：$safeNew")
+            }
+            val content = oldFile.readText(Charsets.UTF_8)
+            if (sameCanonical) {
+                // 大小写敏感转换（兼容 macOS/部分不区分大小写文件系统）
+                val tmp = File(dir, ".rename_${UUID.randomUUID().toString().take(8)}.tmp")
+                try {
+                    if (!oldFile.renameTo(tmp) || !tmp.renameTo(newFile)) {
+                        atomicWrite(newFile, content)
+                    }
+                } finally {
+                    if (tmp.exists()) tmp.delete()
+                }
+            } else {
+                atomicWrite(newFile, content)
+                oldFile.delete()
+            }
+            MemoryEntry(
+                key = safeNew,
+                content = content,
+                sizeBytes = newFile.length(),
+                updatedAt = newFile.lastModified(),
+            )
+        }
+    }
+
+    /** 删除指定键名的记忆条目 */
+    fun delete(key: String): Boolean = lock.withLock {
+        val file = resolveFile(key).getOrNull() ?: return false
+        if (!file.isFile) return false
+        runCatching { file.delete() }.getOrDefault(false)
+    }
+
+    /** 按键名或正文模糊搜索记忆条目（大小写不敏感） */
+    fun search(query: String): List<MemoryEntry> {
+        val q = query.trim()
+        val all = list()
+        if (q.isEmpty()) return all
+        return all.filter { entry ->
+            entry.key.contains(q, ignoreCase = true) || entry.content.contains(q, ignoreCase = true)
+        }
+    }
+
+    /** 统计当前全部有效记忆文件总字节数 */
+    fun totalBytes(): Long = lock.withLock {
+        if (!dir.isDirectory) return 0L
+        dir.listFiles { f ->
+            f.isFile && f.extension.equals("md", ignoreCase = true) && !f.name.startsWith(".")
+        }?.sumOf { file ->
+            if (validateKey(file.nameWithoutExtension).isSuccess) file.length() else 0L
+        } ?: 0L
+    }
+
+    /** 导出全部记忆为单份可读 Markdown 文档 */
+    fun exportMarkdown(nowMs: Long = System.currentTimeMillis()): String {
+        val entries = list()
+        val total = entries.sumOf { it.sizeBytes }
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+        return buildString {
+            append("# 码灵助手 · 长期记忆库导出\n\n")
+            append("> 导出时间：").append(fmt.format(Date(nowMs)))
+            append(" · 共 ").append(entries.size).append(" 条 · 总计 ").append(total).append(" B\n\n")
+            if (entries.isEmpty()) {
+                append("（当前暂无长期记忆条目）\n")
+            } else {
+                entries.forEachIndexed { idx, entry ->
+                    append("## ").append(entry.key).append("\n\n")
+                    append("> 更新于 ").append(fmt.format(Date(entry.updatedAt)))
+                    append(" · ").append(entry.sizeBytes).append(" B\n\n")
+                    append(entry.content.trimEnd()).append("\n")
+                    if (idx < entries.lastIndex) {
+                        append("\n---\n\n")
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun resolveFile(rawKey: String?): Result<File> {
+        val safeKey = validateKey(rawKey).getOrElse { return Result.failure(it) }
+        val baseCanon = runCatching { dir.canonicalFile }.getOrDefault(dir.absoluteFile)
+        val target = File(baseCanon, "$safeKey.md")
+        val targetCanon = runCatching { target.canonicalFile }.getOrDefault(target.absoluteFile)
+        val basePath = baseCanon.path.trimEnd(File.separatorChar)
+        val inside = targetCanon.path.startsWith(basePath + File.separator) && targetCanon != baseCanon
+        if (!inside) {
+            return Result.failure(IllegalArgumentException("记忆文件路径越界"))
+        }
+        return Result.success(targetCanon)
+    }
+
+    private fun atomicWrite(target: File, content: String) {
+        val parent = target.parentFile?.apply { mkdirs() } ?: dir
+        val tmp = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            tmp.outputStream().use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(target)) {
+                target.writeText(content, Charsets.UTF_8)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    companion object {
+        const val MAX_KEY_LEN = 128
+        const val INJECT_BUDGET_BYTES = 4096
+
+        private val MEMORY_KEY_REGEX = Regex("^[a-zA-Z0-9._\\u4e00-\\u9fff-]+$")
+
+        /** 校验记忆键名：仅允许字母/数字/中文及 . _ -，禁止路径分隔符、..、前导点与超长键名 */
+        fun validateKey(rawKey: String?): Result<String> {
+            val key = rawKey?.trim() ?: return Result.failure(IllegalArgumentException("记忆键名不能为空"))
+            if (key.isEmpty()) return Result.failure(IllegalArgumentException("记忆键名不能为空"))
+            if (key.length > MAX_KEY_LEN) {
+                return Result.failure(IllegalArgumentException("记忆键名长度不能超过 $MAX_KEY_LEN 字符"))
+            }
+            if (key == "." || key == ".." || key.startsWith(".") || key.contains("..") ||
+                key.contains('/') || key.contains('\\') || key.contains('\u0000')
+            ) {
+                return Result.failure(IllegalArgumentException("记忆键名不能以点开头或包含路径分隔符、.."))
+            }
+            if (!MEMORY_KEY_REGEX.matches(key)) {
+                return Result.failure(IllegalArgumentException("记忆键名仅允许字母、数字、中文及 . _ -"))
+            }
+            return Result.success(key)
+        }
+    }
+}

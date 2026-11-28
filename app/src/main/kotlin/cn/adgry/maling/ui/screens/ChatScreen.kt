@@ -15,6 +15,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,6 +60,7 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
@@ -67,17 +69,21 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Dvr
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FormatQuote
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
@@ -86,6 +92,8 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Toc
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -130,8 +138,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -141,6 +150,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -155,6 +166,7 @@ import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.CharacterCard
 import cn.adgry.maling.data.CharacterRepo
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.FileCheckpoint
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.PromptTemplate
 import cn.adgry.maling.data.SkillRepo
@@ -169,6 +181,7 @@ import cn.adgry.maling.m3l.LocalCodeTheme
 import cn.adgry.maling.m3l.LocalMarkdownRendererTheme
 import cn.adgry.maling.m3l.MarkdownRendererTheme
 import cn.adgry.maling.m3l.MixedMarkdownLatex
+import cn.adgry.maling.preview.DiagramPreviewRenderer
 import cn.adgry.maling.preview.WorkspaceFileDetector
 import cn.adgry.maling.provider.ModelKind
 import cn.adgry.maling.provider.ModelMeta
@@ -177,16 +190,25 @@ import cn.adgry.maling.theme.FlexFonts
 import cn.adgry.maling.ui.components.ApprovalCard
 import cn.adgry.maling.ui.components.Avatar
 import cn.adgry.maling.ui.components.ChatAttachment
+import cn.adgry.maling.ui.components.CheckpointDiffDialog
+import cn.adgry.maling.ui.components.CheckpointHistorySheet
 import cn.adgry.maling.ui.components.ClaudeSpark
+import cn.adgry.maling.ui.components.CodeRunResultSheet
+import cn.adgry.maling.ui.components.DiagramPreviewDialog
 import cn.adgry.maling.ui.components.FilePreviewDialog
 import cn.adgry.maling.ui.components.InputBar
 import cn.adgry.maling.ui.components.ModelLogo
+import cn.adgry.maling.ui.components.SessionOutlineSheet
 import cn.adgry.maling.ui.components.ToolCard
+import cn.adgry.maling.ui.components.ToolExecutionTimelineCard
 import cn.adgry.maling.ui.components.UserBubble
 import cn.adgry.maling.ui.components.WorkspaceFileChips
+import cn.adgry.maling.ui.components.stripMarkdownSnippet
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.ChatDraftBridge
 import cn.adgry.maling.util.CrashHandler
+import cn.adgry.maling.util.Haptics
+import cn.adgry.maling.util.ModelPricing
 import cn.adgry.maling.util.TtsSpeaker
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
@@ -246,7 +268,9 @@ private val BUILTIN_PROMPT_TEMPLATES = listOf(
 @Composable
 fun ChatScreen(vm: AppViewModel) {
     val context = LocalContext.current
+    val view = LocalView.current
     val clipboard = LocalClipboardManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
 
     val session by vm.activeSession.collectAsState()
@@ -255,6 +279,9 @@ fun ChatScreen(vm: AppViewModel) {
     val isRunning by vm.isRunning.collectAsState()
     val pendingApproval by vm.pendingApproval.collectAsState()
     val pendingDraft by ChatDraftBridge.pending.collectAsState()
+    val lastRunFailure by vm.lastRunFailure.collectAsState()
+    val retryStatus by vm.retryStatus.collectAsState()
+    val checkpoints by vm.checkpoints.collectAsState()
 
     LaunchedEffect(settings.theme.codeTheme) {
         CodeThemeHolder.current = settings.theme.codeTheme
@@ -262,9 +289,13 @@ fun ChatScreen(vm: AppViewModel) {
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val listState = rememberLazyListState()
+    val searchFocusRequester = remember { FocusRequester() }
 
     var input by remember { mutableStateOf("") }
     var attachments by remember { mutableStateOf<List<ChatAttachment>>(emptyList()) }
+    var draftLoadedSessionId by remember { mutableStateOf<String?>(null) }
+    var draftSessionIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
     var showReasoningBar by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
     var regenModelTargetMsgId by remember { mutableStateOf<String?>(null) }
@@ -272,6 +303,9 @@ fun ChatScreen(vm: AppViewModel) {
     var showTemplates by remember { mutableStateOf(false) }
     var showSessionSettings by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
+    var showOutline by remember { mutableStateOf(false) }
+    var showCheckpointSheet by remember { mutableStateOf(false) }
+    var inspectingCheckpoint by remember { mutableStateOf<Triple<FileCheckpoint, String, String>?>(null) }
     var showInChatSearch by remember { mutableStateOf(false) }
     var inChatQuery by remember { mutableStateOf("") }
     var activeMatchIdx by remember { mutableIntStateOf(0) }
@@ -281,7 +315,10 @@ fun ChatScreen(vm: AppViewModel) {
     var editingMsg by remember { mutableStateOf<Message?>(null) }
     var selectTextContent by remember { mutableStateOf<String?>(null) }
     var previewHtml by remember { mutableStateOf<String?>(null) }
+    var previewDiagram by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var runCodeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var previewFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
 
     var drawerQuery by remember { mutableStateOf("") }
     var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
@@ -298,22 +335,98 @@ fun ChatScreen(vm: AppViewModel) {
         onDispose { ttsSpeaker.shutdown() }
     }
 
-    // 异步加载技能列表（避免主线程 I/O）
+    // W4-8 语义触觉反馈：事件边界触发（审批弹窗 / 轮次成功完成 / 失败错误）
+    var prevRunning by remember { mutableStateOf(false) }
+    LaunchedEffect(isRunning) {
+        if (prevRunning && !isRunning && lastRunFailure == null) {
+            Haptics.confirm(view)
+        }
+        prevRunning = isRunning
+    }
+    LaunchedEffect(pendingApproval?.first?.toolCall?.id) {
+        if (pendingApproval != null) Haptics.longPress(view)
+    }
+    LaunchedEffect(lastRunFailure?.sessionId, lastRunFailure?.reason) {
+        if (lastRunFailure != null) Haptics.reject(view)
+    }
+
+    // 异步加载技能列表与草稿索引
     val installedSkills by produceState<List<SkillRepo.Skill>>(initialValue = emptyList(), context) {
         value = withContext(Dispatchers.IO) {
             runCatching { SkillRepo(context).list() }.getOrDefault(emptyList())
+        }
+    }
+    LaunchedEffect(drawerState.isOpen) {
+        if (drawerState.isOpen) {
+            draftSessionIds = withContext(Dispatchers.IO) {
+                runCatching { vm.draftRepo.draftSessionIds() }.getOrDefault(emptySet())
+            }
+        }
+    }
+
+    // W4-7 每会话草稿自动加载与 400ms 防抖自动持久化
+    LaunchedEffect(session?.id) {
+        val sid = session?.id ?: return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) { runCatching { vm.draftRepo.load(sid) }.getOrNull() }
+        if (ChatDraftBridge.pending.value == null) {
+            input = loaded?.text.orEmpty()
+            val resolvedAtt = if (loaded != null && loaded.attachedRelPaths.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    loaded.attachedRelPaths.mapNotNull { rel ->
+                        val f = vm.workspaceRepo.resolve(rel)
+                        if (f.exists() && f.isFile) {
+                            ChatAttachment(
+                                label = f.name,
+                                relPath = rel,
+                                file = f,
+                                isImage = f.extension.lowercase() in IMAGE_EXTENSIONS,
+                            )
+                        } else null
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            attachments = resolvedAtt
+        }
+        draftLoadedSessionId = sid
+    }
+
+    LaunchedEffect(draftLoadedSessionId, input, attachments) {
+        val sid = session?.id ?: return@LaunchedEffect
+        if (draftLoadedSessionId != sid) return@LaunchedEffect
+        delay(400L)
+        val rels = attachments.map { it.relPath }
+        val updatedIds = withContext(Dispatchers.IO) {
+            runCatching {
+                if (input.isBlank() && rels.isEmpty()) vm.draftRepo.clear(sid)
+                else vm.draftRepo.save(sid, input, rels)
+                vm.draftRepo.draftSessionIds()
+            }.getOrDefault(draftSessionIds)
+        }
+        draftSessionIds = updatedIds
+    }
+
+    // #41 P2 #9：打开页内搜索条时自动聚焦并唤起输入法
+    LaunchedEffect(showInChatSearch) {
+        if (showInChatSearch) {
+            delay(80L)
+            runCatching {
+                searchFocusRequester.requestFocus()
+                keyboardController?.show()
+            }
         }
     }
 
     // 删除会话 Undo 提示 6 秒后自动消失
     LaunchedEffect(deletedSessionForUndo?.id) {
         if (deletedSessionForUndo != null) {
-            delay(6000)
+            delay(6000L)
             deletedSessionForUndo = null
         }
     }
 
-    // 通用导入 helper（全部在 IO 线程执行，带错误提示与可视化附件）
+    // 通用导入 helper（全部在 IO 线程执行）
     fun importExternalUri(uri: Uri) {
         scope.launch {
             val res = withContext(Dispatchers.IO) { vm.workspaceRepo.import(uri) }
@@ -326,10 +439,46 @@ fun ChatScreen(vm: AppViewModel) {
                     isImage = isImg,
                 )
                 attachments = (attachments.filterNot { it.relPath == item.relPath } + item)
+                Haptics.confirm(view)
                 vm.toast.value = "已添加附件：${entry.name}"
             }.onFailure { err ->
+                Haptics.reject(view)
                 vm.toast.value = "导入附件失败：${err.message ?: "无法读取文件"}"
             }
+        }
+    }
+
+    // W4-5 零权限系统相机拍照（TakePicture + FileProvider，无需 CAMERA 权限）
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { captured ->
+        val tmpPhoto = pendingCameraFile
+        pendingCameraFile = null
+        if (captured && tmpPhoto != null && tmpPhoto.exists() && tmpPhoto.length() > 0L) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                        val dest = File(vm.workspaceRepo.root, "camera_$stamp.jpg")
+                        tmpPhoto.copyTo(dest, overwrite = true)
+                        tmpPhoto.delete()
+                        ChatAttachment(
+                            label = dest.name,
+                            relPath = dest.relativeTo(vm.workspaceRepo.root).invariantSeparatorsPath,
+                            file = dest,
+                            isImage = true,
+                        )
+                    }
+                }
+                res.onSuccess { att ->
+                    attachments = (attachments.filterNot { it.relPath == att.relPath } + att)
+                    Haptics.confirm(view)
+                    vm.toast.value = "已添加拍照图片：${att.label}"
+                }.onFailure { err ->
+                    Haptics.reject(view)
+                    vm.toast.value = "保存照片失败：${err.message}"
+                }
+            }
+        } else {
+            tmpPhoto?.delete()
         }
     }
 
@@ -340,7 +489,19 @@ fun ChatScreen(vm: AppViewModel) {
         if (uri != null) importExternalUri(uri)
     }
 
-    // 统一发送入口：先校验命令与提供商，杜绝无提供商时生成空转用户气泡
+    // W4-6 引用回复辅助：提取干净摘要并以 Markdown 引用块插入输入框
+    fun quoteMessageIntoComposer(raw: String) {
+        val snippet = stripMarkdownSnippet(raw, maxLen = 180)
+        if (snippet.isBlank()) {
+            vm.toast.value = "该消息无可引用的文本"
+            return
+        }
+        val quoteBlock = "> $snippet\n\n"
+        input = if (input.isBlank()) quoteBlock else "$quoteBlock$input"
+        Haptics.tick(view)
+    }
+
+    // 统一发送入口：校验命令与提供商、清空当前会话持久化草稿
     fun submitCurrentDraft(overrideText: String? = null, overrideAttachments: List<ChatAttachment>? = null) {
         val rawText = (overrideText ?: input).trim()
         val curAttachments = overrideAttachments ?: attachments
@@ -357,12 +518,14 @@ fun ChatScreen(vm: AppViewModel) {
                 currentSettings = settings,
             )
             if (handled) {
+                Haptics.tick(view)
                 input = ""
                 return
             }
         }
 
         if (!SlashCommands.hasAvailableProvider(settings, session)) {
+            Haptics.reject(view)
             vm.toast.value = "未配置可用 API 提供商或模型，请先到「提供商」页配置"
             return
         }
@@ -381,9 +544,23 @@ fun ChatScreen(vm: AppViewModel) {
         }.trim()
 
         if (finalPayload.isBlank()) return
+        Haptics.tick(view)
+        vm.clearLastRunFailure()
         vm.send(finalPayload)
         input = ""
         attachments = emptyList()
+        val sid = session?.id
+        if (sid != null) {
+            scope.launch {
+                val ids = withContext(Dispatchers.IO) {
+                    runCatching {
+                        vm.draftRepo.clear(sid)
+                        vm.draftRepo.draftSessionIds()
+                    }.getOrDefault(draftSessionIds - sid)
+                }
+                draftSessionIds = ids
+            }
+        }
     }
 
     // 消费来自系统分享 / 划词菜单 / 工作区「发到对话」的草稿负载
@@ -453,12 +630,11 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // 启动时检查上次崩溃报告（IO 线程）
     LaunchedEffect(Unit) {
         crashReport = withContext(Dispatchers.IO) { CrashHandler.latestReport(context) }
     }
 
-    // Android 16 系统返回键分级拦截（后注册优先生效：抽屉 > 页内搜索 > 推理栏）
+    // Android 16 系统返回键分级拦截（抽屉 > 页内搜索 > 推理栏）
     BackHandler(enabled = showReasoningBar) { showReasoningBar = false }
     BackHandler(enabled = showInChatSearch) {
         showInChatSearch = false
@@ -505,7 +681,6 @@ fun ChatScreen(vm: AppViewModel) {
     }
     var autoFollow by remember(sessionKey) { mutableStateOf(true) }
 
-    // 切换会话时恢复上次滚动位置
     LaunchedEffect(sessionKey) {
         val saved = vm.chatScrollMap[sessionKey] ?: -1
         if (saved in messages.indices) {
@@ -517,7 +692,6 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // 使用 snapshotFlow 记录滚动位置与手动上滑状态，绝不在组合期直接读 firstVisibleItemIndex
     LaunchedEffect(listState, sessionKey) {
         snapshotFlow { Triple(listState.firstVisibleItemIndex, listState.isScrollInProgress, nearBottom) }
             .collect { (firstIdx, dragging, atBottom) ->
@@ -564,7 +738,7 @@ fun ChatScreen(vm: AppViewModel) {
     val modelLabel = curModelId.ifBlank { null }
     val modelMaxCtx = ModelRegistry.lookup(curModelId).contextLength ?: Int.MAX_VALUE
 
-    // 抽屉会话列表与当前 activeSession 实时同步（标题/置顶/预览即时一致）
+    // 抽屉会话列表与 activeSession 实时同步
     val mergedSessions = remember(sessions, session) {
         val active = session
         if (active == null) sessions
@@ -606,7 +780,6 @@ fun ChatScreen(vm: AppViewModel) {
         groups
     }
 
-    // 分享会话辅助（Markdown / JSON -> FileProvider 安全分享）
     fun shareSessionExport(targetSession: ChatSession, asJson: Boolean) {
         scope.launch {
             val content = withContext(Dispatchers.IO) {
@@ -652,56 +825,76 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // 记住代码块工具条回调，杜绝 LocalCodeBlockHeader 重组风暴
+    // 记住代码块工具条回调（接入 A3 离线 Mermaid/SVG 预览 + 沙箱运行 + HTML 预览 + 存文件 + 复制）
     val codeBlockHeader = remember(clipboard, wsRoot) {
         @Composable { block: CodeBlockContent ->
-            val lang = block.language.trim().lowercase()
+            val rawLang = block.label.ifBlank { block.language }.trim()
+            val normLang = rawLang.lowercase(Locale.ROOT)
+            val diagramKind = DiagramPreviewRenderer.normalizeDiagramKind(rawLang, block.code)
+            val isHtml = normLang == "html" || normLang == "htm"
+            val isRunnable = DiagramPreviewRenderer.isRunnableLanguage(rawLang)
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
             ) {
                 Text(
-                    block.language.ifBlank { "code" },
+                    rawLang.ifBlank { "code" },
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = Mono,
                     color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (lang == "html" || lang == "svg") {
+                if (diagramKind != null) {
                     TextButton(
-                        onClick = {
-                            previewHtml = if (lang == "svg") {
-                                "<!doctype html><html><body style='margin:0;display:flex;justify-content:center;align-items:center;min-height:100vh;background:#fff;'>${block.code}</body></html>"
-                            } else {
-                                block.code
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        onClick = { previewDiagram = diagramKind to block.code },
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                     ) {
                         Text("预览", style = MaterialTheme.typography.labelSmall)
+                    }
+                } else if (isHtml) {
+                    TextButton(
+                        onClick = { previewHtml = block.code },
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                    ) {
+                        Text("预览", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                if (isRunnable) {
+                    TextButton(
+                        onClick = { runCodeTarget = rawLang to block.code },
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                    ) {
+                        Text("运行", style = MaterialTheme.typography.labelSmall)
                     }
                 }
                 TextButton(
                     onClick = {
                         scope.launch {
-                            val ext = codeExtOf(lang)
+                            val ext = codeExtOf(normLang)
                             val fileName = "snippet_${System.currentTimeMillis() % 100000}.$ext"
-                            val ok = withContext(Dispatchers.IO) {
-                                runCatching { vm.workspaceRepo.write(fileName, block.code); true }.getOrDefault(false)
+                            val res = withContext(Dispatchers.IO) { vm.workspaceRepo.writeTextFile(fileName, block.code) }
+                            if (res.isSuccess) {
+                                Haptics.confirm(view)
+                                vm.toast.value = "已保存到工作区：$fileName"
+                            } else {
+                                vm.toast.value = "保存代码失败"
                             }
-                            vm.toast.value = if (ok) "已保存到工作区：$fileName" else "保存代码失败"
                         }
                     },
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                 ) {
                     Text("存文件", style = MaterialTheme.typography.labelSmall)
                 }
                 TextButton(
                     onClick = {
                         clipboard.setText(AnnotatedString(block.code))
+                        Haptics.tick(view)
                         vm.toast.value = "已复制代码 · ${block.code.length} 字"
                     },
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
                 ) {
                     Text("复制", style = MaterialTheme.typography.labelSmall)
                 }
@@ -757,7 +950,6 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 会话搜索框（同时匹配标题与消息正文）
                 OutlinedTextField(
                     value = drawerQuery,
                     onValueChange = { drawerQuery = it },
@@ -777,7 +969,6 @@ fun ChatScreen(vm: AppViewModel) {
                         .padding(horizontal = 14.dp, vertical = 4.dp),
                 )
 
-                // 角色卡入口
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -792,7 +983,6 @@ fun ChatScreen(vm: AppViewModel) {
                 }
                 HorizontalDivider()
 
-                // 会话列表（左对齐分组：置顶 / 今天 / 昨天 / 7 天内 / 更早）
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
@@ -823,9 +1013,11 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                             items(groupItems, key = { it.id }) { s ->
                                 val selected = s.id == session?.id
+                                val hasDraft = s.id in draftSessionIds
+                                // #41 P2 #12：清洗前导 Markdown 符号（#/*/ `/ >），避免抽屉预览露出原始井号
                                 val preview = remember(s.messages) {
-                                    s.messages.lastOrNull { it.role != "tool" && it.content.isNotBlank() }
-                                        ?.content?.replace('\n', ' ')?.trim().orEmpty()
+                                    val raw = s.messages.lastOrNull { it.role != "tool" && it.content.isNotBlank() }?.content.orEmpty()
+                                    stripMarkdownSnippet(raw, maxLen = 90)
                                 }
                                 var showItemMenu by remember(s.id) { mutableStateOf(false) }
 
@@ -842,7 +1034,10 @@ fun ChatScreen(vm: AppViewModel) {
                                                 vm.openSession(s.id)
                                                 scope.launch { drawerState.close() }
                                             },
-                                            onLongClick = { showItemMenu = true },
+                                            onLongClick = {
+                                                Haptics.longPress(view)
+                                                showItemMenu = true
+                                            },
                                         ),
                                 ) {
                                     Row(
@@ -858,6 +1053,20 @@ fun ChatScreen(vm: AppViewModel) {
                                                         Modifier.size(13.dp),
                                                         tint = MaterialTheme.colorScheme.primary,
                                                     )
+                                                    Spacer(Modifier.width(4.dp))
+                                                }
+                                                if (hasDraft) {
+                                                    Surface(
+                                                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                                                        shape = RoundedCornerShape(4.dp),
+                                                    ) {
+                                                        Text(
+                                                            "草稿",
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                                        )
+                                                    }
                                                     Spacer(Modifier.width(4.dp))
                                                 }
                                                 Text(
@@ -985,7 +1194,7 @@ fun ChatScreen(vm: AppViewModel) {
                                     fontFamily = Mono,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 140.dp),
+                                    modifier = Modifier.widthIn(max = 128.dp),
                                 )
                                 Icon(
                                     Icons.Filled.ArrowDropDown,
@@ -1006,12 +1215,19 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                     },
                     actions = {
+                        // W4-4 对话大纲入口
+                        IconButton(
+                            onClick = { showOutline = true },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(Icons.Filled.Toc, "对话大纲")
+                        }
                         IconButton(
                             onClick = {
                                 showInChatSearch = !showInChatSearch
                                 if (!showInChatSearch) inChatQuery = ""
                             },
-                            modifier = Modifier.size(40.dp),
+                            modifier = Modifier.size(36.dp),
                         ) {
                             Icon(
                                 Icons.Filled.Search,
@@ -1021,13 +1237,13 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                         IconButton(
                             onClick = { vm.navRequest.value = "workspace" },
-                            modifier = Modifier.size(40.dp),
+                            modifier = Modifier.size(36.dp),
                         ) {
                             Icon(Icons.Filled.Folder, "工作区")
                         }
                         IconButton(
                             onClick = { vm.navRequest.value = "settings" },
-                            modifier = Modifier.size(40.dp),
+                            modifier = Modifier.size(36.dp),
                         ) {
                             Icon(Icons.Filled.Settings, "设置")
                         }
@@ -1035,7 +1251,7 @@ fun ChatScreen(vm: AppViewModel) {
                         Box {
                             IconButton(
                                 onClick = { showMore = true },
-                                modifier = Modifier.size(40.dp),
+                                modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(Icons.Filled.MoreVert, "更多")
                             }
@@ -1044,6 +1260,20 @@ fun ChatScreen(vm: AppViewModel) {
                                     text = { Text("会话设置") },
                                     leadingIcon = { Icon(Icons.Filled.Tune, null) },
                                     onClick = { showMore = false; showSessionSettings = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("对话大纲") },
+                                    leadingIcon = { Icon(Icons.Filled.Toc, null) },
+                                    onClick = { showMore = false; showOutline = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("文件回滚历史") },
+                                    leadingIcon = { Icon(Icons.Filled.Restore, null) },
+                                    onClick = {
+                                        showMore = false
+                                        vm.refreshCheckpoints()
+                                        showCheckpointSheet = true
+                                    },
                                 )
                                 DropdownMenuItem(
                                     text = {
@@ -1119,7 +1349,7 @@ fun ChatScreen(vm: AppViewModel) {
                         ),
                     ),
             ) {
-                // 页内搜索条（输入关键字 + 匹配计数 + 上一条/下一条跳转）
+                // 页内搜索条（自动聚焦 + 匹配计数 + 上一条/下一条跳转）
                 if (showInChatSearch) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1135,7 +1365,7 @@ fun ChatScreen(vm: AppViewModel) {
                                 onValueChange = { inChatQuery = it },
                                 placeholder = { Text("搜索当前对话…", style = MaterialTheme.typography.bodySmall) },
                                 singleLine = true,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).focusRequester(searchFocusRequester),
                                 shape = MaterialTheme.shapes.medium,
                             )
                             Spacer(Modifier.width(6.dp))
@@ -1181,7 +1411,6 @@ fun ChatScreen(vm: AppViewModel) {
 
                 // 消息列表区 + 右下角「回到底部」悬浮按钮
                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                    // 统一在列表外提供 Markdown/代码主题（覆盖正文与 ThinkingBlockInline，杜绝 Dark/AMOLED 反差失效与重组风暴）
                     CompositionLocalProvider(
                         LocalCodeTheme provides settings.theme.codeTheme,
                         LocalCodeBlockDark provides isDarkSurface,
@@ -1218,7 +1447,10 @@ fun ChatScreen(vm: AppViewModel) {
                                                 Box(Modifier.widthIn(max = 340.dp)) {
                                                     UserBubble(
                                                         msg = msg,
-                                                        onLongClick = { selectedMsg = msg },
+                                                        onLongClick = {
+                                                            Haptics.longPress(view)
+                                                            selectedMsg = msg
+                                                        },
                                                         onPreviewFile = { previewFile = it },
                                                     )
                                                 }
@@ -1228,8 +1460,10 @@ fun ChatScreen(vm: AppViewModel) {
                                                     isSpeaking = false,
                                                     onCopy = { c ->
                                                         clipboard.setText(AnnotatedString(c))
+                                                        Haptics.tick(view)
                                                         vm.toast.value = "已复制 · ${c.length} 字"
                                                     },
+                                                    onQuote = { quoteMessageIntoComposer(msg.content) },
                                                     onEdit = { editingMsg = msg },
                                                     onResend = { vm.resendFrom(msg.id) },
                                                     onRegenerateWithModel = null,
@@ -1237,7 +1471,10 @@ fun ChatScreen(vm: AppViewModel) {
                                                     onSelectText = { selectTextContent = msg.content },
                                                     onRewind = { vm.rewindTo(msg.id) },
                                                     onSpeakToggle = null,
-                                                    onDelete = { vm.deleteMessage(msg.id) },
+                                                    onDelete = {
+                                                        Haptics.reject(view)
+                                                        vm.deleteMessage(msg.id)
+                                                    },
                                                 )
                                             }
                                             if (settings.theme.avatarEnabled && settings.theme.nickEnabled) {
@@ -1285,6 +1522,7 @@ fun ChatScreen(vm: AppViewModel) {
 
                                         "assistant" -> {
                                             val isStreamingAssistant = isRunning && idx == messages.lastIndex
+                                            val isToolOnlyTurn = msg.content.isBlank() && msg.toolCalls.isNotEmpty()
                                             Row(Modifier.fillMaxWidth()) {
                                                 if (settings.theme.avatarEnabled && settings.theme.nickEnabled) {
                                                     Column(
@@ -1327,7 +1565,21 @@ fun ChatScreen(vm: AppViewModel) {
                                                     )
                                                     Spacer(Modifier.width(6.dp))
                                                 }
-                                                Column(Modifier.weight(1f)) {
+                                                Column(
+                                                    Modifier
+                                                        .weight(1f)
+                                                        .then(
+                                                            if (isToolOnlyTurn) {
+                                                                Modifier.combinedClickable(
+                                                                    onClick = {},
+                                                                    onLongClick = {
+                                                                        Haptics.longPress(view)
+                                                                        selectedMsg = msg
+                                                                    },
+                                                                )
+                                                            } else Modifier,
+                                                        ),
+                                                ) {
                                                     if (!msg.thinking.isNullOrBlank()) {
                                                         ThinkingBlockInline(
                                                             text = msg.thinking!!,
@@ -1336,8 +1588,18 @@ fun ChatScreen(vm: AppViewModel) {
                                                             streaming = isStreamingAssistant,
                                                         )
                                                     }
+                                                    // #41 P1 #3：严格门控 ✺ 思考中… 仅在运行中末条显示；停止后显示淡雅「已停止生成」
                                                     if (msg.content.isBlank() && msg.toolCalls.isEmpty() && msg.thinking.isNullOrBlank()) {
-                                                        TypingDots()
+                                                        if (isStreamingAssistant) {
+                                                            TypingDots()
+                                                        } else {
+                                                            Text(
+                                                                "（已停止生成）",
+                                                                style = MaterialTheme.typography.bodySmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                                                modifier = Modifier.padding(vertical = 4.dp),
+                                                            )
+                                                        }
                                                     } else if (msg.content.isBlank() && msg.toolCalls.isEmpty() && !msg.thinking.isNullOrBlank()) {
                                                         if (isStreamingAssistant) {
                                                             Row(
@@ -1359,7 +1621,10 @@ fun ChatScreen(vm: AppViewModel) {
                                                                 .fillMaxWidth()
                                                                 .combinedClickable(
                                                                     onClick = {},
-                                                                    onLongClick = { selectedMsg = msg },
+                                                                    onLongClick = {
+                                                                        Haptics.longPress(view)
+                                                                        selectedMsg = msg
+                                                                    },
                                                                 ),
                                                         ) {
                                                             Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
@@ -1372,7 +1637,26 @@ fun ChatScreen(vm: AppViewModel) {
                                                         }
                                                     }
 
-                                                    msg.toolCalls.forEach { tc ->
+                                                    // W4-1：>=2 个工具调用折叠为 ToolExecutionTimelineCard；单个工具直接展示 ToolCard
+                                                    if (msg.toolCalls.size >= 2) {
+                                                        ToolExecutionTimelineCard(
+                                                            toolCalls = msg.toolCalls,
+                                                            toolResults = toolResults,
+                                                            live = isRunning,
+                                                            workspaceRoot = wsRoot,
+                                                            pendingApproval = pendingApproval,
+                                                            onAllowApproval = { always ->
+                                                                Haptics.confirm(view)
+                                                                vm.respondApproval(granted = true, always = always)
+                                                            },
+                                                            onDenyApproval = {
+                                                                Haptics.reject(view)
+                                                                vm.respondApproval(granted = false, always = false)
+                                                            },
+                                                            onPreviewFile = { previewFile = it },
+                                                        )
+                                                    } else if (msg.toolCalls.size == 1) {
+                                                        val tc = msg.toolCalls[0]
                                                         val toolMsg = toolResults[tc.id]
                                                         ToolCard(
                                                             msg = toolMsg ?: Message(
@@ -1393,9 +1677,18 @@ fun ChatScreen(vm: AppViewModel) {
                                                                 reason = pa.first.reason,
                                                                 toolName = tc.name,
                                                                 argsJson = tc.argsJson,
-                                                                onAllow = { vm.respondApproval(granted = true, always = false) },
-                                                                onAlwaysAllow = { vm.respondApproval(granted = true, always = true) },
-                                                                onDeny = { vm.respondApproval(granted = false, always = false) },
+                                                                onAllow = {
+                                                                    Haptics.confirm(view)
+                                                                    vm.respondApproval(granted = true, always = false)
+                                                                },
+                                                                onAlwaysAllow = {
+                                                                    Haptics.confirm(view)
+                                                                    vm.respondApproval(granted = true, always = true)
+                                                                },
+                                                                onDeny = {
+                                                                    Haptics.reject(view)
+                                                                    vm.respondApproval(granted = false, always = false)
+                                                                },
                                                             )
                                                         }
                                                     }
@@ -1424,17 +1717,22 @@ fun ChatScreen(vm: AppViewModel) {
                                                         )
                                                     }
 
-                                                    MessageStats(msg, session)
+                                                    if (!isToolOnlyTurn) {
+                                                        MessageStats(msg, session)
+                                                    }
 
-                                                    if (!isStreamingAssistant) {
+                                                    // #41 P1 #4：纯工具中间轮次隐藏 7 键文本操作栏，保持简洁留白（长按仍可操作）
+                                                    if (!isStreamingAssistant && !isToolOnlyTurn) {
                                                         MsgActionBar(
                                                             msg = msg,
                                                             isRunning = isRunning,
                                                             isSpeaking = speakingMsgId == msg.id,
                                                             onCopy = { c ->
                                                                 clipboard.setText(AnnotatedString(c))
+                                                                Haptics.tick(view)
                                                                 vm.toast.value = "已复制 · ${c.length} 字"
                                                             },
+                                                            onQuote = { quoteMessageIntoComposer(msg.content) },
                                                             onEdit = null,
                                                             onResend = { vm.regenerateFrom(msg.id) },
                                                             onRegenerateWithModel = {
@@ -1451,7 +1749,10 @@ fun ChatScreen(vm: AppViewModel) {
                                                                     vm.toast.value = "该消息无可朗读正文"
                                                                 }
                                                             },
-                                                            onDelete = { vm.deleteMessage(msg.id) },
+                                                            onDelete = {
+                                                                Haptics.reject(view)
+                                                                vm.deleteMessage(msg.id)
+                                                            },
                                                         )
                                                     }
                                                 }
@@ -1459,7 +1760,7 @@ fun ChatScreen(vm: AppViewModel) {
                                         }
                                     }
 
-                                    // 可逆上下文分割线（紧随 contextBoundaryMsgId 消息渲染）
+                                    // 可逆上下文分割线
                                     if (session?.contextBoundaryMsgId == msg.id) {
                                         ContextBoundaryDivider(
                                             onRestore = { vm.clearContextBoundary() },
@@ -1475,7 +1776,7 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                     }
 
-                    // 回到底部悬浮按钮（手动上滑浏览历史时出现）
+                    // 回到底部悬浮按钮
                     if (!nearBottom && messages.isNotEmpty()) {
                         SmallFloatingActionButton(
                             onClick = {
@@ -1496,7 +1797,100 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 删除会话撤销条（防止误删，一键恢复）
+                // W4-1 内联异常/中断恢复条（继续生成 / 重试本轮 / 换模型重试 / 关闭）
+                val activeFailure = lastRunFailure?.takeIf { !isRunning && (session == null || it.sessionId == session?.id) }
+                if (activeFailure != null) {
+                    val retryMsgId = activeFailure.msgId
+                        ?: messages.lastOrNull { it.role == "assistant" }?.id
+                        ?: messages.lastOrNull { it.role == "user" }?.id
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.88f),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Filled.ErrorOutline,
+                                    null,
+                                    Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    activeFailure.reason.ifBlank { "回复生成中断" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(
+                                    onClick = { vm.clearLastRunFailure() },
+                                    modifier = Modifier.size(26.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Close,
+                                        "忽略提示",
+                                        Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                if (activeFailure.hasPartialOutput) {
+                                    Button(
+                                        onClick = {
+                                            Haptics.tick(view)
+                                            vm.continueLastTurn()
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(32.dp),
+                                    ) {
+                                        Icon(Icons.Filled.PlayArrow, null, Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("继续生成", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                if (retryMsgId != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            Haptics.tick(view)
+                                            vm.clearLastRunFailure()
+                                            val target = messages.firstOrNull { it.id == retryMsgId }
+                                            if (target?.role == "user") vm.resendFrom(retryMsgId)
+                                            else vm.regenerateFrom(retryMsgId)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(32.dp),
+                                    ) {
+                                        Text("重试本轮", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            vm.clearLastRunFailure()
+                                            regenModelTargetMsgId = retryMsgId
+                                            showModelPicker = true
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(32.dp),
+                                    ) {
+                                        Text("换模型重试", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 删除会话撤销条
                 deletedSessionForUndo?.let { deleted ->
                     Surface(
                         color = MaterialTheme.colorScheme.inverseSurface,
@@ -1521,6 +1915,7 @@ fun ChatScreen(vm: AppViewModel) {
                                 onClick = {
                                     vm.restoreDeletedSession(deleted)
                                     deletedSessionForUndo = null
+                                    Haptics.confirm(view)
                                     vm.toast.value = "已恢复会话"
                                 },
                             ) {
@@ -1536,7 +1931,7 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 正在朗读控制条（语速切换 + 停止）
+                // 正在朗读控制条
                 if (speakingMsgId != null) {
                     Surface(
                         color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -1595,7 +1990,7 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 实时 Agent 执行状态胶囊（运行耗时 + 当前工具/阶段 + 一键停止）
+                // 实时 Agent 执行状态胶囊
                 if (isRunning) {
                     val lastAssistant = messages.lastOrNull { it.role == "assistant" }
                     val activeToolName = lastAssistant?.toolCalls?.lastOrNull { tc ->
@@ -1603,6 +1998,7 @@ fun ChatScreen(vm: AppViewModel) {
                         st == null || st == ToolStatus.RUNNING || st == ToolStatus.PENDING || st == ToolStatus.AWAITING_APPROVAL
                     }?.name
                     val statusLabel = when {
+                        !retryStatus.isNullOrBlank() -> retryStatus!!
                         pendingApproval != null -> "等待审批 · ${pendingApproval!!.first.toolCall.name}"
                         !activeToolName.isNullOrBlank() -> "执行工具 · $activeToolName"
                         !lastAssistant?.thinking.isNullOrBlank() && lastAssistant?.content.isNullOrBlank() -> "深度思考中"
@@ -1642,7 +2038,10 @@ fun ChatScreen(vm: AppViewModel) {
                                 color = MaterialTheme.colorScheme.error.copy(alpha = 0.9f),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(50))
-                                    .clickable { vm.stop() },
+                                    .clickable {
+                                        Haptics.tick(view)
+                                        vm.stop()
+                                    },
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1657,7 +2056,7 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 斜杠命令建议浮层（精确前缀匹配，无结果时不渲染空卡片）
+                // 斜杠命令建议浮层
                 if (input.startsWith("/") && input.length <= 32 && !input.contains(" ") && !input.contains("\n")) {
                     val cmds = remember(installedSkills) {
                         SlashCommands.definitions.map { Triple(it.name, it.desc, it.takesArg) } +
@@ -1713,7 +2112,7 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // @File 工作区文件自动补全浮层（IO 线程扫描工作区文件）
+                // @File 工作区文件自动补全浮层
                 val atMatch = remember(input) {
                     Regex("(?:^|\\s)@([^\\s@]*)$").find(input)
                 }
@@ -1766,6 +2165,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                     isImage = isImg,
                                                 )
                                                 attachments = (attachments.filterNot { it.relPath == att.relPath } + att)
+                                                Haptics.tick(view)
                                             }
                                             .padding(horizontal = 12.dp, vertical = 8.dp),
                                     ) {
@@ -1796,7 +2196,7 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 可折叠、可关闭的主界面迷你终端窗（空闲后不常驻动画，支持一键清空关闭）
+                // 可折叠、可关闭的主界面迷你终端窗
                 var showMiniTerm by remember { mutableStateOf(false) }
                 var miniTermDismissed by remember { mutableStateOf(false) }
                 val feed by TerminalFeed.lines.collectAsState()
@@ -1882,13 +2282,17 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 输入栏
+                // 输入栏（含 W4-5 长粘贴转附件 chip）
                 val ctxUsedPct = remember(messages, session?.contextOverride, curModelId) {
                     val ctxMax = (session?.contextOverride ?: 0).takeIf { it > 0 }
                         ?: ModelRegistry.lookup(curModelId).contextLength
                         ?: 128_000
                     val est = (messages.sumOf { (it.content.length / 2.5).toLong() + it.toolCalls.size * 50 }) * 100 / ctxMax
                     est.toInt().coerceIn(0, 100)
+                }
+                val isLongPaste = input.length > 2000
+                val pasteFileName = remember(isLongPaste) {
+                    "paste_${SimpleDateFormat("HHmmss", Locale.US).format(Date())}.txt"
                 }
 
                 InputBar(
@@ -1898,7 +2302,10 @@ fun ChatScreen(vm: AppViewModel) {
                         autoFollow = true
                         submitCurrentDraft()
                     },
-                    onStop = { vm.stop() },
+                    onStop = {
+                        Haptics.tick(view)
+                        vm.stop()
+                    },
                     running = isRunning,
                     modelId = curModelId,
                     modelLabel = modelLabel,
@@ -1914,6 +2321,7 @@ fun ChatScreen(vm: AppViewModel) {
                     onAttach = { showAttachSheet = true },
                     webSearch = session?.webSearch == true,
                     onToggleWebSearch = {
+                        Haptics.tick(view)
                         vm.toggleSessionFlag("webSearch")
                         val next = !(session?.webSearch == true)
                         vm.toast.value = if (next) "已开启本会话联网搜索" else "已关闭本会话联网搜索"
@@ -1924,17 +2332,73 @@ fun ChatScreen(vm: AppViewModel) {
                     },
                     onOpenTemplates = { showTemplates = true },
                     reasoningExpanded = showReasoningBar,
-                    onToggleReasoning = { showReasoningBar = !showReasoningBar },
+                    onToggleReasoning = {
+                        Haptics.tick(view)
+                        showReasoningBar = !showReasoningBar
+                    },
+                    showSavePasteChip = isLongPaste,
+                    pasteSuggestedName = pasteFileName,
+                    onSavePasteAsAttachment = {
+                        val contentToSave = input
+                        val fname = pasteFileName
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) { vm.workspaceRepo.writeTextFile(fname, contentToSave) }
+                            res.onSuccess { entry ->
+                                val att = ChatAttachment(
+                                    label = entry.name,
+                                    relPath = entry.relativePath,
+                                    file = entry.file,
+                                    isImage = false,
+                                )
+                                attachments = (attachments.filterNot { it.relPath == att.relPath } + att)
+                                input = ""
+                                Haptics.confirm(view)
+                                vm.toast.value = "已保存为附件：${entry.name}"
+                            }.onFailure { err ->
+                                Haptics.reject(view)
+                                vm.toast.value = "保存附件失败：${err.message}"
+                            }
+                        }
+                    },
                 )
             }
         }
     }
 
-    // ============ 快捷附件选择弹层（相册 / 本地文件 / 工作区文件） ============
+    // ============ 快捷附件选择弹层（零权限拍照提问 / 相册图片 / 本地文件 / 工作区文件） ============
     if (showAttachSheet) {
         ModalBottomSheet(onDismissRequest = { showAttachSheet = false }) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
                 Text("添加附件", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 10.dp))
+                AttachOptionRow(
+                    icon = Icons.Filled.CameraAlt,
+                    title = "拍照提问",
+                    subtitle = "调用系统相机拍照并自动附加到对话（无需相机权限）",
+                    onClick = {
+                        showAttachSheet = false
+                        scope.launch {
+                            val prepared = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val shareDir = File(context.cacheDir, "preview_share").apply { mkdirs() }
+                                    val tmp = File(shareDir, "cam_${System.currentTimeMillis()}.jpg")
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tmp)
+                                    tmp to uri
+                                }.getOrNull()
+                            }
+                            if (prepared != null) {
+                                pendingCameraFile = prepared.first
+                                runCatching { cameraLauncher.launch(prepared.second) }
+                                    .onFailure { err ->
+                                        prepared.first.delete()
+                                        pendingCameraFile = null
+                                        vm.toast.value = "无法启动系统相机：${err.message}"
+                                    }
+                            } else {
+                                vm.toast.value = "无法准备临时拍照文件"
+                            }
+                        }
+                    },
+                )
                 AttachOptionRow(
                     icon = Icons.Filled.Image,
                     title = "相册图片",
@@ -1966,12 +2430,106 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // ============ 提示词模板弹层（内置精选 + 用户增删改） ============
+    // ============ W4-4 对话大纲弹层 ============
+    if (showOutline) {
+        SessionOutlineSheet(
+            session = session,
+            onJumpToMessageIndex = { targetIdx ->
+                autoFollow = false
+                showOutline = false
+                Haptics.tick(view)
+                scope.launch { runCatching { listState.animateScrollToItem(targetIdx) } }
+            },
+            onDismiss = { showOutline = false },
+        )
+    }
+
+    // ============ A5 文件变更回滚历史 & Diff 弹窗 ============
+    if (showCheckpointSheet) {
+        CheckpointHistorySheet(
+            checkpoints = checkpoints,
+            onInspect = { cp ->
+                scope.launch {
+                    val (beforeText, afterText) = withContext(Dispatchers.IO) {
+                        val before = vm.checkpointRepo.readBeforeContent(cp.id).orEmpty()
+                        val curFile = vm.workspaceRepo.resolve(cp.relPath)
+                        val after = if (curFile.isFile) runCatching { curFile.readText() }.getOrDefault("") else ""
+                        before to after
+                    }
+                    inspectingCheckpoint = Triple(cp, beforeText, afterText)
+                }
+            },
+            onClearAll = {
+                vm.clearCheckpoints()
+                Haptics.tick(view)
+            },
+            onDismiss = { showCheckpointSheet = false },
+        )
+    }
+
+    inspectingCheckpoint?.let { (cp, beforeText, afterText) ->
+        CheckpointDiffDialog(
+            checkpoint = cp,
+            beforeText = beforeText,
+            afterText = afterText,
+            onRollback = {
+                vm.rollbackCheckpoint(cp.id)
+                Haptics.confirm(view)
+                inspectingCheckpoint = null
+                showCheckpointSheet = false
+            },
+            onDismiss = { inspectingCheckpoint = null },
+        )
+    }
+
+    // ============ A3 离线 Mermaid / SVG 图表预览弹窗 ============
+    previewDiagram?.let { (kind, source) ->
+        DiagramPreviewDialog(
+            kind = kind,
+            source = source,
+            darkTheme = isDarkSurface,
+            onSaveSvgOrHtml = { fileName, content ->
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) { vm.workspaceRepo.writeTextFile(fileName, content) }
+                    if (res.isSuccess) {
+                        Haptics.confirm(view)
+                        vm.toast.value = "已保存到工作区：$fileName"
+                    } else {
+                        vm.toast.value = "保存失败：${res.exceptionOrNull()?.message}"
+                    }
+                }
+            },
+            onDismiss = { previewDiagram = null },
+        )
+    }
+
+    // ============ A3 交互式沙箱代码运行抽屉 ============
+    runCodeTarget?.let { (lang, code) ->
+        CodeRunResultSheet(
+            language = lang,
+            code = code,
+            onSaveOutputToWorkspace = { suggestedName, outputText ->
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) { vm.workspaceRepo.writeTextFile(suggestedName, outputText) }
+                    if (res.isSuccess) {
+                        Haptics.confirm(view)
+                        vm.toast.value = "输出已保存：$suggestedName"
+                    } else {
+                        vm.toast.value = "保存输出失败：${res.exceptionOrNull()?.message}"
+                    }
+                }
+            },
+            onDismiss = { runCodeTarget = null },
+        )
+    }
+
+    // ============ 提示词模板弹层 ============
     if (showTemplates) {
         PromptTemplatesSheet(
             userTemplates = settings.promptTemplates,
             onInsert = { tpl ->
                 input = if (input.isBlank()) tpl.content else "$input\n${tpl.content}"
+                Haptics.tick(view)
                 showTemplates = false
             },
             onSaveUserTemplates = { updated -> vm.savePromptTemplates(updated) },
@@ -1979,7 +2537,7 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ 会话设置弹层（系统提示词 / Temperature / Top-P / Max Tokens / 上下文起点） ============
+    // ============ 会话设置弹层 ============
     if (showSessionSettings) {
         SessionSettingsSheet(
             session = session,
@@ -1991,6 +2549,7 @@ fun ChatScreen(vm: AppViewModel) {
                     systemPrompt = sysPrompt,
                     clearSystemPrompt = clearSys,
                 )
+                Haptics.confirm(view)
                 vm.toast.value = "会话参数已保存"
                 showSessionSettings = false
             },
@@ -2006,7 +2565,7 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ 角色卡 BottomSheet（IO 刷新 + Coil 头像 + Edit 图标 + 可滚动 LazyColumn） ============
+    // ============ 角色卡 BottomSheet ============
     if (showCharacters) {
         CharacterSheet(
             vm = vm,
@@ -2094,7 +2653,6 @@ fun ChatScreen(vm: AppViewModel) {
                                     val selected = regenTarget == null && session?.modelId == m && session?.providerId == p.id
                                     val meta = ModelRegistry.lookup(m)
 
-                                    // 外层 Column：标题行在上，选中模型的全宽上下文 FlowRow 在下（杜绝挤压）
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -2110,6 +2668,7 @@ fun ChatScreen(vm: AppViewModel) {
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clickable {
+                                                    Haptics.tick(view)
                                                     if (regenTarget != null) {
                                                         vm.regenerateWithModel(regenTarget, p.id, m)
                                                     } else {
@@ -2181,7 +2740,6 @@ fun ChatScreen(vm: AppViewModel) {
                                             }
                                         }
 
-                                        // 选中模型的上下文窗口选择：全宽 FlowRow，自定义未知模型显示「默认」而非 2097151k
                                         if (selected) {
                                             val modelMax = meta.contextLength ?: Int.MAX_VALUE
                                             val defaultLabel = meta.contextLength?.let { "默认(${it / 1024}k)" } ?: "默认"
@@ -2238,6 +2796,7 @@ fun ChatScreen(vm: AppViewModel) {
 
     // ============ 消息长按完整操作弹层 ============
     selectedMsg?.let { sm ->
+        val hasText = sm.content.isNotBlank()
         ModalBottomSheet(onDismissRequest = { selectedMsg = null }) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
                 Text(
@@ -2246,7 +2805,7 @@ fun ChatScreen(vm: AppViewModel) {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    sm.content.take(140).ifBlank { "（无文本内容）" },
+                    sm.content.take(140).ifBlank { if (sm.toolCalls.isNotEmpty()) "（工具执行轮次）" else "（无文本内容）" },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 3,
@@ -2255,14 +2814,21 @@ fun ChatScreen(vm: AppViewModel) {
                 Spacer(Modifier.height(10.dp))
                 HorizontalDivider()
 
-                SheetActionItem(Icons.Filled.ContentCopy, "复制全文") {
-                    clipboard.setText(AnnotatedString(sm.content))
-                    vm.toast.value = "已复制 · ${sm.content.length} 字"
-                    selectedMsg = null
-                }
-                SheetActionItem(Icons.Filled.SelectAll, "自由选词复制") {
-                    selectTextContent = sm.content
-                    selectedMsg = null
+                if (hasText) {
+                    SheetActionItem(Icons.Filled.ContentCopy, "复制全文") {
+                        clipboard.setText(AnnotatedString(sm.content))
+                        Haptics.tick(view)
+                        vm.toast.value = "已复制 · ${sm.content.length} 字"
+                        selectedMsg = null
+                    }
+                    SheetActionItem(Icons.Filled.FormatQuote, "引用回复") {
+                        quoteMessageIntoComposer(sm.content)
+                        selectedMsg = null
+                    }
+                    SheetActionItem(Icons.Filled.SelectAll, "自由选词复制") {
+                        selectTextContent = sm.content
+                        selectedMsg = null
+                    }
                 }
                 if (sm.role == "user") {
                     SheetActionItem(Icons.Filled.Edit, "编辑消息 / 编辑并重发", enabled = !isRunning) {
@@ -2283,14 +2849,16 @@ fun ChatScreen(vm: AppViewModel) {
                         showModelPicker = true
                         selectedMsg = null
                     }
-                    SheetActionItem(
-                        icon = if (speakingMsgId == sm.id) Icons.Filled.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
-                        label = if (speakingMsgId == sm.id) "停止朗读" else "语音朗读",
-                    ) {
-                        val wasSpeaking = speakingMsgId == sm.id
-                        val started = ttsSpeaker.toggle(sm.id, sm.content)
-                        if (!wasSpeaking && !started) vm.toast.value = "该消息无可朗读正文"
-                        selectedMsg = null
+                    if (hasText) {
+                        SheetActionItem(
+                            icon = if (speakingMsgId == sm.id) Icons.Filled.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
+                            label = if (speakingMsgId == sm.id) "停止朗读" else "语音朗读",
+                        ) {
+                            val wasSpeaking = speakingMsgId == sm.id
+                            val started = ttsSpeaker.toggle(sm.id, sm.content)
+                            if (!wasSpeaking && !started) vm.toast.value = "该消息无可朗读正文"
+                            selectedMsg = null
+                        }
                     }
                 }
                 SheetActionItem(Icons.Filled.AccountTree, "从此消息创建分支") {
@@ -2307,6 +2875,7 @@ fun ChatScreen(vm: AppViewModel) {
                     enabled = !isRunning,
                     tint = MaterialTheme.colorScheme.error,
                 ) {
+                    Haptics.reject(view)
                     vm.deleteMessage(sm.id)
                     selectedMsg = null
                 }
@@ -2314,7 +2883,7 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // ============ 编辑用户消息对话框（仅保存 / 保存并重发） ============
+    // ============ 编辑用户消息对话框 ============
     editingMsg?.let { target ->
         var draft by remember(target.id) { mutableStateOf(target.content) }
         AlertDialog(
@@ -2335,6 +2904,7 @@ fun ChatScreen(vm: AppViewModel) {
                         enabled = draft.isNotBlank() && !isRunning,
                         onClick = {
                             vm.editMessageOnly(target.id, draft.trim())
+                            Haptics.confirm(view)
                             vm.toast.value = "已更新消息内容"
                             editingMsg = null
                         },
@@ -2342,6 +2912,7 @@ fun ChatScreen(vm: AppViewModel) {
                     Button(
                         enabled = draft.isNotBlank() && !isRunning,
                         onClick = {
+                            Haptics.tick(view)
                             vm.editAndResend(target.id, draft.trim())
                             editingMsg = null
                         },
@@ -2354,24 +2925,27 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ 自由选词对话框（SelectionContainer） ============
+    // ============ #41 P2 #8 自由选词对话框（weight(1f, fill=false) + 底部 12dp 留白防裁切） ============
     selectTextContent?.let { fullText ->
         AlertDialog(
             onDismissRequest = { selectTextContent = null },
             title = { Text("自由选词") },
             text = {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 380.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    SelectionContainer {
-                        Text(
-                            fullText.ifBlank { "（无文本内容）" },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
+                Column(Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 12.dp),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                fullText.ifBlank { "（无文本内容）" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                     }
                 }
             },
@@ -2379,6 +2953,7 @@ fun ChatScreen(vm: AppViewModel) {
                 TextButton(
                     onClick = {
                         clipboard.setText(AnnotatedString(fullText))
+                        Haptics.tick(view)
                         vm.toast.value = "已复制全文"
                         selectTextContent = null
                     },
@@ -2410,6 +2985,7 @@ fun ChatScreen(vm: AppViewModel) {
                     enabled = newTitle.isNotBlank(),
                     onClick = {
                         vm.renameSession(target.id, newTitle.trim())
+                        Haptics.confirm(view)
                         vm.toast.value = "会话已重命名"
                         renamingSession = null
                     },
@@ -2421,7 +2997,7 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ 删除会话确认对话框（确认后仍保留 Undo 撤销条） ============
+    // ============ 删除会话确认对话框 ============
     deletingSession?.let { target ->
         AlertDialog(
             onDismissRequest = { deletingSession = null },
@@ -2431,6 +3007,7 @@ fun ChatScreen(vm: AppViewModel) {
                 TextButton(
                     onClick = {
                         val snapshot = target
+                        Haptics.reject(view)
                         vm.deleteSession(snapshot.id)
                         deletedSessionForUndo = snapshot
                         deletingSession = null
@@ -2443,7 +3020,7 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ HTML / SVG 离线预览弹层（安全释放 WebView、不随重组重复加载） ============
+    // ============ HTML 离线预览弹层 ============
     previewHtml?.let { html ->
         HtmlPreviewDialog(
             html = html,
@@ -2465,6 +3042,7 @@ fun ChatScreen(vm: AppViewModel) {
             codeTheme = settings.theme.codeTheme,
             onCopyRef = {
                 clipboard.setText(AnnotatedString("@$relPath"))
+                Haptics.tick(view)
                 vm.toast.value = "已复制引用"
             },
             onDelete = null,
@@ -2815,7 +3393,6 @@ private fun SessionSettingsSheet(
         ) {
             Text("会话设置", style = MaterialTheme.typography.titleLarge)
 
-            // 会话级系统提示词
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("会话系统提示词", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 if (sysPrompt.isNotBlank()) {
@@ -2831,7 +3408,6 @@ private fun SessionSettingsSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            // Temperature
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     if (useCustomTemp) String.format(Locale.US, "Temperature：%.2f", tempVal) else "Temperature：默认",
@@ -2852,7 +3428,6 @@ private fun SessionSettingsSheet(
                 )
             }
 
-            // Top-P
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     if (useCustomTopP) String.format(Locale.US, "Top-P：%.2f", topPVal) else "Top-P：默认",
@@ -2873,7 +3448,6 @@ private fun SessionSettingsSheet(
                 )
             }
 
-            // Max Tokens
             Text(
                 "最大输出 Token：${maxTokensVal?.toString() ?: "默认"}",
                 style = MaterialTheme.typography.titleSmall,
@@ -2893,7 +3467,6 @@ private fun SessionSettingsSheet(
 
             HorizontalDivider()
 
-            // 可逆上下文边界
             Text("上下文边界", style = MaterialTheme.typography.titleSmall)
             Text(
                 "插入新上下文起点后，历史记录仍完整保留在屏幕上，但仅起点之后的新消息会发送给模型。",
@@ -3250,7 +3823,6 @@ private fun ThinkingBlockInline(
     val c2 = MaterialTheme.colorScheme.primary
     val c3 = MaterialTheme.colorScheme.secondary
 
-    // 仅流式思考中运行无限呼吸动画；已完成历史卡片零动画消耗
     val headerAlpha: Float
     val accentBrush: Brush
     if (streaming) {
@@ -3346,30 +3918,48 @@ private fun ThinkingBlockInline(
     }
 }
 
-/** 消息统计行：自动折行 FlowRow + dp 级描边，窄屏不溢出 */
+/** W4-4 消息统计行：输入(含缓存命中%)/输出/首包 TTFT/速度/耗时/上下文环/估算费用 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MessageStats(msg: Message, session: ChatSession? = null) {
-    if (msg.totalMs <= 0) return
+    if (msg.totalMs <= 0 && msg.inputTokens <= 0 && msg.outputTokens <= 0) return
     val speed = if (msg.totalMs > 0 && msg.outputTokens > 0) msg.outputTokens * 1000 / msg.totalMs else 0
     val ctx = msg.inputTokens + msg.outputTokens
+    val cachePct = if (msg.inputTokens > 0 && msg.cachedTokens > 0) {
+        (msg.cachedTokens * 100 / msg.inputTokens).coerceIn(0L, 100L)
+    } else 0L
+    val costUsd = ModelPricing.estimateCostUsd(
+        msg.model ?: session?.modelId,
+        msg.inputTokens,
+        msg.cachedTokens,
+        msg.outputTokens,
+    )
 
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
         modifier = Modifier.padding(top = 4.dp),
     ) {
+        if (msg.firstTokenMs > 0) {
+            StatIcon(Icons.Filled.Timer, String.format(Locale.US, "首包 %.1fs", msg.firstTokenMs / 1000.0))
+        }
         if (msg.inputTokens > 0) {
-            StatIcon(
-                Icons.Filled.ArrowUpward,
-                formatTok(msg.inputTokens) + if (msg.cachedTokens > 0) " (${formatTok(msg.cachedTokens)} cached)" else "",
-            )
+            val cacheNote = if (cachePct > 0) " (${cachePct}% 缓存)" else ""
+            StatIcon(Icons.Filled.ArrowUpward, formatTok(msg.inputTokens) + cacheNote)
         }
         if (msg.outputTokens > 0) {
             StatIcon(Icons.Filled.ArrowDownward, formatTok(msg.outputTokens))
         }
         if (speed > 0) StatIcon(Icons.Filled.Bolt, "$speed tok/s")
         if (msg.totalMs > 0) StatIcon(Icons.Filled.Schedule, String.format(Locale.US, "%.1fs", msg.totalMs / 1000.0))
+        if (costUsd > 0.0) {
+            Text(
+                ModelPricing.formatCost(costUsd),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = Mono,
+                color = MaterialTheme.colorScheme.tertiary,
+            )
+        }
         if (ctx > 0) {
             val limit = session?.contextOverride?.takeIf { it > 0 }
                 ?: ModelRegistry.lookup(msg.model ?: "").contextLength
@@ -3419,7 +4009,7 @@ private fun StatIcon(icon: ImageVector, text: String) {
     }
 }
 
-/** 高对比度消息底部操作栏（支持 Light / Dark / AMOLED，用户与 AI 各自展示完整能力） */
+/** 高对比度消息底部操作栏（支持 Light / Dark / AMOLED + 引用回复 + TTS + 分支） */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MsgActionBar(
@@ -3427,6 +4017,7 @@ private fun MsgActionBar(
     isRunning: Boolean,
     isSpeaking: Boolean,
     onCopy: (String) -> Unit,
+    onQuote: () -> Unit,
     onEdit: (() -> Unit)?,
     onResend: () -> Unit,
     onRegenerateWithModel: (() -> Unit)?,
@@ -3475,7 +4066,10 @@ private fun MsgActionBar(
         verticalArrangement = Arrangement.spacedBy(2.dp),
         modifier = Modifier.padding(top = 3.dp),
     ) {
-        ActionBtn("复制", Icons.Filled.ContentCopy) { onCopy(msg.content) }
+        if (msg.content.isNotBlank()) {
+            ActionBtn("复制", Icons.Filled.ContentCopy) { onCopy(msg.content) }
+            ActionBtn("引用", Icons.Filled.FormatQuote, onClick = onQuote)
+        }
 
         if (msg.role == "user") {
             if (onEdit != null) {
@@ -3483,7 +4077,9 @@ private fun MsgActionBar(
             }
             ActionBtn("重发", Icons.Filled.Replay, enabled = !isRunning, onClick = onResend)
             ActionBtn("分支", Icons.Filled.AccountTree, onClick = onFork)
-            ActionBtn("选词", Icons.Filled.SelectAll, onClick = onSelectText)
+            if (msg.content.isNotBlank()) {
+                ActionBtn("选词", Icons.Filled.SelectAll, onClick = onSelectText)
+            }
             ActionBtn("回退", Icons.AutoMirrored.Filled.Undo, enabled = !isRunning, onClick = onRewind)
         } else {
             ActionBtn("重新生成", Icons.Filled.Replay, enabled = !isRunning, onClick = onResend)
@@ -3491,14 +4087,16 @@ private fun MsgActionBar(
                 ActionBtn("换模型", Icons.Filled.SwapHoriz, enabled = !isRunning, onClick = onRegenerateWithModel)
             }
             ActionBtn("分支", Icons.Filled.AccountTree, onClick = onFork)
-            ActionBtn("选词", Icons.Filled.SelectAll, onClick = onSelectText)
-            if (onSpeakToggle != null) {
-                ActionBtn(
-                    label = if (isSpeaking) "停止" else "朗读",
-                    icon = if (isSpeaking) Icons.Filled.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
-                    highlighted = isSpeaking,
-                    onClick = onSpeakToggle,
-                )
+            if (msg.content.isNotBlank()) {
+                ActionBtn("选词", Icons.Filled.SelectAll, onClick = onSelectText)
+                if (onSpeakToggle != null) {
+                    ActionBtn(
+                        label = if (isSpeaking) "停止" else "朗读",
+                        icon = if (isSpeaking) Icons.Filled.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
+                        highlighted = isSpeaking,
+                        onClick = onSpeakToggle,
+                    )
+                }
             }
         }
 

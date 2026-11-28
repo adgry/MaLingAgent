@@ -18,13 +18,26 @@ data class ContentSegment(
     val info: String? = null
 )
 
-private data class MarkdownFence(val marker: Char, val length: Int, val info: String?)
+private data class MarkdownFence(
+    val marker: Char,
+    val length: Int,
+    val info: String?,
+    val indent: Int = 0
+)
+
+private data class ParsedFenceLine(
+    val listPrefix: String?,
+    val fence: MarkdownFence
+)
 
 internal data class InlineMathPart(val content: String, val isMath: Boolean)
 
-private fun markdownFenceAt(line: String): MarkdownFence? {
-    val indent = line.takeWhile { it == ' ' }.length
-    if (indent > 3) return null
+private val LIST_PREFIX_REGEX = Regex("^(\\s*(?:[-*+]|\\d+[.)])\\s+)")
+private val LIST_TABLE_PREFIX_REGEX = Regex("^(\\s*(?:[-*+]|\\d+[.)])\\s+)(?=\\|)")
+
+private fun markdownFenceAt(line: String, maxIndent: Int = 8): MarkdownFence? {
+    val indent = line.takeWhile { it == ' ' || it == '\t' }.length
+    if (indent > maxIndent) return null
     val fenceLine = line.drop(indent)
     if (fenceLine.isEmpty()) return null
     val marker = fenceLine.first()
@@ -33,16 +46,51 @@ private fun markdownFenceAt(line: String): MarkdownFence? {
     if (length < 3) return null
     val info = fenceLine.drop(length).trim().takeIf { it.isNotEmpty() }
     if (marker == '`' && info?.contains('`') == true) return null
-    return MarkdownFence(marker, length, info)
+    if (marker == '~' && info?.contains("~~~") == true) return null
+    return MarkdownFence(marker, length, info, indent = indent)
+}
+
+/**
+ * Recognizes standard fenced code openers (including list-indented fences up to 8 spaces)
+ * AND list-prefixed opening fences emitted by LLMs (e.g. `2. ```kotlin` or `- ```bash`).
+ */
+private fun parseFenceLine(line: String): ParsedFenceLine? {
+    markdownFenceAt(line, maxIndent = 8)?.let { return ParsedFenceLine(null, it) }
+    val listMatch = LIST_PREFIX_REGEX.find(line) ?: return null
+    val rawPrefix = listMatch.groupValues[1]
+    val rest = line.substring(rawPrefix.length)
+    val fence = markdownFenceAt(rest, maxIndent = 4) ?: return null
+    return ParsedFenceLine(
+        listPrefix = rawPrefix.trimEnd(),
+        fence = fence.copy(indent = rawPrefix.length + fence.indent)
+    )
 }
 
 private fun isClosingFence(line: String, fence: MarkdownFence): Boolean {
-    val indent = line.takeWhile { it == ' ' }.length
-    if (indent > 3) return false
+    val indent = line.takeWhile { it == ' ' || it == '\t' }.length
+    if (indent > maxOf(3, fence.indent + 4)) return false
     val fenceLine = line.drop(indent)
     if (fenceLine.firstOrNull() != fence.marker) return false
     val length = fenceLine.takeWhile { it == fence.marker }.length
     return length >= fence.length && fenceLine.drop(length).isBlank()
+}
+
+private fun dedentIndentedFenceBody(code: String, fenceIndent: Int): String {
+    if (fenceIndent <= 0 || code.isEmpty()) return code
+    val lines = code.split('\n')
+    val minLeadingSpaces = lines
+        .filter { it.isNotBlank() }
+        .minOfOrNull { ln -> ln.takeWhile { it == ' ' }.length }
+        ?: 0
+    val stripCount = minLeadingSpaces.coerceAtMost(fenceIndent)
+    if (stripCount <= 0) return code
+    return lines.joinToString("\n") { ln ->
+        if (ln.length >= stripCount && ln.substring(0, stripCount).all { it == ' ' }) {
+            ln.substring(stripCount)
+        } else {
+            ln
+        }
+    }
 }
 
 private fun lineEnd(text: String, start: Int): Int =
@@ -304,29 +352,49 @@ fun splitContent(text: String, allowUnclosedCodeFence: Boolean = false): List<Co
 
         // Render tables separately so inline LaTeX inside a cell does not
         // turn the entire pipe-delimited row into one LaTeX block.
+        // Also strip leading list prefixes (e.g. `1. | Item | Desc |`) so table columns stay aligned.
+        val listTableMatch = LIST_TABLE_PREFIX_REGEX.find(openingLine)
+        val tableHeaderLine = if (listTableMatch != null) {
+            openingLine.substring(listTableMatch.groupValues[1].length)
+        } else {
+            openingLine
+        }
         val tableDelimiterEnd = nextLineStart(text, openingEnd)
             .takeIf { it < text.length }
             ?.let { lineEnd(text, it) }
         if (
-            isMarkdownTableRow(openingLine) &&
+            isMarkdownTableRow(tableHeaderLine) &&
             tableDelimiterEnd != null &&
             isMarkdownTableDelimiter(text.substring(nextLineStart(text, openingEnd), tableDelimiterEnd))
         ) {
             appendMarkdown(cursor)
+            if (listTableMatch != null) {
+                val markerText = listTableMatch.groupValues[1].trimEnd()
+                if (markerText.isNotEmpty()) {
+                    segments += ContentSegment(ContentType.MARKDOWN, markerText)
+                }
+            }
+            val delimiterStart = nextLineStart(text, openingEnd)
             var tableEnd = nextLineStart(text, tableDelimiterEnd)
             while (tableEnd < text.length) {
                 val rowEnd = lineEnd(text, tableEnd)
                 if (!isMarkdownTableRow(text.substring(tableEnd, rowEnd).removeSuffix("\r"))) break
                 tableEnd = nextLineStart(text, rowEnd)
             }
-            segments += ContentSegment(ContentType.TABLE, text.substring(cursor, tableEnd))
+            val tableContent = if (listTableMatch != null) {
+                tableHeaderLine + "\n" + text.substring(delimiterStart, tableEnd)
+            } else {
+                text.substring(cursor, tableEnd)
+            }
+            segments += ContentSegment(ContentType.TABLE, tableContent)
             cursor = tableEnd
             plainStart = cursor
             continue
         }
 
-        val fence = markdownFenceAt(openingLine)
-        if (fence != null) {
+        val parsedFence = parseFenceLine(openingLine)
+        if (parsedFence != null) {
+            val fence = parsedFence.fence
             val contentStart = nextLineStart(text, openingEnd)
             var closingStart = -1
             var closingEnd = -1
@@ -344,8 +412,13 @@ fun splitContent(text: String, allowUnclosedCodeFence: Boolean = false): List<Co
 
             if (closingStart >= 0 || allowUnclosedCodeFence) {
                 appendMarkdown(cursor)
+                val listPrefix = parsedFence.listPrefix
+                if (!listPrefix.isNullOrBlank()) {
+                    segments += ContentSegment(ContentType.MARKDOWN, listPrefix)
+                }
                 val contentEnd = if (closingStart >= 0) closingStart else text.length
-                val code = withoutFenceLineBreak(text.substring(contentStart, contentEnd))
+                val rawCode = withoutFenceLineBreak(text.substring(contentStart, contentEnd))
+                val code = dedentIndentedFenceBody(rawCode, fence.indent)
                 segments.add(ContentSegment(ContentType.CODE_BLOCK, code, fence.info))
                 cursor = if (closingStart >= 0) nextLineStart(text, closingEnd) else text.length
                 plainStart = cursor
@@ -467,7 +540,7 @@ private fun hasUnclosedCodeFence(text: String): Boolean {
         val line = rawLine.removeSuffix("\r")
         val currentFence = activeFence
         if (currentFence == null) {
-            markdownFenceAt(line)?.let { activeFence = it }
+            parseFenceLine(line)?.fence?.let { activeFence = it }
         } else if (isClosingFence(line, currentFence)) {
             activeFence = null
         }
@@ -542,8 +615,9 @@ internal fun normalizeHtmlToMarkdown(html: String): String {
     while (cursor < html.length) {
         val lineEndIdx = lineEnd(html, cursor)
         val line = html.substring(cursor, lineEndIdx).removeSuffix("\r")
-        val fence = markdownFenceAt(line)
-        if (fence != null) {
+        val parsedFence = parseFenceLine(line)
+        if (parsedFence != null) {
+            val fence = parsedFence.fence
             flushProse()
             val nextStart = nextLineStart(html, lineEndIdx)
             var search = nextStart
@@ -723,4 +797,79 @@ private fun processBlockquotesPreservingCode(html: String, level: Int = 0): Stri
         i = closeEnd
     }
     return if (level == 0) sb.toString() else sb.toString().trimEnd()
+}
+
+private val ALLOWED_MARKWON_HTML_TAGS = setOf(
+    "b", "i", "u", "s", "em", "strong", "code", "pre", "br", "p", "a",
+    "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote",
+    "sup", "sub", "span", "div", "table", "tr", "td", "th", "hr", "img",
+    "details", "summary", "mark", "del", "ins"
+)
+
+private val HTML_TAG_AT_START = Regex("^<(/?)([A-Za-z][A-Za-z0-9-]*)(?:\\s+[^<>]*)?/?>")
+private val AUTOLINK_AT_START = Regex(
+    "^<(?:(?:https?://|ftp://|mailto:)[^<>\\s]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})>",
+    RegexOption.IGNORE_CASE
+)
+
+/**
+ * Escapes non-HTML angle-bracket expressions (such as Kotlin/Java/C++/TS generics `<T>`, `<String>`,
+ * `Map<String, List<T>>`, `<K, V>`, `#include <iostream>`) before passing prose to Markwon's
+ * `HtmlPlugin`, while preserving genuine HTML formatting tags (`<b>`, `<i>`, `<sup>`, `<a>`, etc.),
+ * CommonMark autolinks (`<https://...>`), and inline code spans (`` `...` ``).
+ */
+internal fun escapeNonHtmlAngleBrackets(markdown: String): String {
+    if ('<' !in markdown) return markdown
+    val out = StringBuilder(markdown.length + 16)
+    var i = 0
+    while (i < markdown.length) {
+        val ch = markdown[i]
+        // Never touch inline code spans (`...`) because CommonMark does not decode entities inside code.
+        if (ch == '`') {
+            val ticks = markdown.substring(i).takeWhile { it == '`' }.length
+            val delimiter = "`".repeat(ticks)
+            val closing = markdown.indexOf(delimiter, i + ticks)
+            val end = if (closing >= 0) closing + ticks else markdown.length
+            out.append(markdown, i, end)
+            i = end
+            continue
+        }
+        if (ch == '<' && !isEscaped(markdown, i)) {
+            val rest = markdown.substring(i)
+            val autoLink = AUTOLINK_AT_START.find(rest)
+            if (autoLink != null) {
+                out.append(autoLink.value)
+                i += autoLink.value.length
+                continue
+            }
+            val tagMatch = HTML_TAG_AT_START.find(rest)
+            if (tagMatch != null) {
+                val isClosing = tagMatch.groupValues[1] == "/"
+                val rawName = tagMatch.groupValues[2]
+                val lowerName = rawName.lowercase()
+                val isSingleLetter = rawName.length == 1
+                val precededByAsciiIdent = i > 0 && (
+                    (markdown[i - 1].code < 128 && markdown[i - 1].isLetterOrDigit()) ||
+                        markdown[i - 1] == '_'
+                    )
+                // Treat opening uppercase single-letter tags like <T>/<S>/<A>/<B> or opening single-letter tags
+                // glued to an ASCII identifier (e.g. List<S>, Option<I>) as type generics, never closing tags like </b>.
+                val treatAsGeneric = !isClosing && isSingleLetter && (rawName[0].isUpperCase() || precededByAsciiIdent)
+                if (lowerName in ALLOWED_MARKWON_HTML_TAGS && !treatAsGeneric) {
+                    out.append(tagMatch.value)
+                    i += tagMatch.value.length
+                    continue
+                }
+            }
+            val next = markdown.getOrNull(i + 1)
+            if (next != null && (next.isLetter() || next == '/' || next == '!' || next == '?')) {
+                out.append("&lt;")
+                i++
+                continue
+            }
+        }
+        out.append(ch)
+        i++
+    }
+    return out.toString()
 }

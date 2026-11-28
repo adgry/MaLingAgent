@@ -2,6 +2,7 @@ package cn.adgry.maling.agent
 
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.data.KeyRotator
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolCall
@@ -14,6 +15,7 @@ import cn.adgry.maling.provider.ProviderGateway
 import cn.adgry.maling.provider.StreamEvent
 import cn.adgry.maling.provider.streamPost
 import cn.adgry.maling.tools.BuiltinTools
+import cn.adgry.maling.util.JsonArg
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
@@ -27,6 +29,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
@@ -43,6 +46,13 @@ class AgentEngine(
     sealed interface UiEvent {
         data class Error(val message: String) : UiEvent
         data class Finished(val sessionId: String) : UiEvent
+    }
+
+    internal enum class RetryDecision {
+        RETRY_TRANSIENT,
+        RETRY_RATE_LIMIT,
+        ABORT_KEEP_PARTIAL,
+        ABORT_FATAL,
     }
 
     val events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -160,15 +170,32 @@ class AgentEngine(
         return current
     }
 
-    suspend fun run(session: ChatSession, onUpdate: (ChatSession) -> Unit) {
+    suspend fun run(
+        session: ChatSession,
+        checkpointRepo: FileCheckpointRepo? = null,
+        onStatus: (String?) -> Unit = {},
+        onFailure: (reason: String, hasPartialOutput: Boolean, msgId: String?) -> Unit = { _, _, _ -> },
+        onCheckpointCaptured: () -> Unit = {},
+        onUpdate: (ChatSession) -> Unit,
+    ) {
         val s = settings()
         val provider = s.providers.find { it.id == session.providerId && it.enabled }
             ?: s.providers.firstOrNull { it.enabled && it.enabledModels.isNotEmpty() }
-            ?: run { events.emit(UiEvent.Error("未配置 API 提供商，请到「提供商」页添加并拉取模型")); return }
+            ?: run {
+                val msg = "未配置 API 提供商，请到「提供商」页添加并拉取模型"
+                onFailure(msg, false, null)
+                events.emit(UiEvent.Error(msg))
+                return
+            }
         val chatModels = provider.enabledModels.filter { ModelRegistry.isChatModel(it) }
         val model = session.modelId?.takeIf { chatModels.contains(it) }
             ?: chatModels.firstOrNull()
-            ?: run { events.emit(UiEvent.Error("该提供商没有可用的聊天模型（生图、视频及其他非聊天模型不能作为聊天主模型）")); return }
+            ?: run {
+                val msg = "该提供商没有可用的聊天模型（生图、视频及其他非聊天模型不能作为聊天主模型）"
+                onFailure(msg, false, null)
+                events.emit(UiEvent.Error(msg))
+                return
+            }
 
         // MCP 工具拉取（启用中的服务器，单服务器 8s 超时保护，透传全局代理）
         val mcpTools = s.mcpServers.filter { it.enabled }.flatMap { cfg ->
@@ -267,6 +294,8 @@ class AgentEngine(
         var current = session
         var lastToolSig = ""
         var loopStreak = 0
+        var lastAssistantId: String? = null
+        var lastHasPartial = false
         val runStartMs = System.currentTimeMillis()
         try {
             var steps = 0
@@ -276,7 +305,9 @@ class AgentEngine(
                 steps++
                 // 软熔断①：墙钟超时——不限步模式下防无限跑
                 if (steps > 1 && System.currentTimeMillis() - runStartMs > s.agentWallClockMin * 60_000L) {
-                    events.emit(UiEvent.Error("任务已运行 ${s.agentWallClockMin} 分钟（墙钟上限），已停止。可在设置中调整"))
+                    val reason = "任务已运行 ${s.agentWallClockMin} 分钟（墙钟上限），已停止。可在设置中调整"
+                    onFailure(reason, lastHasPartial, lastAssistantId)
+                    events.emit(UiEvent.Error(reason))
                     events.emit(UiEvent.Finished(current.id))
                     return
                 }
@@ -340,6 +371,8 @@ class AgentEngine(
                 val effectiveSchemas = if (supportsTools) toolSchemas else emptyList()
 
                 val assistantId = UUID.randomUUID().toString()
+                lastAssistantId = assistantId
+                lastHasPartial = false
                 current = current.copy(
                     messages = current.messages + Message(
                         id = assistantId,
@@ -388,7 +421,8 @@ class AgentEngine(
                     )
                 }
 
-                // 请求与重试：429 冷却旧 Key 后重建请求换新 Key；400 按 thinking/reasoning → tools 顺序降级
+                // W4-7 请求与重试：0 可见 token 时针对瞬断/5xx/408/529/429 指数退避自动重试（1500ms / 3500ms）；
+                // 已输出部分内容时严禁清屏，完整保留已流出内容并触发 onFailure 供 UI 展示「继续生成」恢复条。
                 var attempt = 0
                 var toolsDropped = effectiveSchemas.isEmpty()
                 var eff = effort
@@ -406,6 +440,7 @@ class AgentEngine(
                         Result.failure<Unit>(e)
                     }
                     if (r.isSuccess) {
+                        onStatus(null)
                         cn.adgry.maling.util.DebugLog.i(
                             "LLM",
                             "turn done: content=${streamState.text.length}ch thinking=${streamState.think.length}ch toolCalls=${streamState.toolAgg.size} model=$model tools=${if (toolsDropped) 0 else effectiveSchemas.size}",
@@ -419,38 +454,44 @@ class AgentEngine(
                     if (err.cause is CancellationException) throw err.cause as CancellationException
 
                     val msg = err.message ?: err.toString()
-                    cn.adgry.maling.util.DebugLog.w("Agent", "request failed attempt=${attempt + 1} model=$model toolsDropped=$toolsDropped: $msg", err)
+                    val hasPartialOutput = streamState.text.isNotEmpty() || streamState.think.isNotEmpty() || streamState.toolAgg.isNotEmpty()
+                    lastHasPartial = hasPartialOutput
+                    cn.adgry.maling.util.DebugLog.w(
+                        "Agent",
+                        "request failed attempt=${attempt + 1} model=$model toolsDropped=$toolsDropped partial=$hasPartialOutput: $msg",
+                        err,
+                    )
 
-                    val isRateLimit = msg.contains("HTTP 429") ||
-                        msg.contains("rate", ignoreCase = true) ||
-                        msg.contains("Too Many", ignoreCase = true)
-                    if (isRateLimit) {
-                        KeyRotator.reportLimit(provider, usedKey)
-                        cn.adgry.maling.util.DebugLog.i("Agent", "rate limited — key cooled, rebuilding request with rotated key")
+                    // 已输出部分可见内容：完整保留正文与思考，停止重试并交由恢复条引导「继续生成」
+                    if (hasPartialOutput) {
+                        onStatus(null)
+                        current = current.patch(assistantId) {
+                            it.copy(
+                                content = streamState.text.toString(),
+                                inputTokens = inTok,
+                                outputTokens = outTok,
+                                cachedTokens = cacheTok,
+                                firstTokenMs = firstTokMs,
+                                totalMs = System.currentTimeMillis() - turnT0,
+                            )
+                        }
+                        onUpdate(current)
+                        val reason = "连接中断（已保留部分输出）：${msg.take(120)}"
+                        onFailure(reason, true, assistantId)
+                        events.emit(UiEvent.Error(reason))
+                        events.emit(UiEvent.Finished(current.id))
+                        return
                     }
 
-                    // 丢弃半截流式缓冲并重置计数，避免重试后内容与统计叠加
-                    streamState.reset()
-                    inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L
-                    turnT0 = System.currentTimeMillis()
-                    current = current.patch(assistantId) {
-                        it.copy(
-                            content = "",
-                            thinking = null,
-                            thinkingSignature = null,
-                            thinkingMs = 0L,
-                            thinkStartAt = 0L,
-                            toolCalls = emptyList(),
-                        )
-                    }
-                    onUpdate(current)
-
+                    // 0 可见 token 下的 400 兼容性降级（thinking/reasoning → tools）
                     if (!thinkingDropped && eff.isNotBlank() && msg.contains("HTTP 400") &&
                         (msg.contains("thinking", ignoreCase = true) || msg.contains("reasoning", ignoreCase = true))
                     ) {
                         thinkingDropped = true
                         eff = ""
                         cn.adgry.maling.util.DebugLog.w("Agent", "dropping thinking/reasoning param for $model (400) and retrying")
+                        streamState.reset()
+                        inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
                         val rebuilt = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
                         request = rebuilt.first
                         usedKey = rebuilt.second
@@ -458,18 +499,54 @@ class AgentEngine(
                     }
                     if (!toolsDropped && msg.contains("HTTP 400")) {
                         toolsDropped = true
+                        streamState.reset()
+                        inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
                         val rebuilt = buildRequest(emptyList(), eff)
                         request = rebuilt.first
                         usedKey = rebuilt.second
                         continue
                     }
-                    attempt++
-                    if (attempt > 2) throw RuntimeException("请求失败，已重试 2 次：$msg")
-                    kotlinx.coroutines.delay(1000L * attempt)
-                    // 重建请求：确保 429 冷却切换后的新 Key（或最新状态）生效
-                    val rebuilt = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
-                    request = rebuilt.first
-                    usedKey = rebuilt.second
+
+                    val decision = decideStreamRetry(err, hasPartialOutput = false, attemptIndex = attempt)
+                    when (decision) {
+                        RetryDecision.RETRY_RATE_LIMIT, RetryDecision.RETRY_TRANSIENT -> {
+                            val delayMs = transientRetryDelayMs(attempt)
+                            attempt++
+                            if (decision == RetryDecision.RETRY_RATE_LIMIT) {
+                                KeyRotator.reportLimit(provider, usedKey)
+                                cn.adgry.maling.util.DebugLog.i("Agent", "rate limited — key cooled, rotating attempt=$attempt")
+                                onStatus("触发限流，切换密钥重试 $attempt/${TRANSIENT_RETRY_DELAYS_MS.size}…")
+                            } else {
+                                onStatus("网络波动，重试 $attempt/${TRANSIENT_RETRY_DELAYS_MS.size}…")
+                            }
+                            streamState.reset()
+                            inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
+                            current = current.patch(assistantId) {
+                                it.copy(
+                                    content = "",
+                                    thinking = null,
+                                    thinkingSignature = null,
+                                    thinkingMs = 0L,
+                                    thinkStartAt = 0L,
+                                    toolCalls = emptyList(),
+                                )
+                            }
+                            onUpdate(current)
+                            kotlinx.coroutines.delay(delayMs)
+                            val rebuilt = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
+                            request = rebuilt.first
+                            usedKey = rebuilt.second
+                        }
+                        RetryDecision.ABORT_KEEP_PARTIAL, RetryDecision.ABORT_FATAL -> {
+                            onStatus(null)
+                            val reason = if (attempt > 0) "请求失败（已自动重试 $attempt 次）：$msg" else "请求失败：$msg"
+                            onFailure(reason, false, assistantId)
+                            events.emit(UiEvent.Error(reason))
+                            onUpdate(current)
+                            events.emit(UiEvent.Finished(current.id))
+                            return
+                        }
+                    }
                 }
 
                 val toolCalls = streamState.toolAgg.values.filter { it.second.isNotBlank() }.map {
@@ -481,9 +558,11 @@ class AgentEngine(
                 loopStreak = if (sig == lastToolSig && sig.isNotBlank()) loopStreak + 1 else 0
                 lastToolSig = sig
                 if (loopStreak >= 5) {
-                    events.emit(UiEvent.Error("连续 ${loopStreak + 1} 轮执行完全相同的工具调用（疑似死循环），已自动停止。可换种思路或调整任务描述"))
+                    val reason = "连续 ${loopStreak + 1} 轮执行完全相同的工具调用（疑似死循环），已自动停止。可换种思路或调整任务描述"
                     current = current.patch(assistantId) { it.copy(content = streamState.text.toString().ifBlank { "(死循环熔断)" }) }
                     onUpdate(current)
+                    onFailure(reason, streamState.text.isNotEmpty(), assistantId)
+                    events.emit(UiEvent.Error(reason))
                     events.emit(UiEvent.Finished(current.id))
                     return
                 }
@@ -599,6 +678,40 @@ class AgentEngine(
                         } else "\$ ${tc.name} ${tc.argsJson.take(60)}"
                         cn.adgry.maling.data.TerminalFeed.push(cmdLine)
                     }
+                    // A5 文件变更检查点：对变更类 FS 工具在执行前捕获快照，便于一键对比 Diff 与回滚
+                    var capturedCheckpoint = false
+                    if (checkpointRepo != null && tc.name in CHECKPOINT_MUTATING_TOOLS) {
+                        val targets = extractCheckpointTargetPaths(tc.name, tc.argsJson)
+                        if (targets.isNotEmpty()) {
+                            capturedCheckpoint = withContext(Dispatchers.IO) {
+                                val wsRoot = BuiltinTools.workspaceRoot()
+                                val dstRaw = JsonArg.string(tc.argsJson, "dst")?.trim()
+                                val srcName = JsonArg.string(tc.argsJson, "src")?.trim()?.let { File(it).name }
+                                var anyCaptured = false
+                                targets.forEach { targetPath ->
+                                    try {
+                                        val effectivePath = if ((tc.name == "fs_copy" || tc.name == "fs_move") &&
+                                            dstRaw != null && targetPath == dstRaw && !srcName.isNullOrBlank()
+                                        ) {
+                                            val dstFile = if (targetPath.startsWith("/")) File(targetPath)
+                                            else File(wsRoot, targetPath.removePrefix("./"))
+                                            if (dstFile.isDirectory) "$targetPath/$srcName" else targetPath
+                                        } else {
+                                            targetPath
+                                        }
+                                        if (checkpointRepo.captureBeforeChange(wsRoot, effectivePath, tc.name, current.id) != null) {
+                                            anyCaptured = true
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Throwable) {
+                                        // 检查点失败不阻断工具执行
+                                    }
+                                }
+                                anyCaptured
+                            }
+                        }
+                    }
                     // P0-5 修复：工具执行中不得吞掉 CancellationException
                     val result = try {
                         withContext(Dispatchers.IO) { def.execute(tc.argsJson) }
@@ -607,6 +720,9 @@ class AgentEngine(
                     } catch (e: Throwable) {
                         cn.adgry.maling.util.DebugLog.e("Tool", "exception in ${tc.name} id=${tc.id}", e)
                         "ERROR: ${e.message}"
+                    }
+                    if (capturedCheckpoint) {
+                        runCatching { onCheckpointCaptured() }
                     }
                     cn.adgry.maling.util.DebugLog.i(
                         "Tool",
@@ -624,7 +740,9 @@ class AgentEngine(
                 }
                 // ---- 3. 循环：工具结果已在消息里，下一轮带给 LLM ----
             }
-            events.emit(UiEvent.Error("已达到最大步数 ${s.maxAgentSteps}，执行已停止，可在设置中调整"))
+            val limitMsg = "已达到最大步数 ${s.maxAgentSteps}，执行已停止，可在设置中调整"
+            onFailure(limitMsg, lastHasPartial, lastAssistantId)
+            events.emit(UiEvent.Error(limitMsg))
         } catch (e: CancellationException) {
             // 中断收尾：保留已流出的部分正文，仅将未完成工具补齐为「已中断」以维持下轮请求合法，随后重新抛出 CancellationException
             val answered = current.messages.filter { it.role == "tool" }.mapNotNull { it.toolCallId }.toSet()
@@ -651,13 +769,87 @@ class AgentEngine(
             throw e
         } catch (e: Exception) {
             cn.adgry.maling.util.DebugLog.e("Agent", "run aborted: ${e.message}", e)
-            events.emit(UiEvent.Error(e.message ?: e.toString()))
+            val errMsg = e.message ?: e.toString()
+            onFailure(errMsg, lastHasPartial, lastAssistantId)
+            events.emit(UiEvent.Error(errMsg))
             onUpdate(current)
+        } finally {
+            onStatus(null)
         }
     }
 
     companion object {
         internal const val MAX_MEMORY_INJECT_BYTES = 4096
+        internal val CHECKPOINT_MUTATING_TOOLS: Set<String> =
+            setOf("fs_write", "fs_delete", "fs_move", "fs_rename", "fs_copy")
+        internal val TRANSIENT_RETRY_DELAYS_MS: LongArray = longArrayOf(1500L, 3500L)
+        private val TRANSIENT_HTTP_REGEX = Regex("\\bHTTP\\s+(408|429|500|502|503|504|529)\\b", RegexOption.IGNORE_CASE)
+        private val CLIENT_HTTP_4XX_REGEX = Regex("\\bHTTP\\s+4\\d\\d\\b", RegexOption.IGNORE_CASE)
+
+        /** A5：从变更类文件工具参数中提取待捕获快照的目标工作区路径 */
+        internal fun extractCheckpointTargetPaths(toolName: String, argsJson: String): List<String> {
+            if (toolName !in CHECKPOINT_MUTATING_TOOLS) return emptyList()
+            val raw = when (toolName) {
+                "fs_write", "fs_delete" -> listOfNotNull(JsonArg.string(argsJson, "path"))
+                "fs_rename" -> {
+                    val src = JsonArg.string(argsJson, "path")?.trim()
+                    val newName = JsonArg.string(argsJson, "newName")?.trim()
+                    val dst = if (!src.isNullOrBlank() && !newName.isNullOrBlank() &&
+                        !newName.contains('/') && !newName.contains('\\') && newName != "." && newName != ".."
+                    ) {
+                        val normalized = src.replace('\\', '/')
+                        val slash = normalized.lastIndexOf('/')
+                        if (slash >= 0) normalized.substring(0, slash + 1) + newName else newName
+                    } else null
+                    listOfNotNull(src, dst)
+                }
+                "fs_move" -> listOfNotNull(
+                    JsonArg.string(argsJson, "src"),
+                    JsonArg.string(argsJson, "dst"),
+                )
+                "fs_copy" -> listOfNotNull(JsonArg.string(argsJson, "dst"))
+                else -> emptyList()
+            }
+            return raw.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        }
+
+        /** W4-7：判断错误是否属于可自动重试的瞬态网络/网关波动 */
+        internal fun isTransientNetworkError(err: Throwable, message: String = err.message ?: err.toString()): Boolean {
+            if (err is CancellationException || err.cause is CancellationException) return false
+            if (TRANSIENT_HTTP_REGEX.containsMatchIn(message)) return true
+            if (message.contains("Too Many", ignoreCase = true)) return true
+            if (message.contains("overloaded", ignoreCase = true)) return true
+            if (CLIENT_HTTP_4XX_REGEX.containsMatchIn(message)) return false
+            var cur: Throwable? = err
+            var depth = 0
+            while (cur != null && depth < 4) {
+                if (cur is IOException) return true
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        /** W4-7：流式请求失败决策——已输出可见内容时保留正文中止重试，0 token 时按瞬态策略最多重试 2 次 */
+        internal fun decideStreamRetry(
+            err: Throwable,
+            hasPartialOutput: Boolean,
+            attemptIndex: Int,
+            maxTransientRetries: Int = TRANSIENT_RETRY_DELAYS_MS.size,
+        ): RetryDecision {
+            if (hasPartialOutput) return RetryDecision.ABORT_KEEP_PARTIAL
+            if (err is CancellationException || err.cause is CancellationException) return RetryDecision.ABORT_FATAL
+            if (attemptIndex >= maxTransientRetries) return RetryDecision.ABORT_FATAL
+            val msg = err.message ?: err.toString()
+            val isRateLimit = msg.contains("HTTP 429") ||
+                msg.contains("Too Many", ignoreCase = true) ||
+                (msg.contains("rate", ignoreCase = true) && !CLIENT_HTTP_4XX_REGEX.containsMatchIn(msg))
+            if (isRateLimit) return RetryDecision.RETRY_RATE_LIMIT
+            return if (isTransientNetworkError(err, msg)) RetryDecision.RETRY_TRANSIENT else RetryDecision.ABORT_FATAL
+        }
+
+        internal fun transientRetryDelayMs(attemptIndex: Int): Long =
+            TRANSIENT_RETRY_DELAYS_MS.getOrElse(attemptIndex) { TRANSIENT_RETRY_DELAYS_MS.last() }
 
         /** P0-3：判定目标路径是否越出规范化 workspaceRoot 目录（绝不豁免 filesDir 根或同前缀兄弟目录） */
         internal fun isPathOutsideWorkspace(path: String, workspaceRoot: File): Boolean {

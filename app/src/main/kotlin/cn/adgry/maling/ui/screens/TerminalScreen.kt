@@ -1,11 +1,14 @@
 package cn.adgry.maling.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,7 +28,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -44,6 +46,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -296,78 +299,100 @@ fun TerminalScreen(vm: AppViewModel) {
                     )
                 }
 
-                // Horizontally scrollable shortcut strip with clean start/end padding (HOME never clipped!)
+                // Horizontally scrollable compact shortcut strip (bypasses M3 58dp button minWidth so HOME/END never clip halfway)
                 val keys = remember {
                     listOf("ESC", "TAB", "↑", "↓", "←", "→", "HOME", "END", "|", "/", "~", "-", "''", "&&")
                 }
+                val keysEnabled = !busy && !probing
                 LazyRow(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(start = 12.dp, end = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     items(keys.size) { i ->
                         val label = keys[i]
-                        OutlinedButton(
-                            enabled = !busy && !probing,
-                            onClick = {
-                                if (busy || probing) return@OutlinedButton
-                                when (label) {
-                                    "↑" -> {
-                                        if (history.isNotEmpty()) {
-                                            histIdx = if (histIdx < 0) history.size - 1 else (histIdx - 1).coerceAtLeast(0)
-                                            val h = history[histIdx]
-                                            cmd = TextFieldValue(h, TextRange(h.length))
-                                        }
-                                    }
-                                    "↓" -> {
-                                        if (history.isNotEmpty() && histIdx >= 0) {
-                                            if (histIdx + 1 >= history.size) {
-                                                histIdx = -1
-                                                cmd = TextFieldValue("")
-                                            } else {
-                                                histIdx += 1
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (keysEnabled) 0.9f else 0.4f),
+                            ),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .defaultMinSize(minWidth = 34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = keysEnabled) {
+                                    if (busy || probing) return@clickable
+                                    when (label) {
+                                        "↑" -> {
+                                            if (history.isNotEmpty()) {
+                                                histIdx = if (histIdx < 0) history.size - 1 else (histIdx - 1).coerceAtLeast(0)
                                                 val h = history[histIdx]
                                                 cmd = TextFieldValue(h, TextRange(h.length))
                                             }
                                         }
-                                    }
-                                    "←" -> {
-                                        val nextPos = (cmd.selection.start - 1).coerceAtLeast(0)
-                                        cmd = cmd.copy(selection = TextRange(nextPos))
-                                    }
-                                    "→" -> {
-                                        val nextPos = (cmd.selection.end + 1).coerceAtMost(cmd.text.length)
-                                        cmd = cmd.copy(selection = TextRange(nextPos))
-                                    }
-                                    "HOME" -> {
-                                        cmd = cmd.copy(selection = TextRange(0))
-                                    }
-                                    "END" -> {
-                                        cmd = cmd.copy(selection = TextRange(cmd.text.length))
-                                    }
-                                    "ESC" -> {
-                                        emulator.clearSelectionRect()
-                                        if (cmd.text.isNotEmpty()) {
-                                            cmd = TextFieldValue("")
-                                            histIdx = -1
-                                        } else {
-                                            emulator.feed("\u001b".toByteArray())
+                                        "↓" -> {
+                                            if (history.isNotEmpty() && histIdx >= 0) {
+                                                if (histIdx + 1 >= history.size) {
+                                                    histIdx = -1
+                                                    cmd = TextFieldValue("")
+                                                } else {
+                                                    histIdx += 1
+                                                    val h = history[histIdx]
+                                                    cmd = TextFieldValue(h, TextRange(h.length))
+                                                }
+                                            }
+                                        }
+                                        "←" -> {
+                                            val nextPos = (cmd.selection.start - 1).coerceAtLeast(0)
+                                            cmd = cmd.copy(selection = TextRange(nextPos))
+                                        }
+                                        "→" -> {
+                                            val nextPos = (cmd.selection.end + 1).coerceAtMost(cmd.text.length)
+                                            cmd = cmd.copy(selection = TextRange(nextPos))
+                                        }
+                                        "HOME" -> {
+                                            cmd = cmd.copy(selection = TextRange(0))
+                                        }
+                                        "END" -> {
+                                            cmd = cmd.copy(selection = TextRange(cmd.text.length))
+                                        }
+                                        "ESC" -> {
+                                            emulator.clearSelectionRect()
+                                            if (cmd.text.isNotEmpty()) {
+                                                cmd = TextFieldValue("")
+                                                histIdx = -1
+                                            } else {
+                                                emulator.feed("\u001b".toByteArray())
+                                            }
+                                        }
+                                        "TAB" -> {
+                                            insertAtCursor("  ")
+                                        }
+                                        "''" -> {
+                                            insertAtCursor("''", cursorOffset = 1)
+                                        }
+                                        else -> {
+                                            insertAtCursor(label)
                                         }
                                     }
-                                    "TAB" -> {
-                                        insertAtCursor("  ")
-                                    }
-                                    "''" -> {
-                                        insertAtCursor("''", cursorOffset = 1)
-                                    }
-                                    else -> {
-                                        insertAtCursor(label)
-                                    }
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            modifier = Modifier.height(30.dp),
-                        ) { Text(label, style = MaterialTheme.typography.labelSmall) }
+                                },
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                            ) {
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (keysEnabled) MaterialTheme.colorScheme.onSurface
+                                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
                     }
                 }
 

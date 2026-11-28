@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.BuildConfig
+import cn.adgry.maling.util.ModelPricing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
@@ -96,26 +97,9 @@ data class DayUsage(
 data class ModelUsage(
     val input: Long = 0,
     val output: Long = 0,
+    val cached: Long = 0,
     val requests: Int = 0,
 )
-
-/** 常见模型粗估价格（美元/百万 token：输入, 输出） */
-private fun modelPrice(model: String): Pair<Double, Double>? = when {
-    model.contains("gpt-4o", true) -> 2.5 to 10.0
-    model.contains("gpt-4.1", true) -> 2.0 to 8.0
-    model.contains("gpt-5", true) || Regex("(?i)\\bo[34]\\b").containsMatchIn(model) -> 1.25 to 10.0
-    model.contains("claude-opus", true) -> 15.0 to 75.0
-    model.contains("claude-sonnet", true) -> 3.0 to 15.0
-    model.contains("claude-3-5-haiku", true) || model.contains("haiku", true) -> 0.8 to 4.0
-    model.contains("deepseek-chat", true) || model.contains("deepseek-v3", true) -> 0.27 to 1.1
-    model.contains("deepseek", true) -> 0.55 to 2.19
-    model.contains("gemini-2.5-pro", true) -> 1.25 to 10.0
-    model.contains("gemini", true) -> 0.075 to 0.3
-    model.contains("glm-4", true) || model.contains("glm-5", true) -> 0.6 to 2.2
-    model.contains("qwen", true) -> 0.4 to 1.2
-    model.contains("kimi", true) -> 0.6 to 2.5
-    else -> null
-}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -164,6 +148,7 @@ fun StatsScreen(
                         byModel[modelName] = mu.copy(
                             input = mu.input + m.inputTokens,
                             output = mu.output + m.outputTokens,
+                            cached = mu.cached + m.cachedTokens,
                             requests = mu.requests + if (m.outputTokens > 0) 1 else 0,
                         )
                     }
@@ -244,10 +229,9 @@ fun StatsScreen(
         val fReq = filtered.values.sumOf { it.requests }
         val fCost = run {
             val ratio = if (st.totalTokens > 0) (fIn + fOut).toDouble() / st.totalTokens else 0.0
-            st.byModel.entries.mapNotNull { (model, u) ->
-                val price = modelPrice(model) ?: return@mapNotNull null
-                (u.input / 1e6 * price.first + u.output / 1e6 * price.second) * ratio
-            }.sum()
+            st.byModel.entries.sumOf { (model, u) ->
+                ModelPricing.estimateCostUsd(model, u.input, u.cached, u.output) * ratio
+            }
         }
         val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
@@ -302,7 +286,7 @@ fun StatsScreen(
                     if (fCost > 0.0) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "周期费用 ≈ $${String.format(Locale.US, "%.2f", fCost)}（按公开价目估算）",
+                            "周期费用 ≈ ${ModelPricing.formatCost(fCost)}（按公开价目估算）",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
                         )
@@ -473,11 +457,15 @@ fun StatsScreen(
                     val cellSpacing = 2.dp
                     val colStep = cellSize + cellSpacing
                     val emptyCellColor = if (isDark) {
-                        MaterialTheme.colorScheme.surfaceContainerHighest
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f)
                     } else {
                         MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.52f)
                     }
-                    val futureCellColor = emptyCellColor.copy(alpha = 0.30f)
+                    val futureCellColor = if (isDark) {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f)
+                    } else {
+                        emptyCellColor.copy(alpha = 0.30f)
+                    }
 
                     // Build distinct, non-overlapping month labels positioned cleanly across week columns
                     val monthLabels = remember(startSunday) {

@@ -115,7 +115,9 @@ fun MixedMarkdownLatex(
             when (segment.type) {
                 ContentType.MARKDOWN -> {
                     val markdown = remember(segment.content) {
-                        normalizeEscapedEmphasis(normalizeHtmlToMarkdown(segment.content))
+                        escapeNonHtmlAngleBrackets(
+                            normalizeEscapedEmphasis(normalizeHtmlToMarkdown(segment.content))
+                        )
                     }
                     key(markdownLinkColor, textColor, isDarkTheme) {
                         MarkdownText(

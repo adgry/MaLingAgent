@@ -5,16 +5,22 @@ import android.content.Context
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.compositeOver
@@ -31,6 +37,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -74,6 +81,8 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
     val maxLineNumberWidth = lineCount.toString().length
     val appContext = context.applicationContext
     val codeHScroll = rememberScrollState()
+    var softWrap by remember(code) { mutableStateOf(false) }
+    val hasOverflow = !softWrap && codeHScroll.maxValue > 0
     // Diff 渲染：+++/--- 元数据灰 / + 绿 / - 红 / @@ 蓝，其余默认色（不走 TextMate）
     val diffLines: List<AnnotatedString>? = remember(isDiff, codeLines) {
         if (!isDiff) null
@@ -119,22 +128,93 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
     ) {
         if (header != null) {
             header(block)
-        } else if (fenceLabel.isNotEmpty()) {
-            BasicText(
-                text = fenceLabel,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                style = TextStyle(color = palette.muted, fontSize = 12.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
-            )
         } else {
-            Spacer(Modifier.height(12.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                BasicText(
+                    text = fenceLabel.ifBlank { "code" },
+                    style = TextStyle(color = palette.muted, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                    modifier = Modifier.weight(1f),
+                )
+                CodeWrapTogglePill(
+                    softWrap = softWrap,
+                    palette = palette,
+                    primaryTint = primaryTint,
+                    onToggle = { softWrap = !softWrap },
+                )
+            }
         }
         CodeBlockBody(
             highlightedLines = highlightedLines,
             maxLineNumberWidth = maxLineNumberWidth,
             textColor = palette.text,
             numberColor = palette.muted,
+            backgroundColor = palette.background,
             horizontalState = codeHScroll,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp)
+            softWrap = softWrap,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .padding(bottom = if (header != null) 6.dp else 12.dp),
+        )
+        if (header != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+            ) {
+                BasicText(
+                    text = when {
+                        softWrap -> "$lineCount 行 · 已自动换行"
+                        hasOverflow -> "$lineCount 行 · 可左右滑动"
+                        else -> "$lineCount 行"
+                    },
+                    style = TextStyle(color = palette.muted, fontSize = 11.sp),
+                    modifier = Modifier.weight(1f),
+                )
+                CodeWrapTogglePill(
+                    softWrap = softWrap,
+                    palette = palette,
+                    primaryTint = primaryTint,
+                    onToggle = { softWrap = !softWrap },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CodeWrapTogglePill(
+    softWrap: Boolean,
+    palette: CodeBlockPalette,
+    primaryTint: Color,
+    onToggle: () -> Unit,
+) {
+    val activeBg = primaryTint.copy(alpha = 0.16f)
+    val idleBg = palette.muted.copy(alpha = 0.12f)
+    val borderColor = if (softWrap) primaryTint.copy(alpha = 0.45f) else palette.muted.copy(alpha = 0.25f)
+    val textColor = if (softWrap) primaryTint else palette.muted
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (softWrap) activeBg else idleBg)
+            .border(0.8.dp, borderColor, RoundedCornerShape(6.dp))
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicText(
+            text = if (softWrap) "已换行" else "换行",
+            style = TextStyle(
+                color = textColor,
+                fontSize = 11.sp,
+                fontWeight = if (softWrap) FontWeight.SemiBold else FontWeight.Medium,
+            ),
         )
     }
 }
@@ -165,6 +245,7 @@ fun CodeBlockBody(
     showHorizontalBar: Boolean = true,
     fillHeight: Boolean = false,
     softWrap: Boolean = false,
+    backgroundColor: Color = Color.Transparent,
     modifier: Modifier = Modifier
 ) {
     val hBarVisible by rememberScrollbarVisibility(horizontalState)
@@ -179,44 +260,96 @@ fun CodeBlockBody(
     }
 
     Box(modifier) {
-        Row(
-            modifier = if (fillHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = if (fillHeight) Modifier.fillMaxHeight() else Modifier.wrapContentHeight()
-            ) {
-                highlightedLines.forEachIndexed { index, _ ->
-                    BasicText(
-                        text = (index + 1).toString().padStart(maxLineNumberWidth, ' '),
-                        style = numberStyle,
-                        maxLines = 1,
-                        modifier = Modifier.width(gutterWidth)
-                    )
-                }
-                if (fillHeight) {
-                    Spacer(Modifier.weight(1f))
-                }
-            }
-
-            Box(
-                modifier = if (fillHeight) Modifier.weight(1f).fillMaxHeight()
-                else Modifier.weight(1f)
-            ) {
-                androidx.compose.foundation.text.selection.SelectionContainer {
-                    Column(
-                        modifier = Modifier
-                            .then(if (softWrap) Modifier.fillMaxWidth() else Modifier.horizontalScroll(horizontalState))
-                            .then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.wrapContentHeight())
-                    ) {
-                        highlightedLines.forEach { line ->
+        if (softWrap) {
+            // Line-aligned row layout so wrapped code lines never desync from their line numbers.
+            SelectionContainer {
+                Column(
+                    modifier = if (fillHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
+                ) {
+                    highlightedLines.forEachIndexed { index, line ->
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            DisableSelection {
+                                BasicText(
+                                    text = (index + 1).toString().padStart(maxLineNumberWidth, ' '),
+                                    style = numberStyle,
+                                    maxLines = 1,
+                                    modifier = Modifier.width(gutterWidth)
+                                )
+                            }
                             BasicText(
                                 text = line.ifEmpty { AnnotatedString(" ") },
                                 style = textStyle,
-                                softWrap = softWrap,
+                                softWrap = true,
+                                modifier = Modifier.weight(1f)
                             )
                         }
-                        if (fillHeight) {
-                            Spacer(Modifier.weight(1f))
+                    }
+                    if (fillHeight) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = if (fillHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = if (fillHeight) Modifier.fillMaxHeight() else Modifier.wrapContentHeight()
+                ) {
+                    highlightedLines.forEachIndexed { index, _ ->
+                        BasicText(
+                            text = (index + 1).toString().padStart(maxLineNumberWidth, ' '),
+                            style = numberStyle,
+                            maxLines = 1,
+                            modifier = Modifier.width(gutterWidth)
+                        )
+                    }
+                    if (fillHeight) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+
+                Box(
+                    modifier = if (fillHeight) Modifier.weight(1f).fillMaxHeight()
+                    else Modifier.weight(1f)
+                ) {
+                    SelectionContainer {
+                        Column(
+                            modifier = Modifier
+                                .horizontalScroll(horizontalState)
+                                .then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.wrapContentHeight())
+                        ) {
+                            highlightedLines.forEach { line ->
+                                BasicText(
+                                    text = line.ifEmpty { AnnotatedString(" ") },
+                                    style = textStyle,
+                                    softWrap = false,
+                                )
+                            }
+                            if (fillHeight) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                    // Subtle right-edge scroll fade when long lines extend past the viewport.
+                    if (backgroundColor != Color.Transparent &&
+                        horizontalState.maxValue > 0 &&
+                        horizontalState.value < horizontalState.maxValue
+                    ) {
+                        Box(
+                            modifier = Modifier.matchParentSize(),
+                            contentAlignment = Alignment.CenterEnd,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .width(20.dp)
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            listOf(Color.Transparent, backgroundColor.copy(alpha = 0.92f))
+                                        )
+                                    )
+                            )
                         }
                     }
                 }

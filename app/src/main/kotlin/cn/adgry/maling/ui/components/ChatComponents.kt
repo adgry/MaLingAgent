@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -61,17 +62,20 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -85,16 +89,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cn.adgry.maling.agent.ApprovalRequest
 import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
 import cn.adgry.maling.preview.WorkspaceFileDetector
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 private val Mono = FontFamily.Monospace
 
@@ -116,7 +124,6 @@ fun UserBubble(
 ) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            // 随消息发送的图片缩略图（IO 线程解析路径，仅显示工作区内真实存在的文件）
             if (msg.imagePaths.isNotEmpty()) {
                 val files by produceState<List<File>>(initialValue = emptyList(), msg.imagePaths) {
                     value = withContext(Dispatchers.IO) {
@@ -161,9 +168,14 @@ fun UserBubble(
     }
 }
 
-// ============ AI 消息：全宽 + 头像 + 流式光标（rikkahub 布局） ============
+// ============ AI 消息：全宽 + 头像 + 流式占位（严格门控思考动画，停止后显示「已停止生成」） ============
 @Composable
-fun AssistantMessage(msg: Message, showAvatar: Boolean = true) {
+fun AssistantMessage(
+    msg: Message,
+    showAvatar: Boolean = true,
+    isRunning: Boolean = false,
+    isLastAssistant: Boolean = false,
+) {
     Row(Modifier.fillMaxWidth()) {
         if (showAvatar) {
             Box(
@@ -184,13 +196,21 @@ fun AssistantMessage(msg: Message, showAvatar: Boolean = true) {
         Column(Modifier.weight(1f)) {
             if (!msg.thinking.isNullOrBlank()) ThinkingBlock(msg.thinking!!)
             if (msg.content.isBlank() && msg.toolCalls.isEmpty() && msg.thinking.isNullOrBlank()) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ClaudeSpark(sparkSize = 18.dp, animate = true)
-                    Text("思考中…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (isRunning && isLastAssistant) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ClaudeSpark(sparkSize = 18.dp, animate = true)
+                        Text("思考中…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else {
+                    Text(
+                        "（已停止生成）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    )
                 }
             } else if (msg.content.isNotBlank()) {
                 Text(
-                    msg.content + if (msg.toolStatus == ToolStatus.RUNNING) " ▍" else "",
+                    msg.content + if (isRunning && isLastAssistant && msg.toolStatus == ToolStatus.RUNNING) " ▍" else "",
                     Modifier.fillMaxWidth(),
                     style = MaterialTheme.typography.bodyLarge,
                 )
@@ -273,6 +293,222 @@ fun ThinkingBlock(text: String) {
     }
 }
 
+// ============ W4-1 可折叠多工具执行时间线卡片（>=2 个工具自动收拢，运行中/待审批自动展开） ============
+private fun formatToolDuration(ms: Long): String {
+    val sec = ms / 1000.0
+    return if (sec >= 60.0) String.format(Locale.US, "%.1fm", sec / 60.0)
+    else String.format(Locale.US, "%.1fs", sec)
+}
+
+@Composable
+fun ToolExecutionTimelineCard(
+    toolCalls: List<ToolCall>,
+    toolResults: Map<String, Message>,
+    live: Boolean,
+    workspaceRoot: File? = null,
+    pendingApproval: Pair<ApprovalRequest, String>? = null,
+    onAllowApproval: (always: Boolean) -> Unit = {},
+    onDenyApproval: () -> Unit = {},
+    onPreviewFile: ((File) -> Unit)? = null,
+) {
+    val statuses = toolCalls.map { tc ->
+        val msg = toolResults[tc.id]
+        val isPendingApp = pendingApproval?.first?.toolCall?.id == tc.id
+        when {
+            isPendingApp -> ToolStatus.AWAITING_APPROVAL
+            msg != null -> msg.toolStatus
+            live -> ToolStatus.PENDING
+            else -> ToolStatus.DONE
+        }
+    }
+    val hasActiveApproval = pendingApproval != null && toolCalls.any { it.id == pendingApproval.first.toolCall.id }
+    val hasRunning = live && statuses.any { it == ToolStatus.RUNNING || it == ToolStatus.PENDING || it == ToolStatus.AWAITING_APPROVAL }
+    val doneCount = statuses.count { it == ToolStatus.DONE || it == ToolStatus.ERROR || it == ToolStatus.DENIED }
+    val errorCount = statuses.count { it == ToolStatus.ERROR }
+    val totalMs = toolCalls.sumOf { toolResults[it.id]?.toolMs ?: 0L }
+
+    var userExpanded by remember(toolCalls.firstOrNull()?.id) { mutableStateOf<Boolean?>(null) }
+    var prevActive by remember(toolCalls.firstOrNull()?.id) { mutableStateOf(hasRunning || hasActiveApproval) }
+    LaunchedEffect(hasRunning, hasActiveApproval) {
+        val nowActive = hasRunning || hasActiveApproval
+        if (prevActive && !nowActive) {
+            // 全部完成后自动收起，保持对话流清爽
+            userExpanded = null
+        }
+        prevActive = nowActive
+    }
+    val expanded = hasActiveApproval || (userExpanded ?: hasRunning)
+
+    val summaryNames = remember(toolCalls) {
+        val counts = LinkedHashMap<String, Int>()
+        toolCalls.forEach { tc -> counts[tc.name] = (counts[tc.name] ?: 0) + 1 }
+        counts.entries.joinToString(" → ") { (name, count) -> if (count > 1) "$name ×$count" else name }
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        border = BorderStroke(
+            1.dp,
+            if (hasRunning || hasActiveApproval) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+        ),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().animateContentSize().padding(vertical = 3.dp),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { userExpanded = !expanded }
+                    .padding(vertical = 2.dp),
+            ) {
+                when {
+                    hasActiveApproval -> Icon(
+                        Icons.Filled.Warning,
+                        null,
+                        Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.tertiary,
+                    )
+                    hasRunning -> ClaudeSpark(Modifier.size(15.dp), sparkSize = 15.dp, animate = true)
+                    errorCount > 0 -> Icon(
+                        Icons.Filled.ErrorOutline,
+                        null,
+                        Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                    else -> Icon(
+                        Icons.Filled.CheckCircle,
+                        null,
+                        Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        buildString {
+                            if (hasActiveApproval) append("等待权限审批 · ${pendingApproval?.first?.toolCall?.name.orEmpty()}")
+                            else if (hasRunning) append("正在执行工具（$doneCount/${toolCalls.size}）")
+                            else append("已执行 ${toolCalls.size} 个工具")
+                            if (!hasRunning && totalMs > 0L) append(" · ${formatToolDuration(totalMs)}")
+                            if (errorCount > 0) append(" · $errorCount 项失败")
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!expanded) {
+                        Text(
+                            summaryNames,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = Mono,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                // 紧凑状态点条
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    statuses.take(8).forEach { st ->
+                        val dotColor = when (st) {
+                            ToolStatus.DONE -> MaterialTheme.colorScheme.primary
+                            ToolStatus.ERROR -> MaterialTheme.colorScheme.error
+                            ToolStatus.RUNNING -> MaterialTheme.colorScheme.tertiary
+                            ToolStatus.AWAITING_APPROVAL -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.outlineVariant
+                        }
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                    }
+                }
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                    if (expanded) "收起工具时间线" else "展开工具时间线",
+                    Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (expanded) {
+                Spacer(Modifier.height(6.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    toolCalls.forEachIndexed { index, tc ->
+                        val toolMsg = toolResults[tc.id]
+                        val st = statuses[index]
+                        val dotColor = when (st) {
+                            ToolStatus.DONE -> MaterialTheme.colorScheme.primary
+                            ToolStatus.ERROR -> MaterialTheme.colorScheme.error
+                            ToolStatus.RUNNING, ToolStatus.AWAITING_APPROVAL -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.outlineVariant
+                        }
+                        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                            // 左侧竖向时间线轨道
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.width(14.dp).fillMaxHeight(),
+                            ) {
+                                Spacer(Modifier.height(14.dp))
+                                Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                                if (index < toolCalls.lastIndex) {
+                                    Box(
+                                        Modifier
+                                            .width(1.5.dp)
+                                            .weight(1f)
+                                            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Column(Modifier.weight(1f)) {
+                                ToolCard(
+                                    msg = toolMsg ?: Message(
+                                        id = tc.id,
+                                        role = "tool",
+                                        toolCallId = tc.id,
+                                        toolName = tc.name,
+                                        toolStatus = ToolStatus.PENDING,
+                                    ),
+                                    argsJson = tc.argsJson,
+                                    live = live,
+                                    workspaceRoot = workspaceRoot,
+                                    onPreviewFile = onPreviewFile,
+                                )
+                                if (pendingApproval != null && pendingApproval.first.toolCall.id == tc.id) {
+                                    Spacer(Modifier.height(4.dp))
+                                    ApprovalCard(
+                                        reason = pendingApproval.first.reason,
+                                        toolName = tc.name,
+                                        argsJson = tc.argsJson,
+                                        onAllow = { onAllowApproval(false) },
+                                        onAlwaysAllow = { onAllowApproval(true) },
+                                        onDeny = onDenyApproval,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // 收起状态下仍直出媒体结果（生图/视频）与工作区文件 chips，方便一触预览
+                toolCalls.forEach { tc ->
+                    val tm = toolResults[tc.id]
+                    if (tm != null && tm.toolStatus == ToolStatus.DONE) {
+                        MediaPreview(tm.toolResult)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ============ 工具卡片（Operit 式：专属图标 + 名称 + 参数摘要 + 状态） ============
 private fun toolIconOf(name: String): ImageVector = when {
     name.startsWith("fs_") -> Icons.Filled.Description
@@ -301,7 +537,6 @@ fun ToolCard(
     var expanded by remember { mutableStateOf(false) }
     val status = msg.toolStatus
     val result = msg.toolResult
-    // 仅在会话活跃且工具执行中才启动流光无限动画（已完成卡片零帧率/电量消耗）
     val running = live && status == ToolStatus.RUNNING
     val tc1 = MaterialTheme.colorScheme.primary
     val tc2 = MaterialTheme.colorScheme.tertiary
@@ -369,9 +604,8 @@ fun ToolCard(
                         else Icon(Icons.Filled.Close, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     else -> {
                         if (msg.toolMs > 0) {
-                            val sec = msg.toolMs / 1000.0
                             Text(
-                                if (sec >= 60) String.format("%.1fm", sec / 60) else String.format("%.1fs", sec),
+                                formatToolDuration(msg.toolMs),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = Mono,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
@@ -472,7 +706,7 @@ fun ToolCard(
     }
 }
 
-// ============ 审批卡片 ============
+// ============ 审批卡片（清晰带文字主按钮 + 多行省略防断词） ============
 @Composable
 fun ApprovalCard(
     reason: String,
@@ -489,49 +723,84 @@ fun ApprovalCard(
     ) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Filled.Warning, null, Modifier.size(16.dp))
-                Text("权限确认 · $toolName", style = MaterialTheme.typography.titleSmall)
+                Icon(Icons.Filled.Warning, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onTertiaryContainer)
+                Text(
+                    "权限确认 · $toolName",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
-            Spacer(Modifier.padding(3.dp))
-            Text(reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onTertiaryContainer)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (argsJson.isNotBlank()) {
-                Spacer(Modifier.padding(2.dp))
+                Spacer(Modifier.height(4.dp))
                 var showArgs by remember { mutableStateOf(false) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        if (showArgs) "▾ 参数" else "▸ 参数",
+                        if (showArgs) "▾ 查看参数" else "▸ 查看参数",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.tertiary,
                         modifier = Modifier.clickable { showArgs = !showArgs },
                     )
                 }
                 if (showArgs) {
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         argsJson.take(400),
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                         maxLines = 6,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.fillMaxWidth().background(
-                            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
-                            RoundedCornerShape(6.dp),
-                        ).padding(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.25f),
+                                RoundedCornerShape(8.dp),
+                            )
+                            .padding(8.dp),
                     )
                 }
             }
-            Spacer(Modifier.padding(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.align(Alignment.End)) {
-                TextButton(onClick = onDeny) { Text("拒绝") }
-                TextButton(onClick = onAlwaysAllow) { Text("总是允许") }
-                FilledIconButton(onClick = onAllow, modifier = Modifier.heightIn(min = 36.dp)) {
-                    Icon(Icons.Filled.PlayArrow, "允许一次")
+            Spacer(Modifier.height(10.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Spacer(Modifier.weight(1f))
+                TextButton(
+                    onClick = onDeny,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text("拒绝", style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(
+                    onClick = onAlwaysAllow,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("总是允许", style = MaterialTheme.typography.labelMedium)
+                }
+                Button(
+                    onClick = onAllow,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 34.dp),
+                ) {
+                    Text("允许一次", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
     }
 }
 
-// ============ 输入栏（智能工具条 + 附件胶囊 + 联网搜索 + 模板 + 推理档位） ============
+// ============ 输入栏（智能工具条 + 附件胶囊 + 长粘贴转附件 + 联网搜索 + 模板 + 推理档位） ============
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun InputBar(
@@ -559,6 +828,9 @@ fun InputBar(
     onOpenTemplates: () -> Unit = {},
     reasoningExpanded: Boolean = false,
     onToggleReasoning: () -> Unit = {},
+    showSavePasteChip: Boolean = false,
+    pasteSuggestedName: String = "",
+    onSavePasteAsAttachment: () -> Unit = {},
 ) {
     val effortLevels = remember {
         listOf(
@@ -596,7 +868,6 @@ fun InputBar(
             .padding(bottom = 6.dp),
     ) {
         Column(Modifier.fillMaxWidth().animateContentSize()) {
-            // 上下文占用条（仅 >=20% 显示；下限 1f 杜绝 weight(0f) 闪退）
             if (ctxUsedPct >= 20) {
                 val outPct = (usageOutTokens * 100 / 4000).coerceIn(0, 30)
                 Row(
@@ -621,7 +892,7 @@ fun InputBar(
                 }
             }
 
-            // 第一行：模型选择 chip（局部可点击） + 上下文档位胶囊
+            // 第一行：模型选择 chip + 上下文档位胶囊
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -653,7 +924,6 @@ fun InputBar(
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                // 上下文档位胶囊（不可用档位明显置灰）
                 Row(
                     Modifier
                         .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f), RoundedCornerShape(50))
@@ -690,7 +960,6 @@ fun InputBar(
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 2.dp),
             ) {
-                // 联网搜索开关（接入 vm.toggleSessionFlag("webSearch")）
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = if (webSearch) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -718,7 +987,6 @@ fun InputBar(
                     }
                 }
 
-                // 提示词模板快捷入口
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -745,7 +1013,6 @@ fun InputBar(
                     }
                 }
 
-                // 推理档位切换按钮（语义清晰，含当前档位与折叠箭头）
                 val effortActive = effort.isNotBlank() || reasoningExpanded
                 Surface(
                     shape = RoundedCornerShape(50),
@@ -781,7 +1048,6 @@ fun InputBar(
                 }
             }
 
-            // 展开的推理档位区：使用 FlowRow 自动折行，绝不裁切 Max/Ultra
             if (reasoningExpanded) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -809,7 +1075,39 @@ fun InputBar(
                 }
             }
 
-            // 已选可视化附件条（支持图片缩略图与工作区文件移除）
+            // W4-5 长文本智能粘贴防护：超 2000 字一键转为工作区附件
+            if (showSavePasteChip && value.length > 2000) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSavePasteAsAttachment() },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Description,
+                            null,
+                            Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                        Text(
+                            "存为附件 (${pasteSuggestedName.ifBlank { "paste.txt" }}) · ${value.length} 字",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
             if (attachments.isNotEmpty()) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -867,7 +1165,6 @@ fun InputBar(
                 }
             }
 
-            // 输入框 + 发送/停止按钮
             val canSend = running || value.isNotBlank() || attachments.isNotEmpty()
             Row(
                 Modifier

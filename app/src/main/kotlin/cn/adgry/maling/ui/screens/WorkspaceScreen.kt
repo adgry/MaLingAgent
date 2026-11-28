@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -70,8 +71,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.data.FileCheckpoint
 import cn.adgry.maling.data.WorkspaceRepo
 import cn.adgry.maling.preview.FilePreviewClassifier
+import cn.adgry.maling.ui.components.CheckpointDiffDialog
+import cn.adgry.maling.ui.components.CheckpointHistorySheet
 import cn.adgry.maling.ui.components.FilePreviewDialog
 import cn.adgry.maling.ui.components.PreviewBadgeStyle
 import cn.adgry.maling.ui.components.openWithExternalApp
@@ -81,6 +85,7 @@ import cn.adgry.maling.util.ChatDraftPayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 private enum class WorkspaceSort(val label: String) {
     NAME("按名称"),
@@ -113,8 +118,15 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     var showSortMenu by remember { mutableStateOf(false) }
     var showNewFile by remember { mutableStateOf(false) }
     var showNewDir by remember { mutableStateOf(false) }
+    var showCheckpointHistory by remember { mutableStateOf(false) }
+    var inspectingCheckpoint by remember { mutableStateOf<Triple<FileCheckpoint, String, String>?>(null) }
 
     val settings by vm.settings.collectAsState(initial = AppSettings())
+    val checkpoints by vm.checkpoints.collectAsState()
+
+    LaunchedEffect(Unit) {
+        vm.refreshCheckpoints()
+    }
 
     fun goUpDirectory() {
         val parent = currentDir.substringBeforeLast('/')
@@ -127,7 +139,7 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     }
 
     // Load directory / search & classify badges off-main-thread
-    LaunchedEffect(currentDir, searchQuery, sortMode, refresh, settings.workspaceDir) {
+    LaunchedEffect(currentDir, searchQuery, sortMode, refresh, settings.workspaceDir, checkpoints) {
         rows = withContext(Dispatchers.IO) {
             val raw = if (searchQuery.isNotBlank()) {
                 repo.search(searchQuery)
@@ -207,6 +219,12 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     )
                 },
                 actions = {
+                    IconButton(onClick = {
+                        vm.refreshCheckpoints()
+                        showCheckpointHistory = true
+                    }) {
+                        Icon(Icons.Filled.History, "变更历史")
+                    }
                     IconButton(onClick = { refresh++ }) {
                         Icon(Icons.Filled.Refresh, "刷新")
                     }
@@ -639,6 +657,48 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 }
             },
             onClose = { preview = null },
+        )
+    }
+
+    if (showCheckpointHistory) {
+        CheckpointHistorySheet(
+            checkpoints = checkpoints,
+            onInspect = { cp ->
+                showCheckpointHistory = false
+                scope.launch {
+                    val (beforeText, afterText) = withContext(Dispatchers.IO) {
+                        val before = if (cp.existedBefore) {
+                            vm.checkpointRepo.readBeforeContent(cp.id).orEmpty()
+                        } else {
+                            ""
+                        }
+                        val target = File(repo.root, cp.relPath)
+                        val after = if (target.isFile && target.length() <= 2_000_000L) {
+                            runCatching { target.readText(Charsets.UTF_8) }.getOrDefault("")
+                        } else {
+                            ""
+                        }
+                        before to after
+                    }
+                    inspectingCheckpoint = Triple(cp, beforeText, afterText)
+                }
+            },
+            onClearAll = { vm.clearCheckpoints() },
+            onDismiss = { showCheckpointHistory = false },
+        )
+    }
+
+    inspectingCheckpoint?.let { (cp, beforeText, afterText) ->
+        CheckpointDiffDialog(
+            checkpoint = cp,
+            beforeText = beforeText,
+            afterText = afterText,
+            onRollback = {
+                vm.rollbackCheckpoint(cp.id)
+                inspectingCheckpoint = null
+                refresh++
+            },
+            onDismiss = { inspectingCheckpoint = null },
         )
     }
 }
