@@ -5,6 +5,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Typeface
 import android.text.util.Linkify
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,6 +20,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.selection.TextSelectionColors
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lightbulb
+import androidx.compose.material.icons.filled.PriorityHigh
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -23,15 +37,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
+import cn.adgry.maling.util.Haptics
 import kotlinx.coroutines.delay
 
 /**
@@ -163,7 +182,8 @@ fun MixedMarkdownLatex(
     }
 
     Column(
-        modifier = modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 5.dp),
     ) {
         segments.forEach { segment ->
             when (segment.type) {
@@ -244,6 +264,26 @@ fun MixedMarkdownLatex(
                         onLatexWidthMeasured = onLatexWidthMeasured,
                     )
                 }
+                ContentType.CALLOUT -> {
+                    CalloutBlockView(
+                        calloutType = segment.info ?: "NOTE",
+                        content = segment.content,
+                        textColor = textColor,
+                        isStreaming = isStreaming,
+                        compact = compact,
+                        onLatexWidthMeasured = onLatexWidthMeasured,
+                    )
+                }
+                ContentType.DETAILS -> {
+                    DetailsDisclosureView(
+                        summary = segment.info ?: "展开详情",
+                        content = segment.content,
+                        textColor = textColor,
+                        isStreaming = isStreaming,
+                        compact = compact,
+                        onLatexWidthMeasured = onLatexWidthMeasured,
+                    )
+                }
                 ContentType.HR -> {
                     HrView()
                 }
@@ -290,19 +330,222 @@ private fun QuoteBlockView(
     }
 }
 
+private data class CalloutVisualSpec(
+    val label: String,
+    val icon: ImageVector,
+    val accent: Color,
+)
+
+private fun resolveCalloutSpec(calloutType: String, isDarkTheme: Boolean): CalloutVisualSpec =
+    when (calloutType.uppercase()) {
+        "TIP" -> CalloutVisualSpec(
+            label = "提示",
+            icon = Icons.Filled.Lightbulb,
+            accent = if (isDarkTheme) Color(0xFF6BD495) else Color(0xFF236B43),
+        )
+        "IMPORTANT" -> CalloutVisualSpec(
+            label = "重要",
+            icon = Icons.Filled.PriorityHigh,
+            accent = if (isDarkTheme) Color(0xFFC59BF2) else Color(0xFF743BA3),
+        )
+        "WARNING" -> CalloutVisualSpec(
+            label = "警告",
+            icon = Icons.Filled.Warning,
+            accent = if (isDarkTheme) Color(0xFFE8A95B) else Color(0xFFA0560E),
+        )
+        "CAUTION" -> CalloutVisualSpec(
+            label = "注意",
+            icon = Icons.Filled.ErrorOutline,
+            accent = if (isDarkTheme) Color(0xFFF08074) else Color(0xFFB33A2E),
+        )
+        else -> CalloutVisualSpec(
+            label = "说明",
+            icon = Icons.Filled.Info,
+            accent = if (isDarkTheme) Color(0xFF7BB0F4) else Color(0xFF285C9E),
+        )
+    }
+
+@Composable
+private fun CalloutBlockView(
+    calloutType: String,
+    content: String,
+    textColor: Color,
+    isStreaming: Boolean = false,
+    compact: Boolean = false,
+    onLatexWidthMeasured: ((Float) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val theme = LocalMarkdownRendererTheme.current
+    val isDarkTheme = LocalCodeBlockDark.current
+    val isAmoled = isDarkTheme && theme.surface == Color.Black
+    val spec = remember(calloutType, isDarkTheme) { resolveCalloutSpec(calloutType, isDarkTheme) }
+    val cardShape = RoundedCornerShape(12.dp)
+    val cardBg = when {
+        isAmoled -> Color(0xFF121210)
+        isDarkTheme -> Color(0xFF2B2A27)
+        else -> Color(0xFFF7F5EE)
+    }
+    val borderColor = theme.outlineVariant.copy(alpha = 0.6f)
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .clip(cardShape)
+            .background(cardBg)
+            .border(BorderStroke(0.6.dp, borderColor), cardShape)
+            .height(IntrinsicSize.Min),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .fillMaxHeight()
+                .background(spec.accent),
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = spec.icon,
+                    contentDescription = spec.label,
+                    tint = spec.accent,
+                    modifier = Modifier.size(15.dp),
+                )
+                BasicText(
+                    text = spec.label,
+                    style = TextStyle(
+                        color = spec.accent,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                )
+            }
+            if (content.isNotBlank()) {
+                MixedMarkdownLatex(
+                    text = content,
+                    textColor = textColor,
+                    isStreaming = isStreaming,
+                    compact = compact,
+                    onLatexWidthMeasured = onLatexWidthMeasured,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailsDisclosureView(
+    summary: String,
+    content: String,
+    textColor: Color,
+    isStreaming: Boolean = false,
+    compact: Boolean = false,
+    onLatexWidthMeasured: ((Float) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val theme = LocalMarkdownRendererTheme.current
+    val isDarkTheme = LocalCodeBlockDark.current
+    val isAmoled = isDarkTheme && theme.surface == Color.Black
+    val editorialFont = LocalEditorialFontFamily.current
+    val view = LocalView.current
+    var expanded by remember(summary) { mutableStateOf(false) }
+
+    val cardShape = RoundedCornerShape(12.dp)
+    val cardBg = when {
+        isAmoled -> Color(0xFF121210)
+        isDarkTheme -> Color(0xFF2B2A27)
+        else -> Color(0xFFF7F5EE)
+    }
+    val borderColor = theme.outlineVariant.copy(alpha = 0.6f)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .clip(cardShape)
+            .background(cardBg)
+            .border(BorderStroke(0.5.dp, borderColor), cardShape),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    Haptics.tick(view)
+                    expanded = !expanded
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = if (expanded) Icons.Filled.ExpandMore else Icons.Filled.ChevronRight,
+                contentDescription = if (expanded) "收起" else "展开",
+                tint = theme.primary,
+                modifier = Modifier.size(18.dp),
+            )
+            BasicText(
+                text = summary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(
+                    color = textColor,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = editorialFont,
+                ),
+                modifier = Modifier.weight(1f),
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(0.5.dp)
+                        .background(borderColor),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    MixedMarkdownLatex(
+                        text = content,
+                        textColor = textColor,
+                        isStreaming = isStreaming,
+                        compact = compact,
+                        onLatexWidthMeasured = onLatexWidthMeasured,
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun HrView() {
     val theme = LocalMarkdownRendererTheme.current
-    val hrColor = theme.primary.copy(alpha = 0.4f)
+    val hrColor = theme.outlineVariant.copy(alpha = 0.55f)
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp)
+            .padding(vertical = 12.dp)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(1.dp)
+                .height(0.8.dp)
                 .background(hrColor)
         )
     }
@@ -429,7 +672,11 @@ private fun MarkdownTableView(
         ) {
             BasicText(
                 text = "${bodyRows.size} 行 · $maxColumnCount 列",
-                style = TextStyle(color = mutedColor, fontSize = 11.sp),
+                style = TextStyle(
+                    color = mutedColor,
+                    fontSize = 11.sp,
+                    fontFamily = LocalCodeFontFamily.current,
+                ),
                 modifier = Modifier.weight(1f),
             )
             Box(

@@ -25,7 +25,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
@@ -36,7 +35,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -45,8 +43,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -77,7 +73,6 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import cn.adgry.maling.theme.LocalCodeFontFamily
-import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.util.Haptics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -108,7 +103,6 @@ fun TableFullscreenDialog(
     val snackbarHostState = remember { SnackbarHostState() }
     val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val codeFont = LocalCodeFontFamily.current
-    val editorialFont = LocalEditorialFontFamily.current
 
     val colCount = remember(headers, rows) {
         maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
@@ -208,49 +202,23 @@ fun TableFullscreenDialog(
                 containerColor = Color.Transparent,
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 topBar = {
-                    Column {
-                        TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.background,
-                                scrolledContainerColor = MaterialTheme.colorScheme.background,
-                            ),
-                            navigationIcon = {
-                                IconButton(onClick = onDismiss, enabled = !savingCsv) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                                }
-                            },
-                            title = {
-                                Column {
-                                    Text(
-                                        text = "数据表格",
-                                        style = MaterialTheme.typography.titleMedium.copy(fontFamily = editorialFont),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    val subtitle = buildString {
-                                        if (searchQuery.isNotBlank()) {
-                                            append("${displayedRows.size} / ${rows.size} 行")
-                                        } else {
-                                            append("${rows.size} 行")
-                                        }
-                                        append(" · $colCount 列")
-                                        if (sortCol in normalizedHeaders.indices && sortDir != TableSortDirection.NONE) {
-                                            append(" · 按「${normalizedHeaders[sortCol]}」")
-                                            append(if (sortDir == TableSortDirection.ASC) "升序" else "降序")
-                                        }
-                                    }
-                                    Text(
-                                        text = subtitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            },
-                        )
-                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                    val subtitle = buildString {
+                        if (searchQuery.isNotBlank()) {
+                            append("${displayedRows.size} / ${rows.size} 行")
+                        } else {
+                            append("${rows.size} 行")
+                        }
+                        append(" · $colCount 列")
+                        if (sortCol in normalizedHeaders.indices && sortDir != TableSortDirection.NONE) {
+                            append(" · 按「${normalizedHeaders[sortCol]}」")
+                            append(if (sortDir == TableSortDirection.ASC) "升序" else "降序")
+                        }
                     }
+                    ClaudeTopBar(
+                        title = "数据表格",
+                        subtitle = subtitle,
+                        onBack = { if (!savingCsv) onDismiss() },
+                    )
                 },
                 bottomBar = {
                     Surface(

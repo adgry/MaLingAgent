@@ -102,7 +102,6 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -217,6 +216,7 @@ import cn.adgry.maling.ui.components.CheckpointDiffDialog
 import cn.adgry.maling.ui.components.CheckpointHistorySheet
 import cn.adgry.maling.ui.components.ClaudeArtifactCard
 import cn.adgry.maling.ui.components.ClaudeAssistantActionBar
+import cn.adgry.maling.ui.components.ClaudeFilterChip
 import cn.adgry.maling.ui.components.ClaudeFollowUpChipsRow
 import cn.adgry.maling.ui.components.ClaudeSearchPill
 import cn.adgry.maling.ui.components.ClaudeStarburstMark
@@ -847,7 +847,7 @@ fun ChatScreen(vm: AppViewModel) {
         when {
             imported.isNotEmpty() && failCount > 0 ->
                 vm.toast.value = "已接收 ${imported.size} 个文件，${failCount} 个导入失败"
-            imported.isNotEmpty() ->
+            imported.isNotEmpty() && payload.text.isBlank() ->
                 vm.toast.value = "已接收 ${imported.size} 个分享文件"
             failCount > 0 ->
                 vm.toast.value = "有 $failCount 个分享文件无法读取"
@@ -2197,66 +2197,70 @@ fun ChatScreen(vm: AppViewModel) {
                     .consumeWindowInsets(padding)
                     .background(MaterialTheme.colorScheme.background),
             ) {
-                // 页内搜索条（自动聚焦 + 匹配计数 + 上一条/下一条跳转）
+                // 页内搜索条（Claude 极简胶囊 + 自动聚焦 + 匹配计数 + 上一条/下一条跳转）
                 if (showInChatSearch) {
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        tonalElevation = 2.dp,
+                        color = MaterialTheme.colorScheme.background,
+                        tonalElevation = 0.dp,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            OutlinedTextField(
-                                value = inChatQuery,
-                                onValueChange = { inChatQuery = it },
-                                placeholder = { Text("搜索当前对话…", style = MaterialTheme.typography.bodySmall) },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f).focusRequester(searchFocusRequester),
-                                shape = MaterialTheme.shapes.medium,
+                        Column(Modifier.fillMaxWidth()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                ClaudeSearchPill(
+                                    value = inChatQuery,
+                                    onValueChange = { inChatQuery = it },
+                                    placeholder = "搜索当前对话…",
+                                    modifier = Modifier.weight(1f).focusRequester(searchFocusRequester),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (searchMatches.isEmpty()) "0/0" else "${activeMatchIdx + 1}/${searchMatches.size}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = Mono,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                IconButton(
+                                    enabled = searchMatches.isNotEmpty(),
+                                    onClick = {
+                                        if (searchMatches.isNotEmpty()) {
+                                            activeMatchIdx = (activeMatchIdx - 1 + searchMatches.size) % searchMatches.size
+                                            scope.launch { runCatching { listState.animateScrollToItem(searchMatches[activeMatchIdx]) } }
+                                        }
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(Icons.Filled.KeyboardArrowUp, "上一处匹配", Modifier.size(20.dp))
+                                }
+                                IconButton(
+                                    enabled = searchMatches.isNotEmpty(),
+                                    onClick = {
+                                        if (searchMatches.isNotEmpty()) {
+                                            activeMatchIdx = (activeMatchIdx + 1) % searchMatches.size
+                                            scope.launch { runCatching { listState.animateScrollToItem(searchMatches[activeMatchIdx]) } }
+                                        }
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(Icons.Filled.KeyboardArrowDown, "下一处匹配", Modifier.size(20.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        showInChatSearch = false
+                                        inChatQuery = ""
+                                        forceExpandedTimelineLeadId = null
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(Icons.Filled.Close, "关闭搜索", Modifier.size(18.dp))
+                                }
+                            }
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
                             )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                if (searchMatches.isEmpty()) "0/0" else "${activeMatchIdx + 1}/${searchMatches.size}",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = Mono,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            IconButton(
-                                enabled = searchMatches.isNotEmpty(),
-                                onClick = {
-                                    if (searchMatches.isNotEmpty()) {
-                                        activeMatchIdx = (activeMatchIdx - 1 + searchMatches.size) % searchMatches.size
-                                        scope.launch { runCatching { listState.animateScrollToItem(searchMatches[activeMatchIdx]) } }
-                                    }
-                                },
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(Icons.Filled.KeyboardArrowUp, "上一处匹配", Modifier.size(20.dp))
-                            }
-                            IconButton(
-                                enabled = searchMatches.isNotEmpty(),
-                                onClick = {
-                                    if (searchMatches.isNotEmpty()) {
-                                        activeMatchIdx = (activeMatchIdx + 1) % searchMatches.size
-                                        scope.launch { runCatching { listState.animateScrollToItem(searchMatches[activeMatchIdx]) } }
-                                    }
-                                },
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(Icons.Filled.KeyboardArrowDown, "下一处匹配", Modifier.size(20.dp))
-                            }
-                            IconButton(
-                                onClick = {
-                                    showInChatSearch = false
-                                    inChatQuery = ""
-                                    forceExpandedTimelineLeadId = null
-                                },
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(Icons.Filled.Close, "关闭搜索", Modifier.size(18.dp))
-                            }
                         }
                     }
                 }
@@ -2344,6 +2348,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                             openMessageActionSheet(msg)
                                                         },
                                                         onPreviewFile = { previewFile = it },
+                                                        searchQuery = if (showInChatSearch) inChatQuery else "",
                                                     )
                                                     if (msg.branches.size > 1) {
                                                         ClaudeUserBranchBar(
@@ -2486,6 +2491,14 @@ fun ChatScreen(vm: AppViewModel) {
                                                                     isStreaming = isTurnActive,
                                                                     textColor = MaterialTheme.colorScheme.onSurface,
                                                                 )
+                                                            }
+                                                            if (isTurnActive) {
+                                                                Row(
+                                                                    verticalAlignment = Alignment.CenterVertically,
+                                                                    modifier = Modifier.padding(top = 6.dp),
+                                                                ) {
+                                                                    ClaudeStarburstMark(size = 12.dp, animate = true)
+                                                                }
                                                             }
                                                         }
 
@@ -4391,8 +4404,8 @@ fun ChatScreen(vm: AppViewModel) {
                                                     meta.tools?.let { if (it) add("工具调用" to if (isDarkSheet) 0xFF93C5FD else 0xFF1557B0) }
                                                     if (meta.vision) add("视觉" to if (isDarkSheet) 0xFFD8B4FE else 0xFF7B1FA2)
                                                     if (meta.reasoning) add("深度思考" to if (isDarkSheet) 0xFFFDBA74 else 0xFFC2410C)
-                                                    meta.contextLength?.let { add("ctx ${it / 1000}k" to if (isDarkSheet) 0xFFCBD5E1 else 0xFF475569) }
-                                                    if (meta === ModelMeta.UNKNOWN) add("自定义" to if (isDarkSheet) 0xFFCBD5E1 else 0xFF475569)
+                                                    meta.contextLength?.let { add("ctx ${it / 1000}k" to if (isDarkSheet) 0xFFC2C0B6 else 0xFF6E6B64) }
+                                                    if (meta === ModelMeta.UNKNOWN) add("自定义" to if (isDarkSheet) 0xFFC2C0B6 else 0xFF6E6B64)
                                                 }
                                                 if (badges.isNotEmpty()) {
                                                     FlowRow(
@@ -4454,17 +4467,11 @@ fun ChatScreen(vm: AppViewModel) {
                                                 )
                                                 options.forEach { opt ->
                                                     val support = opt == 0 || opt <= modelMax
-                                                    FilterChip(
+                                                    ClaudeFilterChip(
                                                         selected = curCtx == opt,
                                                         onClick = { if (support) vm.setSessionContext(opt) },
-                                                        label = {
-                                                            Text(
-                                                                labels[opt] ?: "默认",
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                maxLines = 1,
-                                                            )
-                                                        },
-                                                        enabled = support,
+                                                        label = labels[opt] ?: "默认",
+                                                        modifier = if (support) Modifier else Modifier.alpha(0.42f),
                                                     )
                                                 }
                                             }
@@ -4818,10 +4825,12 @@ fun ChatScreen(vm: AppViewModel) {
 
     // ============ 工作区文件预览 ============
     previewFile?.let { file ->
-        val relPath = remember(file.absolutePath, wsRoot.absolutePath) {
-            runCatching {
-                file.canonicalFile.relativeTo(wsRoot.canonicalFile).invariantSeparatorsPath
-            }.getOrElse { file.name }
+        val relPath by produceState(initialValue = file.name, file.absolutePath, wsRoot.absolutePath) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    file.canonicalFile.relativeTo(wsRoot.canonicalFile).invariantSeparatorsPath
+                }.getOrElse { file.name }
+            }
         }
         FilePreviewDialog(
             file = file,
@@ -5002,10 +5011,10 @@ private fun PromptTemplatesSheet(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 categories.forEach { cat ->
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = selectedCategory == cat,
                         onClick = { selectedCategory = cat },
-                        label = { Text(cat, style = MaterialTheme.typography.labelSmall) },
+                        label = cat,
                     )
                 }
             }
@@ -5217,10 +5226,10 @@ private fun SessionSettingsSheet(
                     style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.weight(1f),
                 )
-                FilterChip(
+                ClaudeFilterChip(
                     selected = !useCustomTemp,
                     onClick = { useCustomTemp = !useCustomTemp },
-                    label = { Text(if (useCustomTemp) "恢复默认" else "自定义", style = MaterialTheme.typography.labelSmall) },
+                    label = if (useCustomTemp) "恢复默认" else "自定义",
                 )
             }
             if (useCustomTemp) {
@@ -5237,10 +5246,10 @@ private fun SessionSettingsSheet(
                     style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.weight(1f),
                 )
-                FilterChip(
+                ClaudeFilterChip(
                     selected = !useCustomTopP,
                     onClick = { useCustomTopP = !useCustomTopP },
-                    label = { Text(if (useCustomTopP) "恢复默认" else "自定义", style = MaterialTheme.typography.labelSmall) },
+                    label = if (useCustomTopP) "恢复默认" else "自定义",
                 )
             }
             if (useCustomTopP) {
@@ -5260,10 +5269,10 @@ private fun SessionSettingsSheet(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 listOf(null to "默认", 2048 to "2K", 4096 to "4K", 8192 to "8K", 16384 to "16K", 32768 to "32K").forEach { (v, lbl) ->
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = maxTokensVal == v,
                         onClick = { maxTokensVal = v },
-                        label = { Text(lbl, style = MaterialTheme.typography.labelSmall) },
+                        label = lbl,
                     )
                 }
             }
@@ -5286,10 +5295,10 @@ private fun SessionSettingsSheet(
                     "max" to "极限",
                 ).forEach { (lv, lbl) ->
                     val sel = if (lv == null) reasoningOverrideVal == null else reasoningOverrideVal.equals(lv, ignoreCase = true)
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = sel,
                         onClick = { reasoningOverrideVal = lv },
-                        label = { Text(lbl, style = MaterialTheme.typography.labelSmall) },
+                        label = lbl,
                     )
                 }
             }
@@ -5311,11 +5320,11 @@ private fun SessionSettingsSheet(
                     16384 to "16k",
                     32768 to "32k",
                 ).forEach { (budget, lbl) ->
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = thinkingBudgetVal == budget,
-                        enabled = budgetEnabled,
-                        onClick = { thinkingBudgetVal = budget },
-                        label = { Text(lbl, style = MaterialTheme.typography.labelSmall) },
+                        onClick = { if (budgetEnabled) thinkingBudgetVal = budget },
+                        label = lbl,
+                        modifier = if (budgetEnabled) Modifier else Modifier.alpha(0.42f),
                     )
                 }
             }

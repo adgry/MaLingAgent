@@ -213,7 +213,7 @@ fun AppRoot(vm: AppViewModel) {
             Row(Modifier.fillMaxSize()) {
                 if (showRail) {
                     NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        containerColor = MaterialTheme.colorScheme.background,
                     ) {
                         Column(
                             modifier = Modifier
@@ -257,6 +257,10 @@ fun AppRoot(vm: AppViewModel) {
                             }
                         }
                     }
+                    VerticalDivider(
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                    )
                 }
                 Box(Modifier.weight(1f).fillMaxHeight()) {
                     Scaffold(

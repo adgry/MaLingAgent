@@ -184,7 +184,12 @@ internal fun CodeBlockView(
             ) {
                 BasicText(
                     text = fenceLabel.ifBlank { "code" },
-                    style = TextStyle(color = palette.muted, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                    style = TextStyle(
+                        color = palette.muted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = LocalCodeFontFamily.current,
+                    ),
                     modifier = Modifier.weight(1f),
                 )
                 CodeWrapTogglePill(
@@ -221,7 +226,11 @@ internal fun CodeBlockView(
                         !softWrap && hasOverflow -> "$lineCount 行 · 可左右滑动"
                         else -> "$lineCount 行"
                     },
-                    style = TextStyle(color = palette.muted, fontSize = 11.sp),
+                    style = TextStyle(
+                        color = palette.muted,
+                        fontSize = 11.sp,
+                        fontFamily = LocalCodeFontFamily.current,
+                    ),
                     modifier = Modifier.weight(1f),
                 )
                 CodeWrapTogglePill(

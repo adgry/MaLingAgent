@@ -9,6 +9,8 @@ enum class ContentType {
     LATEX_INLINE,
     LATEX_BLOCK,
     QUOTE,
+    CALLOUT,
+    DETAILS,
     HR
 }
 
@@ -34,6 +36,11 @@ internal data class InlineMathPart(val content: String, val isMath: Boolean)
 
 private val LIST_PREFIX_REGEX = Regex("^(\\s*(?:[-*+]|\\d+[.)])\\s+)")
 private val LIST_TABLE_PREFIX_REGEX = Regex("^(\\s*(?:[-*+]|\\d+[.)])\\s+)(?=\\|)")
+private val CALLOUT_MARKER_REGEX = Regex("^\\s*\\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)]\\s*(.*)$", RegexOption.IGNORE_CASE)
+private val DETAILS_OPEN_LINE_REGEX = Regex("^\\s*<details(?:\\s+[^<>]*)?>\\s*(.*)$", RegexOption.IGNORE_CASE)
+private val DETAILS_CLOSE_REGEX = Regex("</details\\s*>", RegexOption.IGNORE_CASE)
+private val SUMMARY_BLOCK_REGEX = Regex("(?is)<summary(?:\\s+[^<>]*)?>(.*?)</summary\\s*>")
+private val HTML_TAG_STRIP_SIMPLE = Regex("<[^>]+>")
 
 private fun markdownFenceAt(line: String, maxIndent: Int = 8): MarkdownFence? {
     val indent = line.takeWhile { it == ' ' || it == '\t' }.length
@@ -328,7 +335,27 @@ fun splitContent(text: String, allowUnclosedCodeFence: Boolean = false): List<Co
                 builder.append(if (isBlank) "" else stripQuoteMarker(rawLine))
                 quoteEnd = nextLineStart(text, qLineEnd)
             }
-            segments += ContentSegment(ContentType.QUOTE, builder.toString())
+            val quoteText = builder.toString()
+            val quoteLines = quoteText.split('\n')
+            val calloutMatch = CALLOUT_MARKER_REGEX.matchEntire(quoteLines.firstOrNull().orEmpty())
+            if (calloutMatch != null) {
+                val calloutType = calloutMatch.groupValues[1].uppercase()
+                val inlineRest = calloutMatch.groupValues[2].trim()
+                val bodyTail = quoteLines.drop(1)
+                    .dropWhile { it.isBlank() }
+                    .joinToString("\n")
+                    .trimEnd()
+                val calloutBody = buildString {
+                    if (inlineRest.isNotEmpty()) append(inlineRest)
+                    if (bodyTail.isNotEmpty()) {
+                        if (isNotEmpty()) append('\n')
+                        append(bodyTail)
+                    }
+                }
+                segments += ContentSegment(ContentType.CALLOUT, calloutBody, info = calloutType)
+            } else {
+                segments += ContentSegment(ContentType.QUOTE, quoteText)
+            }
             cursor = quoteEnd
             plainStart = quoteEnd
             continue
@@ -336,7 +363,7 @@ fun splitContent(text: String, allowUnclosedCodeFence: Boolean = false): List<Co
 
         val followsRenderedBlock = when (segments.lastOrNull()?.type) {
             ContentType.CODE_BLOCK, ContentType.TABLE, ContentType.LATEX_BLOCK,
-            ContentType.QUOTE, ContentType.HR -> true
+            ContentType.QUOTE, ContentType.CALLOUT, ContentType.DETAILS, ContentType.HR -> true
             else -> false
         }
         if (isHorizontalRule(openingLine) &&
@@ -423,6 +450,59 @@ fun splitContent(text: String, allowUnclosedCodeFence: Boolean = false): List<Co
                 cursor = if (closingStart >= 0) nextLineStart(text, closingEnd) else text.length
                 plainStart = cursor
                 continue
+            }
+        }
+
+        // Collapsible <details><summary>...</summary>...</details> outside fenced code blocks (#439 #1).
+        val detailsOpenMatch = DETAILS_OPEN_LINE_REGEX.matchEntire(openingLine)
+        if (detailsOpenMatch != null) {
+            val openTagEnd = text.indexOf('>', cursor) + 1
+            if (openTagEnd > cursor) {
+                var closeMatchStart = -1
+                var closeBlockEnd = -1
+                var innerFence: MarkdownFence? = null
+                var search = cursor
+                while (search < text.length) {
+                    val candEnd = lineEnd(text, search)
+                    val candLine = text.substring(search, candEnd).removeSuffix("\r")
+                    val activeInner = innerFence
+                    if (activeInner == null) {
+                        val closeInLine = DETAILS_CLOSE_REGEX.find(candLine)
+                        if (closeInLine != null && (search > cursor || closeInLine.range.first >= (openTagEnd - cursor))) {
+                            closeMatchStart = search + closeInLine.range.first
+                            closeBlockEnd = nextLineStart(text, candEnd)
+                            break
+                        }
+                        if (search > cursor) {
+                            parseFenceLine(candLine)?.fence?.let { innerFence = it }
+                        }
+                    } else if (isClosingFence(candLine, activeInner)) {
+                        innerFence = null
+                    }
+                    search = nextLineStart(text, candEnd)
+                }
+                if (closeMatchStart >= 0 || allowUnclosedCodeFence) {
+                    appendMarkdown(cursor)
+                    val innerEnd = if (closeMatchStart >= 0) closeMatchStart else text.length
+                    val rawInner = text.substring(openTagEnd, innerEnd)
+                    val summaryMatch = SUMMARY_BLOCK_REGEX.find(rawInner)
+                    val summaryText: String
+                    val bodyText: String
+                    if (summaryMatch != null) {
+                        summaryText = HTML_TAG_STRIP_SIMPLE.replace(summaryMatch.groupValues[1], "")
+                            .replace(htmlEntityRegex, ::decodeHtmlEntity)
+                            .trim()
+                            .ifBlank { "展开详情" }
+                        bodyText = rawInner.removeRange(summaryMatch.range).trim()
+                    } else {
+                        summaryText = "展开详情"
+                        bodyText = rawInner.trim()
+                    }
+                    segments += ContentSegment(ContentType.DETAILS, bodyText, info = summaryText)
+                    cursor = if (closeBlockEnd >= 0) closeBlockEnd else text.length
+                    plainStart = cursor
+                    continue
+                }
             }
         }
 
@@ -548,7 +628,49 @@ private fun hasUnclosedCodeFence(text: String): Boolean {
     return activeFence != null
 }
 
+private fun findUnclosedDetailsOpenOffset(text: String): Int {
+    var activeFence: MarkdownFence? = null
+    var unclosedOffset = -1
+    var cursor = 0
+    while (cursor < text.length) {
+        val end = lineEnd(text, cursor)
+        val line = text.substring(cursor, end).removeSuffix("\r")
+        val currentFence = activeFence
+        if (currentFence == null) {
+            val fence = parseFenceLine(line)?.fence
+            if (fence != null) {
+                activeFence = fence
+            } else {
+                if (unclosedOffset < 0 && DETAILS_OPEN_LINE_REGEX.matches(line)) {
+                    if (!DETAILS_CLOSE_REGEX.containsMatchIn(line)) {
+                        unclosedOffset = cursor
+                    }
+                } else if (unclosedOffset >= 0 && DETAILS_CLOSE_REGEX.containsMatchIn(line)) {
+                    unclosedOffset = -1
+                }
+            }
+        } else if (isClosingFence(line, currentFence)) {
+            activeFence = null
+        }
+        cursor = nextLineStart(text, end)
+    }
+    return unclosedOffset
+}
+
 internal fun stabilizeStreamingMarkdown(text: String): String {
+    val unclosedDetailsAt = findUnclosedDetailsOpenOffset(text)
+    if (unclosedDetailsAt >= 0) {
+        val tail = text.substring(unclosedDetailsAt)
+        val hasSummaryOpen = tail.contains("<summary", ignoreCase = true)
+        val hasSummaryClose = tail.contains("</summary", ignoreCase = true)
+        if (hasSummaryOpen && !hasSummaryClose) {
+            // Hold back only the partial unclosed <summary> tag while streaming.
+            return text.substring(0, unclosedDetailsAt).trimEnd()
+        }
+        // Gracefully close the live streaming <details> block so its summary & streamed body render cleanly.
+        return if (tail.endsWith('\n')) "$text</details>" else "$text\n</details>"
+    }
+
     val lastLineBreak = text.lastIndexOf('\n')
     val partialLineStart = lastLineBreak + 1
     val partialLine = text.substring(partialLineStart).removeSuffix("\r")

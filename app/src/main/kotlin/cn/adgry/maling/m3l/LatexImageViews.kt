@@ -37,10 +37,10 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -100,7 +100,7 @@ internal fun LatexBlockImage(
                 style = TextStyle(
                     color = textColor,
                     fontSize = 14.sp,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = LocalCodeFontFamily.current
                 )
             )
         }

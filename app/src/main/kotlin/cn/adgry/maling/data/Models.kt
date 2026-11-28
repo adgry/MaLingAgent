@@ -115,6 +115,7 @@ data class Message(
     val toolMs: Long = 0,                   // 工具执行耗时（OpenMinis 式时间线展示）
     val thinking: String? = null,
     val thinkingSignature: String? = null,   // Anthropic thinking 签名，多轮工具调用回传用
+    val redactedThinking: List<String> = emptyList(), // Anthropic redacted_thinking 密文块，多轮工具调用必须原样回传
     val thinkingMs: Long = 0,
     val thinkStartAt: Long = 0,   // 思考开始时间戳（跨轮稳定计时）
     val model: String? = null,

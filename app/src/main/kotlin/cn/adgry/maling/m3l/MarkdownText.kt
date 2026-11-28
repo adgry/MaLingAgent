@@ -65,8 +65,8 @@ private object MarkwonCache {
                 .usePlugin(HtmlPlugin.create())
                 .usePlugin(LinkifyPlugin.create(linkifyMask))
             if (includeTaskAndImages) {
-                val outlineColor = if (isDarkTheme) 0xFF8B949E.toInt() else 0xFF6E7781.toInt()
-                val checkMarkColor = if (isDarkTheme) 0xFF0D1117.toInt() else 0xFFFFFFFF.toInt()
+                val outlineColor = if (isDarkTheme) 0xFF9E9C96.toInt() else 0xFF6E6A63.toInt()
+                val checkMarkColor = if (isDarkTheme) 0xFF1F1E1D.toInt() else 0xFFFAF9F5.toInt()
                 builder.usePlugin(TaskListPlugin.create(linkColorArgb, outlineColor, checkMarkColor))
                 builder.usePlugin(CoilImagesPlugin.create(appCtx))
             }
@@ -80,8 +80,8 @@ private object MarkwonCache {
                 override fun configureTheme(themeBuilder: MarkwonTheme.Builder) {
                     themeBuilder.linkColor(linkColorArgb)
                     themeBuilder.headingBreakHeight(0)
-                    val codeBg = if (isDarkTheme) 0xFF0D1117.toInt() else 0xFFF6F8FA.toInt()
-                    val codeFg = if (isDarkTheme) 0xFFC9D1D9.toInt() else 0xFF24292F.toInt()
+                    val codeBg = if (isDarkTheme) 0xFF262624.toInt() else 0xFFF3F1EA.toInt()
+                    val codeFg = if (isDarkTheme) 0xFFECEBE6.toInt() else 0xFF141413.toInt()
                     themeBuilder.codeBackgroundColor(codeBg)
                     themeBuilder.codeTextColor(codeFg)
                     themeBuilder.codeBlockBackgroundColor(codeBg)

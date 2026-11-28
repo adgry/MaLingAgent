@@ -7,6 +7,7 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.file.FileVisitOption
 import java.nio.file.FileVisitResult
@@ -132,7 +133,27 @@ class WorkspaceRepo private constructor(
         if (!targetCanon.path.startsWith(rootCanon.path + File.separator)) {
             throw SecurityException("非法导入文件名：$rawName")
         }
-        targetCanon.outputStream().use { output -> input.copyTo(output) }
+        val tmp = File(rootCanon, ".${targetCanon.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        var committed = false
+        try {
+            tmp.outputStream().use { output ->
+                input.copyTo(output)
+                output.flush()
+                runCatching { output.fd.sync() }
+            }
+            if (!tmp.renameTo(targetCanon)) {
+                tmp.copyTo(targetCanon, overwrite = true)
+                tmp.delete()
+            }
+            committed = true
+        } finally {
+            if (!committed) {
+                runCatching { tmp.delete() }
+                runCatching { if (targetCanon.exists()) targetCanon.delete() }
+            } else if (tmp.exists()) {
+                runCatching { tmp.delete() }
+            }
+        }
         toEntry(targetCanon, rootCanon)
     }
 
@@ -456,15 +477,39 @@ class WorkspaceRepo private constructor(
         val ext = entry.file.extension.lowercase()
         if (ext in TEXT_EXTENSIONS) return true
         val len = entry.file.length()
-        if (len <= 0L || len >= 64L) return false
+        if (len <= 0L || len > MAX_EXTENSIONLESS_TEXT_BYTES) return false
         return runCatching {
-            val bytes = entry.file.readBytes()
-            if (bytes.any { it == 0.toByte() }) return false
+            val probeCap = minOf(len, MAX_TEXT_PROBE_BYTES.toLong()).toInt()
+            val buf = ByteArray(probeCap)
+            var readTotal = 0
+            entry.file.inputStream().use { ins ->
+                while (readTotal < probeCap) {
+                    val n = ins.read(buf, readTotal, probeCap - readTotal)
+                    if (n < 0) break
+                    readTotal += n
+                }
+            }
+            if (readTotal <= 0) return@runCatching false
+            for (i in 0 until readTotal) {
+                if (buf[i] == 0.toByte()) return@runCatching false
+            }
             val decoder = Charsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-            val text = decoder.decode(ByteBuffer.wrap(bytes)).toString()
-            text.all { ch -> ch == '\t' || ch == '\n' || ch == '\r' || !Character.isISOControl(ch) }
+            val inBuf = ByteBuffer.wrap(buf, 0, readTotal)
+            val outBuf = CharBuffer.allocate(readTotal)
+            val endOfInput = len <= MAX_TEXT_PROBE_BYTES.toLong()
+            val cr = decoder.decode(inBuf, outBuf, endOfInput)
+            if (cr.isError) return@runCatching false
+            if (endOfInput && decoder.flush(outBuf).isError) return@runCatching false
+            outBuf.flip()
+            for (i in 0 until outBuf.length) {
+                val ch = outBuf[i]
+                if (ch != '\t' && ch != '\n' && ch != '\r' && Character.isISOControl(ch)) {
+                    return@runCatching false
+                }
+            }
+            true
         }.getOrDefault(false)
     }
 
@@ -511,6 +556,8 @@ class WorkspaceRepo private constructor(
 
     companion object {
         const val DEFAULT_MAX_PREVIEW_BYTES = 256 * 1024
+        internal const val MAX_TEXT_PROBE_BYTES = 4096
+        internal const val MAX_EXTENSIONLESS_TEXT_BYTES = 2L * 1024L * 1024L
 
         private val TEXT_EXTENSIONS = setOf(
             "txt", "md", "json", "xml", "kt", "java", "py", "js", "ts", "csv", "log",

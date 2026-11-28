@@ -1,6 +1,7 @@
 package cn.adgry.maling.data
 
 import android.content.Context
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -38,7 +39,7 @@ class MemoryRepo(private val dir: File) {
             val key = file.nameWithoutExtension
             if (validateKey(key).isFailure) return@mapNotNull null
             runCatching {
-                val content = file.readText(Charsets.UTF_8)
+                val content = readBoundedUtf8(file)
                 MemoryEntry(
                     key = key,
                     content = content,
@@ -57,7 +58,7 @@ class MemoryRepo(private val dir: File) {
         runCatching {
             MemoryEntry(
                 key = file.nameWithoutExtension,
-                content = file.readText(Charsets.UTF_8),
+                content = readBoundedUtf8(file),
                 sizeBytes = file.length(),
                 updatedAt = file.lastModified(),
             )
@@ -92,7 +93,7 @@ class MemoryRepo(private val dir: File) {
             if (safeOld == safeNew) {
                 return@runCatching MemoryEntry(
                     key = safeOld,
-                    content = oldFile.readText(Charsets.UTF_8),
+                    content = readBoundedUtf8(oldFile),
                     sizeBytes = oldFile.length(),
                     updatedAt = oldFile.lastModified(),
                 )
@@ -102,7 +103,7 @@ class MemoryRepo(private val dir: File) {
             if (!sameCanonical && newFile.exists()) {
                 throw IllegalArgumentException("目标记忆键已存在：$safeNew")
             }
-            val content = oldFile.readText(Charsets.UTF_8)
+            val content = readBoundedUtf8(oldFile)
             if (sameCanonical) {
                 // 大小写敏感转换（兼容 macOS/部分不区分大小写文件系统）
                 val tmp = File(dir, ".rename_${UUID.randomUUID().toString().take(8)}.tmp")
@@ -193,15 +194,31 @@ class MemoryRepo(private val dir: File) {
 
     private fun atomicWrite(target: File, content: String) {
         val parent = target.parentFile?.apply { mkdirs() } ?: dir
+        val payloadBytes = content.toByteArray(Charsets.UTF_8)
         val tmp = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
         try {
             tmp.outputStream().use { fos ->
-                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.write(payloadBytes)
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
             if (!tmp.renameTo(target)) {
-                target.writeText(content, Charsets.UTF_8)
+                if (target.exists()) {
+                    val bak = File(parent, ".${target.name}.bak")
+                    bak.delete()
+                    if (target.renameTo(bak)) {
+                        if (tmp.renameTo(target)) {
+                            bak.delete()
+                        } else {
+                            bak.renameTo(target)
+                            target.writeBytes(payloadBytes)
+                        }
+                    } else {
+                        target.writeBytes(payloadBytes)
+                    }
+                } else {
+                    target.writeBytes(payloadBytes)
+                }
             }
         } finally {
             if (tmp.exists()) tmp.delete()
@@ -211,8 +228,34 @@ class MemoryRepo(private val dir: File) {
     companion object {
         const val MAX_KEY_LEN = 128
         const val INJECT_BUDGET_BYTES = 4096
+        const val MAX_NOTE_BYTES = 256L * 1024L
 
         private val MEMORY_KEY_REGEX = Regex("^[a-zA-Z0-9._\\u4e00-\\u9fff-]+$")
+
+        /** 有界流式读取单条记忆（默认上限 256 KB），防止手工写入超大文件导致列表/读取 OOM */
+        internal fun readBoundedUtf8(file: File, maxBytes: Long = MAX_NOTE_BYTES): String {
+            val cap = maxBytes.coerceAtLeast(256L)
+            val out = ByteArrayOutputStream(minOf(file.length().coerceAtLeast(256L), 16_384L).toInt())
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            var truncated = false
+            file.inputStream().buffered().use { ins ->
+                while (true) {
+                    val remain = cap - total
+                    if (remain <= 0L) {
+                        if (ins.read() >= 0) truncated = true
+                        break
+                    }
+                    val toRead = minOf(buf.size.toLong(), remain).toInt()
+                    val n = ins.read(buf, 0, toRead)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    total += n.toLong()
+                }
+            }
+            val text = out.toString(Charsets.UTF_8.name())
+            return if (truncated) "$text\n…（记忆超过 ${cap / 1024}KB，已截断）" else text
+        }
 
         /** 校验记忆键名：仅允许字母/数字/中文及 . _ -，禁止路径分隔符、..、前导点与超长键名 */
         fun validateKey(rawKey: String?): Result<String> {

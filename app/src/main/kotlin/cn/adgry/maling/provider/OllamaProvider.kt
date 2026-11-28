@@ -17,6 +17,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Request
 import java.io.IOException
+import java.util.UUID
 
 /** Ollama 服务（/api/chat）：支持 tools / tool_calls / thinking / usage / Bearer 鉴权 / 代理与自定义头 */
 object OllamaProvider {
@@ -126,8 +127,10 @@ object OllamaProvider {
                 is JsonPrimitive -> argsEl.contentOrNull ?: "{}"
                 else -> "{}"
             }
-            val id = (tc["id"] as? JsonPrimitive)?.contentOrNull ?: "ollama_${idx}_$name"
-            events.add(StreamEvent.ToolCallDelta(index = idx, id = id, name = name, argsFragment = argsStr))
+            val nonce = UUID.randomUUID().toString().replace("-", "").take(8)
+            val id = (tc["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: "ollama_${nonce}_${idx}_$name"
+            events.add(StreamEvent.ToolCallDelta(index = -1, id = id, name = name, argsFragment = argsStr))
         }
         val inTok = (obj["prompt_eval_count"] as? JsonPrimitive)?.longOrNull ?: 0L
         val outTok = (obj["eval_count"] as? JsonPrimitive)?.longOrNull ?: 0L
@@ -148,7 +151,7 @@ object OllamaProvider {
             .applyCustomHeaders(p.customHeaders)
             .get().build()
         testClientFor(p, globalProxyUrl).newCall(req).await().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${readBodyPrefix(resp.body, 200)}")
             val obj = LlmJson.parseToJsonElement(resp.body?.string() ?: "") as? JsonObject ?: return emptyList()
             return (obj["models"] as? JsonArray)?.mapNotNull { m ->
                 (m as? JsonObject)?.get("name")?.let { (it as? JsonPrimitive)?.contentOrNull }
@@ -165,8 +168,8 @@ object OllamaProvider {
             .applyCustomHeaders(p.customHeaders)
             .get().build()
         testClientFor(p, globalProxyUrl).newCall(req).await().use { resp ->
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${readBodyPrefix(resp.body, 160)}")
             val body = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${body.take(160)}")
             val count = runCatching {
                 ((LlmJson.parseToJsonElement(body) as? JsonObject)?.get("models") as? JsonArray)?.size
             }.getOrNull()
@@ -185,8 +188,8 @@ object OllamaProvider {
             val t0 = System.currentTimeMillis()
             val req = chatRequest(p, model, listOf(ChatTurn("user", "ping")), emptyList(), stream = false)
             client.newCall(req).await().use { resp ->
-                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${resp.body?.string()?.take(200)}")
-                resp.body?.string()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${readBodyPrefix(resp.body, 200)}")
+                readBodyPrefix(resp.body, 1024)
             }
             result = result.copy(latencyMs = System.currentTimeMillis() - t0, streamOk = true)
         } catch (e: kotlinx.coroutines.CancellationException) {

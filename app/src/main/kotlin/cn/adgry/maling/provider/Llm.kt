@@ -19,7 +19,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.util.concurrent.ConcurrentHashMap
@@ -33,9 +35,10 @@ data class ChatTurn(
     val toolCalls: List<ToolCall> = emptyList(),
     val toolCallId: String? = null,
     val name: String? = null,
-    /** Anthropic thinking 块原文与签名，开启 thinking 的多轮工具调用必须原样回传 */
+    /** Anthropic thinking 块原文、签名与 redacted_thinking 密文块，开启 thinking 的多轮工具调用必须原样回传 */
     val thinking: String? = null,
     val thinkingSignature: String? = null,
+    val redactedThinking: List<String> = emptyList(),
     /** 用户消息携带的图片（base64，不含 data: 前缀） */
     val images: List<ImagePart> = emptyList(),
 )
@@ -83,7 +86,8 @@ sealed interface StreamEvent {
     data class Usage(val inputTokens: Long, val outputTokens: Long, val cachedTokens: Long) : StreamEvent
     data class Delta(val text: String) : StreamEvent
     data class Reasoning(val text: String) : StreamEvent
-    data class ThinkingSignature(val signature: String) : StreamEvent
+    /** Anthropic thinking 签名或 `redacted_thinking` 密文块（[isRedacted]=true 时 [signature] 携带 `data` 载荷） */
+    data class ThinkingSignature(val signature: String, val isRedacted: Boolean = false) : StreamEvent
     data class ToolCallDelta(val index: Int, val id: String?, val name: String?, val argsFragment: String) : StreamEvent
     data class Done(val finishReason: String?) : StreamEvent
     data class Error(val throwable: Throwable) : StreamEvent
@@ -179,6 +183,25 @@ suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
     cont.invokeOnCancellation { runCatching { cancel() } }
 }
 
+/** Wave 29 (#441 P1 #7)：有界 UTF-8 读取响应体前缀（防止异常 HTML/大错误页触发 OOM） */
+fun readBodyPrefix(body: ResponseBody?, maxBytes: Int = 4096): String {
+    if (body == null || maxBytes <= 0) return ""
+    return runCatching {
+        val out = ByteArrayOutputStream(minOf(maxBytes, 4096))
+        val buf = ByteArray(minOf(maxBytes, 4096))
+        var remaining = maxBytes
+        body.byteStream().use { ins ->
+            while (remaining > 0) {
+                val read = ins.read(buf, 0, minOf(buf.size, remaining))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                remaining -= read
+            }
+        }
+        String(out.toByteArray(), Charsets.UTF_8)
+    }.getOrDefault("")
+}
+
 /** POST JSON 并逐行回调（SSE），onLine 收到每行原始文本；取消时立刻关闭流并抛出 CancellationException */
 suspend fun streamPost(
     client: OkHttpClient,
@@ -196,11 +219,11 @@ suspend fun streamPost(
     }
     try {
         if (!response.isSuccessful) {
-            val body = response.body?.string()?.take(500) ?: ""
+            val body = readBodyPrefix(response.body, 500)
             throw IOException("HTTP ${response.code}: $body")
         }
         val body = response.body ?: throw IOException("空响应体")
-        val reader = BufferedReader(InputStreamReader(body.byteStream()))
+        val reader = BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
         while (true) {
             coroutineContext.ensureActive()
             val line = try {

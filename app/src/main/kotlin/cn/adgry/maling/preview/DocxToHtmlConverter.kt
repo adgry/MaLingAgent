@@ -296,7 +296,7 @@ object DocxToHtmlConverter {
                 }
                 "cr" -> content.append("<br/>")
                 "tab" -> content.append("&emsp;")
-                "drawing", "pict" -> renderDrawingOrPicture(child, ctx, content)
+                "drawing", "pict", "txbx", "txbxContent" -> renderDrawingOrPicture(child, ctx, content)
             }
         }
         if (content.isEmpty()) return
@@ -409,6 +409,9 @@ object DocxToHtmlConverter {
     }
 
     private fun collectEffectiveTextBoxes(root: Element): List<Element> {
+        if (OfficeXmlUtils.localNameOf(root) == "txbxContent") {
+            return listOf(root)
+        }
         val out = mutableListOf<Element>()
         fun walk(el: Element) {
             for (child in OfficeXmlUtils.effectiveChildElements(el)) {

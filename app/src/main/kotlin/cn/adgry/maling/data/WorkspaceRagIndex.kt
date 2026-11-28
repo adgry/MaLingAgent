@@ -149,21 +149,36 @@ class WorkspaceRagIndex(
     private fun canonicalRootPath(): String =
         runCatching { workspaceRoot.canonicalPath }.getOrDefault(workspaceRoot.absolutePath)
 
+    private fun statsFromSnapshot(snap: IndexSnapshot): RagIndexStats = RagIndexStats(
+        indexedFileCount = snap.indexedFiles.size,
+        totalChunks = snap.runtimeChunks.size,
+        lastUpdatedMs = snap.lastUpdatedMs,
+    )
+
     /**
      * 增量或全量重建工作区索引并原子持久化到 [indexFile]。
      *
      * 新快照完全在读锁之外构建并落盘，随后原子替换内存快照，保证并发 `getStats()` / `search()` 零停顿。
+     * 若 [isCancelled] 返回 `true`，立即中止扫描与索引且不提交任何半成品磁盘或内存状态。
      *
      * @param force `true` 时忽略缓存强制重抽全部文件；`false` 时按 `(mtime, size)` 复用未变更文件并自动清理已删除文件。
+     * @param isCancelled 可选取消回调，由协程调用方传入 `{ !coroutineContext.isActive }`。
      */
-    fun rebuildIndex(force: Boolean = false): RagIndexStats = rebuildLock.withLock {
+    fun rebuildIndex(
+        force: Boolean = false,
+        isCancelled: () -> Boolean = { false },
+    ): RagIndexStats = rebuildLock.withLock {
+        if (isCancelled()) return@withLock statsFromSnapshot(snapshot)
         val baseSnap = if (force) IndexSnapshot.EMPTY_LOADED else ensureLoadedFromDisk()
+        if (isCancelled()) return@withLock statsFromSnapshot(baseSnap)
         val previous = if (force) emptyMap() else baseSnap.indexedFiles
-        val candidates = scanCandidates()
+        val candidates = scanCandidates(isCancelled)
+        if (isCancelled()) return@withLock statsFromSnapshot(baseSnap)
         val updated = LinkedHashMap<String, PersistedIndexedFile>(candidates.size)
         var totalChunks = 0
 
         for (cand in candidates) {
+            if (isCancelled()) return@withLock statsFromSnapshot(baseSnap)
             if (totalChunks >= MAX_CHUNKS) break
             val prev = previous[cand.relPath]
             val chunks: List<PersistedChunk> = if (
@@ -174,6 +189,7 @@ class WorkspaceRagIndex(
                 prev.chunks
             } else {
                 val extracted = extractTextForCandidate(cand) ?: continue
+                if (isCancelled()) return@withLock statsFromSnapshot(baseSnap)
                 if (extracted.isBlank()) continue
                 chunkText(extracted).map { c ->
                     PersistedChunk(startLine = c.startLine, endLine = c.endLine, text = c.text)
@@ -192,6 +208,7 @@ class WorkspaceRagIndex(
             totalChunks += clipped.size
         }
 
+        if (isCancelled()) return@withLock statsFromSnapshot(baseSnap)
         val now = System.currentTimeMillis()
         val newSnap = buildSnapshot(updated, now)
         persistAtomically(
@@ -205,11 +222,7 @@ class WorkspaceRagIndex(
         synchronized(publishLock) {
             snapshot = newSnap
         }
-        RagIndexStats(
-            indexedFileCount = newSnap.indexedFiles.size,
-            totalChunks = newSnap.runtimeChunks.size,
-            lastUpdatedMs = newSnap.lastUpdatedMs,
-        )
+        statsFromSnapshot(newSnap)
     }
 
     /**
@@ -451,7 +464,8 @@ class WorkspaceRagIndex(
         }
     }
 
-    private fun scanCandidates(): List<CandidateFile> {
+    private fun scanCandidates(isCancelled: () -> Boolean = { false }): List<CandidateFile> {
+        if (isCancelled()) return emptyList()
         val rootCanon = runCatching { workspaceRoot.canonicalFile }.getOrNull() ?: return emptyList()
         if (!rootCanon.isDirectory) return emptyList()
         val rootPrefix = if (rootCanon.path.endsWith(File.separator)) {
@@ -469,7 +483,7 @@ class WorkspaceRagIndex(
                 MAX_SCAN_DEPTH,
                 object : SimpleFileVisitor<Path>() {
                     override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        if (found.size >= MAX_DISCOVERED_CANDIDATES) return FileVisitResult.TERMINATE
+                        if (isCancelled() || found.size >= MAX_DISCOVERED_CANDIDATES) return FileVisitResult.TERMINATE
                         if (dir == rootPath) return FileVisitResult.CONTINUE
                         val name = dir.fileName?.toString().orEmpty()
                         if (shouldSkipDirName(name) || Files.isSymbolicLink(dir)) {
@@ -484,7 +498,7 @@ class WorkspaceRagIndex(
                     }
 
                     override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        if (found.size >= MAX_DISCOVERED_CANDIDATES) {
+                        if (isCancelled() || found.size >= MAX_DISCOVERED_CANDIDATES) {
                             return FileVisitResult.TERMINATE
                         }
                         if (Files.isSymbolicLink(file) || !attrs.isRegularFile) {
@@ -1054,13 +1068,29 @@ class WorkspaceRagIndex(
             }
         }.getOrNull()
 
+        private fun extractTextSkippingRuby(root: Element): String {
+            val sb = StringBuilder()
+            fun walk(el: Element) {
+                val nodes = el.childNodes
+                for (i in 0 until nodes.length) {
+                    val child = nodes.item(i) as? Element ?: continue
+                    when (OfficeXmlUtils.localNameOf(child)) {
+                        "rPh" -> continue // 跳过注音/振假名（phonetic ruby），避免污染共享字符串检索
+                        "t" -> sb.append(child.textContent.orEmpty())
+                        else -> walk(child)
+                    }
+                }
+            }
+            walk(root)
+            return sb.toString()
+        }
+
         private fun parseXlsxSharedStrings(zip: ZipFile, budget: OoxmlXmlBudget): List<String> {
             val bytes = budget.readEntry(zip, "xl/sharedStrings.xml") ?: return emptyList()
             return runCatching {
                 val doc = OfficeXmlUtils.parseXml(bytes)
                 OfficeXmlUtils.childElementsByLocalName(doc.documentElement, "si").map { si ->
-                    OfficeXmlUtils.descendantsByLocalName(si, "t")
-                        .joinToString("") { it.textContent.orEmpty() }
+                    extractTextSkippingRuby(si)
                 }
             }.getOrDefault(emptyList())
         }
@@ -1106,14 +1136,21 @@ class WorkspaceRagIndex(
                 }
                 "inlineStr" -> {
                     val isEl = OfficeXmlUtils.firstChildByLocalName(cellEl, "is") ?: return ""
-                    OfficeXmlUtils.descendantsByLocalName(isEl, "t")
-                        .joinToString("") { it.textContent.orEmpty() }
+                    extractTextSkippingRuby(isEl)
                 }
                 "b" -> {
                     val raw = OfficeXmlUtils.firstChildByLocalName(cellEl, "v")?.textContent?.trim()
                     if (raw == "1") "TRUE" else "FALSE"
                 }
-                else -> OfficeXmlUtils.firstChildByLocalName(cellEl, "v")?.textContent.orEmpty()
+                else -> {
+                    val vText = OfficeXmlUtils.firstChildByLocalName(cellEl, "v")?.textContent.orEmpty()
+                    if (vText.isNotEmpty()) {
+                        vText
+                    } else {
+                        val formula = OfficeXmlUtils.firstChildByLocalName(cellEl, "f")?.textContent?.trim().orEmpty()
+                        if (formula.isNotEmpty()) "=$formula" else ""
+                    }
+                }
             }
         }
     }

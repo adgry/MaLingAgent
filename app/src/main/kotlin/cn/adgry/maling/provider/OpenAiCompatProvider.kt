@@ -248,7 +248,7 @@ object OpenAiCompatProvider {
             .applyCustomHeaders(p.customHeaders)
             .get().build()
         testClientFor(p, globalProxyUrl).newCall(req).await().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${readBodyPrefix(resp.body, 200)}")
             val body = resp.body?.string() ?: ""
             val obj = LlmJson.parseToJsonElement(body) as? JsonObject ?: return emptyList()
             val data = obj["data"] as? JsonArray ?: return emptyList()
@@ -267,8 +267,8 @@ object OpenAiCompatProvider {
             .applyCustomHeaders(p.customHeaders)
             .get().build()
         testClientFor(p, globalProxyUrl).newCall(req).await().use { resp ->
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${readBodyPrefix(resp.body, 160)}")
             val body = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${body.take(160)}")
             val count = runCatching {
                 ((LlmJson.parseToJsonElement(body) as? JsonObject)?.get("data") as? JsonArray)?.size
             }.getOrNull()
@@ -289,8 +289,8 @@ object OpenAiCompatProvider {
             val t0 = System.currentTimeMillis()
             val req = chatRequest(p, model, listOf(ChatTurn("user", "ping")), emptyList(), stream = false)
             client.newCall(req).await().use { resp ->
-                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${resp.body?.string()?.take(200)}")
-                resp.body?.string()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${readBodyPrefix(resp.body, 200)}")
+                readBodyPrefix(resp.body, 1024)
             }
             result = result.copy(latencyMs = System.currentTimeMillis() - t0)
         } catch (e: kotlinx.coroutines.CancellationException) {

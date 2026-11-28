@@ -63,7 +63,6 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -386,14 +385,53 @@ private fun ThoughtTimelineRow(
         TimelineRailNode(
             showConnectorBelow = !isLast,
             railColor = railColor,
-            topOffset = 8.dp,
+            topOffset = if (step.isStreaming) 5.dp else 8.dp,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(dotColor),
-            )
+            if (step.isStreaming) {
+                val pulseTransition = rememberInfiniteTransition(label = "thought_rail_pulse")
+                val pulseAlpha by pulseTransition.animateFloat(
+                    initialValue = 0.35f,
+                    targetValue = 1.0f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+                        repeatMode = RepeatMode.Reverse,
+                    ),
+                    label = "thought_dot_alpha",
+                )
+                val haloFraction by pulseTransition.animateFloat(
+                    initialValue = 0.55f,
+                    targetValue = 1.0f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+                        repeatMode = RepeatMode.Reverse,
+                    ),
+                    label = "thought_halo_scale",
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size((12f * haloFraction).dp)
+                            .clip(CircleShape)
+                            .background(accentColor.copy(alpha = 0.24f * pulseAlpha)),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(dotColor.copy(alpha = 0.55f + 0.45f * pulseAlpha)),
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+            }
         }
         Spacer(Modifier.width(8.dp))
         Column(
@@ -609,10 +647,9 @@ private fun ToolStepTimelineRow(
                     tint = accentColor,
                     modifier = Modifier.size(13.dp),
                 )
-                step.isRunning -> CircularProgressIndicator(
-                    modifier = Modifier.size(12.dp),
-                    strokeWidth = 1.6.dp,
-                    color = accentColor,
+                step.isRunning -> ClaudeStarburstMark(
+                    size = 14.dp,
+                    animate = true,
                 )
                 step.isError -> Icon(
                     imageVector = Icons.Filled.Close,

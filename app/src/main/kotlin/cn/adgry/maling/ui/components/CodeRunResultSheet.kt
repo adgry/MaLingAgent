@@ -75,6 +75,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -555,11 +556,13 @@ fun DiagramPreviewDialog(
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
 
+    val isAmoled = MaterialTheme.colorScheme.background == Color.Black
+    val webBgColor = MaterialTheme.colorScheme.background
     val resolvedKind = remember(kind, source) {
         DiagramPreviewRenderer.normalizeDiagramKind(kind, source) ?: "mermaid"
     }
-    val renderedHtml = remember(resolvedKind, source, darkTheme) {
-        DiagramPreviewRenderer.renderHtml(resolvedKind, source, darkTheme)
+    val renderedHtml = remember(resolvedKind, source, darkTheme, isAmoled) {
+        DiagramPreviewRenderer.renderHtml(resolvedKind, source, darkTheme, amoled = isAmoled)
     }
     var showSource by remember(resolvedKind, source) { mutableStateOf(false) }
 
@@ -677,6 +680,7 @@ fun DiagramPreviewDialog(
                         OfflineDiagramWebView(
                             html = renderedHtml,
                             darkTheme = darkTheme,
+                            bgColor = webBgColor,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -690,9 +694,10 @@ fun DiagramPreviewDialog(
 private fun OfflineDiagramWebView(
     html: String,
     darkTheme: Boolean,
+    bgColor: Color = MaterialTheme.colorScheme.background,
     modifier: Modifier = Modifier,
 ) {
-    val overlayBg = if (darkTheme) Color(0xFF0D1117) else Color(0xFFF8FAFC)
+    val overlayBg = bgColor
     // 先让弹窗首帧完成绘制并展示加载指示器，再构造 Chromium WebView，消除冷启动约 2-3s 黑屏等待
     var allowWebViewCreate by remember(darkTheme) { mutableStateOf(false) }
     var isWebLoading by remember(html, darkTheme) { mutableStateOf(true) }
@@ -707,6 +712,7 @@ private fun OfflineDiagramWebView(
             OfflineDiagramWebViewHost(
                 html = html,
                 darkTheme = darkTheme,
+                bgColorArgb = bgColor.toArgb(),
                 onLoadFinished = { isWebLoading = false },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -736,6 +742,7 @@ private fun OfflineDiagramWebView(
 private fun OfflineDiagramWebViewHost(
     html: String,
     darkTheme: Boolean,
+    bgColorArgb: Int,
     onLoadFinished: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -751,7 +758,7 @@ private fun OfflineDiagramWebViewHost(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            setBackgroundColor(if (darkTheme) 0xFF0D1117.toInt() else 0xFFF8FAFC.toInt())
+            setBackgroundColor(bgColorArgb)
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = false
@@ -847,6 +854,7 @@ private fun OfflineDiagramWebViewHost(
     key(webView) {
         AndroidView(
             factory = { webView },
+            update = { it.setBackgroundColor(bgColorArgb) },
             modifier = modifier,
         )
     }

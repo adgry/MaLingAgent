@@ -84,8 +84,6 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -192,18 +190,30 @@ fun MessageContextBadges(
     }
 }
 
-// ============ 用户消息：Claude Mobile 暖中性石色柔和胶囊（无尖角尾翼、非橙色主底） ============
+// ============ 用户消息：Claude Mobile 暖中性石色柔和胶囊（无尖角尾翼、长消息默认 6 行自动折叠 + 渐隐展开） ============
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun UserBubble(
     msg: Message,
     nick: String = "我",
     onLongClick: () -> Unit = {},
     onPreviewFile: ((File) -> Unit)? = null,
+    searchQuery: String = "",
 ) {
+    val view = LocalView.current
     val contentAlpha = if (msg.excludedFromContext) 0.55f else 1f
     val isAmoled = MaterialTheme.colorScheme.background == Color.Black
     val bubbleBg = if (isAmoled) Color(0xFF1A1A18) else MaterialTheme.colorScheme.surfaceContainerHigh
     val bubbleFg = MaterialTheme.colorScheme.onSurface
+    val totalLines = remember(msg.id, msg.content) {
+        if (msg.content.isEmpty()) 0 else msg.content.count { it == '\n' } + 1
+    }
+    val isCollapsible = remember(msg.id, msg.content) {
+        msg.content.length > 360 || msg.content.count { it == '\n' } >= 6
+    }
+    var userExpanded by remember(msg.id) { mutableStateOf(false) }
+    val searchForceExpand = searchQuery.isNotBlank() && msg.content.contains(searchQuery, ignoreCase = true)
+    val isCollapsed = isCollapsible && !userExpanded && !searchForceExpand
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             MessageContextBadges(msg)
@@ -239,14 +249,96 @@ fun UserBubble(
                     }
                 }
             }
-            DynamicBubble(
-                text = msg.content,
-                backgroundColor = bubbleBg,
-                textColor = bubbleFg,
-                maxLines = 2000,
-                modifier = Modifier.widthIn(max = 340.dp).alpha(contentAlpha),
-                onLongClick = onLongClick,
-            )
+            if (!isCollapsible) {
+                DynamicBubble(
+                    text = msg.content,
+                    backgroundColor = bubbleBg,
+                    textColor = bubbleFg,
+                    maxLines = 2000,
+                    modifier = Modifier.widthIn(max = 340.dp).alpha(contentAlpha),
+                    onLongClick = onLongClick,
+                )
+            } else {
+                Surface(
+                    color = bubbleBg,
+                    contentColor = bubbleFg,
+                    shape = RoundedCornerShape(20.dp),
+                    tonalElevation = 0.dp,
+                    modifier = Modifier
+                        .widthIn(max = 340.dp)
+                        .alpha(contentAlpha)
+                        .clip(RoundedCornerShape(20.dp))
+                        .combinedClickable(
+                            onClick = {},
+                            onLongClick = onLongClick,
+                        )
+                        .animateContentSize(),
+                ) {
+                    Column {
+                        Box {
+                            Text(
+                                text = msg.content,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = 15.5.sp,
+                                    lineHeight = 23.sp,
+                                ),
+                                color = bubbleFg,
+                                maxLines = if (isCollapsed) 6 else Int.MAX_VALUE,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(
+                                    start = 15.dp,
+                                    end = 15.dp,
+                                    top = 10.dp,
+                                    bottom = if (isCollapsed) 14.dp else 8.dp,
+                                ),
+                            )
+                            if (isCollapsed) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .height(28.dp)
+                                        .background(
+                                            androidx.compose.ui.graphics.Brush.verticalGradient(
+                                                colors = listOf(Color.Transparent, bubbleBg),
+                                            ),
+                                        ),
+                                )
+                            }
+                        }
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    Haptics.tick(view)
+                                    userExpanded = !userExpanded
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = if (isCollapsed) "展开全文 · $totalLines 行" else "收起",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Icon(
+                                imageVector = if (isCollapsed) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
+                                contentDescription = if (isCollapsed) "展开全文" else "收起",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -504,13 +596,8 @@ fun ToolExecutionTimelineCard(
         counts.entries.joinToString(" → ") { (name, count) -> if (count > 1) "$name ×$count" else name }
     }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        border = BorderStroke(
-            1.dp,
-            if (hasRunning || hasActiveApproval) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-        ),
+    ClaudeCardSurface(
+        selected = hasRunning || hasActiveApproval,
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth().animateContentSize().padding(vertical = 3.dp),
     ) {
@@ -697,31 +784,9 @@ fun ToolCard(
     val status = msg.toolStatus
     val result = msg.toolResult
     val running = live && status == ToolStatus.RUNNING
-    val tc1 = MaterialTheme.colorScheme.primary
-    val tc2 = MaterialTheme.colorScheme.tertiary
-    val cardBorder = if (running) {
-        val breath = rememberInfiniteTransition(label = "tool")
-        val toff by breath.animateFloat(
-            initialValue = 0f,
-            targetValue = 400f,
-            animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing)),
-            label = "toff",
-        )
-        val toolBrush = androidx.compose.ui.graphics.Brush.linearGradient(
-            colors = listOf(tc1, tc2, tc1),
-            start = androidx.compose.ui.geometry.Offset(toff - 400f, 0f),
-            end = androidx.compose.ui.geometry.Offset(toff, 0f),
-        )
-        BorderStroke(1.dp, toolBrush)
-    } else {
-        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-    }
 
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-        border = cardBorder,
+    ClaudeCardSurface(
+        selected = running,
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth().animateContentSize().padding(vertical = 2.dp),
     ) {
@@ -880,18 +945,18 @@ fun ApprovalCard(
     onAlwaysAllow: () -> Unit,
     onDeny: () -> Unit,
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+    ClaudeCardSurface(
+        selected = true,
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Filled.Warning, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onTertiaryContainer)
+                Icon(Icons.Filled.Warning, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
                 Text(
                     "权限确认 · $toolName",
                     style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -900,7 +965,7 @@ fun ApprovalCard(
             Text(
                 reason,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )

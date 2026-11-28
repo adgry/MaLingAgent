@@ -68,6 +68,16 @@ object AnthropicProvider {
                             put("signature", t.thinkingSignature)
                         })
                     }
+                    if (t.toolCalls.isNotEmpty() && t.redactedThinking.isNotEmpty()) {
+                        t.redactedThinking.forEach { data ->
+                            if (data.isNotBlank()) {
+                                push("assistant", buildJsonObject {
+                                    put("type", "redacted_thinking")
+                                    put("data", data)
+                                })
+                            }
+                        }
+                    }
                     if (t.content.isNotBlank()) push("assistant", buildJsonObject { put("type", "text"); put("text", t.content) })
                     t.toolCalls.forEach { tc ->
                         val inputObj = runCatching { LlmJson.parseToJsonElement(tc.argsJson) as? JsonObject }.getOrNull()
@@ -270,16 +280,27 @@ object AnthropicProvider {
             }
             "content_block_start" -> {
                 val cb = obj["content_block"] as? JsonObject ?: return emptyList()
-                if ((cb["type"] as? JsonPrimitive)?.contentOrNull == "tool_use") {
-                    listOf(
-                        StreamEvent.ToolCallDelta(
-                            index = (obj["index"] as? JsonPrimitive)?.intOrNull ?: 0,
-                            id = (cb["id"] as? JsonPrimitive)?.contentOrNull,
-                            name = (cb["name"] as? JsonPrimitive)?.contentOrNull,
-                            argsFragment = "",
+                when ((cb["type"] as? JsonPrimitive)?.contentOrNull) {
+                    "tool_use" -> {
+                        val inlineInput = (cb["input"] as? JsonObject)
+                            ?.takeIf { it.isNotEmpty() }
+                            ?.toString()
+                            ?: ""
+                        listOf(
+                            StreamEvent.ToolCallDelta(
+                                index = (obj["index"] as? JsonPrimitive)?.intOrNull ?: 0,
+                                id = (cb["id"] as? JsonPrimitive)?.contentOrNull,
+                                name = (cb["name"] as? JsonPrimitive)?.contentOrNull,
+                                argsFragment = inlineInput,
+                            )
                         )
-                    )
-                } else emptyList()
+                    }
+                    "redacted_thinking" -> {
+                        val redacted = (cb["data"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                        if (redacted.isNotEmpty()) listOf(StreamEvent.ThinkingSignature(redacted, isRedacted = true)) else emptyList()
+                    }
+                    else -> emptyList()
+                }
             }
             "message_start" -> {
                 val u = (obj["message"] as? JsonObject)?.get("usage") as? JsonObject
@@ -320,7 +341,7 @@ object AnthropicProvider {
             .applyCustomHeaders(p.customHeaders)
             .get().build()
         testClientFor(p, globalProxyUrl).newCall(req).await().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${readBodyPrefix(resp.body, 200)}")
             val body = resp.body?.string() ?: ""
             val obj = LlmJson.parseToJsonElement(body) as? JsonObject ?: return emptyList()
             return (obj["data"] as? JsonArray)?.mapNotNull { m ->
@@ -339,8 +360,8 @@ object AnthropicProvider {
             .applyCustomHeaders(p.customHeaders)
             .get().build()
         testClientFor(p, globalProxyUrl).newCall(req).await().use { resp ->
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${readBodyPrefix(resp.body, 160)}")
             val body = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${body.take(160)}")
             val count = runCatching {
                 ((LlmJson.parseToJsonElement(body) as? JsonObject)?.get("data") as? JsonArray)?.size
             }.getOrNull()
@@ -359,8 +380,8 @@ object AnthropicProvider {
             val t0 = System.currentTimeMillis()
             val req = chatRequest(p, model, "", listOf(ChatTurn("user", "ping")), emptyList(), stream = false)
             client.newCall(req).await().use { resp ->
-                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${resp.body?.string()?.take(200)}")
-                resp.body?.string()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${readBodyPrefix(resp.body, 200)}")
+                readBodyPrefix(resp.body, 1024)
             }
             result = result.copy(latencyMs = System.currentTimeMillis() - t0)
         } catch (e: kotlinx.coroutines.CancellationException) {
