@@ -164,6 +164,49 @@ object ExtraTools {
         }
     }
 
+    internal fun isBenchmarkFakeIpAddress(addr: InetAddress): Boolean {
+        val bytes = addr.address
+        return when (bytes.size) {
+            4 -> {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                b0 == 198 && (b1 == 18 || b1 == 19)
+            }
+            16 -> {
+                val prefixZero = (0..9).all { bytes[it].toInt() == 0 }
+                val mapped = prefixZero && (bytes[10].toInt() and 0xFF) == 0xFF && (bytes[11].toInt() and 0xFF) == 0xFF
+                if (mapped) {
+                    val b0 = bytes[12].toInt() and 0xFF
+                    val b1 = bytes[13].toInt() and 0xFF
+                    b0 == 198 && (b1 == 18 || b1 == 19)
+                } else {
+                    false
+                }
+            }
+            else -> false
+        }
+    }
+
+    internal fun isValidPublicDomainName(rawHost: String): Boolean {
+        val host = rawHost.trim().trim('[', ']').trimEnd('.').lowercase()
+        if (host.isEmpty() || !host.contains('.')) return false
+        if (host == "localhost" || host.endsWith(".localhost") ||
+            host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".arpa")
+        ) {
+            return false
+        }
+        if (host.contains(':') || IPV4_OR_NUMERIC_HOST_REGEX.matches(host)) return false
+        return true
+    }
+
+    /** 校验 DNS 解析地址：对合法公网域名放行 Clash/Mihomo/Surge TUN Fake-IP（198.18.0.0/15），继续拦截真实私网/回环/元数据 IP */
+    internal fun isBlockedResolvedAddressForHost(hostname: String, addr: InetAddress): Boolean {
+        if (isValidPublicDomainName(hostname) && isBenchmarkFakeIpAddress(addr)) {
+            return false
+        }
+        return isBlockedPrivateAddress(addr)
+    }
+
     internal fun isBlockedPrivateHost(rawHost: String): Boolean {
         val host = rawHost.trim().trim('[', ']').trimEnd('.').lowercase()
         if (host.isEmpty()) return true
@@ -532,7 +575,7 @@ object ExtraTools {
             val host = safeUrl.toHttpUrlOrNull()?.host.orEmpty()
             val dnsBlocked = withContext(Dispatchers.IO) {
                 runCatching {
-                    InetAddress.getAllByName(host).any { isBlockedPrivateAddress(it) }
+                    InetAddress.getAllByName(host).any { isBlockedResolvedAddressForHost(host, it) }
                 }.getOrDefault(false)
             }
             if (dnsBlocked) {

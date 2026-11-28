@@ -46,6 +46,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -89,7 +90,12 @@ fun FallbackRouteSheet(
         providers.any { it.enabled && chatModelsOf(it).isNotEmpty() }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    if (!showAddDialog) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -267,6 +273,7 @@ fun FallbackRouteSheet(
                 }
             }
         }
+    }
     }
 
     if (showAddDialog) {

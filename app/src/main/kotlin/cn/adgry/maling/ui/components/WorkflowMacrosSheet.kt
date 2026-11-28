@@ -61,6 +61,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -131,7 +132,12 @@ fun WorkflowMacrosSheet(
     val customList = remember(filtered) { filtered.filterNot { it.isBuiltin } }
     val builtinList = remember(filtered) { filtered.filter { it.isBuiltin } }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    if (pendingRunMacro == null && editingMacro == null && pendingDelete == null) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -313,6 +319,7 @@ fun WorkflowMacrosSheet(
                 }
             }
         }
+    }
     }
 
     pendingRunMacro?.let { macro ->

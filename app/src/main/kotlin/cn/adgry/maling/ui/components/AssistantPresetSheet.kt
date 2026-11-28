@@ -55,6 +55,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -117,129 +118,136 @@ fun AssistantPresetSheet(
     val builtinList = remember(filtered) { filtered.filter { it.isBuiltin } }
     val customList = remember(filtered) { filtered.filterNot { it.isBuiltin } }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        // 外层不套 verticalScroll，避免与内部 LazyColumn 产生手势竞争
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .imePadding()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+    // Android 16 窗口分离：打开新建/编辑或删除确认弹窗时卸载 ModalBottomSheet，避免双窗口抢占触控与输入法焦点
+    if (editingPreset == null && pendingDelete == null) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            // 外层不套 verticalScroll，避免与内部 LazyColumn 产生手势竞争
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .imePadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "智能体预设",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "点击任意预设一键开聊，自动绑定提示词与工具方案",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                FilledTonalButton(
-                    onClick = {
-                        editingPreset = AssistantPreset(
-                            id = "",
-                            name = "",
-                            subtitle = "",
-                            iconKey = "spark",
-                            toolProfile = ToolsetProfileId.LIGHT_OFFICE.id,
-                            isBuiltin = false,
-                        )
-                    },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Add,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("新建", style = MaterialTheme.typography.labelMedium)
-                }
-            }
-
-            if (presets.size >= 6) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "搜索预设名称或简介…",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            text = "智能体预设",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
-                    },
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Filled.Close, "清空", Modifier.size(16.dp))
+                        Text(
+                            text = "点击任意预设一键开聊，自动绑定提示词与工具方案",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            editingPreset = AssistantPreset(
+                                id = "",
+                                name = "",
+                                subtitle = "",
+                                iconKey = "spark",
+                                toolProfile = ToolsetProfileId.LIGHT_OFFICE.id,
+                                isBuiltin = false,
+                            )
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("新建", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                if (presets.size >= 6) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = {
+                            Text(
+                                text = "搜索预设名称或简介…",
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        singleLine = true,
+                        leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Filled.Close, "清空", Modifier.size(16.dp))
+                                }
+                            }
+                        },
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+
+                if (filtered.isEmpty()) {
+                    Text(
+                        text = "未找到包含「${searchQuery.trim()}」的预设",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 24.dp, horizontal = 8.dp),
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (customList.isNotEmpty()) {
+                            item(key = "hdr_custom") {
+                                PresetSectionLabel("我的自定义预设 (${customList.size})")
+                            }
+                            items(customList, key = { "custom_${it.id}" }) { preset ->
+                                AssistantPresetCard(
+                                    preset = preset,
+                                    onLaunch = { onLaunchPreset(preset) },
+                                    onEdit = { editingPreset = preset },
+                                    onDuplicate = { onDuplicatePreset(preset) },
+                                    onDelete = { pendingDelete = preset },
+                                )
                             }
                         }
-                    },
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                        if (builtinList.isNotEmpty()) {
+                            item(key = "hdr_builtin") {
+                                PresetSectionLabel("内置精选预设 (${builtinList.size})")
+                            }
+                            items(builtinList, key = { "builtin_${it.id}" }) { preset ->
+                                AssistantPresetCard(
+                                    preset = preset,
+                                    onLaunch = { onLaunchPreset(preset) },
+                                    onEdit = null,
+                                    onDuplicate = { onDuplicatePreset(preset) },
+                                    onDelete = null,
+                                )
+                            }
+                        }
 
-            if (filtered.isEmpty()) {
-                Text(
-                    text = "未找到包含「${searchQuery.trim()}」的预设",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 24.dp, horizontal = 8.dp),
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (customList.isNotEmpty()) {
-                        item(key = "hdr_custom") {
-                            PresetSectionLabel("我的自定义预设 (${customList.size})")
-                        }
-                        items(customList, key = { "custom_${it.id}" }) { preset ->
-                            AssistantPresetCard(
-                                preset = preset,
-                                onLaunch = { onLaunchPreset(preset) },
-                                onEdit = { editingPreset = preset },
-                                onDuplicate = { onDuplicatePreset(preset) },
-                                onDelete = { pendingDelete = preset },
-                            )
-                        }
+                        item(key = "bottom_spacer") { Spacer(Modifier.height(4.dp)) }
                     }
-
-                    if (builtinList.isNotEmpty()) {
-                        item(key = "hdr_builtin") {
-                            PresetSectionLabel("内置精选预设 (${builtinList.size})")
-                        }
-                        items(builtinList, key = { "builtin_${it.id}" }) { preset ->
-                            AssistantPresetCard(
-                                preset = preset,
-                                onLaunch = { onLaunchPreset(preset) },
-                                onEdit = null,
-                                onDuplicate = { onDuplicatePreset(preset) },
-                                onDelete = null,
-                            )
-                        }
-                    }
-
-                    item(key = "bottom_spacer") { Spacer(Modifier.height(4.dp)) }
                 }
             }
         }

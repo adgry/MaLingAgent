@@ -102,6 +102,48 @@ object MediaClient {
         return Result.success(parsed)
     }
 
+    internal fun isBenchmarkFakeIpAddress(addr: InetAddress): Boolean {
+        val bytes = addr.address
+        return when (bytes.size) {
+            4 -> {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                b0 == 198 && (b1 == 18 || b1 == 19)
+            }
+            16 -> {
+                val prefixZero = (0..9).all { bytes[it].toInt() == 0 }
+                val mapped = prefixZero && (bytes[10].toInt() and 0xFF) == 0xFF && (bytes[11].toInt() and 0xFF) == 0xFF
+                if (mapped) {
+                    val b0 = bytes[12].toInt() and 0xFF
+                    val b1 = bytes[13].toInt() and 0xFF
+                    b0 == 198 && (b1 == 18 || b1 == 19)
+                } else {
+                    false
+                }
+            }
+            else -> false
+        }
+    }
+
+    internal fun isValidPublicDomainName(rawHost: String): Boolean {
+        val host = rawHost.trim().trim('[', ']').trimEnd('.').lowercase(Locale.ROOT)
+        if (host.isEmpty() || !host.contains('.')) return false
+        if (host == "localhost" || host.endsWith(".localhost") ||
+            host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".arpa")
+        ) {
+            return false
+        }
+        if (host.contains(':') || IPV4_OR_NUMERIC_HOST_REGEX.matches(host)) return false
+        return true
+    }
+
+    internal fun isBlockedResolvedAddressForHost(hostname: String, addr: InetAddress): Boolean {
+        if (isValidPublicDomainName(hostname) && isBenchmarkFakeIpAddress(addr)) {
+            return false
+        }
+        return isBlockedPrivateAddress(addr)
+    }
+
     private val safeMediaRedirectInterceptor = Interceptor { chain ->
         val req = chain.request()
         validateMediaDownloadUrl(req.url.toString()).getOrElse {
@@ -113,7 +155,7 @@ object MediaClient {
     private val safePublicDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
             val addrs = Dns.SYSTEM.lookup(hostname)
-            if (addrs.any { isBlockedPrivateAddress(it) }) {
+            if (addrs.any { isBlockedResolvedAddressForHost(hostname, it) }) {
                 throw IOException("媒体下载域名解析到内网或本机地址，已拒绝: $hostname")
             }
             return addrs

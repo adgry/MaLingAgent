@@ -107,10 +107,6 @@ fun BookmarksSheet(
     var exporting by remember { mutableStateOf(false) }
     var inlineBanner by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // message to isError
     var pendingExportList by remember { mutableStateOf<List<MessageBookmark>>(emptyList()) }
-    val sheetState = rememberModalBottomSheetState(
-        skipPartiallyExpanded = true,
-        confirmValueChange = { !exporting },
-    )
 
     val allTags = remember(bookmarks) {
         bookmarks.flatMap { it.tags }
@@ -177,10 +173,15 @@ fun BookmarksSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = { if (!exporting) onDismiss() },
-        sheetState = sheetState,
-    ) {
+    if (editingBookmark == null && pendingRemoveBookmark == null) {
+        val sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { !exporting },
+        )
+        ModalBottomSheet(
+            onDismissRequest = { if (!exporting) onDismiss() },
+            sheetState = sheetState,
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -401,7 +402,9 @@ fun BookmarksSheet(
                             onTagClick = { tag ->
                                 selectedTag = if (selectedTag.equals(tag, ignoreCase = true)) null else tag
                             },
-                            onEditMeta = { editingBookmark = bm },
+                            onEditMeta = {
+                                if (!exporting) editingBookmark = bm
+                            },
                             onCopy = {
                                 Haptics.tick(view)
                                 scope.launch {
@@ -412,6 +415,7 @@ fun BookmarksSheet(
                                 }
                             },
                             onRemove = {
+                                if (exporting) return@BookmarkItemCard
                                 Haptics.tick(view)
                                 pendingRemoveBookmark = bm
                             },
@@ -421,6 +425,7 @@ fun BookmarksSheet(
                 }
             }
         }
+    }
     }
 
     editingBookmark?.let { target ->

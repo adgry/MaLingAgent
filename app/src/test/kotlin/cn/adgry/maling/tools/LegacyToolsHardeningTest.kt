@@ -3,7 +3,10 @@ package cn.adgry.maling.tools
 import cn.adgry.maling.agent.ToolDef
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.provider.MediaClient
+import cn.adgry.maling.ui.screens.isBlockedResolvedAddressForHost
+import cn.adgry.maling.ui.screens.validateRemoteFetchUrl
 import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -13,6 +16,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.nio.file.Files
 
 class LegacyToolsHardeningTest {
@@ -190,5 +194,40 @@ class LegacyToolsHardeningTest {
 
         val blockedDownload = runBlocking { MediaClient.download("http://127.0.0.1:9999/secret.png") }
         assertTrue(blockedDownload.isFailure)
+    }
+
+    @Test
+    fun clashTunFakeIpAllowedForPublicDomainsWhileRawIpLiteralsAndPrivateDnsStayBlocked() {
+        val fakeIp = InetAddress.getByAddress(byteArrayOf(198.toByte(), 18, 0, 74))
+        val fakeIpUpper = InetAddress.getByAddress(byteArrayOf(198.toByte(), 19, 255.toByte(), 1))
+        val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        val rfc1918A = InetAddress.getByAddress(byteArrayOf(10, 0, 0, 1))
+        val rfc1918C = InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 1))
+        val metadata = InetAddress.getByAddress(byteArrayOf(169.toByte(), 254.toByte(), 169.toByte(), 254.toByte()))
+
+        // 1) 原始 IP 字面量 https://198.18.0.74/... 在三处入口均必须严格拒绝
+        assertTrue(runCatching { validateRemoteFetchUrl("https://198.18.0.74/index.json".toHttpUrl()) }.isFailure)
+        assertTrue(ExtraTools.validatePublicHttpUrl("https://198.18.0.74/index.json").isFailure)
+        assertTrue(MediaClient.validateMediaDownloadUrl("https://198.18.0.74/index.json").isFailure)
+
+        // 2) 合法公网域名（raw.githubusercontent.com）经 Clash/Mihomo TUN 解析到 198.18.0.0/15 Fake-IP 时三处均放行
+        assertFalse(isBlockedResolvedAddressForHost("raw.githubusercontent.com", fakeIp))
+        assertFalse(isBlockedResolvedAddressForHost("raw.githubusercontent.com", fakeIpUpper))
+        assertFalse(ExtraTools.isBlockedResolvedAddressForHost("raw.githubusercontent.com", fakeIp))
+        assertFalse(MediaClient.isBlockedResolvedAddressForHost("raw.githubusercontent.com", fakeIp))
+
+        // 3) 合法公网域名解析到真实私网/回环/元数据地址（DNS 重绑定 SSRF）在三处均必须严格拦截
+        for (bad in listOf(loopback, rfc1918A, rfc1918C, metadata)) {
+            assertTrue("ExtensionsScreen must block ${bad.hostAddress}", isBlockedResolvedAddressForHost("raw.githubusercontent.com", bad))
+            assertTrue("ExtraTools must block ${bad.hostAddress}", ExtraTools.isBlockedResolvedAddressForHost("raw.githubusercontent.com", bad))
+            assertTrue("MediaClient must block ${bad.hostAddress}", MediaClient.isBlockedResolvedAddressForHost("raw.githubusercontent.com", bad))
+        }
+
+        // 4) 非公网域名（原始 IP / localhost / .internal / 单段主机名）即便解析为 198.18.0.74 也必须拦截
+        for (nonPublic in listOf("198.18.0.74", "localhost", "api.internal", "router")) {
+            assertTrue("Must block non-public host $nonPublic", isBlockedResolvedAddressForHost(nonPublic, fakeIp))
+            assertTrue("Must block non-public host $nonPublic", ExtraTools.isBlockedResolvedAddressForHost(nonPublic, fakeIp))
+            assertTrue("Must block non-public host $nonPublic", MediaClient.isBlockedResolvedAddressForHost(nonPublic, fakeIp))
+        }
     }
 }

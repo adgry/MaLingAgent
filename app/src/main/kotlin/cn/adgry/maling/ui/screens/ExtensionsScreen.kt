@@ -94,7 +94,7 @@ import java.util.concurrent.TimeUnit
 
 private const val MAX_EXT_RESPONSE_BYTES = 2 * 1024 * 1024 // 2 MB hard cap
 
-private val IPV4_DOTTED_REGEX = Regex("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$")
+private val IPV4_OR_NUMERIC_HOST_REGEX = Regex("^(?:\\d{1,3}(?:\\.\\d{1,3}){1,3}|0x[0-9a-f]+|\\d+)$", RegexOption.IGNORE_CASE)
 
 private fun isBlockedIpv4Bytes(b0: Int, b1: Int, b2: Int): Boolean =
     b0 == 0 || // 0.0.0.0/8 (this network)
@@ -105,8 +105,60 @@ private fun isBlockedIpv4Bytes(b0: Int, b1: Int, b2: Int): Boolean =
         (b0 == 172 && b1 in 16..31) || // 172.16.0.0/12 (RFC1918)
         (b0 == 192 && b1 == 168) || // 192.168.0.0/16 (RFC1918)
         (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) || // IETF protocol / TEST-NET-1
-        (b0 == 198 && (b1 == 18 || b1 == 19)) || // 198.18.0.0/15 (benchmarking)
+        (b0 == 198 && (b1 == 18 || b1 == 19)) || // 198.18.0.0/15 (benchmarking / raw IP literal blocked)
         b0 >= 224 // multicast & reserved/broadcast
+
+/** 识别 RFC 2544 Fake-IP 段（198.18.0.0/15，Clash/Mihomo/Sing-box/Surge 透明 TUN 代理常用） */
+internal fun isBenchmarkFakeIpAddress(addr: InetAddress): Boolean {
+    val bytes = addr.address
+    return when (bytes.size) {
+        4 -> {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            b0 == 198 && (b1 == 18 || b1 == 19)
+        }
+        16 -> {
+            val prefixZero = (0..9).all { bytes[it].toInt() == 0 }
+            val isMapped = prefixZero && (bytes[10].toInt() and 0xFF) == 0xFF && (bytes[11].toInt() and 0xFF) == 0xFF
+            if (isMapped) {
+                val b0 = bytes[12].toInt() and 0xFF
+                val b1 = bytes[13].toInt() and 0xFF
+                b0 == 198 && (b1 == 18 || b1 == 19)
+            } else {
+                false
+            }
+        }
+        else -> false
+    }
+}
+
+/** 判断主机名是否为合法公网域名（排除 IP 字面量、单段内网主机名、localhost/.local/.internal/.arpa） */
+internal fun isValidPublicDomainName(rawHost: String): Boolean {
+    val host = rawHost.trim().trim('[', ']').trimEnd('.').lowercase(Locale.US)
+    if (host.isEmpty() || !host.contains('.')) return false
+    if (host == "localhost" ||
+        host.endsWith(".localhost") ||
+        host.endsWith(".local") ||
+        host.endsWith(".internal") ||
+        host.endsWith(".arpa")
+    ) {
+        return false
+    }
+    if (host.contains(':') || IPV4_OR_NUMERIC_HOST_REGEX.matches(host)) return false
+    return true
+}
+
+/**
+ * 校验 DNS 解析得到的目标 IP 是否应拦截：
+ * - 对合法公网域名，放行透明 TUN VPN（Clash/Mihomo/Surge）分配的 `198.18.0.0/15` Fake-IP；
+ * - 其余全部私网/回环/链路本地/CGNAT/元数据/多播保留地址一律严格拦截，防 DNS 重绑定 SSRF。
+ */
+internal fun isBlockedResolvedAddressForHost(hostname: String, addr: InetAddress): Boolean {
+    if (isValidPublicDomainName(hostname) && isBenchmarkFakeIpAddress(addr)) {
+        return false
+    }
+    return isBlockedPrivateAddress(addr)
+}
 
 internal fun isBlockedPrivateAddress(addr: InetAddress): Boolean {
     if (addr.isAnyLocalAddress ||
@@ -153,25 +205,20 @@ internal fun validateRemoteFetchUrl(url: HttpUrl) {
     if (url.scheme != "http" && url.scheme != "https") {
         throw IllegalArgumentException("仅支持 http:// 或 https:// 地址")
     }
-    val host = url.host.trim().trimEnd('.').lowercase(Locale.US)
+    val host = url.host.trim().trim('[', ']').trimEnd('.').lowercase(Locale.US)
     if (host.isEmpty() ||
         host == "localhost" ||
         host.endsWith(".localhost") ||
         host.endsWith(".local") ||
         host.endsWith(".internal") ||
-        host.endsWith(".home.arpa")
+        host.endsWith(".arpa")
     ) {
         throw IllegalArgumentException("安全策略禁止访问本地或内网地址（$host）")
     }
-    if (IPV4_DOTTED_REGEX.matches(host)) {
-        val parts = host.split('.').mapNotNull { it.toIntOrNull() }
-        if (parts.size == 4 && parts.all { it in 0..255 } && isBlockedIpv4Bytes(parts[0], parts[1], parts[2])) {
-            throw IllegalArgumentException("安全策略禁止访问本地或内网 IP（$host）")
-        }
-    } else if (host.contains(':')) {
+    if (host.contains(':') || IPV4_OR_NUMERIC_HOST_REGEX.matches(host)) {
         val parsedAddr = runCatching { InetAddress.getByName(host) }.getOrNull()
         if (parsedAddr == null || isBlockedPrivateAddress(parsedAddr)) {
-            throw IllegalArgumentException("安全策略禁止访问本地或内网 IPv6 地址（$host）")
+            throw IllegalArgumentException("安全策略禁止访问本地或内网 IP（$host）")
         }
     }
 }
@@ -189,7 +236,7 @@ internal val SafeRemoteHostInterceptor = Interceptor { chain ->
 internal val SafePublicDns = object : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
         val addresses = Dns.SYSTEM.lookup(hostname)
-        if (addresses.any { isBlockedPrivateAddress(it) }) {
+        if (addresses.any { isBlockedResolvedAddressForHost(hostname, it) }) {
             throw IOException("安全策略禁止访问解析至本地或内网的地址（$hostname）")
         }
         return addresses
