@@ -11,6 +11,7 @@ import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -166,6 +167,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -173,6 +175,8 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 private const val SHARE_DIR_NAME = "preview_share"
@@ -785,6 +789,10 @@ private fun HtmlPreviewContent(
 
     val webView = remember(virtualUrl, file.lastModified()) {
         WebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -856,6 +864,7 @@ private fun HtmlPreviewContent(
     LaunchedEffect(webView, virtualUrl) {
         loadError = null
         progress = 10
+        awaitAttachedAndLaidOut(webView)
         webView.loadUrl(virtualUrl)
     }
 
@@ -932,6 +941,10 @@ private fun OfflineOfficePreviewContent(
         is OfficeRenderState.Ready -> {
             val webView = remember(file.absolutePath, file.lastModified(), previewType, darkTheme) {
                 WebView(context).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
                     setBackgroundColor(if (darkTheme) 0xFF0F172A.toInt() else 0xFFFFFFFF.toInt())
                     settings.apply {
                         javaScriptEnabled = (previewType == FilePreviewType.XLSX)
@@ -978,6 +991,7 @@ private fun OfflineOfficePreviewContent(
             }
 
             LaunchedEffect(webView, state.doc.html) {
+                awaitAttachedAndLaidOut(webView)
                 webView.loadDataWithBaseURL("about:blank", state.doc.html, "text/html", "UTF-8", null)
             }
 
@@ -1015,7 +1029,7 @@ private fun MarkdownPreviewContent(
         is TextLoadUiState.Error -> PreviewFallbackCard(state.message, onOpenExternal)
         is TextLoadUiState.Ready -> {
             Column(Modifier.fillMaxSize()) {
-                if (state.truncated) {
+                if (state.textTruncated) {
                     TruncationInfoBanner("文档超过 ${MAX_PREVIEW_TEXT_CHARS / 1000}K 字符，已截断显示前段内容")
                 }
                 CompositionLocalProvider(
@@ -1288,19 +1302,27 @@ private fun PdfPagesViewer(
                                 ?: bitmapCache.entries.firstOrNull { it.key.first == pageIndex }?.value,
                         )
                     }
+                    var renderError by remember(cacheKey) { mutableStateOf(false) }
 
                     LaunchedEffect(holder, pageIndex, renderBucketWidthPx) {
+                        renderError = false
                         val cached = bitmapCache[cacheKey]
                         if (cached != null) {
                             pageBitmap = cached
                         } else {
-                            val rendered = runCatching {
-                                holder.renderPage(pageIndex, renderBucketWidthPx)
-                            }.getOrNull()
-                            if (rendered != null) {
-                                bitmapCache[cacheKey] = rendered.first
-                                aspectRatios[pageIndex] = rendered.second
-                                pageBitmap = rendered.first
+                            try {
+                                val rendered = holder.renderPage(pageIndex, renderBucketWidthPx)
+                                if (rendered != null) {
+                                    bitmapCache[cacheKey] = rendered.first
+                                    aspectRatios[pageIndex] = rendered.second
+                                    pageBitmap = rendered.first
+                                } else {
+                                    renderError = true
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Exception) {
+                                renderError = true
                             }
                         }
                     }
@@ -1322,6 +1344,20 @@ private fun PdfPagesViewer(
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize(),
                             )
+                        } else if (renderError) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(16.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "第 ${pageIndex + 1} 页渲染失败",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color(0xFF475569),
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
                         } else {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator(modifier = Modifier.size(28.dp))
@@ -1508,7 +1544,8 @@ private sealed interface TextLoadUiState {
     data class Ready(
         val text: String,
         val lines: List<String>,
-        val truncated: Boolean,
+        val textTruncated: Boolean,
+        val linesTruncated: Boolean,
         val totalLinesRead: Int,
     ) : TextLoadUiState
     data class Error(val message: String) : TextLoadUiState
@@ -1528,13 +1565,13 @@ private fun loadPreviewTextState(file: File): androidx.compose.runtime.State<Tex
                     throw IllegalArgumentException("文件不存在")
                 }
                 val builder = StringBuilder()
-                var truncated = false
+                var textTruncated = false
                 file.bufferedReader(Charsets.UTF_8).use { reader ->
                     val buf = CharArray(8192)
                     while (true) {
                         val remaining = MAX_PREVIEW_TEXT_CHARS - builder.length
                         if (remaining <= 0) {
-                            if (reader.read() != -1) truncated = true
+                            if (reader.read() != -1) textTruncated = true
                             break
                         }
                         val n = reader.read(buf, 0, minOf(buf.size, remaining))
@@ -1549,7 +1586,8 @@ private fun loadPreviewTextState(file: File): androidx.compose.runtime.State<Tex
                 TextLoadUiState.Ready(
                     text = text,
                     lines = visibleLines,
-                    truncated = truncated || linesTruncated,
+                    textTruncated = textTruncated,
+                    linesTruncated = linesTruncated,
                     totalLinesRead = allLines.size,
                 )
             }.getOrElse { err ->
@@ -1575,7 +1613,7 @@ private fun TextAndCodePreviewContent(
         is TextLoadUiState.Error -> PreviewFallbackCard(state.message, onOpenExternal)
         is TextLoadUiState.Ready -> {
             Column(Modifier.fillMaxSize()) {
-                if (state.truncated) {
+                if (state.textTruncated || state.linesTruncated) {
                     TruncationInfoBanner("文件内容较长，已截断至安全预览上限")
                 }
                 when (previewType) {
@@ -2036,6 +2074,50 @@ private fun openExternalLinkSafely(context: Context, url: String) {
         context.startActivity(
             Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
+    }
+}
+
+private suspend fun awaitAttachedAndLaidOut(view: View) {
+    if (view.isAttachedToWindow && view.width > 0 && view.height > 0) return
+    suspendCancellableCoroutine { cont ->
+        val completed = AtomicBoolean(false)
+        lateinit var layoutListener: View.OnLayoutChangeListener
+        lateinit var attachListener: View.OnAttachStateChangeListener
+
+        fun cleanup() {
+            view.removeOnLayoutChangeListener(layoutListener)
+            view.removeOnAttachStateChangeListener(attachListener)
+        }
+
+        fun checkReady() {
+            if (view.isAttachedToWindow && view.width > 0 && view.height > 0) {
+                if (completed.compareAndSet(false, true)) {
+                    cleanup()
+                    if (cont.isActive) {
+                        cont.resume(Unit)
+                    }
+                }
+            }
+        }
+
+        layoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            checkReady()
+        }
+        attachListener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                checkReady()
+            }
+
+            override fun onViewDetachedFromWindow(v: View) = Unit
+        }
+
+        view.addOnLayoutChangeListener(layoutListener)
+        view.addOnAttachStateChangeListener(attachListener)
+        cont.invokeOnCancellation {
+            completed.set(true)
+            cleanup()
+        }
+        checkReady()
     }
 }
 

@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -102,6 +103,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -1949,7 +1951,7 @@ private fun UpdateAvailableDialog(
         title = { Text("发现新版本 ${release.tagName}") },
         text = {
             Column(
-                Modifier.fillMaxWidth().heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
@@ -1979,10 +1981,17 @@ private fun UpdateAvailableDialog(
                     )
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                Text(
-                    text = release.notes.ifBlank { "暂无更新说明。" },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = if (downloading) 96.dp else 180.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = release.notes.ifBlank { "暂无更新说明。" },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
                 if (!hasApk) {
                     Text(
                         "当前 Release 未附带直接安装包，请使用浏览器前往 Release 页面查看。",
@@ -2112,13 +2121,17 @@ private fun UpdateSourcePickerDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable { onSelect(option) }
+                            .selectable(
+                                selected = selected,
+                                role = Role.RadioButton,
+                                onClick = { onSelect(option) },
+                            )
                             .padding(horizontal = 8.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RadioButton(
                             selected = selected,
-                            onClick = { onSelect(option) },
+                            onClick = null,
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
@@ -2149,20 +2162,26 @@ private fun UpdateNetworkSettingsDialog(
 ) {
     var proxyInput by remember(initialProxyUrl) { mutableStateOf(initialProxyUrl) }
     var mirrorInput by remember(initialMirrorUrl) { mutableStateOf(initialMirrorUrl) }
+    val initialCustomNorm = remember(initialMirrorUrl) { AppUpdate.validateMirrorPrefix(initialMirrorUrl).getOrNull() }
     val initialOptions = remember(initialMirrorUrl) { AppUpdate.availableSourceOptions(initialMirrorUrl) }
+    val initialNormalizedMode = remember(initialSourceMode, initialOptions) {
+        normalizeSourceMode(initialSourceMode, initialOptions)
+    }
     var sourceModeInput by remember(initialSourceMode, initialMirrorUrl) {
-        mutableStateOf(normalizeSourceMode(initialSourceMode, initialOptions))
+        mutableStateOf(initialNormalizedMode)
+    }
+    var selectedCustomMirror by remember(initialSourceMode, initialMirrorUrl) {
+        mutableStateOf(initialCustomNorm != null && initialNormalizedMode == initialCustomNorm)
     }
     var proxyError by remember { mutableStateOf<String?>(null) }
     var mirrorError by remember { mutableStateOf<String?>(null) }
 
     val sourceOptions = remember(mirrorInput) { AppUpdate.availableSourceOptions(mirrorInput) }
-    val effectiveSourceMode = normalizeSourceMode(sourceModeInput, sourceOptions)
-
-    LaunchedEffect(sourceOptions) {
-        if (sourceModeInput != effectiveSourceMode) {
-            sourceModeInput = effectiveSourceMode
-        }
+    val currentCustomNorm = remember(mirrorInput) { AppUpdate.validateMirrorPrefix(mirrorInput).getOrNull() }
+    val effectiveSourceMode = if (selectedCustomMirror) {
+        currentCustomNorm
+    } else {
+        normalizeSourceMode(sourceModeInput, sourceOptions)
     }
 
     AlertDialog(
@@ -2170,7 +2189,7 @@ private fun UpdateNetworkSettingsDialog(
         title = { Text("更新线路与代理设置") },
         text = {
             Column(
-                Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2183,16 +2202,19 @@ private fun UpdateNetworkSettingsDialog(
                         sourceOptions.forEach { option ->
                             FilterChip(
                                 selected = effectiveSourceMode == option.modeKey,
-                                onClick = { sourceModeInput = option.modeKey },
+                                onClick = {
+                                    selectedCustomMirror = currentCustomNorm != null && option.modeKey == currentCustomNorm
+                                    sourceModeInput = option.modeKey
+                                },
                                 label = { Text(option.label, style = MaterialTheme.typography.labelSmall) },
                             )
                         }
                     }
                     Text(
-                        text = if (effectiveSourceMode == "auto") {
-                            "自动竞速将在下载前并发测速并优先选择最快线路，低速时自动熔断切换。"
-                        } else {
-                            "已固定优先使用所选线路（同时影响弹窗快速重试与断点续传）。"
+                        text = when {
+                            effectiveSourceMode == null -> "自定义镜像格式有效后将自动保持选中，若清空留空则保存为自动竞速。"
+                            effectiveSourceMode == "auto" -> "自动竞速将在下载前并发测速并优先选择最快线路，低速时自动熔断切换。"
+                            else -> "已固定优先使用所选线路（同时影响弹窗快速重试与断点续传）。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2247,7 +2269,8 @@ private fun UpdateNetworkSettingsDialog(
                     val cleanProxy = proxyInput.trim()
                     val cleanMirror = mirrorRes.getOrNull().orEmpty()
                     val finalOptions = AppUpdate.availableSourceOptions(cleanMirror)
-                    val cleanMode = normalizeSourceMode(effectiveSourceMode, finalOptions)
+                    val rawMode = if (selectedCustomMirror) cleanMirror else sourceModeInput
+                    val cleanMode = normalizeSourceMode(rawMode, finalOptions)
                     onSave(cleanProxy, cleanMirror, cleanMode)
                 },
             ) {

@@ -350,6 +350,7 @@ object AppUpdate {
             info = sanitizedInfo,
             client = configuredClient,
             config = config,
+            applyProxy = false,
             onProgress = onProgress,
         )
     }
@@ -369,11 +370,12 @@ object AppUpdate {
         client: OkHttpClient = downloadClient,
         userAgentVersion: String = BuildConfig.VERSION_NAME,
         config: UpdateConfig,
+        applyProxy: Boolean = true,
         onProgress: suspend (DownloadProgress) -> Unit,
     ): Result<File> {
         val apkUrl = info.apkUrl?.takeIf { it.isNotBlank() }
             ?: return Result.failure(IllegalStateException("当前版本未提供安装包，请使用浏览器查看 Release"))
-        val effectiveClient = if (config.proxyUrl.isNotBlank()) {
+        val effectiveClient = if (applyProxy && config.proxyUrl.isNotBlank()) {
             buildClientForConfig(client, config).getOrElse { return Result.failure(it) }
         } else {
             client

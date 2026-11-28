@@ -450,11 +450,17 @@ class OfficePreviewConvertersTest {
         val converted = res.getOrThrow()
         assertFalse(converted.truncated)
         val html = converted.html
+        assertTrue(html.contains(".sheet-panel .table-wrap { margin: 0; overflow-x: auto; }"))
+        assertFalse(html.contains("max-height: calc(100vh - 76px)"))
         assertTrue(html.contains("Alice, Bob"))
         assertTrue(html.contains("He said &quot;Hello&quot;"))
         assertTrue(html.contains("Next line"))
         assertTrue(html.contains("&lt;script&gt;evil()&lt;/script&gt;"))
         assertFalse(html.contains("<script", ignoreCase = true))
+
+        val missingCsv = SpreadsheetToHtmlConverter.convertCsv(File(tempFolder.root, "missing.csv"))
+        assertTrue(missingCsv.isFailure)
+        assertEquals("无法打开表格文件：文件不存在", missingCsv.exceptionOrNull()?.message)
 
         val tsvFile = tempFolder.newFile("data.tsv").apply { writeText("ColA\tColB\n10\t20", StandardCharsets.UTF_8) }
         val tsvRes = SpreadsheetToHtmlConverter.convertCsv(tsvFile, delimiter = '\t')

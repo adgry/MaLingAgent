@@ -59,7 +59,7 @@ internal object AppUpdateDownloader {
     private fun targetMutexFor(destFile: File): Mutex =
         chunkedTargetMutexes.computeIfAbsent(destFile.canonicalPath) { Mutex() }
 
-    private data class ContentRangeInfo(
+    internal data class ContentRangeInfo(
         val start: Long,
         val end: Long,
         val total: Long?,
@@ -129,7 +129,9 @@ internal object AppUpdateDownloader {
                 id = norm,
                 label = label,
                 apkUrl = norm + trimmedApk,
-                sha256Url = trimmedSha?.let { norm + it },
+                sha256Url = trimmedSha?.let { sha ->
+                    if (sha.startsWith("https://github.com/", ignoreCase = true)) norm + sha else sha
+                },
             )
         }
 
@@ -445,11 +447,13 @@ internal object AppUpdateDownloader {
                     val expectedHex = AppUpdate.parseSha256Text(shaText)
                         ?: throw IllegalStateException("SHA-256 校验文件格式无效")
                     if (!AppUpdate.verifySha256(readyPartFile, expectedHex)) {
-                        // 校验失败必须清理损坏文件与断点元数据
-                        partFile.delete()
-                        metaFile.delete()
-                        metaTmpFile.delete()
+                        // 校验失败必须清理损坏文件与对应分片断点元数据（纯单流失败不动无关分片缓存）
                         singleTempFile?.delete()
+                        if (holdsTargetMutex && readyPartFile == partFile) {
+                            partFile.delete()
+                            metaFile.delete()
+                            metaTmpFile.delete()
+                        }
                         throw SecurityException("安装包 SHA-256 校验失败，已删除损坏文件")
                     }
                 }
@@ -669,7 +673,7 @@ internal object AppUpdateDownloader {
                 logInfo("切换至备用下载源 ${ranked.source.label}，剩余 ${pending.size}/$totalChunks 个分片")
             }
 
-            val hasNextFallback = sourceIndex < rangeSources.lastIndex || nonRangeSources.isNotEmpty()
+            val hasNextFallback = sourceIndex < rangeSources.lastIndex || nonRangeSources.isNotEmpty() || singleFallbackFromRange.isNotEmpty()
             val effectiveConcurrency = minOf(concurrency, pending.size).coerceAtLeast(1)
             lastUsedLabel = ranked.source.label
             lastUsedConcurrency = effectiveConcurrency
@@ -786,17 +790,21 @@ internal object AppUpdateDownloader {
 
                                     coroutineContext.ensureActive()
                                     synchronized(metaLock) {
-                                        if (completedSet.add(chunkIdx)) {
-                                            completedBytes.addAndGet(expectedLen)
+                                        if (chunkIdx !in completedSet) {
                                             val updated = currentMeta.copy(
-                                                completedChunks = completedSet.toSet(),
+                                                completedChunks = completedSet + chunkIdx,
                                                 updatedAtMs = System.currentTimeMillis(),
                                             )
-                                            currentMeta = updated
                                             persistMetaAtomic(metaFile, metaTmpFile, updated)
+                                            currentMeta = updated
+                                            inFlightCounter.set(0L)
+                                            inFlightMap.remove(chunkIdx)
+                                            completedSet.add(chunkIdx)
+                                            completedBytes.addAndGet(expectedLen)
+                                        } else {
+                                            inFlightCounter.set(0L)
+                                            inFlightMap.remove(chunkIdx)
                                         }
-                                        inFlightCounter.set(0L)
-                                        inFlightMap.remove(chunkIdx)
                                     }
                                     consecutiveErrors.set(0)
                                 } catch (e: CancellationException) {
@@ -1173,13 +1181,18 @@ internal object AppUpdateDownloader {
         return (end - start + 1L).coerceAtLeast(0L)
     }
 
-    private fun parseContentRange(header: String?): ContentRangeInfo? {
+    internal fun parseContentRange(header: String?): ContentRangeInfo? {
         if (header.isNullOrBlank()) return null
         val match = contentRangeRegex.matchEntire(header.trim()) ?: return null
         val start = match.groupValues[1].toLongOrNull() ?: return null
         val end = match.groupValues[2].toLongOrNull() ?: return null
         if (start > end) return null
-        val total = match.groupValues[3].toLongOrNull()?.takeIf { it > 0L }
+        val rawTotal = match.groupValues[3]
+        val total = if (rawTotal == "*") {
+            null
+        } else {
+            rawTotal.toLongOrNull()?.takeIf { it > 0L } ?: return null
+        }
         if (total != null && end >= total) return null
         return ContentRangeInfo(start = start, end = end, total = total)
     }

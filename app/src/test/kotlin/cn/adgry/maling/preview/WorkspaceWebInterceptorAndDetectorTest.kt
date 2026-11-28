@@ -107,6 +107,8 @@ class WorkspaceWebInterceptorAndDetectorTest {
             "http://workspace.maling.local/sub/page.html",
             "https://workspace.maling.local:8080/sub/page.html",
             "https://evil.com@workspace.maling.local/sub/page.html",
+            "https://workspace%2emaling.local/sub/page.html",
+            "https://%77orkspace.maling.local/sub/page.html",
         )
 
         for (url in forbiddenUrls) {
@@ -149,6 +151,10 @@ class WorkspaceWebInterceptorAndDetectorTest {
             "ftp://example.com/archive.zip",
             "ws://example.com/live",
             "blob:file:///etc/passwd",
+            "blob:data:text/html,<script>alert(1)</script>",
+            "blob:ftp://example.com/archive.zip",
+            "blob:filesystem:https://example.com/1",
+            "blob:null",
             "",
             "   ",
         )
@@ -181,6 +187,8 @@ class WorkspaceWebInterceptorAndDetectorTest {
             "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8bQAAAAASUVORK5CYII=",
             "data:image/svg+xml;utf8,<svg>\n  <rect/>\n</svg>",
             "blob:https://workspace.maling.local/550e8400-e29b-41d4-a716-446655440000",
+            "blob:http://cdn.example.com/550e8400-e29b-41d4-a716-446655440000",
+            "blob:null/550e8400-e29b-41d4-a716-446655440000",
         )
         for (url in passThroughUrls) {
             assertEquals(

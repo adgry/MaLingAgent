@@ -63,9 +63,7 @@ object WorkspaceWebInterceptor {
         if (trimmed.isEmpty()) return InterceptDecision.Forbidden
 
         val schemeMatch = SCHEME_REGEX.matchEntire(trimmed) ?: return InterceptDecision.Forbidden
-        val schemeRaw = schemeMatch.groupValues[1]
-        if (hasControlChars(schemeRaw)) return InterceptDecision.Forbidden
-        val scheme = schemeRaw.lowercase()
+        val scheme = schemeMatch.groupValues[1].lowercase()
         val rest = schemeMatch.groupValues[2]
 
         return when (scheme) {
@@ -87,9 +85,7 @@ object WorkspaceWebInterceptor {
         if (trimmed.isEmpty()) return InterceptDecision.Forbidden
 
         val schemeMatch = SCHEME_REGEX.matchEntire(trimmed) ?: return InterceptDecision.Forbidden
-        val schemeRaw = schemeMatch.groupValues[1]
-        if (hasControlChars(schemeRaw)) return InterceptDecision.Forbidden
-        val scheme = schemeRaw.lowercase()
+        val scheme = schemeMatch.groupValues[1].lowercase()
         return when (scheme) {
             "about" -> if (hasControlChars(schemeMatch.groupValues[2])) InterceptDecision.Forbidden else InterceptDecision.PassThrough
             "data" -> InterceptDecision.PassThrough
@@ -100,13 +96,13 @@ object WorkspaceWebInterceptor {
     private fun decideBlobScheme(rest: String): InterceptDecision {
         val inner = rest.trimStart()
         return if (
-            inner.startsWith("file:", ignoreCase = true) ||
-            inner.startsWith("content:", ignoreCase = true) ||
-            inner.startsWith("javascript:", ignoreCase = true)
+            inner.startsWith("https://", ignoreCase = true) ||
+            inner.startsWith("http://", ignoreCase = true) ||
+            inner.startsWith("null/", ignoreCase = true)
         ) {
-            InterceptDecision.Forbidden
-        } else {
             InterceptDecision.PassThrough
+        } else {
+            InterceptDecision.Forbidden
         }
     }
 
@@ -123,7 +119,7 @@ object WorkspaceWebInterceptor {
         val hasUserInfo = '@' in authority
         val hostPort = authority.substringAfterLast('@')
         val (host, port) = parseHostAndPort(hostPort) ?: return InterceptDecision.Forbidden
-        if (host.isEmpty()) return InterceptDecision.Forbidden
+        if (host.isEmpty() || '%' in host) return InterceptDecision.Forbidden
 
         val hostLower = host.lowercase()
         val hostNormalized = hostLower.trimEnd('.')

@@ -218,7 +218,11 @@ object SpreadsheetToHtmlConverter {
         val summary = "${parsed.rows.size} 行 · ${parsed.colCount} 列"
         ConvertedHtml(html = html, truncated = parsed.truncated, summary = summary)
     }.recoverCatching { err ->
-        throw IllegalArgumentException("无法解析表格文件：${err.message ?: "未知错误"}", err)
+        val message = when (err) {
+            is IllegalArgumentException -> err.message ?: "无法解析表格文件"
+            else -> "无法解析表格文件：${err.message ?: "未知错误"}"
+        }
+        throw IllegalArgumentException(message, err)
     }
 
     private fun extractSheetMetas(
@@ -711,7 +715,7 @@ body { padding-bottom: 24px; }
   color: #FFFFFF;
 }
 .sheet-panel { padding: 8px 10px; }
-.sheet-panel .table-wrap { margin: 0; max-height: calc(100vh - 76px); overflow: auto; }
+.sheet-panel .table-wrap { margin: 0; overflow-x: auto; }
 .sheet-table { width: max-content; min-width: 100%; }
 .sheet-table tr.sticky-head th {
   position: sticky;
