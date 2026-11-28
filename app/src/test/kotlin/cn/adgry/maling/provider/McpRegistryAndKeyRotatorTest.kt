@@ -13,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -39,9 +40,16 @@ class McpRegistryAndKeyRotatorTest {
             McpClient.resolveEndpointUrl("https://mcp.example.com/api/sse", "messages?sessionId=abc"),
         )
         assertEquals(
-            "https://other.example.com/post",
-            McpClient.resolveEndpointUrl("https://mcp.example.com/sse", "https://other.example.com/post"),
+            "https://mcp.example.com/post",
+            McpClient.resolveEndpointUrl("https://mcp.example.com/sse", "https://mcp.example.com/post"),
         )
+        // Wave 14 (#205 P0 #2)：同源策略必须拒绝跨域绝对端点，防止 SSRF 与鉴权头外泄
+        try {
+            McpClient.resolveEndpointUrl("https://mcp.example.com/sse", "https://other.example.com/post")
+            fail("Cross-origin SSE endpoint must throw SecurityException")
+        } catch (_: SecurityException) {
+            // expected
+        }
     }
 
     @Test

@@ -1,20 +1,26 @@
 package cn.adgry.maling.data
 
 import android.content.Context
+import cn.adgry.maling.util.DebugLog
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-/** 会话持久化：filesDir/sessions/<id>.json，一个会话一个文件（按会话加锁 + 原子落盘） */
+/** 会话持久化：filesDir/sessions/<id>.json，一个会话一个文件（按会话加锁 + 原子落盘 + 有界读取防 OOM） */
 class SessionRepo private constructor(
     private val dirProvider: () -> File,
+    private val maxSessionBytes: Long = MAX_SESSION_BYTES,
 ) {
     constructor(context: Context) : this({ File(context.filesDir, "sessions").apply { mkdirs() } })
 
-    internal constructor(sessionsDir: File) : this({ sessionsDir.apply { mkdirs() } })
+    internal constructor(sessionsDir: File, maxSessionBytes: Long = MAX_SESSION_BYTES) : this(
+        dirProvider = { sessionsDir.apply { mkdirs() } },
+        maxSessionBytes = maxSessionBytes,
+    )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
     private val dir: File get() = dirProvider()
@@ -31,6 +37,11 @@ class SessionRepo private constructor(
         return target
     }
 
+    private fun readSessionBounded(file: File): ChatSession? {
+        val raw = readFileBoundedUtf8(file, maxSessionBytes) ?: return null
+        return runCatching { json.decodeFromString<ChatSession>(raw) }.getOrNull()
+    }
+
     /** 列出所有会话：置顶会话在前，再按 updatedAt 倒序 */
     fun list(): List<ChatSession> =
         dir.listFiles { f -> f.isFile && f.extension == "json" }
@@ -38,7 +49,7 @@ class SessionRepo private constructor(
                 val id = file.nameWithoutExtension
                 if (!isValidSessionId(id)) return@mapNotNull null
                 lockFor(id).withLock {
-                    runCatching { json.decodeFromString<ChatSession>(file.readText(Charsets.UTF_8)) }.getOrNull()
+                    readSessionBounded(file)
                 }
             }
             ?.sortedWith(compareByDescending<ChatSession> { it.pinned }.thenByDescending { it.updatedAt })
@@ -64,9 +75,7 @@ class SessionRepo private constructor(
         if (!isValidSessionId(id)) return null
         return lockFor(id).withLock {
             val file = runCatching { safeFileForId(id) }.getOrNull() ?: return null
-            file.takeIf { it.isFile }?.let {
-                runCatching { json.decodeFromString<ChatSession>(it.readText(Charsets.UTF_8)) }.getOrNull()
-            }
+            file.takeIf { it.isFile }?.let { readSessionBounded(it) }
         }
     }
 
@@ -124,8 +133,36 @@ class SessionRepo private constructor(
     }
 
     companion object {
+        internal const val MAX_SESSION_BYTES: Long = 16L * 1024L * 1024L
         private val VALID_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
 
         fun isValidSessionId(id: String): Boolean = VALID_ID_REGEX.matches(id)
+
+        internal fun readFileBoundedUtf8(file: File, maxBytes: Long = MAX_SESSION_BYTES): String? {
+            if (!file.isFile) return null
+            val declaredLen = file.length()
+            if (declaredLen > maxBytes) {
+                DebugLog.w("SessionRepo", "跳过超大或异常会话文件 ${file.name} (${declaredLen}B > ${maxBytes}B)")
+                return null
+            }
+            return runCatching {
+                val out = ByteArrayOutputStream(minOf(declaredLen.coerceAtLeast(256L), 65_536L).toInt())
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                file.inputStream().buffered().use { ins ->
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            DebugLog.w("SessionRepo", "会话文件 ${file.name} 读取超过上限 ${maxBytes}B，已跳过")
+                            return@runCatching null
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+                out.toString("UTF-8")
+            }.getOrNull()
+        }
     }
 }

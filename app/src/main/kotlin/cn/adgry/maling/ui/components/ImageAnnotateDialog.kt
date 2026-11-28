@@ -401,12 +401,12 @@ fun ImageAnnotateDialog(
     var selectedColorArgb by remember { mutableIntStateOf(ImageAnnotateUtils.COLOR_RED_ARGB) }
     var strokes by remember(sourceFile.absolutePath) { mutableStateOf<List<AnnotateStroke>>(emptyList()) }
     var activeStroke by remember(sourceFile.absolutePath) { mutableStateOf<AnnotateStroke?>(null) }
+    var strokeEpoch by remember(sourceFile.absolutePath) { mutableIntStateOf(0) }
     var isSaving by remember { mutableStateOf(false) }
 
     val loadState by produceState<AnnotateLoadState>(
         initialValue = AnnotateLoadState.Loading,
         sourceFile.absolutePath,
-        sourceFile.lastModified(),
     ) {
         value = withContext(Dispatchers.IO) {
             try {
@@ -528,10 +528,12 @@ fun ImageAnnotateDialog(
                         onSelectTool = { selectedTool = it },
                         onSelectColor = { selectedColorArgb = it },
                         onUndo = {
+                            strokeEpoch++
                             activeStroke = null
                             strokes = ImageAnnotateUtils.undoLastStroke(strokes)
                         },
                         onClear = {
+                            strokeEpoch++
                             activeStroke = null
                             strokes = ImageAnnotateUtils.clearStrokes()
                         },
@@ -609,6 +611,7 @@ fun ImageAnnotateDialog(
                             val latestColor by rememberUpdatedState(selectedColorArgb)
                             val latestRect by rememberUpdatedState(imageRect)
                             val latestSaving by rememberUpdatedState(isSaving)
+                            val latestEpoch by rememberUpdatedState(strokeEpoch)
 
                             Box(
                                 modifier = Modifier
@@ -618,6 +621,7 @@ fun ImageAnnotateDialog(
                                         awaitEachGesture {
                                             val down = awaitFirstDown(requireUnconsumed = true)
                                             if (latestSaving) return@awaitEachGesture
+                                            val gestureEpoch = latestEpoch
                                             val rect = latestRect
                                             if (!ImageAnnotateUtils.isPointNearRect(
                                                     down.position.x,
@@ -643,8 +647,13 @@ fun ImageAnnotateDialog(
                                             )
                                             activeStroke = current
 
+                                            var aborted = false
                                             while (true) {
                                                 val event = awaitPointerEvent()
+                                                if (latestEpoch != gestureEpoch || latestSaving) {
+                                                    aborted = true
+                                                    break
+                                                }
                                                 val change = event.changes.firstOrNull { it.id == down.id }
                                                 if (change == null || !change.pressed) break
                                                 if (change.positionChanged()) {
@@ -661,9 +670,11 @@ fun ImageAnnotateDialog(
                                                 }
                                             }
 
-                                            activeStroke = null
-                                            if (ImageAnnotateUtils.isStrokeDrawable(current)) {
-                                                strokes = strokes + current
+                                            if (latestEpoch == gestureEpoch) {
+                                                activeStroke = null
+                                                if (!aborted && ImageAnnotateUtils.isStrokeDrawable(current)) {
+                                                    strokes = strokes + current
+                                                }
                                             }
                                         }
                                     },
@@ -835,7 +846,13 @@ private fun AnnotateBottomToolbar(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("撤销", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = "撤销",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     TextButton(
                         onClick = onClear,
@@ -848,7 +865,13 @@ private fun AnnotateBottomToolbar(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("清空", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = "清空",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     Spacer(Modifier.weight(1f))
                     Button(
@@ -863,7 +886,13 @@ private fun AnnotateBottomToolbar(
                                 color = MaterialTheme.colorScheme.onPrimary,
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text("导出中…", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                text = "导出中…",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         } else {
                             Icon(
                                 imageVector = Icons.Filled.Check,
@@ -871,7 +900,13 @@ private fun AnnotateBottomToolbar(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text("完成标注", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                text = "完成标注",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -916,6 +951,9 @@ private fun ToolPillButton(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

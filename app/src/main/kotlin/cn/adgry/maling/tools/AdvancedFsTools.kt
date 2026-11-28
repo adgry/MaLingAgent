@@ -32,22 +32,52 @@ import java.util.regex.PatternSyntaxException
 object AdvancedFsTools {
 
     private const val MAX_WALK_DEPTH = 20
+    internal const val MAX_VISITED_ENTRIES = 10_000
+    private const val MAX_SCAN_WALL_MS = 10_000L
     private const val MAX_GREP_FILE_BYTES = 5L * 1024L * 1024L
+    private const val MAX_GREP_LINE_CHARS = 8_192
     private const val MAX_GREP_MATCHES = 100
     private const val MAX_GREP_OUTPUT_CHARS = 16_000
     private const val MAX_FIND_RESULTS = 80
-    private const val MAX_TAIL_WINDOW_BYTES = 4L * 1024L * 1024L
+    private const val TAIL_CHUNK_BYTES = 64 * 1024
+    internal const val MAX_TAIL_TOTAL_BYTES = 512 * 1024
+    private const val MAX_HEAD_SCAN_BYTES = 4 * 1024 * 1024
     private const val MAX_WC_SCAN_BYTES = 32L * 1024L * 1024L
     private val MODE_REGEX = Regex("^[0-7]{3,4}$")
     private val STAT_TIME_FMT: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
+
+    private class ScanAbortedException(message: String) : RuntimeException(message)
+
+    /** 带截止时间与线程中断检测的 CharSequence，用于立即熔断灾难性回溯（ReDoS）正则 */
+    private class DeadlineCharSequence(
+        private val delegate: CharSequence,
+        private val deadlineMs: Long,
+    ) : CharSequence {
+        private var ops = 0
+
+        override val length: Int get() = delegate.length
+
+        override fun get(index: Int): Char {
+            if ((++ops and 0x3FF) == 0) {
+                if (Thread.currentThread().isInterrupted) throw ScanAbortedException("操作已取消")
+                if (System.currentTimeMillis() > deadlineMs) throw ScanAbortedException("正则匹配超时")
+            }
+            return delegate[index]
+        }
+
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+            DeadlineCharSequence(delegate.subSequence(startIndex, endIndex), deadlineMs)
+
+        override fun toString(): String = delegate.toString()
+    }
 
     private fun obj(block: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) = buildJsonObject(block)
     private fun req(vararg names: String) = buildJsonArray { names.forEach { add(JsonPrimitive(it)) } }
 
     private fun appPrivateDataDir(): File? = BuiltinTools.appPrivateDataDir()
 
-    /** 解析并验证路径：相对路径严禁越出工作区，写操作严禁触碰应用内部私有配置目录 */
+    /** 解析并验证路径：相对路径严禁越出工作区，严禁触碰 /proc / /sys 与应用内部私有配置目录 */
     internal fun resolveValidated(
         rawPath: String,
         wsRoot: File,
@@ -58,16 +88,22 @@ object AdvancedFsTools {
             return Result.failure(IllegalArgumentException("路径包含非法空字节"))
         }
         val trimmed = rawPath.trim()
-        val resolved = if (trimmed.isEmpty()) {
-            wsRoot.canonicalFile
-        } else {
-            File(BuiltinTools.resolvePath(trimmed, wsRoot))
+        val rawFile = when {
+            trimmed.isEmpty() -> wsRoot
+            trimmed.startsWith("/") -> File(trimmed)
+            else -> File(wsRoot, trimmed.removePrefix("./"))
+        }
+        val resolved = runCatching { rawFile.canonicalFile }.getOrElse {
+            return Result.failure(IllegalArgumentException("无法规范化路径: $rawPath"))
         }
         val insideWs = BuiltinTools.isPathInside(resolved, wsRoot)
         if (trimmed.isNotEmpty() && !trimmed.startsWith("/") && !insideWs) {
             return Result.failure(IllegalArgumentException("相对路径禁止越出工作区: $rawPath"))
         }
         if (!insideWs) {
+            if (BuiltinTools.isBlockedVirtualPath(resolved)) {
+                return Result.failure(IllegalArgumentException("禁止访问系统虚拟目录 /proc 或 /sys"))
+            }
             if (forbiddenPrivateDir != null && BuiltinTools.isPathInside(resolved, forbiddenPrivateDir)) {
                 return Result.failure(IllegalArgumentException("禁止访问应用内部私有目录"))
             }
@@ -78,38 +114,105 @@ object AdvancedFsTools {
         return Result.success(resolved)
     }
 
-    private fun copyRecursivelySafe(src: File, dst: File) {
-        if (Files.isSymbolicLink(src.toPath())) {
-            val target = Files.readSymbolicLink(src.toPath())
-            dst.parentFile?.mkdirs()
-            Files.deleteIfExists(dst.toPath())
-            Files.createSymbolicLink(dst.toPath(), target)
+    /**
+     * 严格校验写目标路径及其每一级已存在祖先均位于工作区内且不包含符号链接（NOFOLLOW_LINKS），
+     * 防止通过目标侧预置符号链接将文件覆盖到工作区外部或应用私有目录。
+     */
+    private fun assertSafeWriteDestination(target: Path, wsRoot: File) {
+        val wsCanon = wsRoot.canonicalFile.toPath()
+        val norm = target.toAbsolutePath().normalize()
+        if (norm != wsCanon && !norm.startsWith(wsCanon)) {
+            throw SecurityException("目标路径越出工作区: $target")
+        }
+        val rel = wsCanon.relativize(norm)
+        var cursor = wsCanon
+        for (i in 0 until rel.nameCount) {
+            val part = rel.getName(i)
+            if (part.toString().isEmpty()) continue
+            cursor = cursor.resolve(part)
+            if (Files.exists(cursor, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(cursor)) {
+                    throw SecurityException("目标路径包含不安全的符号链接，已拒绝写入: ${rel.subpath(0, i + 1)}")
+                }
+                if (!BuiltinTools.isPathInside(cursor.toFile(), wsRoot)) {
+                    throw SecurityException("目标路径规范化后越出工作区")
+                }
+            }
+        }
+    }
+
+    /** 校验符号链接的规范化目标位于工作区内，拒绝将指向外部或应用私有目录的符号链接复制到工作区 */
+    private fun assertSourceSymlinkInsideWorkspace(linkPath: Path, wsRoot: File) {
+        val resolvedTarget = runCatching { linkPath.toFile().canonicalFile }.getOrNull()
+        if (resolvedTarget == null || !BuiltinTools.isPathInside(resolvedTarget, wsRoot)) {
+            throw SecurityException("禁止复制指向工作区外部的符号链接: ${linkPath.fileName}")
+        }
+    }
+
+    private fun copyRecursivelySafe(src: File, dst: File, wsRoot: File) {
+        val srcPath = src.toPath()
+        val dstPath = dst.toPath()
+        assertSafeWriteDestination(dstPath, wsRoot)
+
+        if (Files.isSymbolicLink(srcPath)) {
+            assertSourceSymlinkInsideWorkspace(srcPath, wsRoot)
+            val linkTarget = Files.readSymbolicLink(srcPath)
+            dstPath.parent?.let {
+                assertSafeWriteDestination(it, wsRoot)
+                Files.createDirectories(it)
+            }
+            Files.deleteIfExists(dstPath)
+            Files.createSymbolicLink(dstPath, linkTarget)
             return
         }
         if (src.isFile) {
-            dst.parentFile?.mkdirs()
-            Files.copy(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            dstPath.parent?.let {
+                assertSafeWriteDestination(it, wsRoot)
+                Files.createDirectories(it)
+            }
+            Files.copy(srcPath, dstPath, StandardCopyOption.REPLACE_EXISTING)
             return
         }
         if (src.isDirectory) {
-            val srcRoot = src.toPath()
-            val dstRoot = dst.toPath()
+            val deadlineMs = System.currentTimeMillis() + MAX_SCAN_WALL_MS
+            var visited = 0
             Files.walkFileTree(
-                srcRoot,
+                srcPath,
                 emptySet<FileVisitOption>(),
                 MAX_WALK_DEPTH,
                 object : SimpleFileVisitor<Path>() {
                     override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        val rel = srcRoot.relativize(dir)
-                        Files.createDirectories(dstRoot.resolve(rel))
+                        if (Thread.currentThread().isInterrupted) throw ScanAbortedException("复制已取消")
+                        if (System.currentTimeMillis() > deadlineMs) throw ScanAbortedException("复制超时")
+                        if (++visited > MAX_VISITED_ENTRIES) {
+                            throw ScanAbortedException("目录条目数超过单次复制上限（$MAX_VISITED_ENTRIES）")
+                        }
+                        if (dir != srcPath && Files.isSymbolicLink(dir)) {
+                            assertSourceSymlinkInsideWorkspace(dir, wsRoot)
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        val rel = srcPath.relativize(dir)
+                        val targetDir = dstPath.resolve(rel)
+                        assertSafeWriteDestination(targetDir, wsRoot)
+                        Files.createDirectories(targetDir)
                         return FileVisitResult.CONTINUE
                     }
 
                     override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        val rel = srcRoot.relativize(file)
-                        val target = dstRoot.resolve(rel)
-                        target.parent?.let { Files.createDirectories(it) }
-                        if (attrs.isSymbolicLink) {
+                        if (Thread.currentThread().isInterrupted) throw ScanAbortedException("复制已取消")
+                        if (System.currentTimeMillis() > deadlineMs) throw ScanAbortedException("复制超时")
+                        if (++visited > MAX_VISITED_ENTRIES) {
+                            throw ScanAbortedException("目录条目数超过单次复制上限（$MAX_VISITED_ENTRIES）")
+                        }
+                        val rel = srcPath.relativize(file)
+                        val target = dstPath.resolve(rel)
+                        assertSafeWriteDestination(target, wsRoot)
+                        target.parent?.let {
+                            assertSafeWriteDestination(it, wsRoot)
+                            Files.createDirectories(it)
+                        }
+                        if (attrs.isSymbolicLink || Files.isSymbolicLink(file)) {
+                            assertSourceSymlinkInsideWorkspace(file, wsRoot)
                             Files.deleteIfExists(target)
                             Files.createSymbolicLink(target, Files.readSymbolicLink(file))
                         } else {
@@ -122,25 +225,47 @@ object AdvancedFsTools {
         }
     }
 
+    /**
+     * 将目标路径锚定到规范化工作区根（兼容 macOS `/var -> /private/var` 与 Android `/sdcard -> /storage/emulated/0`），
+     * 同时不解析工作区内部路径段上的符号链接，便于后续 `assertSafeWriteDestination` 逐段检查 `NOFOLLOW_LINKS`。
+     */
+    private fun anchorWritePath(rawPath: String, wsRoot: File): File {
+        val trimmed = rawPath.trim()
+        val wsCanon = wsRoot.canonicalFile
+        if (!trimmed.startsWith("/")) {
+            return File(wsCanon, trimmed.removePrefix("./"))
+        }
+        val wsRawNorm = wsRoot.toPath().toAbsolutePath().normalize()
+        val dstAbsNorm = File(trimmed).toPath().toAbsolutePath().normalize()
+        return if (dstAbsNorm == wsRawNorm || dstAbsNorm.startsWith(wsRawNorm)) {
+            wsCanon.toPath().resolve(wsRawNorm.relativize(dstAbsNorm)).toFile()
+        } else {
+            dstAbsNorm.toFile()
+        }
+    }
+
     internal fun copyPath(srcRaw: String, dstRaw: String, wsRoot: File, forbiddenDir: File? = null): String {
         val src = resolveValidated(srcRaw, wsRoot, allowOutsideWorkspace = true, forbiddenPrivateDir = forbiddenDir)
             .getOrElse { return "ERROR: ${it.message}" }
+        val rawDstFile = anchorWritePath(dstRaw, wsRoot)
         val dstInput = resolveValidated(dstRaw, wsRoot, allowOutsideWorkspace = false, forbiddenPrivateDir = forbiddenDir)
             .getOrElse { return "ERROR: ${it.message}" }
-        if (!src.exists()) return "ERROR: 源路径不存在: $srcRaw"
-        val finalDst = if (dstInput.isDirectory && (src.isFile || src.isDirectory)) {
-            File(dstInput, src.name).canonicalFile
+        if (!src.exists() && !Files.isSymbolicLink(src.toPath())) return "ERROR: 源路径不存在: $srcRaw"
+        val finalDst = if (dstInput.isDirectory && (src.isFile || src.isDirectory || Files.isSymbolicLink(src.toPath()))) {
+            File(rawDstFile, src.name)
         } else {
-            dstInput
-        }
-        if (!BuiltinTools.isPathInside(finalDst, wsRoot)) {
-            return "ERROR: 目标路径越界"
-        }
-        if (src.isDirectory && BuiltinTools.isPathInside(finalDst, src)) {
-            return "ERROR: 不能将目录复制到其自身内部"
+            rawDstFile
         }
         return runCatching {
-            copyRecursivelySafe(src, finalDst)
+            assertSafeWriteDestination(finalDst.toPath(), wsRoot)
+            val finalDstCanon = finalDst.canonicalFile
+            if (!BuiltinTools.isPathInside(finalDstCanon, wsRoot)) {
+                return "ERROR: 目标路径越界"
+            }
+            if (src.isDirectory && BuiltinTools.isPathInside(finalDstCanon, src)) {
+                return "ERROR: 不能将目录复制到其自身内部"
+            }
+            copyRecursivelySafe(src, finalDst, wsRoot)
             "OK"
         }.getOrElse { "ERROR: 复制失败: ${it.message}" }
     }
@@ -148,22 +273,28 @@ object AdvancedFsTools {
     internal fun movePath(srcRaw: String, dstRaw: String, wsRoot: File, forbiddenDir: File? = null): String {
         val src = resolveValidated(srcRaw, wsRoot, allowOutsideWorkspace = false, forbiddenPrivateDir = forbiddenDir)
             .getOrElse { return "ERROR: ${it.message}" }
+        val rawDstFile = anchorWritePath(dstRaw, wsRoot)
         val dstInput = resolveValidated(dstRaw, wsRoot, allowOutsideWorkspace = false, forbiddenPrivateDir = forbiddenDir)
             .getOrElse { return "ERROR: ${it.message}" }
         if (!src.exists()) return "ERROR: 源路径不存在: $srcRaw"
         if (src.canonicalFile == wsRoot.canonicalFile) return "ERROR: 禁止移动工作区目录本身"
-        val finalDst = if (dstInput.isDirectory) File(dstInput, src.name).canonicalFile else dstInput
-        if (!BuiltinTools.isPathInside(finalDst, wsRoot)) return "ERROR: 目标路径越界"
-        if (src.canonicalFile == finalDst.canonicalFile) return "OK"
-        if (src.isDirectory && BuiltinTools.isPathInside(finalDst, src)) {
-            return "ERROR: 不能将目录移动到其自身内部"
-        }
+        val finalDst = if (dstInput.isDirectory) File(rawDstFile, src.name) else rawDstFile
         return runCatching {
-            finalDst.parentFile?.mkdirs()
+            assertSafeWriteDestination(finalDst.toPath(), wsRoot)
+            val finalDstCanon = finalDst.canonicalFile
+            if (!BuiltinTools.isPathInside(finalDstCanon, wsRoot)) return "ERROR: 目标路径越界"
+            if (src.canonicalFile == finalDstCanon) return "OK"
+            if (src.isDirectory && BuiltinTools.isPathInside(finalDstCanon, src)) {
+                return "ERROR: 不能将目录移动到其自身内部"
+            }
+            finalDst.parentFile?.let {
+                assertSafeWriteDestination(it.toPath(), wsRoot)
+                Files.createDirectories(it.toPath())
+            }
             try {
                 Files.move(src.toPath(), finalDst.toPath(), StandardCopyOption.REPLACE_EXISTING)
             } catch (_: Exception) {
-                copyRecursivelySafe(src, finalDst)
+                copyRecursivelySafe(src, finalDst, wsRoot)
                 if (!src.deleteRecursively()) error("跨设备移动后清理源文件失败")
             }
             "OK"
@@ -171,10 +302,12 @@ object AdvancedFsTools {
     }
 
     internal fun mkdirPath(pathRaw: String, wsRoot: File, forbiddenDir: File? = null): String {
-        val dir = resolveValidated(pathRaw, wsRoot, allowOutsideWorkspace = false, forbiddenPrivateDir = forbiddenDir)
+        val rawDir = anchorWritePath(pathRaw, wsRoot)
+        resolveValidated(pathRaw, wsRoot, allowOutsideWorkspace = false, forbiddenPrivateDir = forbiddenDir)
             .getOrElse { return "ERROR: ${it.message}" }
         return runCatching {
-            Files.createDirectories(dir.toPath())
+            assertSafeWriteDestination(rawDir.toPath(), wsRoot)
+            Files.createDirectories(rawDir.toPath())
             "OK"
         }.getOrElse { "ERROR: 创建目录失败: ${it.message}" }
     }
@@ -223,7 +356,14 @@ object AdvancedFsTools {
         }
     }
 
-    internal fun grepPath(pattern: String, pathRaw: String?, wsRoot: File, forbiddenDir: File? = null): String {
+    internal fun grepPath(
+        pattern: String,
+        pathRaw: String?,
+        wsRoot: File,
+        forbiddenDir: File? = null,
+        maxWallMs: Long = MAX_SCAN_WALL_MS,
+        maxVisitedEntries: Int = MAX_VISITED_ENTRIES,
+    ): String {
         if (pattern.isEmpty()) return "ERROR: pattern 不能为空"
         val target = resolveValidated(pathRaw ?: "", wsRoot, allowOutsideWorkspace = true, forbiddenPrivateDir = forbiddenDir)
             .getOrElse { return "ERROR: ${it.message}" }
@@ -235,28 +375,60 @@ object AdvancedFsTools {
         }
         val out = StringBuilder()
         var matches = 0
+        var visited = 0
+        var stopReason: String? = null
+        val deadlineMs = System.currentTimeMillis() + maxWallMs.coerceAtLeast(100L)
+
+        fun checkBudget(): Boolean {
+            if (Thread.currentThread().isInterrupted) {
+                stopReason = "操作已取消"
+                return false
+            }
+            if (System.currentTimeMillis() > deadlineMs) {
+                stopReason = "搜索超时"
+                return false
+            }
+            if (visited >= maxVisitedEntries) {
+                stopReason = "已达最大遍历条目数上限（$maxVisitedEntries）"
+                return false
+            }
+            return true
+        }
 
         fun scanFile(f: File) {
             if (matches >= MAX_GREP_MATCHES || out.length >= MAX_GREP_OUTPUT_CHARS) return
+            if (!checkBudget()) return
+            if (BuiltinTools.isBlockedVirtualPath(f)) return
             if (!f.isFile || !f.canRead() || f.length() > MAX_GREP_FILE_BYTES) return
             if (isLikelyBinary(f)) return
             val label = formatDisplayPath(f, wsRoot)
-            runCatching {
+            try {
                 f.bufferedReader(Charsets.UTF_8).use { reader ->
                     var lineNo = 0
+                    var charsRead = 0L
                     while (matches < MAX_GREP_MATCHES && out.length < MAX_GREP_OUTPUT_CHARS) {
+                        if (!checkBudget()) break
                         val line = reader.readLine() ?: break
                         lineNo++
-                        if (regex.containsMatchIn(line)) {
+                        charsRead += line.length.toLong() + 1L
+                        if (charsRead > MAX_GREP_FILE_BYTES) break
+                        val boundedLine = if (line.length > MAX_GREP_LINE_CHARS) line.substring(0, MAX_GREP_LINE_CHARS) else line
+                        val matched = regex.containsMatchIn(DeadlineCharSequence(boundedLine, deadlineMs))
+                        if (matched) {
                             out.append(label).append(':').append(lineNo).append(':').append(line.take(300)).append('\n')
                             matches++
                         }
                     }
                 }
+            } catch (abort: ScanAbortedException) {
+                stopReason = abort.message ?: "正则匹配超时"
+            } catch (_: Exception) {
+                // 跳过不可读或编码异常文件
             }
         }
 
         if (target.isFile) {
+            visited++
             scanFile(target)
         } else {
             runCatching {
@@ -265,12 +437,31 @@ object AdvancedFsTools {
                     emptySet<FileVisitOption>(),
                     MAX_WALK_DEPTH,
                     object : SimpleFileVisitor<Path>() {
+                        override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                            if (matches >= MAX_GREP_MATCHES || out.length >= MAX_GREP_OUTPUT_CHARS) {
+                                return FileVisitResult.TERMINATE
+                            }
+                            if (!checkBudget()) return FileVisitResult.TERMINATE
+                            visited++
+                            val dirFile = dir.toFile()
+                            if (BuiltinTools.isBlockedVirtualPath(dirFile)) return FileVisitResult.SKIP_SUBTREE
+                            if (forbiddenDir != null && !BuiltinTools.isPathInside(dirFile, wsRoot) &&
+                                BuiltinTools.isPathInside(dirFile, forbiddenDir)
+                            ) {
+                                return FileVisitResult.SKIP_SUBTREE
+                            }
+                            return FileVisitResult.CONTINUE
+                        }
+
                         override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                             if (matches >= MAX_GREP_MATCHES || out.length >= MAX_GREP_OUTPUT_CHARS) {
                                 return FileVisitResult.TERMINATE
                             }
+                            if (!checkBudget()) return FileVisitResult.TERMINATE
+                            visited++
                             if (attrs.isRegularFile && !attrs.isSymbolicLink) {
                                 scanFile(file.toFile())
+                                if (stopReason != null) return FileVisitResult.TERMINATE
                             }
                             return FileVisitResult.CONTINUE
                         }
@@ -281,7 +472,12 @@ object AdvancedFsTools {
                 )
             }
         }
-        return out.toString().trimEnd().ifBlank { "(无匹配)" }.take(MAX_GREP_OUTPUT_CHARS)
+        val body = out.toString().trimEnd()
+        if (body.isBlank()) {
+            return if (stopReason != null) "ERROR: $stopReason（无匹配）" else "(无匹配)"
+        }
+        val combined = if (stopReason != null) "$body\n（已截断：$stopReason）" else body
+        return combined.take(MAX_GREP_OUTPUT_CHARS)
     }
 
     private fun globToRegex(glob: String): Regex {
@@ -298,7 +494,14 @@ object AdvancedFsTools {
         return Regex(sb.toString(), RegexOption.IGNORE_CASE)
     }
 
-    internal fun findPath(namePattern: String, pathRaw: String?, wsRoot: File, forbiddenDir: File? = null): String {
+    internal fun findPath(
+        namePattern: String,
+        pathRaw: String?,
+        wsRoot: File,
+        forbiddenDir: File? = null,
+        maxWallMs: Long = MAX_SCAN_WALL_MS,
+        maxVisitedEntries: Int = MAX_VISITED_ENTRIES,
+    ): String {
         val needle = namePattern.trim()
         if (needle.isEmpty()) return "ERROR: name 不能为空"
         val target = resolveValidated(pathRaw ?: "", wsRoot, allowOutsideWorkspace = true, forbiddenPrivateDir = forbiddenDir)
@@ -313,6 +516,26 @@ object AdvancedFsTools {
         }
         val found = ArrayList<String>()
         val rootPath = target.toPath()
+        val deadlineMs = System.currentTimeMillis() + maxWallMs.coerceAtLeast(100L)
+        var visited = 0
+        var stopReason: String? = null
+
+        fun checkBudget(): Boolean {
+            if (Thread.currentThread().isInterrupted) {
+                stopReason = "操作已取消"
+                return false
+            }
+            if (System.currentTimeMillis() > deadlineMs) {
+                stopReason = "查找超时"
+                return false
+            }
+            if (visited >= maxVisitedEntries) {
+                stopReason = "已达最大遍历条目数上限（$maxVisitedEntries）"
+                return false
+            }
+            return true
+        }
+
         runCatching {
             Files.walkFileTree(
                 rootPath,
@@ -320,15 +543,24 @@ object AdvancedFsTools {
                 MAX_WALK_DEPTH,
                 object : SimpleFileVisitor<Path>() {
                     override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        if (found.size >= MAX_FIND_RESULTS) return FileVisitResult.TERMINATE
+                        if (found.size >= MAX_FIND_RESULTS || !checkBudget()) return FileVisitResult.TERMINATE
+                        visited++
+                        val dirFile = dir.toFile()
+                        if (BuiltinTools.isBlockedVirtualPath(dirFile)) return FileVisitResult.SKIP_SUBTREE
+                        if (forbiddenDir != null && !BuiltinTools.isPathInside(dirFile, wsRoot) &&
+                            BuiltinTools.isPathInside(dirFile, forbiddenDir)
+                        ) {
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
                         if (dir != rootPath && matcher(dir.fileName.toString())) {
-                            found.add(formatDisplayPath(dir.toFile(), wsRoot))
+                            found.add(formatDisplayPath(dirFile, wsRoot))
                         }
                         return FileVisitResult.CONTINUE
                     }
 
                     override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        if (found.size >= MAX_FIND_RESULTS) return FileVisitResult.TERMINATE
+                        if (found.size >= MAX_FIND_RESULTS || !checkBudget()) return FileVisitResult.TERMINATE
+                        visited++
                         if (matcher(file.fileName.toString())) {
                             found.add(formatDisplayPath(file.toFile(), wsRoot))
                         }
@@ -340,7 +572,11 @@ object AdvancedFsTools {
                 },
             )
         }
-        return if (found.isEmpty()) "(无匹配)" else found.joinToString("\n")
+        if (found.isEmpty()) {
+            return if (stopReason != null) "ERROR: $stopReason（无匹配）" else "(无匹配)"
+        }
+        val body = found.joinToString("\n")
+        return if (stopReason != null) "$body\n（已截断：$stopReason）" else body
     }
 
     internal fun parseOctalPosixPermissions(mode: String): Set<PosixFilePermission>? {
@@ -391,32 +627,70 @@ object AdvancedFsTools {
         if (!target.isFile) return "ERROR: 路径不是普通文件: $pathRaw"
         if (!target.canRead()) return "ERROR: 无权限读取文件: $pathRaw"
         val n = lines.coerceIn(1, 2000)
+        val deadlineMs = System.currentTimeMillis() + MAX_SCAN_WALL_MS
         return runCatching {
-            val dq = ArrayDeque<String>(n)
-            val len = target.length()
-            if (len > MAX_TAIL_WINDOW_BYTES) {
-                RandomAccessFile(target, "r").use { raf ->
-                    raf.seek(len - MAX_TAIL_WINDOW_BYTES)
-                    val remaining = ByteArray(MAX_TAIL_WINDOW_BYTES.toInt())
-                    raf.readFully(remaining)
-                    val text = String(remaining, Charsets.UTF_8)
+            RandomAccessFile(target, "r").use { raf ->
+                val fileLen = raf.length()
+                if (fileLen <= 0L) return@use ""
+
+                val chunks = ArrayList<ByteArray>()
+                var pos = fileLen
+                var totalRead = 0
+                var newlineCount = 0
+
+                while (pos > 0L && totalRead < MAX_TAIL_TOTAL_BYTES && newlineCount <= n + 1) {
+                    if (Thread.currentThread().isInterrupted || System.currentTimeMillis() > deadlineMs) break
+                    val want = minOf(
+                        TAIL_CHUNK_BYTES.toLong(),
+                        pos,
+                        (MAX_TAIL_TOTAL_BYTES - totalRead).toLong(),
+                    ).toInt()
+                    val startPos = pos - want
+                    raf.seek(startPos)
+                    val buf = ByteArray(want)
+                    var off = 0
+                    while (off < want) {
+                        val r = raf.read(buf, off, want - off)
+                        if (r <= 0) break
+                        off += r
+                    }
+                    if (off <= 0) {
+                        pos = startPos
+                        continue
+                    }
+                    val actual = if (off == want) buf else buf.copyOf(off)
+                    for (i in 0 until off) {
+                        if (actual[i] == '\n'.code.toByte()) newlineCount++
+                    }
+                    chunks.add(actual)
+                    totalRead += off
+                    pos = startPos
+                }
+
+                if (totalRead == 0) return@use ""
+                val merged = ByteArray(totalRead)
+                var cursor = 0
+                for (idx in chunks.lastIndex downTo 0) {
+                    val part = chunks[idx]
+                    System.arraycopy(part, 0, merged, cursor, part.size)
+                    cursor += part.size
+                }
+
+                val text = String(merged, Charsets.UTF_8)
+                val slice = if (pos > 0L) {
                     val firstNl = text.indexOf('\n')
-                    val slice = if (firstNl >= 0) text.substring(firstNl + 1) else text
-                    slice.lineSequence().forEach { line ->
-                        if (dq.size == n) dq.removeFirst()
-                        dq.addLast(line.take(4000))
-                    }
+                    if (firstNl >= 0) text.substring(firstNl + 1) else text
+                } else {
+                    text
                 }
-            } else {
-                target.bufferedReader(Charsets.UTF_8).use { reader ->
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        if (dq.size == n) dq.removeFirst()
-                        dq.addLast(line.take(4000))
-                    }
+                val normalizedSlice = slice.removeSuffix("\n").removeSuffix("\r")
+                val dq = ArrayDeque<String>(n)
+                normalizedSlice.lineSequence().forEach { line ->
+                    if (dq.size == n) dq.removeFirst()
+                    dq.addLast(line.take(4000))
                 }
+                dq.joinToString("\n").take(12000)
             }
-            dq.joinToString("\n").take(12000)
         }.getOrElse { "ERROR: 读取末尾失败: ${it.message}" }
     }
 
@@ -427,12 +701,27 @@ object AdvancedFsTools {
         if (!target.isFile) return "ERROR: 路径不是普通文件: $pathRaw"
         if (!target.canRead()) return "ERROR: 无权限读取文件: $pathRaw"
         val n = lines.coerceIn(1, 2000)
+        val deadlineMs = System.currentTimeMillis() + MAX_SCAN_WALL_MS
         return runCatching {
             val out = ArrayList<String>(minOf(n, 64))
+            var charsRead = 0
             target.bufferedReader(Charsets.UTF_8).use { reader ->
-                while (out.size < n) {
-                    val line = reader.readLine() ?: break
-                    out.add(line.take(4000))
+                val sb = StringBuilder(256)
+                while (out.size < n && charsRead < MAX_HEAD_SCAN_BYTES) {
+                    if (Thread.currentThread().isInterrupted || System.currentTimeMillis() > deadlineMs) break
+                    val ch = reader.read()
+                    if (ch < 0) {
+                        if (sb.isNotEmpty()) out.add(sb.toString())
+                        break
+                    }
+                    charsRead++
+                    if (ch == '\n'.code) {
+                        if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') sb.setLength(sb.length - 1)
+                        out.add(sb.toString())
+                        sb.setLength(0)
+                    } else if (sb.length < 4000) {
+                        sb.append(ch.toChar())
+                    }
                 }
             }
             out.joinToString("\n").take(12000)
@@ -481,6 +770,7 @@ object AdvancedFsTools {
         if (!target.canRead()) return "ERROR: 无权限读取文件: $pathRaw"
         return runCatching {
             val totalBytes = target.length()
+            val deadlineMs = System.currentTimeMillis() + MAX_SCAN_WALL_MS
             var lines = 0L
             var words = 0L
             var inWord = false
@@ -489,6 +779,10 @@ object AdvancedFsTools {
             BufferedInputStream(target.inputStream(), 16 * 1024).use { ins ->
                 val buf = ByteArray(16 * 1024)
                 while (true) {
+                    if (Thread.currentThread().isInterrupted || System.currentTimeMillis() > deadlineMs) {
+                        capped = true
+                        break
+                    }
                     val n = ins.read(buf)
                     if (n < 0) break
                     for (i in 0 until n) {

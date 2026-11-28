@@ -1,10 +1,12 @@
 package cn.adgry.maling.m3l
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Typeface
 import android.text.Spanned
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.ViewConfiguration
@@ -30,6 +32,80 @@ import io.noties.markwon.image.coil.CoilImagesPlugin
 import io.noties.markwon.linkify.LinkifyPlugin
 import kotlin.math.hypot
 
+internal class MarkdownViewTag(
+    var renderKey: Any? = null,
+    var linkHandler: ((String) -> Unit)? = null,
+)
+
+private data class MarkwonCacheKey(
+    val linkColorArgb: Int,
+    val linkifyMask: Int,
+    val isDarkTheme: Boolean,
+    val includeTaskAndImages: Boolean,
+)
+
+private object MarkwonCache {
+    private const val MAX_ENTRIES = 16
+    private val lru = LruCache<MarkwonCacheKey, Markwon>(MAX_ENTRIES)
+
+    fun getOrCreate(
+        context: Context,
+        linkColorArgb: Int,
+        linkifyMask: Int,
+        isDarkTheme: Boolean,
+        includeTaskAndImages: Boolean,
+    ): Markwon {
+        val key = MarkwonCacheKey(linkColorArgb, linkifyMask, isDarkTheme, includeTaskAndImages)
+        lru.get(key)?.let { return it }
+        val appCtx = context.applicationContext
+        return synchronized(lru) {
+            lru.get(key)?.let { return@synchronized it }
+            val builder = Markwon.builder(appCtx)
+                .usePlugin(StrikethroughPlugin.create())
+                .usePlugin(HtmlPlugin.create())
+                .usePlugin(LinkifyPlugin.create(linkifyMask))
+            if (includeTaskAndImages) {
+                val outlineColor = if (isDarkTheme) 0xFF8B949E.toInt() else 0xFF6E7781.toInt()
+                val checkMarkColor = if (isDarkTheme) 0xFF0D1117.toInt() else 0xFFFFFFFF.toInt()
+                builder.usePlugin(TaskListPlugin.create(linkColorArgb, outlineColor, checkMarkColor))
+                builder.usePlugin(CoilImagesPlugin.create(appCtx))
+            }
+            builder.usePlugin(object : AbstractMarkwonPlugin() {
+                override fun configureConfiguration(configBuilder: MarkwonConfiguration.Builder) {
+                    configBuilder.linkResolver { view, link ->
+                        (view.tag as? MarkdownViewTag)?.linkHandler?.invoke(link)
+                    }
+                }
+
+                override fun configureTheme(themeBuilder: MarkwonTheme.Builder) {
+                    themeBuilder.linkColor(linkColorArgb)
+                    themeBuilder.headingBreakHeight(0)
+                    val codeBg = if (isDarkTheme) 0xFF0D1117.toInt() else 0xFFF6F8FA.toInt()
+                    val codeFg = if (isDarkTheme) 0xFFC9D1D9.toInt() else 0xFF24292F.toInt()
+                    themeBuilder.codeBackgroundColor(codeBg)
+                    themeBuilder.codeTextColor(codeFg)
+                    themeBuilder.codeBlockBackgroundColor(codeBg)
+                    themeBuilder.codeBlockTextColor(codeFg)
+                }
+            }).build().also { lru.put(key, it) }
+        }
+    }
+}
+
+internal fun cachedMarkwon(
+    context: Context,
+    linkColorArgb: Int,
+    linkifyMask: Int,
+    isDarkTheme: Boolean,
+    includeTaskAndImages: Boolean,
+): Markwon = MarkwonCache.getOrCreate(
+    context = context,
+    linkColorArgb = linkColorArgb,
+    linkifyMask = linkifyMask,
+    isDarkTheme = isDarkTheme,
+    includeTaskAndImages = includeTaskAndImages,
+)
+
 /** Android text adapter with explicit styling; uses in-app dark state rather than system uiMode. */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
@@ -51,30 +127,15 @@ internal fun MarkdownText(
     val density = LocalDensity.current
     val textSizePx = with(density) { style.fontSize.toPx() }
     val lineHeightPx = with(density) { style.lineHeight.toPx() }
-    val markwon = remember(context, linkColor, linkifyMask, linkHandler, isDarkTheme) {
-        Markwon.builder(context)
-            .usePlugin(StrikethroughPlugin.create())
-            .usePlugin(HtmlPlugin.create())
-            .usePlugin(LinkifyPlugin.create(linkifyMask))
-            .usePlugin(TaskListPlugin.create(context))
-            .usePlugin(CoilImagesPlugin.create(context))
-            .usePlugin(object : AbstractMarkwonPlugin() {
-                override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
-                    builder.linkResolver { _, link -> linkHandler?.invoke(link) }
-                }
-
-                override fun configureTheme(builder: MarkwonTheme.Builder) {
-                    builder.linkColor(linkColor.toArgb())
-                    builder.headingBreakHeight(0)
-                    val codeBg = if (isDarkTheme) 0xFF0D1117.toInt() else 0xFFF6F8FA.toInt()
-                    val codeFg = if (isDarkTheme) 0xFFC9D1D9.toInt() else 0xFF24292F.toInt()
-                    builder.codeBackgroundColor(codeBg)
-                    builder.codeTextColor(codeFg)
-                    builder.codeBlockBackgroundColor(codeBg)
-                    builder.codeBlockTextColor(codeFg)
-                }
-            })
-            .build()
+    val linkColorArgb = linkColor.toArgb()
+    val markwon = remember(context, linkColorArgb, linkifyMask, isDarkTheme) {
+        cachedMarkwon(
+            context = context,
+            linkColorArgb = linkColorArgb,
+            linkifyMask = linkifyMask,
+            isDarkTheme = isDarkTheme,
+            includeTaskAndImages = true,
+        )
     }
     AndroidView(
         modifier = modifier,
@@ -83,6 +144,7 @@ internal fun MarkdownText(
             var downX = 0f
             var downY = 0f
             TextView(viewContext).apply {
+                tag = MarkdownViewTag(linkHandler = linkHandler)
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 includeFontPadding = false
                 // Handle link taps cleanly even when setTextIsSelectable(true) is active,
@@ -101,10 +163,14 @@ internal fun MarkdownText(
                             ) {
                                 val text = tv.text as? Spanned ?: return@setOnTouchListener false
                                 val layout = tv.layout ?: return@setOnTouchListener false
-                                val x = (event.x - tv.totalPaddingLeft + tv.scrollX).toInt()
+                                val x = event.x - tv.totalPaddingLeft + tv.scrollX
                                 val y = (event.y - tv.totalPaddingTop + tv.scrollY).toInt()
+                                if (y < 0 || y >= layout.height) return@setOnTouchListener false
                                 val line = layout.getLineForVertical(y)
-                                val offset = layout.getOffsetForHorizontal(line, x.toFloat())
+                                if (x < layout.getLineLeft(line) || x > layout.getLineRight(line)) {
+                                    return@setOnTouchListener false
+                                }
+                                val offset = layout.getOffsetForHorizontal(line, x)
                                 val links = text.getSpans(offset, offset, ClickableSpan::class.java)
                                 if (links.isNotEmpty()) {
                                     links[0].onClick(tv)
@@ -118,10 +184,11 @@ internal fun MarkdownText(
             }
         },
         update = { view ->
+            val viewTag = (view.tag as? MarkdownViewTag) ?: MarkdownViewTag().also { view.tag = it }
+            viewTag.linkHandler = linkHandler
             val targetColor = style.color.toArgb()
             if (view.currentTextColor != targetColor) view.setTextColor(targetColor)
-            val targetLink = linkColor.toArgb()
-            if (view.linkTextColors?.defaultColor != targetLink) view.setLinkTextColor(targetLink)
+            if (view.linkTextColors?.defaultColor != linkColorArgb) view.setLinkTextColor(linkColorArgb)
             if (view.textSize != textSizePx) {
                 view.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
             }
@@ -143,10 +210,10 @@ internal fun MarkdownText(
                 view.typeface = desiredTypeface
             }
             val renderKey = Triple(markdown, markwon, styleKey)
-            if (view.tag != renderKey) {
+            if (viewTag.renderKey != renderKey) {
                 markwon.setMarkdown(view, markdown)
                 afterSetMarkdown(view)
-                view.tag = renderKey
+                viewTag.renderKey = renderKey
             }
         }
     )

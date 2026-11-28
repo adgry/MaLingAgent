@@ -31,6 +31,8 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -67,6 +69,7 @@ object WebDavClient {
     private const val CONFIG_FILE_NAME = "webdav_config.json"
     private const val MAX_PROPFIND_XML_BYTES = 4L * 1024L * 1024L // 4 MB
     private const val IO_BUFFER_SIZE = 16 * 1024
+    private val configLock = ReentrantLock()
 
     private val XML_MEDIA_TYPE = "application/xml; charset=utf-8".toMediaType()
     private val OCTET_MEDIA_TYPE = "application/octet-stream".toMediaType()
@@ -101,10 +104,10 @@ object WebDavClient {
 
     fun loadConfig(context: Context): WebDavConfig = loadConfig(context.filesDir)
 
-    fun loadConfig(filesDir: File): WebDavConfig {
+    fun loadConfig(filesDir: File): WebDavConfig = configLock.withLock {
         val file = File(filesDir, CONFIG_FILE_NAME)
-        if (!file.isFile) return WebDavConfig()
-        return runCatching {
+        if (!file.isFile) return@withLock WebDavConfig()
+        runCatching {
             json.decodeFromString(WebDavConfig.serializer(), file.readText(Charsets.UTF_8))
         }.getOrDefault(WebDavConfig())
     }
@@ -112,38 +115,73 @@ object WebDavClient {
     fun saveConfig(context: Context, config: WebDavConfig): Result<Unit> = saveConfig(context.filesDir, config)
 
     fun saveConfig(filesDir: File, config: WebDavConfig): Result<Unit> = runCatching {
-        filesDir.mkdirs()
-        val target = File(filesDir, CONFIG_FILE_NAME)
-        val payload = json.encodeToString(WebDavConfig.serializer(), config)
-        val tmp = File(filesDir, ".$CONFIG_FILE_NAME.${UUID.randomUUID().toString().take(8)}.tmp")
-        try {
-            tmp.writeText(payload, Charsets.UTF_8)
-            runCatching {
-                tmp.setReadable(false, false)
-                tmp.setReadable(true, true)
-                tmp.setWritable(false, false)
-                tmp.setWritable(true, true)
+        configLock.withLock {
+            filesDir.mkdirs()
+            val target = File(filesDir, CONFIG_FILE_NAME)
+            val payloadBytes = json.encodeToString(WebDavConfig.serializer(), config).toByteArray(Charsets.UTF_8)
+            val tmp = File(filesDir, ".$CONFIG_FILE_NAME.${UUID.randomUUID().toString().take(8)}.tmp")
+            try {
+                tmp.outputStream().use { fos ->
+                    fos.write(payloadBytes)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                runCatching {
+                    tmp.setReadable(false, false)
+                    tmp.setReadable(true, true)
+                    tmp.setWritable(false, false)
+                    tmp.setWritable(true, true)
+                }
+                if (!tmp.renameTo(target)) {
+                    if (target.exists()) {
+                        val bak = File(filesDir, ".$CONFIG_FILE_NAME.bak")
+                        bak.delete()
+                        if (target.renameTo(bak)) {
+                            if (tmp.renameTo(target)) {
+                                bak.delete()
+                            } else {
+                                bak.renameTo(target)
+                                target.outputStream().use { fos ->
+                                    fos.write(payloadBytes)
+                                    fos.flush()
+                                    runCatching { fos.fd.sync() }
+                                }
+                            }
+                        } else {
+                            target.outputStream().use { fos ->
+                                fos.write(payloadBytes)
+                                fos.flush()
+                                runCatching { fos.fd.sync() }
+                            }
+                        }
+                    } else {
+                        target.outputStream().use { fos ->
+                            fos.write(payloadBytes)
+                            fos.flush()
+                            runCatching { fos.fd.sync() }
+                        }
+                    }
+                }
+                runCatching {
+                    target.setReadable(false, false)
+                    target.setReadable(true, true)
+                    target.setWritable(false, false)
+                    target.setWritable(true, true)
+                }
+            } finally {
+                if (tmp.exists()) tmp.delete()
             }
-            if (!tmp.renameTo(target)) {
-                target.writeText(payload, Charsets.UTF_8)
-            }
-            runCatching {
-                target.setReadable(false, false)
-                target.setReadable(true, true)
-                target.setWritable(false, false)
-                target.setWritable(true, true)
-            }
-        } finally {
-            if (tmp.exists()) tmp.delete()
         }
     }
 
     fun clearConfig(context: Context): Boolean = clearConfig(context.filesDir)
 
-    fun clearConfig(filesDir: File): Boolean = runCatching {
-        val f = File(filesDir, CONFIG_FILE_NAME)
-        !f.exists() || f.delete()
-    }.getOrDefault(false)
+    fun clearConfig(filesDir: File): Boolean = configLock.withLock {
+        runCatching {
+            val f = File(filesDir, CONFIG_FILE_NAME)
+            !f.exists() || f.delete()
+        }.getOrDefault(false)
+    }
 
     // ============ URL 校验与路径规范化 ============
 
@@ -711,7 +749,8 @@ object WebDavClient {
             val rawHref = extractTagText(block, "href")?.trim().orEmpty()
             if (rawHref.isEmpty() || rawHref.endsWith("/")) continue
 
-            val pathOnly = runCatching { URI(rawHref).rawPath ?: rawHref }.getOrDefault(rawHref)
+            val pathOnly = runCatching { URI(rawHref).rawPath?.takeIf { it.isNotEmpty() } }.getOrNull()
+                ?: rawHref.substringBefore('#').substringBefore('?')
             val decodedName = pathOnly
                 .trimEnd('/')
                 .substringAfterLast('/')

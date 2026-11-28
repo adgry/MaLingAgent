@@ -15,6 +15,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
@@ -64,6 +66,34 @@ internal fun rememberResolvedTypeface(fontFamily: FontFamily?): Typeface? {
     }
 }
 
+/**
+ * Computes `(backgroundArgb, textArgb)` for inline code pills with WCAG AA (>= 4.5:1) contrast
+ * across all Light/Dark presets and Dynamic Material You palettes (#206 P1 #11).
+ */
+internal fun resolveInlineCodeColors(
+    theme: MarkdownRendererTheme,
+    isDarkTheme: Boolean,
+): Pair<Int, Int> {
+    val bgAlpha = if (isDarkTheme) 0.16f else 0.12f
+    val bgColor = theme.primary.copy(alpha = bgAlpha)
+    val compositedBg = lerp(theme.surface, theme.primary, bgAlpha)
+    val bgLum = compositedBg.luminance()
+    var fgColor = if (isDarkTheme) {
+        theme.primary
+    } else {
+        lerp(theme.primary, Color(0xFF101216), 0.30f)
+    }
+    fun contrastRatio(a: Float, b: Float): Float =
+        (maxOf(a, b) + 0.05f) / (minOf(a, b) + 0.05f)
+    val targetEnd = if (isDarkTheme) Color.White else Color(0xFF101216)
+    var boost = 0.2f
+    while (contrastRatio(fgColor.luminance(), bgLum) < 4.8f && boost <= 1.0f) {
+        fgColor = lerp(fgColor, targetEnd, boost)
+        boost += 0.2f
+    }
+    return bgColor.toArgb() to fgColor.toArgb()
+}
+
 @Composable
 fun MixedMarkdownLatex(
     text: String,
@@ -75,8 +105,11 @@ fun MixedMarkdownLatex(
 ) {
     val theme = LocalMarkdownRendererTheme.current
     val isDarkTheme = LocalCodeBlockDark.current
-    val inlineCodeBackground by rememberUpdatedState(theme.primary.copy(alpha = 0.15f).toArgb())
-    val inlineCodeText by rememberUpdatedState(theme.primary.toArgb())
+    val (inlineBgArgb, inlineTextArgb) = remember(theme, isDarkTheme) {
+        resolveInlineCodeColors(theme, isDarkTheme)
+    }
+    val inlineCodeBackground by rememberUpdatedState(inlineBgArgb)
+    val inlineCodeText by rememberUpdatedState(inlineTextArgb)
     val markdownLinkColor = theme.primary
     val markdownSelectionColors = TextSelectionColors(
         handleColor = theme.primary,
@@ -176,7 +209,13 @@ fun MixedMarkdownLatex(
                     )
                 }
                 ContentType.QUOTE -> {
-                    QuoteBlockView(content = segment.content, textColor = textColor)
+                    QuoteBlockView(
+                        content = segment.content,
+                        textColor = textColor,
+                        isStreaming = isStreaming,
+                        compact = compact,
+                        onLatexWidthMeasured = onLatexWidthMeasured,
+                    )
                 }
                 ContentType.HR -> {
                     HrView()
@@ -191,6 +230,9 @@ fun MixedMarkdownLatex(
 private fun QuoteBlockView(
     content: String,
     textColor: Color,
+    isStreaming: Boolean = false,
+    compact: Boolean = false,
+    onLatexWidthMeasured: ((Float) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val theme = LocalMarkdownRendererTheme.current
@@ -210,7 +252,13 @@ private fun QuoteBlockView(
         )
         Spacer(modifier = Modifier.width(12.dp))
         Box(modifier = Modifier.weight(1f)) {
-            MixedMarkdownLatex(text = content, textColor = textColor)
+            MixedMarkdownLatex(
+                text = content,
+                textColor = textColor,
+                isStreaming = isStreaming,
+                compact = compact,
+                onLatexWidthMeasured = onLatexWidthMeasured,
+            )
         }
     }
 }

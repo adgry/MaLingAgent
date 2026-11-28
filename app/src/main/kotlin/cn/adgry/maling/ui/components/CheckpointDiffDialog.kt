@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +28,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.WrapText
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.History
@@ -48,7 +48,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +85,7 @@ import cn.adgry.maling.data.DiffLine
 import cn.adgry.maling.data.DiffSummary
 import cn.adgry.maling.data.FileCheckpoint
 import cn.adgry.maling.data.FileCheckpointRepo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -188,20 +191,31 @@ fun CheckpointDiffDialog(
                             }
                         },
                         actions = {
-                            TextButton(
+                            IconButton(
                                 onClick = { softWrap = !softWrap },
-                                contentPadding = PaddingValues(horizontal = 8.dp),
                             ) {
-                                Text(
-                                    text = if (softWrap) "不换行" else "换行",
-                                    style = MaterialTheme.typography.labelMedium,
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.WrapText,
+                                    contentDescription = if (softWrap) "关闭自动换行" else "开启自动换行",
+                                    tint = if (softWrap) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                 )
                             }
                             IconButton(
                                 onClick = {
                                     val summary = diffState ?: return@IconButton
-                                    val diffText = formatUnifiedDiffText(checkpoint.relPath, summary)
+                                    val path = checkpoint.relPath
                                     scope.launch {
+                                        val diffText = try {
+                                            withContext(Dispatchers.Default) {
+                                                formatUnifiedDiffText(path, summary)
+                                            }
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        }
                                         clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("diff", diffText)))
                                         Toast.makeText(context, "已复制 Diff", Toast.LENGTH_SHORT).show()
                                     }
@@ -213,11 +227,16 @@ fun CheckpointDiffDialog(
                             TextButton(
                                 onClick = { confirmRollback = true },
                                 enabled = canRollback,
-                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp),
                             ) {
                                 Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("回滚", style = MaterialTheme.typography.labelMedium)
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = "回滚",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                         },
                     )
@@ -377,6 +396,9 @@ fun CheckpointDiffDialog(
                             val density = LocalDensity.current
                             val textMeasurer = rememberTextMeasurer()
                             val hScroll = rememberScrollState()
+                            LaunchedEffect(checkpoint.id, summary.lines) {
+                                hScroll.scrollTo(0)
+                            }
                             val normalFg = MaterialTheme.colorScheme.onSurface
                             val gutterFg = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
                             val gutterStyle = MaterialTheme.typography.bodySmall.copy(
@@ -412,13 +434,20 @@ fun CheckpointDiffDialog(
                                     .asSequence()
                                     .map { it.text }
                                     .sortedByDescending { line ->
-                                        line.sumOf { ch -> if (ch.code > 0x2E7F) 2 else 1 }
+                                        line.sumOf { ch ->
+                                            when {
+                                                ch == '\t' -> 8
+                                                ch.code > 0x2E7F -> 2
+                                                else -> 1
+                                            }
+                                        }
                                     }
-                                    .take(5)
+                                    .take(8)
                                     .toList()
                                 val maxPx = longestSamples.maxOfOrNull { sample ->
+                                    val expanded = if ('\t' in sample) sample.replace("\t", "        ") else sample
                                     textMeasurer.measure(
-                                        text = AnnotatedString(sample.ifEmpty { " " }),
+                                        text = AnnotatedString(expanded.ifEmpty { " " }),
                                         style = codeStyle,
                                         softWrap = false,
                                         maxLines = 1,
@@ -441,92 +470,97 @@ fun CheckpointDiffDialog(
                                         .fillMaxSize()
                                         .then(if (softWrap) Modifier else Modifier.horizontalScroll(hScroll)),
                                 ) {
-                                    LazyColumn(
-                                        modifier = if (softWrap) {
-                                            Modifier.fillMaxSize()
-                                        } else {
-                                            Modifier
-                                                .width(unifiedRowWidth)
-                                                .fillMaxHeight()
-                                        },
-                                        contentPadding = PaddingValues(vertical = 8.dp),
-                                    ) {
-                                        itemsIndexed(summary.lines) { idx, line ->
-                                            val prev = if (idx > 0) summary.lines[idx - 1] else null
-                                            val isNewHunk = prev != null && hasLineGap(prev, line)
-                                            if (isNewHunk) {
-                                                DisableSelection {
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .background(hunkBg)
-                                                            .padding(horizontal = 10.dp, vertical = 3.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = "@@ -${line.oldLineNo ?: "-"} +${line.newLineNo ?: "-"} @@",
-                                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                                fontFamily = FontFamily.Monospace,
-                                                                fontSize = 11.sp,
-                                                            ),
-                                                            color = hunkFg,
-                                                            maxLines = 1,
-                                                        )
+                                    SelectionContainer {
+                                        LazyColumn(
+                                            modifier = if (softWrap) {
+                                                Modifier.fillMaxSize()
+                                            } else {
+                                                Modifier
+                                                    .width(unifiedRowWidth)
+                                                    .fillMaxHeight()
+                                            },
+                                            contentPadding = PaddingValues(vertical = 8.dp),
+                                        ) {
+                                            itemsIndexed(
+                                                items = summary.lines,
+                                                key = { idx, line ->
+                                                    "$idx:${line.kind.ordinal}:${line.oldLineNo ?: -1}:${line.newLineNo ?: -1}"
+                                                },
+                                            ) { idx, line ->
+                                                val prev = if (idx > 0) summary.lines[idx - 1] else null
+                                                val isNewHunk = prev != null && hasLineGap(prev, line)
+                                                if (isNewHunk) {
+                                                    DisableSelection {
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .background(hunkBg)
+                                                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = "@@ -${line.oldLineNo ?: "-"} +${line.newLineNo ?: "-"} @@",
+                                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    fontSize = 11.sp,
+                                                                ),
+                                                                color = hunkFg,
+                                                                maxLines = 1,
+                                                            )
+                                                        }
                                                     }
                                                 }
-                                            }
 
-                                            val (rowBg, rowFg, prefix) = when (line.kind) {
-                                                DiffLine.Kind.ADD -> Triple(addBg, addFg, "+")
-                                                DiffLine.Kind.REMOVE -> Triple(delBg, delFg, "-")
-                                                DiffLine.Kind.CONTEXT -> Triple(Color.Transparent, normalFg, " ")
-                                            }
-
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .background(rowBg)
-                                                    .padding(horizontal = 6.dp, vertical = 1.dp),
-                                                verticalAlignment = Alignment.Top,
-                                            ) {
-                                                DisableSelection {
-                                                    Text(
-                                                        text = line.oldLineNo?.toString() ?: "",
-                                                        style = gutterStyle,
-                                                        color = gutterFg,
-                                                        textAlign = TextAlign.End,
-                                                        maxLines = 1,
-                                                        softWrap = false,
-                                                        modifier = Modifier
-                                                            .width(lineNoColWidth)
-                                                            .padding(end = 6.dp),
-                                                    )
-                                                    Text(
-                                                        text = line.newLineNo?.toString() ?: "",
-                                                        style = gutterStyle,
-                                                        color = gutterFg,
-                                                        textAlign = TextAlign.End,
-                                                        maxLines = 1,
-                                                        softWrap = false,
-                                                        modifier = Modifier
-                                                            .width(lineNoColWidth)
-                                                            .padding(end = 6.dp),
-                                                    )
-                                                    Text(
-                                                        text = prefix,
-                                                        style = prefixStyle,
-                                                        color = rowFg,
-                                                        maxLines = 1,
-                                                        softWrap = false,
-                                                        modifier = Modifier.width(prefixColWidth),
-                                                    )
+                                                val (rowBg, rowFg, prefix) = when (line.kind) {
+                                                    DiffLine.Kind.ADD -> Triple(addBg, addFg, "+")
+                                                    DiffLine.Kind.REMOVE -> Triple(delBg, delFg, "-")
+                                                    DiffLine.Kind.CONTEXT -> Triple(Color.Transparent, normalFg, " ")
                                                 }
-                                                SelectionContainer(modifier = Modifier.weight(1f)) {
+
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .background(rowBg)
+                                                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    verticalAlignment = Alignment.Top,
+                                                ) {
+                                                    DisableSelection {
+                                                        Text(
+                                                            text = line.oldLineNo?.toString() ?: "",
+                                                            style = gutterStyle,
+                                                            color = gutterFg,
+                                                            textAlign = TextAlign.End,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                            modifier = Modifier
+                                                                .width(lineNoColWidth)
+                                                                .padding(end = 6.dp),
+                                                        )
+                                                        Text(
+                                                            text = line.newLineNo?.toString() ?: "",
+                                                            style = gutterStyle,
+                                                            color = gutterFg,
+                                                            textAlign = TextAlign.End,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                            modifier = Modifier
+                                                                .width(lineNoColWidth)
+                                                                .padding(end = 6.dp),
+                                                        )
+                                                        Text(
+                                                            text = prefix,
+                                                            style = prefixStyle,
+                                                            color = rowFg,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                            modifier = Modifier.width(prefixColWidth),
+                                                        )
+                                                    }
                                                     Text(
                                                         text = line.text.ifEmpty { " " },
                                                         style = codeStyle,
                                                         color = rowFg,
                                                         softWrap = softWrap,
-                                                        modifier = Modifier.fillMaxWidth(),
+                                                        modifier = Modifier.weight(1f),
                                                     )
                                                 }
                                             }
@@ -585,8 +619,9 @@ fun CheckpointHistorySheet(
     onDismiss: () -> Unit,
 ) {
     var confirmClear by remember { mutableStateOf(false) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -607,6 +642,8 @@ fun CheckpointHistorySheet(
                 Text(
                     text = "文件变更记录 (${checkpoints.size})",
                     style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 if (checkpoints.isNotEmpty()) {
@@ -618,7 +655,13 @@ fun CheckpointHistorySheet(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("清空", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            text = "清空",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -657,7 +700,7 @@ fun CheckpointHistorySheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 420.dp),
+                        .weight(1f, fill = false),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     itemsIndexed(checkpoints, key = { _, item -> item.id }) { _, cp ->

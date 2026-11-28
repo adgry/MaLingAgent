@@ -17,6 +17,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -49,7 +50,23 @@ object MediaTools {
 
     private fun fileLines(paths: List<String>): String = paths.joinToString("\n") { "FILE:$it" }
 
-    private fun fail(p: ProviderConfig?, e: Throwable): String {
+    internal fun sanitizeUrlForDisplay(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        val parsed = trimmed.toHttpUrlOrNull()
+        if (parsed != null) {
+            return parsed.newBuilder()
+                .username("")
+                .password("")
+                .query(null)
+                .fragment(null)
+                .build()
+                .toString()
+        }
+        return trimmed.substringBefore('?').substringBefore('#')
+    }
+
+    internal fun fail(p: ProviderConfig?, e: Throwable): String {
         var m = e.message ?: e.toString()
         if (p != null) {
             if (p.apiKey.isNotBlank()) m = m.replace(p.apiKey, "***")
@@ -58,6 +75,12 @@ object MediaTools {
             }
         }
         return "ERROR: $m"
+    }
+
+    internal fun formatVideoDownloadFailure(p: ProviderConfig?, videoUrl: String, e: Throwable): String {
+        val redactedReason = fail(p, e).removePrefix("ERROR: ")
+        val safeUrl = sanitizeUrlForDisplay(videoUrl)
+        return "ERROR: 视频下载失败：$redactedReason；远程地址：$safeUrl"
     }
 
     private fun nextVideoFile(): File {
@@ -178,7 +201,7 @@ object MediaTools {
                         val dest = withContext(Dispatchers.IO) { nextVideoFile() }
                         val saved = MediaClient.downloadToFile(videoUrl, dest, proxyUrl = resolvedProxy).getOrElse {
                             if (it is CancellationException) throw it
-                            return@ToolDef "ERROR: 视频下载失败：${it.message}；远程地址：$videoUrl"
+                            return@ToolDef formatVideoDownloadFailure(p, videoUrl, it)
                         }
                         val path = MediaStore.rel(saved)
                         finished[id] = listOf(path)

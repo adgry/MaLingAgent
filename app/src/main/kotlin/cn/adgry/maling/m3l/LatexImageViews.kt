@@ -41,13 +41,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import io.noties.markwon.AbstractMarkwonPlugin
-import io.noties.markwon.Markwon
-import io.noties.markwon.MarkwonConfiguration
-import io.noties.markwon.core.MarkwonTheme
-import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
-import io.noties.markwon.html.HtmlPlugin
-import io.noties.markwon.linkify.LinkifyPlugin
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -147,7 +140,9 @@ internal fun LatexInlineLine(
     val latexTextSizePx = with(density) { LatexTextSizeSp.sp.toPx() }
     val colorArgb = textColor.toArgb()
     val linkColorArgb = theme.primary.toArgb()
-    val inlineCodeBg = theme.primary.copy(alpha = 0.15f).toArgb()
+    val (inlineCodeBg, inlineCodeText) = remember(theme, isDarkTheme) {
+        resolveInlineCodeColors(theme, isDarkTheme)
+    }
     val currentFam = androidx.compose.material3.LocalTextStyle.current.fontFamily
     val resolvedTypeface = rememberResolvedTypeface(currentFam)
 
@@ -175,26 +170,14 @@ internal fun LatexInlineLine(
         }
     }
     val linkHandler = LocalMarkdownLinkHandler.current
-    val markwon = remember(context, linkHandler, linkColorArgb, isDarkTheme) {
-        Markwon.builder(context)
-            .usePlugin(StrikethroughPlugin.create())
-            .usePlugin(HtmlPlugin.create())
-            .usePlugin(LinkifyPlugin.create(Linkify.WEB_URLS or Linkify.EMAIL_ADDRESSES))
-            .usePlugin(object : AbstractMarkwonPlugin() {
-                override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
-                    builder.linkResolver { _, link -> linkHandler?.invoke(link) }
-                }
-
-                override fun configureTheme(builder: MarkwonTheme.Builder) {
-                    builder.linkColor(linkColorArgb)
-                    builder.headingBreakHeight(0)
-                    val codeBg = if (isDarkTheme) 0xFF0D1117.toInt() else 0xFFF6F8FA.toInt()
-                    val codeFg = if (isDarkTheme) 0xFFC9D1D9.toInt() else 0xFF24292F.toInt()
-                    builder.codeBackgroundColor(codeBg)
-                    builder.codeTextColor(codeFg)
-                }
-            })
-            .build()
+    val markwon = remember(context, linkColorArgb, isDarkTheme) {
+        cachedMarkwon(
+            context = context,
+            linkColorArgb = linkColorArgb,
+            linkifyMask = Linkify.WEB_URLS or Linkify.EMAIL_ADDRESSES,
+            isDarkTheme = isDarkTheme,
+            includeTaskAndImages = false,
+        )
     }
     val minInlineVerticalPaddingPx = with(density) { 2.dp.roundToPx() }
     val spanned = remember(tokenized, results, colorArgb, minInlineVerticalPaddingPx, markwon) {
@@ -226,6 +209,7 @@ internal fun LatexInlineLine(
             var downX = 0f
             var downY = 0f
             TextView(viewContext).apply {
+                tag = MarkdownViewTag(linkHandler = linkHandler)
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 setTextColor(colorArgb)
                 setLinkTextColor(linkColorArgb)
@@ -235,7 +219,7 @@ internal fun LatexInlineLine(
                 setTextIsSelectable(selectable)
                 if (!selectable) movementMethod = LinkMovementMethod.getInstance()
                 includeFontPadding = false
-                // Dispatch ClickableSpan taps cleanly while setTextIsSelectable(true) is enabled (#70 P1 #4).
+                // Dispatch ClickableSpan taps cleanly while setTextIsSelectable(true) is enabled (#70 P1 #4, #206 P1 #4).
                 setOnTouchListener { v, event ->
                     val tv = v as? TextView ?: return@setOnTouchListener false
                     if (!tv.isTextSelectable) return@setOnTouchListener false
@@ -250,10 +234,14 @@ internal fun LatexInlineLine(
                             ) {
                                 val text = tv.text as? Spanned ?: return@setOnTouchListener false
                                 val layout = tv.layout ?: return@setOnTouchListener false
-                                val x = (event.x - tv.totalPaddingLeft + tv.scrollX).toInt()
+                                val x = event.x - tv.totalPaddingLeft + tv.scrollX
                                 val y = (event.y - tv.totalPaddingTop + tv.scrollY).toInt()
+                                if (y < 0 || y >= layout.height) return@setOnTouchListener false
                                 val lineIdx = layout.getLineForVertical(y)
-                                val offset = layout.getOffsetForHorizontal(lineIdx, x.toFloat())
+                                if (x < layout.getLineLeft(lineIdx) || x > layout.getLineRight(lineIdx)) {
+                                    return@setOnTouchListener false
+                                }
+                                val offset = layout.getOffsetForHorizontal(lineIdx, x)
                                 val links = text.getSpans(offset, offset, ClickableSpan::class.java)
                                 if (links.isNotEmpty()) {
                                     links[0].onClick(tv)
@@ -267,6 +255,8 @@ internal fun LatexInlineLine(
             }
         },
         update = { textView ->
+            val viewTag = (textView.tag as? MarkdownViewTag) ?: MarkdownViewTag().also { textView.tag = it }
+            viewTag.linkHandler = linkHandler
             if (textView.currentTextColor != colorArgb) textView.setTextColor(colorArgb)
             if (textView.linkTextColors?.defaultColor != linkColorArgb) textView.setLinkTextColor(linkColorArgb)
             if (textView.textSize != textSizePx) textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
@@ -278,11 +268,11 @@ internal fun LatexInlineLine(
             } else if (!selectable && textView.movementMethod !is LinkMovementMethod) {
                 textView.movementMethod = LinkMovementMethod.getInstance()
             }
-            val key = Triple(spanned, inlineCodeBg, linkColorArgb)
-            if (textView.tag != key) {
+            val key = Triple(spanned, inlineCodeBg, inlineCodeText)
+            if (viewTag.renderKey != key) {
                 textView.text = spanned
-                applyInlineCodeStyle(textView, inlineCodeBg, linkColorArgb)
-                textView.tag = key
+                applyInlineCodeStyle(textView, inlineCodeBg, inlineCodeText)
+                viewTag.renderKey = key
             }
         },
         modifier = modifier.fillMaxWidth()

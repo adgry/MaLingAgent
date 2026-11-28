@@ -1,15 +1,19 @@
 package cn.adgry.maling.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.ColorScheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
@@ -29,6 +33,12 @@ data class ThemePrefs(
 )
 
 private val AMOLED_BG = Color(0xFF000000)
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext?.findHostActivity()
+    else -> null
+}
 
 /** 统一圆角体系：卡片、输入框、对话框、芯片共用同一组半径 */
 val DcShapes = Shapes(
@@ -69,10 +79,14 @@ fun DcTheme(
         )
     } else base
 
+    val typography = remember(prefs.appFont, prefs.chatFont) {
+        dcTypography(appFont = prefs.appFont, chatFont = prefs.chatFont)
+    }
+
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
-            val window = (view.context as? android.app.Activity)?.window ?: return@SideEffect
+            val window = view.context.findHostActivity()?.window ?: return@SideEffect
             val controller = WindowCompat.getInsetsController(window, view)
             controller.isAppearanceLightStatusBars = !darkTheme
             controller.isAppearanceLightNavigationBars = !darkTheme
@@ -81,7 +95,7 @@ fun DcTheme(
 
     MaterialTheme(
         colorScheme = scheme,
-        typography = dcTypography(appFont = prefs.appFont, chatFont = prefs.chatFont),
+        typography = typography,
         shapes = DcShapes,
         content = content,
     )

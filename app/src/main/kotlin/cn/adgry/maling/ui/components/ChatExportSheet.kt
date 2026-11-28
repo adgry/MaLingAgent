@@ -36,22 +36,26 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -88,6 +92,7 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val EXPORT_SHARE_DIR = "preview_share"
+private const val MAX_EXPORT_SHARE_FILES = 20
 private const val PDF_LOAD_TIMEOUT_MS = 15_000L
 
 private class PendingPdfPrintSession(
@@ -128,6 +133,8 @@ fun ChatExportSheet(
         mutableStateOf(if (isDarkTheme) ExportHtmlTheme.DARK else ExportHtmlTheme.PAPER)
     }
     var busyFormat by remember { mutableStateOf<String?>(null) }
+    var inlineError by remember { mutableStateOf<String?>(null) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     // Track offscreen PDF WebView + completion latch + timeout so dispose/error never leaks or touches destroyed WebView
     var pendingPdfSession by remember { mutableStateOf<PendingPdfPrintSession?>(null) }
@@ -139,6 +146,7 @@ fun ChatExportSheet(
     }
 
     fun notify(msg: String) {
+        inlineError = msg
         if (onMessage != null) {
             onMessage(msg)
         } else {
@@ -176,6 +184,7 @@ fun ChatExportSheet(
         }
 
         busyFormat = "pdf"
+        inlineError = null
         val opts = currentOptions()
         scope.launch {
             var createdSession: PendingPdfPrintSession? = null
@@ -309,6 +318,7 @@ fun ChatExportSheet(
     fun exportStandaloneHtml() {
         if (busyFormat != null) return
         busyFormat = "html"
+        inlineError = null
         val opts = currentOptions()
         scope.launch {
             try {
@@ -319,6 +329,7 @@ fun ChatExportSheet(
                         ChatExportRenderer.renderSessionHtml(session, opts)
                     }
                     val shareDir = File(context.cacheDir, EXPORT_SHARE_DIR).apply { mkdirs() }
+                    pruneExportShareDir(shareDir)
                     val suffix = "${session.id.take(6)}_${System.currentTimeMillis() % 100_000L}"
                     val fileName = ChatExportRenderer.sanitizeExportFileName(displayTitle, "html", suffix = suffix)
                     writeUtf8Atomically(File(shareDir, fileName), html)
@@ -343,11 +354,14 @@ fun ChatExportSheet(
     fun exportShareCardPng() {
         if (busyFormat != null) return
         busyFormat = "png"
+        inlineError = null
         val opts = currentOptions()
         val cardDark = htmlTheme == ExportHtmlTheme.DARK
         scope.launch {
             try {
                 val outFile = withContext(Dispatchers.IO) {
+                    val shareDir = File(context.cacheDir, EXPORT_SHARE_DIR).apply { mkdirs() }
+                    pruneExportShareDir(shareDir)
                     val cardModel = singleMessage?.model ?: session.modelId
                     val cardContent = if (singleMessage != null) {
                         buildString {
@@ -391,6 +405,7 @@ fun ChatExportSheet(
     fun exportRawText(asJson: Boolean) {
         if (busyFormat != null) return
         busyFormat = if (asJson) "json" else "md"
+        inlineError = null
         val opts = currentOptions()
         scope.launch {
             try {
@@ -403,6 +418,7 @@ fun ChatExportSheet(
                     }
                     val ext = if (asJson) "json" else "md"
                     val shareDir = File(context.cacheDir, EXPORT_SHARE_DIR).apply { mkdirs() }
+                    pruneExportShareDir(shareDir)
                     val suffix = "${session.id.take(6)}_${System.currentTimeMillis() % 100_000L}"
                     val fileName = ChatExportRenderer.sanitizeExportFileName(displayTitle, ext, suffix = suffix)
                     val f = writeUtf8Atomically(File(shareDir, fileName), text)
@@ -426,7 +442,10 @@ fun ChatExportSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = { if (busyFormat == null) onDismiss() }) {
+    ModalBottomSheet(
+        onDismissRequest = { if (busyFormat == null) onDismiss() },
+        sheetState = sheetState,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -448,6 +467,45 @@ fun ChatExportSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+
+            // 弹窗内可见错误横幅，杜绝导出失败提示被遮挡在 ModalBottomSheet 蒙层后
+            if (inlineError != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = inlineError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = { inlineError = null },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "关闭错误提示",
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
             }
 
             // Options Card: thinking, tool summary, visual theme
@@ -581,7 +639,7 @@ fun ChatExportSheet(
                 OutlinedButton(
                     onClick = { exportRawText(asJson = false) },
                     enabled = busyFormat == null,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     modifier = Modifier.weight(1f),
                 ) {
                     if (busyFormat == "md") {
@@ -589,13 +647,19 @@ fun ChatExportSheet(
                     } else {
                         Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
-                    Spacer(Modifier.width(6.dp))
-                    Text("Markdown (.md)", style = MaterialTheme.typography.labelLarge)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Markdown (.md)",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 OutlinedButton(
                     onClick = { exportRawText(asJson = true) },
                     enabled = busyFormat == null,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                     modifier = Modifier.weight(1f),
                 ) {
                     if (busyFormat == "json") {
@@ -603,8 +667,14 @@ fun ChatExportSheet(
                     } else {
                         Icon(Icons.Filled.Code, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
-                    Spacer(Modifier.width(6.dp))
-                    Text("JSON (.json)", style = MaterialTheme.typography.labelLarge)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "JSON (.json)",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -682,6 +752,19 @@ private tailrec fun Context.findHostActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext?.findHostActivity()
     else -> null
+}
+
+/** 清理过期或超出上限的导出分享缓存文件，避免 cacheDir/preview_share 无限增长 */
+private fun pruneExportShareDir(shareDir: File) {
+    cleanupExpiredShareFiles(shareDir)
+    runCatching {
+        val files = shareDir.listFiles()?.filter { it.isFile } ?: return
+        if (files.size > MAX_EXPORT_SHARE_FILES) {
+            files.sortedByDescending { it.lastModified() }
+                .drop(MAX_EXPORT_SHARE_FILES)
+                .forEach { runCatching { it.delete() } }
+        }
+    }
 }
 
 private fun writeUtf8Atomically(target: File, content: String): File {

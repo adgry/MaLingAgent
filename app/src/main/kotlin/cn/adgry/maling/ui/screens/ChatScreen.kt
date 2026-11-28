@@ -3071,31 +3071,42 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // ============ W4-5 纯 Compose 图片画笔/框选标注弹窗 ============
+    // ============ W4-5 纯 Compose 图片画笔/框选标注弹窗（零主线程 File.exists / canonicalFile I/O） ============
+    LaunchedEffect(annotatingAttachment) {
+        val att = annotatingAttachment ?: return@LaunchedEffect
+        val srcFile = att.file
+        val exists = srcFile != null && withContext(Dispatchers.IO) { srcFile.exists() && srcFile.isFile }
+        if (!exists && annotatingAttachment === att) {
+            annotatingAttachment = null
+            vm.toast.value = "图片文件不存在，无法标注"
+        }
+    }
     annotatingAttachment?.let { att ->
         val srcFile = att.file
-        if (srcFile != null && srcFile.exists()) {
+        if (srcFile != null) {
             ImageAnnotateDialog(
                 sourceFile = srcFile,
                 onSaveAnnotated = { annotatedFile ->
-                    val newRel = runCatching {
-                        annotatedFile.canonicalFile.relativeTo(wsRoot.canonicalFile).invariantSeparatorsPath
-                    }.getOrElse { annotatedFile.name }
-                    val replaced = ChatAttachment(
-                        label = annotatedFile.name,
-                        relPath = newRel,
-                        file = annotatedFile,
-                        isImage = true,
-                    )
-                    attachments = attachments.map { if (it.relPath == att.relPath) replaced else it }
-                    Haptics.confirm(view)
-                    vm.toast.value = "已完成图片标注：${annotatedFile.name}"
-                    annotatingAttachment = null
+                    scope.launch {
+                        val newRel = withContext(Dispatchers.IO) {
+                            runCatching {
+                                annotatedFile.canonicalFile.relativeTo(wsRoot.canonicalFile).invariantSeparatorsPath
+                            }.getOrElse { annotatedFile.name }
+                        }
+                        val replaced = ChatAttachment(
+                            label = annotatedFile.name,
+                            relPath = newRel,
+                            file = annotatedFile,
+                            isImage = true,
+                        )
+                        attachments = attachments.map { if (it.relPath == att.relPath) replaced else it }
+                        Haptics.confirm(view)
+                        vm.toast.value = "已完成图片标注：${annotatedFile.name}"
+                        annotatingAttachment = null
+                    }
                 },
                 onDismiss = { annotatingAttachment = null },
             )
-        } else {
-            annotatingAttachment = null
         }
     }
 

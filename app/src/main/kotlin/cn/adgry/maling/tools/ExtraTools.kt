@@ -7,10 +7,16 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.provider.CalendarContract
 import android.view.View
+import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import cn.adgry.maling.MaLingApp
@@ -38,7 +44,9 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.InetAddress
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -111,6 +119,103 @@ object ExtraTools {
             return Result.failure(IllegalArgumentException("无效的 HTTP(S) URL"))
         }
         return Result.success(parsed.toString())
+    }
+
+    private val IPV4_OR_NUMERIC_HOST_REGEX = Regex("^(?:\\d{1,3}(?:\\.\\d{1,3}){1,3}|0x[0-9a-f]+|\\d+)$", RegexOption.IGNORE_CASE)
+
+    private fun isBlockedIpv4Octets(b0: Int, b1: Int, b2: Int): Boolean =
+        b0 == 0 ||
+            b0 == 10 ||
+            (b0 == 100 && b1 in 64..127) ||
+            b0 == 127 ||
+            (b0 == 169 && b1 == 254) ||
+            (b0 == 172 && b1 in 16..31) ||
+            (b0 == 192 && b1 == 168) ||
+            (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) ||
+            (b0 == 198 && (b1 == 18 || b1 == 19)) ||
+            b0 >= 224
+
+    internal fun isBlockedPrivateAddress(addr: InetAddress): Boolean {
+        if (addr.isAnyLocalAddress ||
+            addr.isLoopbackAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress ||
+            addr.isMulticastAddress
+        ) {
+            return true
+        }
+        val bytes = addr.address
+        return when (bytes.size) {
+            4 -> isBlockedIpv4Octets(bytes[0].toInt() and 0xFF, bytes[1].toInt() and 0xFF, bytes[2].toInt() and 0xFF)
+            16 -> {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                if ((b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80)) return true
+                val prefixZero = (0..9).all { bytes[it].toInt() == 0 }
+                val mapped = prefixZero && (bytes[10].toInt() and 0xFF) == 0xFF && (bytes[11].toInt() and 0xFF) == 0xFF
+                val compat = prefixZero && bytes[10].toInt() == 0 && bytes[11].toInt() == 0
+                if (mapped || compat) {
+                    isBlockedIpv4Octets(bytes[12].toInt() and 0xFF, bytes[13].toInt() and 0xFF, bytes[14].toInt() and 0xFF)
+                } else {
+                    false
+                }
+            }
+            else -> false
+        }
+    }
+
+    internal fun isBlockedPrivateHost(rawHost: String): Boolean {
+        val host = rawHost.trim().trim('[', ']').trimEnd('.').lowercase()
+        if (host.isEmpty()) return true
+        if (host == "localhost" || host.endsWith(".localhost") ||
+            host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".arpa")
+        ) {
+            return true
+        }
+        if (host.contains(':') || IPV4_OR_NUMERIC_HOST_REGEX.matches(host)) {
+            val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return true
+            return isBlockedPrivateAddress(addr)
+        }
+        return false
+    }
+
+    /** 严格校验公网 HTTP(S) URL：拒绝回环/内网/链路本地/元数据地址，防 WebView SSRF */
+    internal fun validatePublicHttpUrl(rawUrl: String?): Result<String> {
+        val valid = validateHttpUrl(rawUrl).getOrElse { return Result.failure(it) }
+        val parsed = valid.toHttpUrlOrNull()
+            ?: return Result.failure(IllegalArgumentException("无效的 HTTP(S) URL"))
+        if (isBlockedPrivateHost(parsed.host)) {
+            return Result.failure(IllegalArgumentException("禁止访问本机、局域网或内网保留地址: ${parsed.host}"))
+        }
+        return Result.success(valid)
+    }
+
+    /** 校验构建工具辅助路径（keystore / kernel_dir）：禁止控制字符、应用私有目录及 /proc / /sys */
+    internal fun validateBuildAuxPath(
+        rawPath: String?,
+        wsRoot: File,
+        appDataDir: File?,
+        paramName: String,
+    ): Result<File> {
+        val trimmed = rawPath?.trim().orEmpty()
+        if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("缺少 $paramName"))
+        if (trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\u0000')) {
+            return Result.failure(IllegalArgumentException("$paramName 包含非法控制字符"))
+        }
+        return BuiltinTools.validateAccessPath(trimmed, wsRoot, appDataDir, allowEmptyAsWorkspace = false)
+    }
+
+    /** 解析日历 begin_rfc：依次支持带时区偏移的 RFC 3339 (OffsetDateTime)、UTC Instant、以及本地 LocalDateTime */
+    internal fun parseCalendarRfcToEpochMs(raw: String?): Long? {
+        val s = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return runCatching { java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli() }.getOrNull()
+            ?: runCatching { java.time.Instant.parse(s).toEpochMilli() }.getOrNull()
+            ?: runCatching {
+                java.time.LocalDateTime.parse(s)
+                    .atZone(java.time.ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli()
+            }.getOrNull()
     }
 
     /** 校验工作区相对子目录（禁止 .. / 换行 / 控制字符 / 绝对路径） */
@@ -284,25 +389,33 @@ object ExtraTools {
     ) { args ->
         val cleanDir = validateWorkspaceRelDir(JsonArg.string(args, "project_dir"))
             .getOrElse { return@ToolDef "ERROR: ${it.message}" }
-        val ks = JsonArg.string(args, "keystore")?.trim().orEmpty()
+        val ksRaw = JsonArg.string(args, "keystore")?.trim().orEmpty()
+        val validatedKs = if (ksRaw.isNotBlank()) {
+            validateBuildAuxPath(ksRaw, BuiltinTools.workspaceRoot(), BuiltinTools.appPrivateDataDir(), "keystore")
+                .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        } else {
+            null
+        }
         val quotedDir = ShellAccess.shellQuote(cleanDir)
         val cmd = buildString {
             append("cd \"\$HOME/workspace\" && cd ").append(quotedDir).append(" && ")
             append("(command -v aapt2 >/dev/null 2>&1 || pkg install -y aapt openjdk-17 d8-android-tools apksigner >/dev/null 2>&1 || true) && ")
-            append("mkdir -p build build/classes build/dexout && aapt2 compile --dir res -o build/res.zip 2>/dev/null; ")
-            append("aapt2 link -o build/base.apk --manifest AndroidManifest.xml build/res.zip 2>/dev/null || aapt2 link -o build/base.apk --manifest AndroidManifest.xml; ")
-            append("find java -name '*.java' > build/sources.txt 2>/dev/null || find . -name '*.java' > build/sources.txt; ")
-            append("javac -classpath build/base.apk -d build/classes @build/sources.txt 2>&1 | head -30; ")
-            append("(cd build/classes && d8 \$(find . -name '*.class') --output ../dexout 2>/dev/null) && ")
-            append("cp build/dexout/*.dex build/ 2>/dev/null; (cd build && zip -j base.apk classes*.dex dexout/*.dex -q 2>/dev/null || zip -j base.apk *.dex -q); ")
-            if (ks.isNotBlank()) {
-                append("apksigner sign --ks ").append(ShellAccess.shellQuote(ks))
-                    .append(" --out output.apk build/base.apk && echo APK_SIGNED; ")
+            append("mkdir -p build build/classes build/dexout && ")
+            append("(test ! -d res || aapt2 compile --dir res -o build/res.zip 2>/dev/null) && ")
+            append("(aapt2 link -o build/base.apk --manifest AndroidManifest.xml build/res.zip 2>/dev/null || aapt2 link -o build/base.apk --manifest AndroidManifest.xml) && ")
+            append("(find java -name '*.java' > build/sources.txt 2>/dev/null || find . -name '*.java' > build/sources.txt) && ")
+            append("(javac -classpath build/base.apk -d build/classes @build/sources.txt > build/javac.log 2>&1 || { head -30 build/javac.log; exit 1; }) && ")
+            append("(cd build/classes && find . -name '*.class' -exec d8 --output ../dexout {} +) && ")
+            append("(cp build/dexout/*.dex build/ 2>/dev/null || true) && ")
+            append("(cd build && (zip -j base.apk classes*.dex dexout/*.dex -q 2>/dev/null || zip -j base.apk *.dex -q)) && ")
+            if (validatedKs != null) {
+                append("apksigner sign --ks ").append(ShellAccess.shellQuote(validatedKs.path))
+                    .append(" --out output.apk build/base.apk && echo APK_SIGNED && ")
             } else {
                 append("(test -f build/debug.ks || keytool -genkeypair -keystore build/debug.ks -storepass debugpass -keypass debugpass -alias debug -dname CN=MaLingAgent -keyalg RSA -validity 10000 2>/dev/null) && ")
-                append("apksigner sign --ks build/debug.ks --ks-pass pass:debugpass --key-pass pass:debugpass --out output.apk build/base.apk && echo APK_SIGNED; ")
+                append("apksigner sign --ks build/debug.ks --ks-pass pass:debugpass --key-pass pass:debugpass --out output.apk build/base.apk && echo APK_SIGNED && ")
             }
-            append("ls -la output.apk 2>/dev/null || echo BUILD_FAILED_CHECK_LOG")
+            append("ls -la output.apk")
         }
         ShellAccess.execSandbox(cmd).take(2500)
     }
@@ -329,13 +442,19 @@ object ExtraTools {
             .getOrElse { return@ToolDef "ERROR: ${it.message}" }
         val type = JsonArg.string(args, "type")?.trim()?.lowercase()?.ifEmpty { null } ?: "so"
         if (type !in setOf("so", "ko", "o")) return@ToolDef "ERROR: type 须为 so / ko / o"
-        val kdir = JsonArg.string(args, "kernel_dir")?.trim().orEmpty()
+        val kdirRaw = JsonArg.string(args, "kernel_dir")?.trim().orEmpty()
         val quotedDir = ShellAccess.shellQuote(cleanDir)
         val cmd = when (type) {
             "ko" -> {
-                if (kdir.isBlank()) return@ToolDef "ERROR: 编 .ko 需要 kernel_dir（设备内核源码树）。"
-                val inc1 = ShellAccess.shellQuote("$kdir/include")
-                val inc2 = ShellAccess.shellQuote("$kdir/arch/arm64/include")
+                if (kdirRaw.isBlank()) return@ToolDef "ERROR: 编 .ko 需要 kernel_dir（设备内核源码树）。"
+                val validKdir = validateBuildAuxPath(
+                    kdirRaw,
+                    BuiltinTools.workspaceRoot(),
+                    BuiltinTools.appPrivateDataDir(),
+                    "kernel_dir",
+                ).getOrElse { return@ToolDef "ERROR: ${it.message}" }
+                val inc1 = ShellAccess.shellQuote("${validKdir.path}/include")
+                val inc2 = ShellAccess.shellQuote("${validKdir.path}/arch/arm64/include")
                 val outO = ShellAccess.shellQuote("../$out.o")
                 val outKo = ShellAccess.shellQuote("../$out.ko")
                 "cd \"\$HOME/workspace\" && cd $quotedDir && clang -target aarch64-linux-android -I$inc1 -I$inc2 -DKERNEL -c *.c -o $outO && ld -r -o $outKo $outO && echo KO_OK"
@@ -387,10 +506,10 @@ object ExtraTools {
         ShellAccess.execSandbox(fixed).take(2000)
     }
 
-    // ============ 2. 浏览器渲染（WebView 离屏执行 JS 取文本，严格限制 http/https 与生命周期清理） ============
+    // ============ 2. 浏览器渲染（WebView 离屏执行 JS 取文本，严格公网校验、防子资源 SSRF 与生命周期清理） ============
     val browserRender = ToolDef(
         name = "browser_render",
-        description = "无头浏览器渲染网页（执行 JS 后提取正文文本，可截图）。参数 url(必填，仅支持 http/https)、timeout_sec(默认12)、screenshot(可选，true 时保存页面截图到工作区并返回路径)。",
+        description = "无头浏览器渲染公网网页（执行 JS 后提取正文文本，可截图）。参数 url(必填，仅支持公网 http/https)、timeout_sec(默认12)、screenshot(可选，true 时保存页面截图到工作区并返回路径)。",
         parameters = obj {
             put("type", "object")
             put("properties", obj {
@@ -400,12 +519,27 @@ object ExtraTools {
             })
             put("required", req("url"))
         },
-        risk = ToolDef.Risk.LOW,
+        risk = ToolDef.Risk.MEDIUM,
     ) { args ->
-        val safeUrl = validateHttpUrl(JsonArg.string(args, "url"))
+        val safeUrl = validatePublicHttpUrl(JsonArg.string(args, "url"))
             .getOrElse { return@ToolDef "ERROR: ${it.message}" }
         val timeoutMs = (JsonArg.int(args, "timeout_sec") ?: 12).coerceIn(2, 60) * 1000L
         val wantShot = JsonArg.bool(args, "screenshot") == true
+
+        // 预检 DNS 解析结果，防止域名重绑定到回环或内网地址（配置全局代理时跳过本地 DNS 预检）
+        val globalProxy = runCatching { MaLingApp.instance.settingsRepo.settings.first().globalProxyUrl }.getOrDefault("")
+        if (globalProxy.isBlank()) {
+            val host = safeUrl.toHttpUrlOrNull()?.host.orEmpty()
+            val dnsBlocked = withContext(Dispatchers.IO) {
+                runCatching {
+                    InetAddress.getAllByName(host).any { isBlockedPrivateAddress(it) }
+                }.getOrDefault(false)
+            }
+            if (dnsBlocked) {
+                return@ToolDef "ERROR: 目标域名解析到了本机或内网保留地址，已拒绝渲染"
+            }
+        }
+
         var webViewRef: WebView? = null
         var pendingShotBitmap: Bitmap? = null
         try {
@@ -431,6 +565,8 @@ object ExtraTools {
                             wv.settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
+                                cacheMode = WebSettings.LOAD_NO_CACHE
+                                userAgentString = BROWSER_USER_AGENT
                                 allowFileAccess = false
                                 allowContentAccess = false
                                 @Suppress("DEPRECATION")
@@ -438,15 +574,74 @@ object ExtraTools {
                                 @Suppress("DEPRECATION")
                                 allowUniversalAccessFromFileURLs = false
                             }
+                            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false) }
+                            // 加载前预布局离屏视口，避免无头 WebView 渲染出 0px / 1px 空白截图
+                            val initW = 1080.coerceAtMost(MAX_BROWSER_SHOT_W)
+                            val initH = 1920.coerceAtMost(MAX_BROWSER_SHOT_H)
+                            wv.measure(
+                                View.MeasureSpec.makeMeasureSpec(initW, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(initH, View.MeasureSpec.EXACTLY),
+                            )
+                            wv.layout(0, 0, initW, initH)
+
                             wv.webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                     val target = request?.url?.toString()
-                                    return validateHttpUrl(target).isFailure
+                                    return validatePublicHttpUrl(target).isFailure
                                 }
 
                                 @Suppress("DEPRECATION")
                                 override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                                    return validateHttpUrl(url).isFailure
+                                    return validatePublicHttpUrl(url).isFailure
+                                }
+
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                ): WebResourceResponse? {
+                                    val reqUrl = request?.url?.toString() ?: return null
+                                    if (validatePublicHttpUrl(reqUrl).isFailure) {
+                                        return WebResourceResponse(
+                                            "text/plain",
+                                            "utf-8",
+                                            403,
+                                            "Forbidden",
+                                            emptyMap(),
+                                            ByteArrayInputStream(ByteArray(0)),
+                                        )
+                                    }
+                                    return null
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?,
+                                ) {
+                                    if (request?.isForMainFrame == true) {
+                                        val code = error?.errorCode ?: -1
+                                        val desc = error?.description?.toString().orEmpty().ifBlank { "网络错误" }
+                                        finish("", "ERROR: 页面加载失败（$code: $desc）", null)
+                                    }
+                                }
+
+                                @Suppress("DEPRECATION")
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    errorCode: Int,
+                                    description: String?,
+                                    failingUrl: String?,
+                                ) {
+                                    finish("", "ERROR: 页面加载失败（$errorCode: ${description ?: "网络错误"}）", null)
+                                }
+
+                                override fun onReceivedSslError(
+                                    view: WebView?,
+                                    handler: SslErrorHandler?,
+                                    error: SslError?,
+                                ) {
+                                    handler?.cancel()
+                                    finish("", "ERROR: SSL 证书校验失败，已中止加载", null)
                                 }
 
                                 override fun onPageFinished(view: WebView?, loadedUrl: String?) {
@@ -783,9 +978,7 @@ object ExtraTools {
     ) { args ->
         val title = JsonArg.string(args, "title") ?: return@ToolDef "ERROR: 缺少 title"
         val begin = parseLongArg(args, "begin_ms")
-            ?: JsonArg.string(args, "begin_rfc")?.let { s ->
-                runCatching { java.time.LocalDateTime.parse(s).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli() }.getOrNull()
-            }
+            ?: parseCalendarRfcToEpochMs(JsonArg.string(args, "begin_rfc"))
             ?: return@ToolDef "ERROR: 缺少 begin_ms 或 begin_rfc"
         val dur = (JsonArg.int(args, "duration_min") ?: 60).coerceAtLeast(1)
         val end = parseLongArg(args, "end_ms")?.takeIf { it > begin } ?: (begin + dur * 60_000L)

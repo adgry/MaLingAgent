@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.util.LruCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import cn.adgry.maling.latex.core.AjLatexMath
@@ -15,10 +16,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 object LatexBitmapRenderer {
     private const val MaxCacheBytes = 24 * 1024 * 1024
-    private const val MaxBitmapDimension = 4096f
+    private const val MaxBitmapDimension = 2048f
+    private const val MaxBitmapPixels = 4_000_000L
     private val initialized = AtomicBoolean(false)
     private val renderLock = Any()
 
@@ -52,35 +55,55 @@ object LatexBitmapRenderer {
 
         synchronized(renderLock) {
             cache.get(key)?.let { return@withContext it }
-            if (initialized.compareAndSet(false, true)) {
-                AjLatexMath.init(context.applicationContext)
+            try {
+                if (!initialized.get()) {
+                    AjLatexMath.init(context.applicationContext)
+                    initialized.set(true)
+                }
+                AjLatexMath.setColor(textColor)
+                val formula = TeXFormula(normalized)
+                val textSizeSp = computeTeXSizeSp(textSizePx, density, systemFontScale)
+                val style = if (displayMode) TeXConstants.STYLE_DISPLAY else TeXConstants.STYLE_TEXT
+                val icon = formula.createTeXIcon(style, textSizeSp)
+                icon.setInsets(Insets(0, 0, 0, 0))
+
+                val sourceWidth = icon.iconWidth
+                val sourceHeight = icon.iconHeight
+                if (sourceWidth <= 0 || sourceHeight <= 0) return@withContext null
+
+                val dimScale = min(1f, MaxBitmapDimension / max(sourceWidth, sourceHeight).toFloat())
+                val scaledW = max(1, (sourceWidth * dimScale).roundToInt())
+                val scaledH = max(1, (sourceHeight * dimScale).roundToInt())
+                val area = scaledW.toLong() * scaledH.toLong()
+                val scale = if (area > MaxBitmapPixels) {
+                    dimScale * sqrt(MaxBitmapPixels.toDouble() / area.toDouble()).toFloat()
+                } else {
+                    dimScale
+                }
+                val bitmapWidth = max(1, (sourceWidth * scale).roundToInt())
+                val bitmapHeight = max(1, (sourceHeight * scale).roundToInt())
+                if (bitmapWidth.toLong() * bitmapHeight.toLong() > MaxBitmapPixels) return@withContext null
+
+                val bitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bitmap)
+                canvas.drawColor(Color.TRANSPARENT)
+                canvas.scale(scale, scale)
+                icon.paintIcon(canvas, 0, 0)
+
+                val result = LatexRenderResult(
+                    bitmap = bitmap,
+                    baselinePx = ((icon.iconHeight - icon.iconDepth) * scale).roundToInt(),
+                    depthPx = (icon.iconDepth * scale).roundToInt()
+                )
+                cache.put(key, result)
+                result
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Guard malformed/deeply-nested AI LaTeX, missing font symbols, OOM, and StackOverflowError
+                // so callers fall back cleanly to raw monospace text (#206 P0 #2).
+                null
             }
-            AjLatexMath.setColor(textColor)
-            val formula = runCatching { TeXFormula(normalized) }.getOrNull() ?: return@withContext null
-            val textSizeSp = computeTeXSizeSp(textSizePx, density, systemFontScale)
-            val style = if (displayMode) TeXConstants.STYLE_DISPLAY else TeXConstants.STYLE_TEXT
-            val icon = formula.createTeXIcon(style, textSizeSp)
-            icon.setInsets(Insets(0, 0, 0, 0))
-
-            val sourceWidth = icon.iconWidth
-            val sourceHeight = icon.iconHeight
-            if (sourceWidth <= 0 || sourceHeight <= 0) return@withContext null
-            val scale = min(1f, MaxBitmapDimension / max(sourceWidth, sourceHeight).toFloat())
-            val bitmapWidth = max(1, (sourceWidth * scale).roundToInt())
-            val bitmapHeight = max(1, (sourceHeight * scale).roundToInt())
-            val bitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            canvas.drawColor(Color.TRANSPARENT)
-            canvas.scale(scale, scale)
-            icon.paintIcon(canvas, 0, 0)
-
-            val result = LatexRenderResult(
-                bitmap = bitmap,
-                baselinePx = ((icon.iconHeight - icon.iconDepth) * scale).roundToInt(),
-                depthPx = (icon.iconDepth * scale).roundToInt()
-            )
-            cache.put(key, result)
-            result
         }
     }
 

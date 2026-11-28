@@ -230,7 +230,12 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             "tools" -> ToolsPermPage(vm, settings, Modifier.padding(padding))
             "prompt" -> PromptPage(vm, settings, Modifier.padding(padding))
             "stats" -> StatsScreen(vm, onBack = { page = "root" }, modifier = Modifier.padding(padding), showTopBar = false)
-            "skills" -> SkillsPage(vm, codeTheme = settings.theme.codeTheme, modifier = Modifier.padding(padding)) { page = "root" }
+            "skills" -> SkillsPage(
+                vm = vm,
+                codeTheme = settings.theme.codeTheme,
+                globalProxyUrl = settings.globalProxyUrl,
+                modifier = Modifier.padding(padding),
+            ) { page = "root" }
             "about" -> AboutPage(Modifier.padding(padding), vm = vm) { page = "root" }
             else -> {
                 val navItems = listOf(
@@ -1853,6 +1858,7 @@ ${AppConfig.APP_NAME} **不收集任何用户数据**。所有会话、角色卡
 private fun SkillsPage(
     vm: AppViewModel,
     codeTheme: String = "github",
+    globalProxyUrl: String = "",
     modifier: Modifier = Modifier,
     onBack: () -> Unit,
 ) {
@@ -1886,26 +1892,56 @@ private fun SkillsPage(
                                 if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
                             }
                         }.getOrNull() ?: uri.lastPathSegment.orEmpty()
-                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                            ?: throw IllegalStateException("读取失败")
-                        val isZipMagic = bytes.size >= 4 &&
-                            bytes[0] == 0x50.toByte() &&
-                            bytes[1] == 0x4B.toByte() &&
-                            bytes[2] == 0x03.toByte() &&
-                            bytes[3] == 0x04.toByte()
-                        val lower = displayName.lowercase()
-                        if (isZipMagic || lower.endsWith(".zip") || lower.endsWith(".skill")) {
-                            val tmp = java.io.File(context.cacheDir, "import_skill_${System.currentTimeMillis()}.zip")
-                            try {
-                                tmp.writeBytes(bytes)
+                        val maxSkillBytes = 50L * 1024L * 1024L
+                        val maxSkillMdBytes = 2L * 1024L * 1024L
+                        val tmp = java.io.File(
+                            context.cacheDir,
+                            "import_skill_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}.tmp",
+                        )
+                        try {
+                            var totalRead = 0L
+                            val header = ByteArray(4)
+                            var headerLen = 0
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                tmp.outputStream().buffered().use { output ->
+                                    val buf = ByteArray(16 * 1024)
+                                    while (true) {
+                                        if (Thread.currentThread().isInterrupted) {
+                                            throw InterruptedException("导入已取消")
+                                        }
+                                        val n = input.read(buf)
+                                        if (n < 0) break
+                                        totalRead += n
+                                        if (totalRead > maxSkillBytes) {
+                                            throw SecurityException("技能文件体积超过 50 MB 限制")
+                                        }
+                                        if (headerLen < 4) {
+                                            val copy = minOf(4 - headerLen, n)
+                                            System.arraycopy(buf, 0, header, headerLen, copy)
+                                            headerLen += copy
+                                        }
+                                        output.write(buf, 0, n)
+                                    }
+                                }
+                            } ?: throw IllegalStateException("读取失败")
+                            val isZipMagic = headerLen >= 4 &&
+                                header[0] == 0x50.toByte() &&
+                                header[1] == 0x4B.toByte() &&
+                                header[2] == 0x03.toByte() &&
+                                header[3] == 0x04.toByte()
+                            val lower = displayName.lowercase()
+                            if (isZipMagic || lower.endsWith(".zip") || lower.endsWith(".skill")) {
                                 val installed = repo.installFromZipFile(tmp).getOrThrow()
                                 "已安装技能（含附属文件）：${installed.name}"
-                            } finally {
-                                tmp.delete()
+                            } else {
+                                if (totalRead > maxSkillMdBytes) {
+                                    throw SecurityException("SKILL.md 文件体积过大（最大 2 MB）")
+                                }
+                                val installed = repo.install(tmp.readText(Charsets.UTF_8)).getOrThrow()
+                                "已安装技能：${installed.name}"
                             }
-                        } else {
-                            val installed = repo.install(String(bytes, Charsets.UTF_8)).getOrThrow()
-                            "已安装技能：${installed.name}"
+                        } finally {
+                            tmp.delete()
                         }
                     }
                 }
@@ -1974,20 +2010,26 @@ private fun SkillsPage(
                             onClick = {
                                 ghBusy = true
                                 val targetUrl = ghUrl
+                                val proxy = globalProxyUrl
                                 scope.launch {
-                                    val res = withContext(Dispatchers.IO) { repo.installFromGithub(targetUrl) }
-                                    res.fold(
-                                        onSuccess = {
-                                            reloadAsync()
-                                            msg = "已从 GitHub 安装：${it.name}"
-                                            msgIsError = false
-                                        },
-                                        onFailure = {
-                                            msg = "GitHub 导入失败：${it.message}"
-                                            msgIsError = true
-                                        },
-                                    )
-                                    ghBusy = false
+                                    try {
+                                        val res = withContext(Dispatchers.IO) {
+                                            repo.installFromGithub(targetUrl, proxyUrl = proxy)
+                                        }
+                                        res.fold(
+                                            onSuccess = {
+                                                reloadAsync()
+                                                msg = "已从 GitHub 安装：${it.name}"
+                                                msgIsError = false
+                                            },
+                                            onFailure = {
+                                                msg = "GitHub 导入失败：${it.message}"
+                                                msgIsError = true
+                                            },
+                                        )
+                                    } finally {
+                                        ghBusy = false
+                                    }
                                 }
                             },
                             enabled = ghUrl.isNotBlank() && !ghBusy,

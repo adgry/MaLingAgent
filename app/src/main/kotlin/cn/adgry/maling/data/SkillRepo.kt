@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -40,8 +41,11 @@ class SkillRepo private constructor(
     fun list(): List<Skill> =
         root.listFiles { f -> f.isDirectory && !f.name.startsWith(".") }?.mapNotNull { dir ->
             val f = File(dir, "SKILL.md")
-            if (!f.exists()) return@mapNotNull null
-            runCatching { parse(f.readText(), dir) }.getOrNull()
+            if (!f.isFile || f.length() > MAX_SKILL_MD_BYTES) return@mapNotNull null
+            runCatching {
+                val text = readBoundedUtf8(f, MAX_SKILL_MD_BYTES) ?: return@mapNotNull null
+                parse(text, dir)
+            }.getOrNull()
         }?.sortedBy { it.name } ?: emptyList()
 
     private fun parse(text: String, dir: File): Skill? {
@@ -50,22 +54,30 @@ class SkillRepo private constructor(
         return Skill(parsed.name, parsed.description, parsed.body, !flag.exists(), dir)
     }
 
-    /** 从 SKILL.md 全文安装（name 冲突覆盖） */
+    /** 从 SKILL.md 全文安装（name 冲突覆盖，限制大小并原子落盘） */
     fun install(text: String): Result<Skill> = runCatching {
-        val parsed = parseFrontmatter(text)
+        val trimmed = text.trim()
+        val payloadBytes = trimmed.toByteArray(Charsets.UTF_8)
+        if (payloadBytes.size.toLong() > MAX_SKILL_MD_BYTES) {
+            throw SecurityException("SKILL.md 文件体积过大（最大 ${MAX_SKILL_MD_BYTES / (1024 * 1024)}MB）")
+        }
+        val parsed = parseFrontmatter(trimmed)
             ?: throw IllegalArgumentException("缺少有效的 frontmatter（需要 --- name/description --- 开头）")
         val dirName = sanitizeDirName(parsed.name)
         val rootCanon = root.canonicalFile
-        val dir = File(root, dirName)
+        val dir = File(rootCanon, dirName)
         require(dir.canonicalPath.startsWith(rootCanon.path + File.separator)) { "非法技能目录名称" }
         dir.mkdirs()
-        File(dir, "SKILL.md").writeText(text.trim(), Charsets.UTF_8)
-        parse(File(dir, "SKILL.md").readText(Charsets.UTF_8), dir) ?: throw IllegalStateException("解析失败")
+        atomicWriteBytes(File(dir, "SKILL.md"), payloadBytes)
+        parse(trimmed, dir) ?: throw IllegalStateException("解析失败")
     }
 
-    /** 从 GitHub 仓库导入：支持 /owner/repo、/owner/repo/tree/branch/subdir
-     *  下载仓库 zip（codeload）→ 找根目录或指定子目录的 SKILL.md + 附属文件 */
-    fun installFromGithub(url: String): Result<Skill> = runCatching {
+    /**
+     * 从 GitHub 仓库导入：支持 /owner/repo、/owner/repo/tree/branch/subdir。
+     * 下载仓库 zip（codeload）→ 找根目录或指定子目录的 SKILL.md + 附属文件。
+     * 建议调用方显式传入 `proxyUrl = settings.globalProxyUrl` 以避免 `runBlocking` 读取设置。
+     */
+    fun installFromGithub(url: String, proxyUrl: String? = null): Result<Skill> = runCatching {
         val clean = url.trim().removePrefix("https://").removePrefix("http://")
             .removePrefix("github.com/").removeSuffix("/")
         val parts = clean.split("/").filter { it.isNotEmpty() }
@@ -88,9 +100,9 @@ class SkillRepo private constructor(
             }
         }
         val zipUrl = "https://codeload.github.com/$owner/$repo/zip/refs/heads/$branch"
-        val proxyUrl = resolveGlobalProxyUrl()
-        val client = if (proxyUrl.isNotEmpty() && ProxySupport.parseProxy(proxyUrl) != null) {
-            ProxySupport.applyProxy(githubBaseClient.newBuilder(), proxyUrl).build()
+        val effectiveProxy = proxyUrl?.trim() ?: resolveGlobalProxyUrl()
+        val client = if (effectiveProxy.isNotEmpty() && ProxySupport.parseProxy(effectiveProxy) != null) {
+            ProxySupport.applyProxy(githubBaseClient.newBuilder(), effectiveProxy).build()
         } else {
             githubBaseClient
         }
@@ -100,8 +112,12 @@ class SkillRepo private constructor(
             .get()
             .build()
         val tmpZip = File(root, ".gh_dl_${UUID.randomUUID().toString().take(12)}.zip")
+        val call = client.newCall(req)
         try {
-            client.newCall(req).execute().use { resp ->
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedException("GitHub 技能包下载已取消")
+            }
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException("下载 GitHub 技能包失败（HTTP ${resp.code}）")
                 }
@@ -111,10 +127,15 @@ class SkillRepo private constructor(
                         val buf = ByteArray(16 * 1024)
                         var downloaded = 0L
                         while (true) {
+                            if (Thread.currentThread().isInterrupted) {
+                                runCatching { call.cancel() }
+                                throw InterruptedException("GitHub 技能包下载已取消")
+                            }
                             val n = input.read(buf)
                             if (n < 0) break
                             downloaded += n
                             if (downloaded > MAX_ZIP_BYTES) {
+                                runCatching { call.cancel() }
                                 throw SecurityException("仓库压缩包体积超过限制（最大 ${MAX_ZIP_BYTES / (1024 * 1024)}MB）")
                             }
                             output.write(buf, 0, n)
@@ -163,15 +184,36 @@ class SkillRepo private constructor(
             cleanSub.isNotEmpty() -> "$cleanSub/"
             else -> ""
         }
-        val stagingDir = File(root, ".stage_${UUID.randomUUID().toString().take(12)}")
+        val rootCanon = root.canonicalFile
+        val stagingDir = File(rootCanon, ".stage_${UUID.randomUUID().toString().take(12)}")
         stagingDir.mkdirs()
         val stagingCanon = stagingDir.canonicalFile
         try {
             var entryCount = 0
             var totalExtracted = 0L
             val buf = ByteArray(16 * 1024)
+
+            fun checkNotInterrupted() {
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedException("技能包导入已取消")
+                }
+            }
+
+            fun drainSkippedEntry(zin: ZipInputStream) {
+                while (true) {
+                    checkNotInterrupted()
+                    val n = zin.read(buf)
+                    if (n < 0) break
+                    totalExtracted += n
+                    if (totalExtracted > maxBytes) {
+                        throw SecurityException("压缩包解压大小超过限制（最大 ${maxBytes / (1024 * 1024)}MB）")
+                    }
+                }
+            }
+
             ZipInputStream(input).use { zin ->
                 while (true) {
+                    checkNotInterrupted()
                     val entry = zin.nextEntry ?: break
                     try {
                         entryCount++
@@ -179,18 +221,29 @@ class SkillRepo private constructor(
                             throw SecurityException("压缩包文件数量超过限制（最多 $maxEntries 个）")
                         }
                         val safeNormalized = normalizeSafeZipEntryPath(entry.name, entry.isDirectory)
-                            ?: continue
-                        if (entry.isDirectory) continue
+                        if (safeNormalized == null || entry.isDirectory) {
+                            drainSkippedEntry(zin)
+                            continue
+                        }
                         val rel = if (targetPrefix.isNotEmpty()) {
-                            if (!safeNormalized.startsWith(targetPrefix)) continue
+                            if (!safeNormalized.startsWith(targetPrefix)) {
+                                drainSkippedEntry(zin)
+                                continue
+                            }
                             safeNormalized.removePrefix(targetPrefix)
                         } else {
                             safeNormalized
                         }
-                        if (rel.isEmpty()) continue
-                        if (!allowDotFiles && rel.startsWith(".") && rel != ".disabled") continue
+                        if (rel.isEmpty() || (!allowDotFiles && rel.startsWith(".") && rel != ".disabled")) {
+                            drainSkippedEntry(zin)
+                            continue
+                        }
                         // 二次校验相对路径（防止 prefix 剥离后出现异常段）
-                        val cleanRel = normalizeSafeZipEntryPath(rel, isDirectory = false) ?: continue
+                        val cleanRel = normalizeSafeZipEntryPath(rel, isDirectory = false)
+                        if (cleanRel == null) {
+                            drainSkippedEntry(zin)
+                            continue
+                        }
                         val out = File(stagingDir, cleanRel)
                         val outCanon = out.canonicalFile
                         if (!outCanon.path.startsWith(stagingCanon.path + File.separator)) {
@@ -199,6 +252,7 @@ class SkillRepo private constructor(
                         out.parentFile?.mkdirs()
                         out.outputStream().buffered().use { os ->
                             while (true) {
+                                checkNotInterrupted()
                                 val n = zin.read(buf)
                                 if (n < 0) break
                                 totalExtracted += n
@@ -209,7 +263,7 @@ class SkillRepo private constructor(
                             }
                         }
                     } finally {
-                        zin.closeEntry()
+                        runCatching { zin.closeEntry() }
                     }
                 }
             }
@@ -222,23 +276,101 @@ class SkillRepo private constructor(
             if (skillMdFile.length() > MAX_SKILL_MD_BYTES) {
                 throw SecurityException("SKILL.md 文件体积过大")
             }
-            val text = skillMdFile.readText(Charsets.UTF_8)
-            val sk = install(text).getOrThrow()
-            val skDirCanon = sk.dir.canonicalFile
-            stagingDir.walkTopDown().forEach { staged ->
-                if (!staged.isFile) return@forEach
-                val relPath = staged.relativeTo(stagingDir).path.replace('\\', '/')
-                if (relPath.equals("SKILL.md", ignoreCase = true)) return@forEach
-                val dest = File(sk.dir, relPath)
-                if (!dest.canonicalPath.startsWith(skDirCanon.path + File.separator)) {
-                    throw SecurityException("检测到非法技能附属文件路径：$relPath")
-                }
-                dest.parentFile?.mkdirs()
-                staged.copyTo(dest, overwrite = true)
+            val rawText = readBoundedUtf8(skillMdFile, MAX_SKILL_MD_BYTES)
+                ?: throw SecurityException("SKILL.md 文件体积过大")
+            val trimmedText = rawText.trim()
+            val parsed = parseFrontmatter(trimmedText)
+                ?: throw IllegalArgumentException("缺少有效的 frontmatter（需要 --- name/description --- 开头）")
+            val dirName = sanitizeDirName(parsed.name)
+            val targetDir = File(rootCanon, dirName)
+            require(targetDir.canonicalPath.startsWith(rootCanon.path + File.separator)) { "非法技能目录名称" }
+
+            // 规范化暂存目录中的 SKILL.md 文件名与正文（兼容大小写不同的 skill.md）
+            val canonicalSkillMd = File(stagingDir, "SKILL.md")
+            if (skillMdFile.name != "SKILL.md") {
+                skillMdFile.delete()
             }
-            parse(File(sk.dir, "SKILL.md").readText(Charsets.UTF_8), sk.dir) ?: sk
+            atomicWriteBytes(canonicalSkillMd, trimmedText.toByteArray(Charsets.UTF_8))
+
+            // 原子目录替换 + 失败自动回滚，避免覆盖已有技能时半写入损毁旧版本
+            swapDirectoryAtomically(
+                stagingDir = stagingDir,
+                targetDir = targetDir,
+                rootCanon = rootCanon,
+                dirName = dirName,
+            )
+
+            val installedText = readBoundedUtf8(File(targetDir, "SKILL.md"), MAX_SKILL_MD_BYTES)
+                ?: throw IllegalStateException("安装后读取 SKILL.md 失败")
+            parse(installedText, targetDir) ?: throw IllegalStateException("解析失败")
         } finally {
-            stagingDir.deleteRecursively()
+            if (stagingDir.exists()) stagingDir.deleteRecursively()
+        }
+    }
+
+    private fun swapDirectoryAtomically(
+        stagingDir: File,
+        targetDir: File,
+        rootCanon: File,
+        dirName: String,
+    ) {
+        var backupDir: File? = null
+        var swapped = false
+        try {
+            if (targetDir.exists()) {
+                val bak = File(rootCanon, ".bak_${dirName}_${UUID.randomUUID().toString().take(8)}")
+                if (!targetDir.renameTo(bak)) {
+                    throw IOException("无法备份已有技能目录：$dirName")
+                }
+                backupDir = bak
+            }
+            if (!stagingDir.renameTo(targetDir)) {
+                throw IOException("无法原子替换技能目录：$dirName")
+            }
+            swapped = true
+            backupDir?.deleteRecursively()
+        } catch (e: Throwable) {
+            if (swapped) {
+                runCatching { targetDir.deleteRecursively() }
+                backupDir?.let { bak -> runCatching { bak.renameTo(targetDir) } }
+            } else {
+                backupDir?.let { bak ->
+                    if (!targetDir.exists()) runCatching { bak.renameTo(targetDir) }
+                }
+            }
+            throw e
+        }
+    }
+
+    private fun atomicWriteBytes(target: File, payload: ByteArray) {
+        val parent = target.parentFile?.apply { mkdirs() } ?: root
+        val tmp = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            tmp.outputStream().use { fos ->
+                fos.write(payload)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(target)) {
+                if (target.exists()) {
+                    val bak = File(parent, ".${target.name}.bak")
+                    bak.delete()
+                    if (target.renameTo(bak)) {
+                        if (tmp.renameTo(target)) {
+                            bak.delete()
+                        } else {
+                            bak.renameTo(target)
+                            target.writeBytes(payload)
+                        }
+                    } else {
+                        target.writeBytes(payload)
+                    }
+                } else {
+                    target.writeBytes(payload)
+                }
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
         }
     }
 
@@ -268,12 +400,30 @@ class SkillRepo private constructor(
 
         private val GITHUB_IDENT_REGEX = Regex("^[A-Za-z0-9._-]+$")
 
-        private val githubBaseClient = OkHttpClient.Builder()
+        internal val githubBaseClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
             .followSslRedirects(false)
             .build()
+
+        internal fun readBoundedUtf8(file: File, maxBytes: Long): String? {
+            if (!file.isFile || file.length() > maxBytes) return null
+            val out = ByteArrayOutputStream(minOf(file.length().coerceAtLeast(256L), 65_536L).toInt())
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            file.inputStream().buffered().use { ins ->
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) return null
+                    out.write(buf, 0, n)
+                }
+            }
+            return out.toString("UTF-8")
+        }
 
         internal data class ParsedSkill(
             val name: String,

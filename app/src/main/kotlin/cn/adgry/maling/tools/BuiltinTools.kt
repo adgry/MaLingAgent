@@ -49,17 +49,26 @@ object BuiltinTools {
 
     private fun obj(block: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit): kotlinx.serialization.json.JsonObject = buildJsonObject(block)
 
-    /** 判断目标路径是否严格位于基准目录内部（使用 canonicalPath + File.separator，杜绝兄弟前缀绕过） */
+    /** 判断目标路径是否严格位于基准目录内部（使用 canonicalPath + File.separator，IOException 时严格 fail-closed） */
     fun isPathInside(target: File, baseDir: File): Boolean {
-        val baseCanon = runCatching { baseDir.canonicalPath }.getOrDefault(baseDir.absolutePath)
-            .trimEnd(File.separatorChar)
-        val targetCanon = runCatching { target.canonicalPath }.getOrDefault(target.absolutePath)
-            .trimEnd(File.separatorChar)
+        val baseCanon = runCatching { baseDir.canonicalPath }.getOrNull()?.trimEnd(File.separatorChar)
+            ?: return false
+        val targetCanon = runCatching { target.canonicalPath }.getOrNull()?.trimEnd(File.separatorChar)
+            ?: return false
         if (baseCanon.isEmpty()) return targetCanon.startsWith(File.separator)
         return targetCanon == baseCanon || targetCanon.startsWith(baseCanon + File.separator)
     }
 
-    /** 规范化解析相对/绝对路径（绝对路径也做 canonicalPath 归一，杜绝 /workspace/../plugins 逃逸） */
+    /** 判断路径是否指向内核虚拟文件系统（/proc 或 /sys），防止暴露 /proc/self/environ 与 0 字节虚拟流挂死 */
+    internal fun isBlockedVirtualPath(file: File): Boolean {
+        val norm = runCatching { file.canonicalPath }.getOrElse {
+            runCatching { file.toPath().toAbsolutePath().normalize().toString() }.getOrNull() ?: return true
+        }.trimEnd(File.separatorChar)
+        return norm == "/proc" || norm.startsWith("/proc/") ||
+            norm == "/sys" || norm.startsWith("/sys/")
+    }
+
+    /** 规范化解析相对/绝对路径（优先 canonicalPath，异常时回退 toPath().normalize()，绝不返回未归一化原始路径） */
     fun resolvePath(path: String, wsRoot: File): String {
         val trimmed = path.trim()
         val rawFile = if (trimmed.startsWith("/")) {
@@ -67,13 +76,17 @@ object BuiltinTools {
         } else {
             File(wsRoot, trimmed.removePrefix("./"))
         }
-        return runCatching { rawFile.canonicalPath }.getOrDefault(rawFile.absolutePath)
+        return runCatching { rawFile.canonicalPath }.getOrElse {
+            runCatching { rawFile.toPath().toAbsolutePath().normalize().toString() }
+                .getOrDefault(rawFile.absolutePath)
+        }
     }
 
     /**
      * 统一校验工具文件路径安全性：
      * - 相对路径严禁越出工作区
      * - 位于应用私有 dataDir（含 shared_prefs/databases/cache/files/datastore）但不在工作区内的路径一律拒绝
+     * - 严禁访问 /proc 与 /sys 虚拟文件系统
      */
     internal fun validateAccessPath(
         rawPath: String,
@@ -89,10 +102,16 @@ object BuiltinTools {
             return if (allowEmptyAsWorkspace) Result.success(wsRoot.canonicalFile)
             else Result.failure(IllegalArgumentException("路径不能为空"))
         }
-        val resolved = File(resolvePath(trimmed, wsRoot))
+        val rawFile = if (trimmed.startsWith("/")) File(trimmed) else File(wsRoot, trimmed.removePrefix("./"))
+        val resolved = runCatching { rawFile.canonicalFile }.getOrElse {
+            return Result.failure(IllegalArgumentException("无法规范化路径: $rawPath"))
+        }
         val insideWs = isPathInside(resolved, wsRoot)
         if (!trimmed.startsWith("/") && !insideWs) {
             return Result.failure(IllegalArgumentException("相对路径禁止越出工作区"))
+        }
+        if (!insideWs && isBlockedVirtualPath(resolved)) {
+            return Result.failure(IllegalArgumentException("禁止访问系统虚拟目录 /proc 或 /sys"))
         }
         if (!insideWs && appDataDir != null && isPathInside(resolved, appDataDir)) {
             return Result.failure(IllegalArgumentException("禁止访问应用内部私有目录，请使用工作区路径"))

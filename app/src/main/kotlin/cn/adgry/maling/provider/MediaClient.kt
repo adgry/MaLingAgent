@@ -14,18 +14,122 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
+import java.util.Locale
 
 data class VideoTask(val status: VideoStatus, val videoUrl: String?, val error: String?)
 
 enum class VideoStatus { PENDING, RUNNING, SUCCEEDED, FAILED }
 
-/** 生图与视频的厂商接口调用；密钥不会出现在任何返回文本中；支持代理、自定义头、Key 轮转与流式落盘下载 */
+/** 生图与视频的厂商接口调用；密钥不会出现在任何返回文本中；支持代理、自定义头、Key 轮转、SSRF 防护与流式落盘下载 */
 object MediaClient {
-    private const val MAX_DOWNLOAD = 200L * 1024 * 1024
+    internal const val MAX_API_BODY_BYTES = 4L * 1024L * 1024L
+    internal const val MAX_IMAGE_DOWNLOAD = 25L * 1024L * 1024L
+    private const val MAX_VIDEO_DOWNLOAD = 200L * 1024L * 1024L
+
+    private val IPV4_OR_NUMERIC_HOST_REGEX = Regex("^(?:\\d{1,3}(?:\\.\\d{1,3}){1,3}|0x[0-9a-f]+|\\d+)$", RegexOption.IGNORE_CASE)
+
+    private fun isBlockedIpv4Octets(b0: Int, b1: Int, b2: Int): Boolean =
+        b0 == 0 ||
+            b0 == 10 ||
+            (b0 == 100 && b1 in 64..127) ||
+            b0 == 127 ||
+            (b0 == 169 && b1 == 254) ||
+            (b0 == 172 && b1 in 16..31) ||
+            (b0 == 192 && b1 == 168) ||
+            (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) ||
+            (b0 == 198 && (b1 == 18 || b1 == 19)) ||
+            b0 >= 224
+
+    internal fun isBlockedPrivateAddress(addr: InetAddress): Boolean {
+        if (addr.isAnyLocalAddress ||
+            addr.isLoopbackAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress ||
+            addr.isMulticastAddress
+        ) {
+            return true
+        }
+        val bytes = addr.address
+        return when (bytes.size) {
+            4 -> isBlockedIpv4Octets(bytes[0].toInt() and 0xFF, bytes[1].toInt() and 0xFF, bytes[2].toInt() and 0xFF)
+            16 -> {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                if ((b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80)) return true
+                val prefixZero = (0..9).all { bytes[it].toInt() == 0 }
+                val mapped = prefixZero && (bytes[10].toInt() and 0xFF) == 0xFF && (bytes[11].toInt() and 0xFF) == 0xFF
+                val compat = prefixZero && bytes[10].toInt() == 0 && bytes[11].toInt() == 0
+                if (mapped || compat) {
+                    isBlockedIpv4Octets(bytes[12].toInt() and 0xFF, bytes[13].toInt() and 0xFF, bytes[14].toInt() and 0xFF)
+                } else {
+                    false
+                }
+            }
+            else -> false
+        }
+    }
+
+    internal fun validateMediaDownloadUrl(rawUrl: String): Result<HttpUrl> {
+        val trimmed = rawUrl.trim()
+        val parsed = trimmed.toHttpUrlOrNull()
+            ?: return Result.failure(IllegalArgumentException("无效的媒体下载地址"))
+        if (parsed.scheme !in setOf("http", "https")) {
+            return Result.failure(IllegalArgumentException("媒体下载仅允许 http/https 协议"))
+        }
+        val host = parsed.host.trim().trim('[', ']').trimEnd('.').lowercase(Locale.ROOT)
+        if (host.isEmpty() || host == "localhost" || host.endsWith(".localhost") ||
+            host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".arpa")
+        ) {
+            return Result.failure(IllegalArgumentException("禁止从本机或内网地址下载媒体: $host"))
+        }
+        if (host.contains(':') || IPV4_OR_NUMERIC_HOST_REGEX.matches(host)) {
+            val addr = runCatching { InetAddress.getByName(host) }.getOrNull()
+                ?: return Result.failure(IllegalArgumentException("无效的媒体下载主机: $host"))
+            if (isBlockedPrivateAddress(addr)) {
+                return Result.failure(IllegalArgumentException("禁止从本机或内网保留 IP 下载媒体: $host"))
+            }
+        }
+        return Result.success(parsed)
+    }
+
+    private val safeMediaRedirectInterceptor = Interceptor { chain ->
+        val req = chain.request()
+        validateMediaDownloadUrl(req.url.toString()).getOrElse {
+            throw IOException(it.message ?: "不安全的媒体下载目标")
+        }
+        chain.proceed(req)
+    }
+
+    private val safePublicDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val addrs = Dns.SYSTEM.lookup(hostname)
+            if (addrs.any { isBlockedPrivateAddress(it) }) {
+                throw IOException("媒体下载域名解析到内网或本机地址，已拒绝: $hostname")
+            }
+            return addrs
+        }
+    }
+
+    /** 构造媒体下载专用客户端：禁用 HTTPS->HTTP 降级重定向，逐跳校验公网地址，直连时校验 DNS 解析结果 */
+    internal fun buildMediaDownloadClient(proxyUrl: String = ""): OkHttpClient {
+        val builder = llmClient(proxyUrl).newBuilder()
+            .followSslRedirects(false)
+            .addInterceptor(safeMediaRedirectInterceptor)
+        if (proxyUrl.isBlank()) {
+            builder.dns(safePublicDns)
+        }
+        return builder.build()
+    }
 
     private fun redact(p: ProviderConfig, s: String, usedKey: String = ""): String {
         var out = s
@@ -51,16 +155,40 @@ object MediaClient {
         req: Request,
         usedKey: String,
         globalProxyUrl: String = "",
+        maxBodyBytes: Long = MAX_API_BODY_BYTES,
     ): String = withContext(Dispatchers.IO) {
         llmClientFor(p, globalProxyUrl).newCall(req).await().use { resp ->
-            val body = resp.body?.string() ?: ""
+            val rawBody = resp.body
+            val bodyStr = if (rawBody == null) {
+                ""
+            } else {
+                if (rawBody.contentLength() > maxBodyBytes) {
+                    throw IOException("接口响应体超过 ${maxBodyBytes / (1024 * 1024)}MB 安全上限")
+                }
+                val out = ByteArrayOutputStream(minOf(maxBodyBytes, 16_384L).toInt())
+                val buf = ByteArray(8192)
+                var total = 0L
+                rawBody.byteStream().use { ins ->
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = ins.read(buf)
+                        if (n == -1) break
+                        total += n.toLong()
+                        if (total > maxBodyBytes) {
+                            throw IOException("接口响应体超过 ${maxBodyBytes / (1024 * 1024)}MB 安全上限")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+                out.toString(Charsets.UTF_8.name())
+            }
             if (!resp.isSuccessful) {
                 if (resp.code == 429 && usedKey.isNotBlank()) {
                     KeyRotator.reportLimit(p, usedKey)
                 }
-                throw IOException(redact(p, "HTTP ${resp.code}: ${body.take(500)}", usedKey))
+                throw IOException(redact(p, "HTTP ${resp.code}: ${bodyStr.take(500)}", usedKey))
             }
-            body
+            bodyStr
         }
     }
 
@@ -180,20 +308,21 @@ object MediaClient {
 
     /**
      * 流式下载大文件（视频等）直接写入磁盘文件，避免将 200MB 视频整块缓冲在内存中导致 OOM。
-     * 厂商返回的 URL 通常带签名且有时效，不附加密钥头；失败或取消时自动清理半截文件。
+     * 严格校验公网 http(s) 地址并禁用 HTTPS->HTTP 降级重定向；失败或取消时自动清理半截文件。
      */
     suspend fun downloadToFile(
         url: String,
         destFile: File,
         proxyUrl: String = "",
     ): Result<File> = try {
+        val safeHttpUrl = validateMediaDownloadUrl(url).getOrThrow()
         val written = withContext(Dispatchers.IO) {
             destFile.parentFile?.mkdirs()
-            val req = Request.Builder().url(url).get().build()
-            llmClient(proxyUrl).newCall(req).await().use { resp ->
+            val req = Request.Builder().url(safeHttpUrl).get().build()
+            buildMediaDownloadClient(proxyUrl).newCall(req).await().use { resp ->
                 if (!resp.isSuccessful) throw IOException("下载失败 HTTP ${resp.code}")
                 val body = resp.body ?: throw IOException("下载内容为空")
-                if (body.contentLength() > MAX_DOWNLOAD) throw IOException("文件超过 200MB 上限")
+                if (body.contentLength() > MAX_VIDEO_DOWNLOAD) throw IOException("文件超过 200MB 上限")
                 val tmp = File(destFile.parentFile, "${destFile.name}.part")
                 try {
                     body.byteStream().use { input ->
@@ -205,7 +334,7 @@ object MediaClient {
                                 val n = input.read(buf)
                                 if (n == -1) break
                                 total += n
-                                if (total > MAX_DOWNLOAD) throw IOException("文件超过 200MB 上限")
+                                if (total > MAX_VIDEO_DOWNLOAD) throw IOException("文件超过 200MB 上限")
                                 output.write(buf, 0, n)
                             }
                             output.flush()
@@ -230,14 +359,15 @@ object MediaClient {
         Result.failure(e)
     }
 
-    /** 下载远程文件到内存（适合图片等小文件；大视频请使用 [downloadToFile]） */
+    /** 下载远程图片到内存（严格限制 25MB、校验公网 http(s) 并禁用 HTTPS->HTTP 降级重定向） */
     suspend fun download(url: String, proxyUrl: String = ""): Result<ByteArray> = try {
+        val safeHttpUrl = validateMediaDownloadUrl(url).getOrThrow()
         val data = withContext(Dispatchers.IO) {
-            val req = Request.Builder().url(url).get().build()
-            llmClient(proxyUrl).newCall(req).await().use { resp ->
+            val req = Request.Builder().url(safeHttpUrl).get().build()
+            buildMediaDownloadClient(proxyUrl).newCall(req).await().use { resp ->
                 if (!resp.isSuccessful) throw IOException("下载失败 HTTP ${resp.code}")
                 val body = resp.body ?: throw IOException("下载内容为空")
-                if (body.contentLength() > MAX_DOWNLOAD) throw IOException("文件超过 200MB 上限")
+                if (body.contentLength() > MAX_IMAGE_DOWNLOAD) throw IOException("图片超过 25MB 上限")
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(8192)
                 var total = 0L
@@ -247,7 +377,7 @@ object MediaClient {
                         val n = input.read(buf)
                         if (n == -1) break
                         total += n
-                        if (total > MAX_DOWNLOAD) throw IOException("文件超过 200MB 上限")
+                        if (total > MAX_IMAGE_DOWNLOAD) throw IOException("图片超过 25MB 上限")
                         out.write(buf, 0, n)
                     }
                 }

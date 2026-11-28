@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
@@ -107,12 +108,15 @@ fun UniversalSearchDialog(
     initialScope: SearchScope = SearchScope.ALL,
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    // 打开弹窗时快照会话列表，避免后台流式生成逐 token 取消并重启工作区全盘检索
+    val snapshotSessions = remember { sessions }
     var query by remember { mutableStateOf(initialQuery) }
     var scope by remember { mutableStateOf(initialScope) }
     var isSearching by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf(UniversalSearchResult(query = "")) }
     var immediateTrigger by remember { mutableIntStateOf(0) }
     var lastProcessedTrigger by remember { mutableIntStateOf(0) }
+    var lastSearchedQuery by remember { mutableStateOf(initialQuery.trim()) }
 
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -132,10 +136,11 @@ fun UniversalSearchDialog(
     }
 
     // 防抖异步全局检索：全部跨源扫描（含工作区磁盘遍历）在 Dispatchers.IO 执行，输入变化时自动取消上一轮
-    LaunchedEffect(query, scope, sessions, memories, workspaceRoot, immediateTrigger) {
+    LaunchedEffect(query, scope, snapshotSessions, memories, workspaceRoot, immediateTrigger) {
         val q = query.trim()
-        val isImmediate = immediateTrigger != lastProcessedTrigger
+        val isImmediate = immediateTrigger != lastProcessedTrigger || q == lastSearchedQuery
         lastProcessedTrigger = immediateTrigger
+        lastSearchedQuery = q
         if (q.isEmpty()) {
             isSearching = false
             result = UniversalSearchResult(query = "")
@@ -149,7 +154,7 @@ fun UniversalSearchDialog(
             val searched = withContext(Dispatchers.IO) {
                 UniversalSearchEngine.search(
                     query = q,
-                    sessions = sessions,
+                    sessions = snapshotSessions,
                     memories = memories,
                     workspaceRoot = workspaceRoot,
                     scope = scope,
@@ -308,9 +313,12 @@ fun UniversalSearchDialog(
                 when {
                     query.isBlank() -> {
                         SearchGuideEmptyState(
-                            sessionCount = sessions.size,
+                            sessionCount = snapshotSessions.size,
                             memoryCount = memories.size,
                             hasWorkspace = hasWorkspace,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
                         )
                     }
                     !isSearching && result.isEmpty -> {
@@ -706,11 +714,12 @@ private fun SearchGuideEmptyState(
     sessionCount: Int,
     memoryCount: Int,
     hasWorkspace: Boolean,
+    modifier: Modifier = Modifier,
 ) {
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 28.dp),
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
@@ -784,7 +793,7 @@ private fun SearchSourceHintRow(
     }
 }
 
-/** 构造带粗体关键词高亮的 AnnotatedString（大小写不敏感，支持多词查询） */
+/** 构造带粗体关键词高亮的 AnnotatedString（直接在原文上忽略大小写匹配，杜绝 UTF-16 变长小写字符如 `'İ'` 导致索引越界） */
 internal fun buildHighlightedText(
     text: String,
     query: String,
@@ -795,15 +804,17 @@ internal fun buildHighlightedText(
     if (text.isEmpty() || terms.isEmpty()) return AnnotatedString(text)
 
     val ranges = ArrayList<IntRange>()
-    val lowerText = text.lowercase()
     for (term in terms) {
-        val needle = term.lowercase()
+        if (term.isEmpty()) continue
         var from = 0
-        while (from < lowerText.length) {
-            val idx = lowerText.indexOf(needle, startIndex = from)
+        while (from < text.length) {
+            val idx = text.indexOf(term, startIndex = from, ignoreCase = true)
             if (idx < 0) break
-            ranges.add(idx until (idx + needle.length))
-            from = idx + needle.length
+            val endExclusive = (idx + term.length).coerceAtMost(text.length)
+            if (idx < endExclusive) {
+                ranges.add(idx until endExclusive)
+            }
+            from = maxOf(endExclusive, idx + 1)
         }
     }
     if (ranges.isEmpty()) return AnnotatedString(text)
@@ -827,7 +838,11 @@ internal fun buildHighlightedText(
             color = highlightFg,
         )
         for (r in merged) {
-            addStyle(style, r.first, (r.last + 1).coerceAtMost(text.length))
+            val start = r.first.coerceIn(0, text.length)
+            val end = (r.last + 1).coerceIn(start, text.length)
+            if (start < end) {
+                addStyle(style, start, end)
+            }
         }
     }
 }

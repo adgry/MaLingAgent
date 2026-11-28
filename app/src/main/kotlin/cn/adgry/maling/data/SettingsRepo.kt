@@ -1,16 +1,26 @@
 package cn.adgry.maling.data
 
 import android.content.Context
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import cn.adgry.maling.util.DebugLog
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
 
-private val Context.dataStore by preferencesDataStore(name = "maling_settings")
+private val Context.dataStore by preferencesDataStore(
+    name = "maling_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { ex ->
+        DebugLog.w("SettingsRepo", "DataStore 文件损坏，已自动重置为空配置", ex)
+        emptyPreferences()
+    },
+)
 
 class SettingsRepo(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -19,11 +29,20 @@ class SettingsRepo(private val context: Context) {
     @Volatile
     private var lastBackedUpCorruptHash: Int? = null
 
-    val settings: Flow<AppSettings> = context.dataStore.data.map { p ->
-        p[key]?.let { decodeWithBackup(it) } ?: AppSettings()
-    }
+    val settings: Flow<AppSettings> = context.dataStore.data
+        .catch { e ->
+            if (e is IOException) {
+                DebugLog.w("SettingsRepo", "读取 DataStore 发生 IO 异常，回退默认设置", e)
+                emit(emptyPreferences())
+            } else {
+                throw e
+            }
+        }
+        .map { p ->
+            p[key]?.let { decodeWithBackup(it) } ?: AppSettings()
+        }
 
-    private fun decodeWithBackup(raw: String): AppSettings {
+    private fun decodeWithBackupOrNull(raw: String): AppSettings? {
         val parsed = runCatching { json.decodeFromString<AppSettings>(raw) }
         parsed.onSuccess {
             lastBackedUpCorruptHash = null
@@ -35,8 +54,11 @@ class SettingsRepo(private val context: Context) {
             lastBackedUpCorruptHash = rawHash
             backupCorruptSettings(raw, context.filesDir, err)
         }
-        return AppSettings()
+        return null
     }
+
+    private fun decodeWithBackup(raw: String): AppSettings =
+        decodeWithBackupOrNull(raw) ?: AppSettings()
 
     /** 一次性迁移：旧审批模式（SharedPreferences）与 toolPerms 转为 permissionDefault / toolPermissions */
     suspend fun migratePermissionsIfNeeded() {
@@ -92,13 +114,24 @@ class SettingsRepo(private val context: Context) {
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         context.dataStore.edit { p ->
-            val cur = p[key]?.let { decodeWithBackup(it) } ?: AppSettings()
-            p[key] = json.encodeToString(AppSettings.serializer(), transform(cur))
+            val existing = p[key]
+            val decoded = existing?.let { decodeWithBackupOrNull(it) }
+            val cur = decoded ?: AppSettings()
+            val next = transform(cur)
+            if (shouldSkipWrite(existing, decoded, next)) return@edit
+            p[key] = json.encodeToString(AppSettings.serializer(), next)
         }
     }
 
     companion object {
         private val defaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        /** 若 DataStore 已有有效设置且 transform 未做任何变更，则跳过无意义落盘与重组 */
+        internal fun shouldSkipWrite(
+            existingRaw: String?,
+            decoded: AppSettings?,
+            next: AppSettings,
+        ): Boolean = existingRaw != null && decoded != null && next == decoded
 
         /** 解码设置 JSON；若损坏则先备份为 settings.corrupt.<ts>.json 再回退默认值 */
         internal fun decodeOrRecover(

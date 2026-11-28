@@ -78,6 +78,7 @@ import cn.adgry.maling.ui.screens.TerminalScreen
 import cn.adgry.maling.ui.screens.WorkspaceScreen
 import cn.adgry.maling.util.DebugLog
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector)
 
@@ -129,12 +130,12 @@ fun AppRoot(vm: AppViewModel) {
     }
 
     LaunchedEffect(Unit) {
-        vm.toast.collectLatest { msg ->
-            if (msg != null) {
-                vm.toast.value = null
-                snackbar.currentSnackbarData?.dismiss()
-                snackbar.showSnackbar(message = msg, duration = SnackbarDuration.Short)
-            }
+        // Filter out the reset `null` emission so clearing `vm.toast.value = null` never
+        // self-cancels `collectLatest` and aborts `snackbar.showSnackbar(...)` (#206 P0 #1).
+        vm.toast.filterNotNull().collectLatest { msg ->
+            vm.toast.value = null
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(message = msg, duration = SnackbarDuration.Short)
         }
     }
 

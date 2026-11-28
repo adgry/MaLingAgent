@@ -43,6 +43,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,7 +99,8 @@ fun ContextInspectorSheet(
         session.messages.any { it.id == session.contextBoundaryMsgId }
     val hasConversationMessages = session.messages.any { it.role != "system" }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -159,6 +161,7 @@ fun ContextInspectorSheet(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             text = "$usedStr / $capStr ($pctStr)",
@@ -174,6 +177,8 @@ fun ContextInspectorSheet(
                             text = "有效消息 ${report.activeMessageCount} 条",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
 
@@ -379,7 +384,7 @@ fun ContextInspectorSheet(
                                                 Box(
                                                     contentAlignment = Alignment.Center,
                                                     modifier = Modifier
-                                                        .size(28.dp)
+                                                        .size(36.dp)
                                                         .clip(CircleShape)
                                                         .clickable { onRemovePinnedFile(rel) },
                                                 ) {

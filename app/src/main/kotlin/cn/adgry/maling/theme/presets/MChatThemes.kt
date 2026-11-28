@@ -143,11 +143,11 @@ private fun mchatTheme(
     )
 }
 
-val MiyouOrangeTheme = mchatTheme("miyou", "米柚橙", Color(0xFFFF7E00), Color(0xFFFFFFFF), Color(0xFFFF9B3D), Color(0xFF3B1A00))
+val MiyouOrangeTheme = mchatTheme("miyou", "米柚橙", Color(0xFFBD5300), Color(0xFFFFFFFF), Color(0xFFFF9B3D), Color(0xFF3B1A00))
 val PureWhiteTheme = mchatTheme("purewhite", "纯白", Color(0xFF111113), Color(0xFFFFFFFF), Color(0xFFFFFFFF), Color(0xFF111113))
 val ClassicGreenTheme = mchatTheme("green", "经典绿", Color(0xFF006E2A), Color(0xFFFFFFFF), Color(0xFF5CDB78), Color(0xFF003913))
 val ClassicPurpleTheme = mchatTheme("purple", "经典紫", Color(0xFF6650A4), Color(0xFFFFFFFF), Color(0xFFD0BCFF), Color(0xFF381E72))
-val MikuGreenTheme = mchatTheme("miku", "初音绿", Color(0xFF199B93), Color(0xFFFFFFFF), Color(0xFF4CD6CC), Color(0xFF003734))
+val MikuGreenTheme = mchatTheme("miku", "初音绿", Color(0xFF0F7A73), Color(0xFFFFFFFF), Color(0xFF4CD6CC), Color(0xFF003734))
 val TetoRedTheme = mchatTheme("teto", "重音红", Color(0xFFD93A49), Color(0xFFFFFFFF), Color(0xFFFF8A93), Color(0xFF5C0A15))
 val DeepBlueTheme = mchatTheme("deepblue", "深空蓝", Color(0xFF0B57D0), Color(0xFFFFFFFF), Color(0xFFA8C7FA), Color(0xFF062E6F))
 val SilenceGreenTheme = mchatTheme("silence", "静默绿", Color(0xFF3D7D87), Color(0xFFFFFFFF), Color(0xFF8FCED0), Color(0xFF00363A))

@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -24,7 +25,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.atomic.AtomicLong
 
 /** MCP 客户端（Streamable HTTP 2025-03-26 协议 + HTTP/SSE 传输，支持代理与并发安全） */
@@ -88,18 +91,59 @@ object McpClient {
         return pathOnly.endsWith("/sse", ignoreCase = true)
     }
 
-    /** 将 SSE 返回的相对/绝对 endpoint 解析为合法绝对 URL（基于服务器基础 URL） */
+    internal const val MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024 // 4 MB
+    private const val MAX_SSE_HANDSHAKE_LINES = 512
+
+    /**
+     * Wave 14 (#205 P0 #2)：将 SSE 返回的相对/绝对 endpoint 解析为合法同源绝对 URL。
+     * 严格校验 `scheme`、`host`、`port`（及 userinfo）与服务器基础 URL 完全一致，
+     * 阻断跨域 SSRF、协议相对 `//attacker/...` 跳转、凭证外泄与 HTTPS -> HTTP 降级。
+     */
     internal fun resolveEndpointUrl(baseUrl: String, endpoint: String): String {
-        val ep = endpoint.trim()
-        if (ep.startsWith("http://", ignoreCase = true) || ep.startsWith("https://", ignoreCase = true)) {
-            return ep
-        }
         val base = baseUrl.trim().toHttpUrlOrNull()
-        if (base != null) {
-            base.resolve(ep)?.let { return it.toString() }
+            ?: throw IOException("无效的 MCP 服务器地址")
+        val ep = endpoint.trim()
+        if (ep.isEmpty() || ep.any { it == '\r' || it == '\n' || it == '\u0000' }) {
+            throw SecurityException("SSE 返回的端点地址非法")
         }
-        val fallbackBase = baseUrl.trim().substringBefore("?").substringBefore("/sse").trimEnd('/')
-        return fallbackBase + if (ep.startsWith("/")) ep else "/$ep"
+        val resolved = base.resolve(ep)
+            ?: throw SecurityException("SSE 返回的端点地址无法解析")
+        val sameOrigin = resolved.scheme.equals(base.scheme, ignoreCase = true) &&
+            resolved.host.equals(base.host, ignoreCase = true) &&
+            resolved.port == base.port &&
+            resolved.username == base.username &&
+            resolved.password == base.password
+        if (!sameOrigin) {
+            throw SecurityException(
+                "拒绝跨域或协议降级的 MCP SSE 端点（仅允许同源 ${base.scheme}://${base.host}:${base.port}）",
+            )
+        }
+        return resolved.toString()
+    }
+
+    /** Wave 14 (#205 P1 #5)：有界且可中断/可取消的 UTF-8 响应体读取，防止超大响应触发 OOM */
+    internal fun readBoundedUtf8(
+        input: InputStream,
+        maxBytes: Int = MAX_HTTP_BODY_BYTES,
+        checkActive: () -> Unit = {},
+    ): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            checkActive()
+            if (Thread.currentThread().isInterrupted) {
+                throw CancellationException("MCP 响应读取已中断")
+            }
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IOException("MCP 响应体积超过安全上限（最大 ${maxBytes / (1024 * 1024)}MB）")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     private suspend fun post(
@@ -115,12 +159,33 @@ object McpClient {
             .applyCustomHeaders(extraHeaders)
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
-        return testClient(proxyUrl).newCall(req).await().use { resp ->
-            HttpResult(
-                code = resp.code,
-                body = resp.body?.string() ?: "",
-                sessionId = resp.header("Mcp-Session-Id")?.takeIf { it.isNotBlank() },
-            )
+        val call = testClient(proxyUrl).newCall(req)
+        return call.await().use { resp ->
+            val cancelHandle = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    runCatching { call.cancel() }
+                    runCatching { resp.close() }
+                }
+            }
+            try {
+                val ctx = kotlin.coroutines.coroutineContext
+                val bodyText = resp.body?.byteStream()?.use { ins ->
+                    readBoundedUtf8(ins, MAX_HTTP_BODY_BYTES) {
+                        ctx.ensureActive()
+                    }
+                } ?: ""
+                HttpResult(
+                    code = resp.code,
+                    body = bodyText,
+                    sessionId = resp.header("Mcp-Session-Id")?.takeIf { it.isNotBlank() },
+                )
+            } catch (e: IOException) {
+                kotlin.coroutines.coroutineContext.ensureActive()
+                if (call.isCanceled()) throw CancellationException("MCP 请求已取消", e)
+                throw e
+            } finally {
+                cancelHandle?.dispose()
+            }
         }
     }
 
@@ -139,6 +204,146 @@ object McpClient {
         if (expectedId == null) return true
         val respId = (obj["id"] as? JsonPrimitive)?.contentOrNull ?: return false
         return respId == expectedId
+    }
+
+    /** 默认事件（未声明 `event:`）下仅接受非 JSON 的相对路径作为兼容端点，忽略心跳/通知文本 */
+    private fun isPlausibleDefaultEndpointPath(raw: String): Boolean {
+        if (raw.isEmpty() || raw.any { it.isWhitespace() }) return false
+        if (raw.startsWith("{") || raw.startsWith("[")) return false
+        if (raw.startsWith("http://", ignoreCase = true) ||
+            raw.startsWith("https://", ignoreCase = true) ||
+            raw.startsWith("//")
+        ) {
+            return false
+        }
+        return raw.startsWith("/") || raw.contains("/") || raw.contains("?")
+    }
+
+    /**
+     * Wave 14 (#205 P0 #2)：从 SSE 初始握手流中按 `event:` 类型读取并同源校验消息端点：
+     * - 仅接受 `event: endpoint` 的 `data:`，或在无 `event:` 头（默认事件）时的非 JSON 相对路径；
+     * - 自动忽略 `: heartbeat` 注释、`event: ping` / `event: message` 等无关事件；
+     * - 空行重置当前 `event:`，防止前序事件类型串扰。
+     */
+    internal fun readSseEndpointFromReader(
+        baseUrl: String,
+        reader: BufferedReader,
+        checkActive: () -> Unit = {},
+    ): String {
+        var currentEvent: String? = null
+        var linesRead = 0
+        while (true) {
+            checkActive()
+            if (Thread.currentThread().isInterrupted) {
+                throw CancellationException("SSE 端点握手已中断")
+            }
+            val rawLine = try {
+                reader.readLine()
+            } catch (e: IOException) {
+                checkActive()
+                throw e
+            } ?: throw IOException("SSE 流关闭（未收到端点）")
+            linesRead++
+            if (linesRead > MAX_SSE_HANDSHAKE_LINES) {
+                throw IOException("SSE 握手超限（未收到有效 endpoint 事件）")
+            }
+            val line = rawLine.trimEnd('\r')
+            if (line.isEmpty()) {
+                currentEvent = null
+                continue
+            }
+            if (line.startsWith(":")) continue
+            val trimmed = line.trimStart()
+            when {
+                trimmed.startsWith("event:") -> {
+                    currentEvent = trimmed.removePrefix("event:").trim()
+                }
+                trimmed.startsWith("data:") -> {
+                    val rawEndpoint = trimmed.removePrefix("data:").trim()
+                    if (rawEndpoint.isEmpty()) continue
+                    val accept = when {
+                        currentEvent.equals("endpoint", ignoreCase = true) -> true
+                        currentEvent == null -> isPlausibleDefaultEndpointPath(rawEndpoint)
+                        else -> false
+                    }
+                    if (accept) {
+                        return resolveEndpointUrl(baseUrl, rawEndpoint)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Wave 14 (#205 P1 #5)：从 SSE 流读取与 [expectedId] 精确匹配的 JSON-RPC 响应（支持多行 `data:` 与 4 MB 上限） */
+    internal fun readMatchingSseResponseFromReader(
+        reader: BufferedReader,
+        expectedId: String?,
+        maxEventBytes: Int = MAX_HTTP_BODY_BYTES,
+        checkActive: () -> Unit = {},
+    ): JsonObject {
+        val dataLines = mutableListOf<String>()
+        var eventBytes = 0
+
+        fun tryMatchAccumulated(): JsonObject? {
+            if (dataLines.isEmpty()) return null
+            val combined = dataLines.joinToString("\n").trim()
+            if (combined.isEmpty() || combined == "[DONE]") return null
+            val parsed = runCatching { json.parseToJsonElement(combined) }.getOrNull()
+            if (parsed != null) {
+                return matchJsonElement(parsed, expectedId)
+            }
+            for (single in dataLines) {
+                val el = runCatching { json.parseToJsonElement(single.trim()) }.getOrNull() ?: continue
+                matchJsonElement(el, expectedId)?.let { return it }
+            }
+            return null
+        }
+
+        while (true) {
+            checkActive()
+            if (Thread.currentThread().isInterrupted) {
+                throw CancellationException("SSE 响应读取已中断")
+            }
+            val rawLine = try {
+                reader.readLine()
+            } catch (e: IOException) {
+                checkActive()
+                throw e
+            } ?: run {
+                tryMatchAccumulated()?.let { return it }
+                throw IOException("SSE 流关闭（等待响应）")
+            }
+            val line = rawLine.trimEnd('\r')
+            if (line.isEmpty()) {
+                val matched = tryMatchAccumulated()
+                dataLines.clear()
+                eventBytes = 0
+                if (matched != null) return matched
+                continue
+            }
+            if (line.startsWith(":")) continue
+            val trimmed = line.trimStart()
+            if (trimmed.startsWith("data:")) {
+                val afterPrefix = trimmed.removePrefix("data:")
+                val value = if (afterPrefix.startsWith(" ")) afterPrefix.substring(1) else afterPrefix
+                eventBytes += value.length + 1
+                if (eventBytes > maxEventBytes) {
+                    throw IOException("SSE 单条事件体积超过安全上限（最大 ${maxEventBytes / (1024 * 1024)}MB）")
+                }
+                dataLines.add(value)
+                // 兼容单行 JSON 响应且服务端未紧跟空行的场景
+                if (dataLines.size == 1 && value.trimStart().startsWith("{")) {
+                    val el = runCatching { json.parseToJsonElement(value.trim()) }.getOrNull()
+                    if (el != null) {
+                        val matched = matchJsonElement(el, expectedId)
+                        if (matched != null) return matched
+                        // 合法 JSON 但属于不匹配的通知，提前清空避免与后续无空行事件粘连
+                        dataLines.clear()
+                        eventBytes = 0
+                    }
+                }
+            }
+        }
     }
 
     /** 建立或复用 SSE 会话（调用方须已持有 serverLock(cfg.id)） */
@@ -177,25 +382,11 @@ object McpClient {
                     }
                 }
                 try {
-                    var established: SseSession? = null
-                    while (established == null) {
-                        kotlin.coroutines.coroutineContext.ensureActive()
-                        val line = try {
-                            reader.readLine()
-                        } catch (e: IOException) {
-                            kotlin.coroutines.coroutineContext.ensureActive()
-                            throw e
-                        } ?: throw IOException("SSE 流关闭（未收到端点）")
-                        val l = line.trim()
-                        if (l.startsWith("data:")) {
-                            val rawEndpoint = l.removePrefix("data:").trim()
-                            if (rawEndpoint.isNotEmpty()) {
-                                val absEndpoint = resolveEndpointUrl(cfg.url, rawEndpoint)
-                                established = SseSession(call, resp, reader, absEndpoint, proxyUrl)
-                            }
-                        }
+                    val ctx = kotlin.coroutines.coroutineContext
+                    val absEndpoint = readSseEndpointFromReader(cfg.url, reader) {
+                        ctx.ensureActive()
                     }
-                    established
+                    SseSession(call, resp, reader, absEndpoint, proxyUrl)
                 } finally {
                     cancelHandle?.dispose()
                 }
@@ -237,27 +428,10 @@ object McpClient {
                     }
                 }
                 try {
-                    var found: JsonObject? = null
-                    while (found == null) {
-                        kotlin.coroutines.coroutineContext.ensureActive()
-                        val line = try {
-                            session.reader.readLine()
-                        } catch (e: IOException) {
-                            kotlin.coroutines.coroutineContext.ensureActive()
-                            throw e
-                        } ?: throw IOException("SSE 流关闭（等待响应）")
-                        val l = line.trim()
-                        if (l.startsWith("data:")) {
-                            val payload = l.removePrefix("data:").trim()
-                            if (payload.startsWith("{")) {
-                                val obj = runCatching { json.parseToJsonElement(payload) as? JsonObject }.getOrNull()
-                                if (obj != null && isMatchingJsonRpcResponse(expectedId, obj)) {
-                                    found = obj
-                                }
-                            }
-                        }
+                    val ctx = kotlin.coroutines.coroutineContext
+                    readMatchingSseResponseFromReader(session.reader, expectedId) {
+                        ctx.ensureActive()
                     }
-                    found
                 } finally {
                     cancelHandle?.dispose()
                 }
@@ -313,26 +487,72 @@ object McpClient {
         toClose.forEach { it.close() }
     }
 
-    /** 从响应提取 JSON（兼容纯 JSON 与 SSE data: 行） */
-    private fun extractJson(raw: String): JsonObject? {
-        raw.lineSequence().forEach { line ->
-            val trimmed = line.trim()
-            if (trimmed.startsWith("data:")) {
-                val l = trimmed.removePrefix("data:").trim()
-                if (l.startsWith("{")) {
-                    runCatching { json.parseToJsonElement(l) as? JsonObject }.getOrNull()?.let { return it }
-                }
+    private fun matchJsonElement(el: JsonElement, expectedId: String?): JsonObject? = when (el) {
+        is JsonObject -> el.takeIf { isMatchingJsonRpcResponse(expectedId, it) }
+        is JsonArray -> el.asSequence()
+            .mapNotNull { it as? JsonObject }
+            .firstOrNull { isMatchingJsonRpcResponse(expectedId, it) }
+        else -> null
+    }
+
+    /**
+     * Wave 14 (#205 P1 #5)：从 Streamable HTTP 响应提取精确匹配 [expectedId] 的 JSON-RPC 响应。
+     * 兼容纯 JSON（对象或批次数组）与多行 `data:` SSE 事件流，自动跳过前置 `notifications/` 服务端通知。
+     */
+    internal fun extractJson(raw: String, expectedId: String? = null): JsonObject? {
+        val trimmedAll = raw.trim()
+        if (trimmedAll.isEmpty()) return null
+
+        var sawDataLine = false
+        val dataLines = mutableListOf<String>()
+
+        fun tryFlushEvent(): JsonObject? {
+            if (dataLines.isEmpty()) return null
+            val snapshot = dataLines.toList()
+            dataLines.clear()
+            val payload = snapshot.joinToString("\n").trim()
+            if (payload.isEmpty() || payload == "[DONE]") return null
+            val parsed = runCatching { json.parseToJsonElement(payload) }.getOrNull()
+            if (parsed != null) {
+                return matchJsonElement(parsed, expectedId)
+            }
+            // 兼容无空行连续单行 data: 事件
+            for (single in snapshot) {
+                val el = runCatching { json.parseToJsonElement(single.trim()) }.getOrNull() ?: continue
+                matchJsonElement(el, expectedId)?.let { return it }
+            }
+            return null
+        }
+
+        for (rawLine in raw.lineSequence()) {
+            val line = rawLine.trimEnd('\r')
+            if (line.isEmpty()) {
+                tryFlushEvent()?.let { return it }
+                continue
+            }
+            if (line.startsWith(":")) continue
+            val trimmedStart = line.trimStart()
+            if (trimmedStart.startsWith("data:")) {
+                sawDataLine = true
+                val afterPrefix = trimmedStart.removePrefix("data:")
+                val value = if (afterPrefix.startsWith(" ")) afterPrefix.substring(1) else afterPrefix
+                dataLines.add(value)
             }
         }
-        return runCatching { json.parseToJsonElement(raw.trim()) as? JsonObject }.getOrNull()
+        tryFlushEvent()?.let { return it }
+        if (sawDataLine) return null
+
+        val el = runCatching { json.parseToJsonElement(trimmedAll) }.getOrNull() ?: return null
+        return matchJsonElement(el, expectedId)
     }
 
     /** 初始化会话（幂等），返回 Mcp-Session-Id（若有） */
     suspend fun initialize(cfg: McpServerConfig, proxyUrl: String = ""): Result<String?> = withContext(Dispatchers.IO) {
         try {
+            val reqId = reqIdGen.getAndIncrement()
             val body = buildJsonObject {
                 put("jsonrpc", "2.0")
-                put("id", reqIdGen.getAndIncrement())
+                put("id", reqId)
                 put("method", "initialize")
                 put("params", buildJsonObject {
                     put("protocolVersion", "2025-03-26")
@@ -353,7 +573,7 @@ object McpClient {
             }
             val res = post(cfg.url, body, cfg.headers, proxyUrl)
             if (res.code !in 200..299) throw IOException("initialize HTTP ${res.code}: ${res.body.take(200)}")
-            val resp = extractJson(res.body) ?: throw IOException("响应无 JSON")
+            val resp = extractJson(res.body, expectedId = reqId.toString()) ?: throw IOException("响应无匹配 JSON")
             if (resp["error"] != null) throw IOException("initialize 错误: ${resp["error"]}")
             val sid = res.sessionId
                 ?: ((resp["result"] as? JsonObject)?.get("sessionId") as? JsonPrimitive)?.contentOrNull
@@ -391,9 +611,10 @@ object McpClient {
         proxyUrl: String = "",
     ): Result<List<McpToolInfo>> = withContext(Dispatchers.IO) {
         try {
+            val reqId = reqIdGen.getAndIncrement()
             val body = buildJsonObject {
                 put("jsonrpc", "2.0")
-                put("id", reqIdGen.getAndIncrement())
+                put("id", reqId)
                 put("method", "tools/list")
             }
             if (isSseProtocol(cfg)) {
@@ -411,7 +632,7 @@ object McpClient {
             }
             val res = post(cfg.url, body, headers, proxyUrl)
             if (res.code !in 200..299) throw IOException("tools/list HTTP ${res.code}: ${res.body.take(200)}")
-            val resp = extractJson(res.body) ?: throw IOException("响应无 JSON")
+            val resp = extractJson(res.body, expectedId = reqId.toString()) ?: throw IOException("响应无匹配 JSON")
             if (resp["error"] != null) throw IOException("tools/list 错误: ${resp["error"]}")
             Result.success(parseTools(cfg, resp))
         } catch (e: CancellationException) {
@@ -446,9 +667,10 @@ object McpClient {
             put("name", toolName)
             put("arguments", runCatching { json.parseToJsonElement(argsJson) }.getOrDefault(buildJsonObject {}))
         }
+        val reqId = reqIdGen.getAndIncrement()
         val body = buildJsonObject {
             put("jsonrpc", "2.0")
-            put("id", reqIdGen.getAndIncrement())
+            put("id", reqId)
             put("method", "tools/call")
             put("params", params)
         }
@@ -473,7 +695,7 @@ object McpClient {
             }
             val res = post(cfg.url, body, headers, proxyUrl)
             if (res.code !in 200..299) return@withContext "ERROR: HTTP ${res.code} ${res.body.take(300)}"
-            val resp = extractJson(res.body) ?: return@withContext "ERROR: 响应无 JSON"
+            val resp = extractJson(res.body, expectedId = reqId.toString()) ?: return@withContext "ERROR: 响应无匹配 JSON"
             formatToolResult(resp, fallback = res.body.take(2000))
         } catch (e: CancellationException) {
             throw e
