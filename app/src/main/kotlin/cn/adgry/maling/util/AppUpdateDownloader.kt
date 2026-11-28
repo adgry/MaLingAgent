@@ -15,6 +15,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -52,6 +54,16 @@ internal object AppUpdateDownloader {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val contentRangeRegex = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+    private val chunkedTargetMutexes = ConcurrentHashMap<String, Mutex>()
+
+    private fun targetMutexFor(destFile: File): Mutex =
+        chunkedTargetMutexes.computeIfAbsent(destFile.canonicalPath) { Mutex() }
+
+    private data class ContentRangeInfo(
+        val start: Long,
+        val end: Long,
+        val total: Long?,
+    )
 
     internal data class DownloadSource(
         val id: String,
@@ -232,22 +244,26 @@ internal object AppUpdateDownloader {
                 val ttfbMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
                 when (resp.code) {
                     206 -> {
-                        val parsedTotal = parseContentRangeTotal(resp.header("Content-Range"))
-                            ?: fallbackTotalBytes
-                        val bytesRead = readUpTo(resp, maxSampleBytes)
-                        if (bytesRead <= 0L) {
+                        val cr = parseContentRange(resp.header("Content-Range"))
+                        if (cr == null || cr.start != 0L) {
                             failedRankedSource(source, fallbackTotalBytes)
                         } else {
-                            val elapsedNs = (System.nanoTime() - startNs).coerceAtLeast(1L)
-                            val throughput = ((bytesRead * 1_000_000_000.0) / elapsedNs).toLong().coerceAtLeast(1L)
-                            RankedSource(
-                                source = source,
-                                supportsRange = true,
-                                totalBytes = parsedTotal,
-                                ttfbMs = ttfbMs,
-                                throughputBytesPerSec = throughput,
-                                probeSucceeded = true,
-                            )
+                            val parsedTotal = cr.total ?: fallbackTotalBytes
+                            val bytesRead = readUpTo(resp, maxSampleBytes)
+                            if (bytesRead <= 0L) {
+                                failedRankedSource(source, fallbackTotalBytes)
+                            } else {
+                                val elapsedNs = (System.nanoTime() - startNs).coerceAtLeast(1L)
+                                val throughput = ((bytesRead * 1_000_000_000.0) / elapsedNs).toLong().coerceAtLeast(1L)
+                                RankedSource(
+                                    source = source,
+                                    supportsRange = true,
+                                    totalBytes = parsedTotal,
+                                    ttfbMs = ttfbMs,
+                                    throughputBytesPerSec = throughput,
+                                    probeSucceeded = true,
+                                )
+                            }
                         }
                     }
 
@@ -320,6 +336,7 @@ internal object AppUpdateDownloader {
         maxConsecutiveChunkFailures: Int = DEFAULT_MAX_CONSECUTIVE_CHUNK_FAILURES,
         probeTimeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS,
         progressIntervalMs: Long = DEFAULT_PROGRESS_INTERVAL_MS,
+        nowMs: Long = System.currentTimeMillis(),
         onProgress: suspend (AppUpdate.DownloadProgress) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         if (candidateSources.isEmpty()) {
@@ -339,6 +356,7 @@ internal object AppUpdateDownloader {
         val partFile = File(updatesDir, "$safeName.part")
         val metaFile = File(updatesDir, "$safeName.meta.json")
         val metaTmpFile = File(updatesDir, "$safeName.meta.json.tmp")
+        val targetMutex = targetMutexFor(destFile)
 
         var singleTempFile: File? = null
         var completed = false
@@ -351,6 +369,7 @@ internal object AppUpdateDownloader {
                 activePartName = partFile.name,
                 activeMetaName = metaFile.name,
                 activeMetaTmpName = metaTmpFile.name,
+                nowMs = nowMs,
             )
 
             // 单源且已知体积小于分片阈值时跳过额外探测请求，直接进入单流下载
@@ -389,58 +408,145 @@ internal object AppUpdateDownloader {
                 )
             }
 
-            val topSource = rankedSources.first()
-            val effectiveTotalBytes = topSource.totalBytes.takeIf { it > 0L } ?: info.apkSizeBytes
-            val useChunked = topSource.supportsRange && chunkSize > 0L && effectiveTotalBytes >= chunkSize
+            val effectiveTotalBytes = rankedSources.firstOrNull { it.supportsRange && it.totalBytes > 0L }?.totalBytes
+                ?: rankedSources.firstOrNull { it.totalBytes > 0L }?.totalBytes
+                ?: info.apkSizeBytes
+            val hasRangeSource = rankedSources.any { it.supportsRange }
+            val useChunked = hasRangeSource && chunkSize > 0L && effectiveTotalBytes >= chunkSize
 
-            val readyPartFile: File
-            val activeLabel: String
-            val activeConcurrency: Int
-            var usedChunkedMode = false
+            val shaCandidates = rankedSources
+                .mapNotNull { it.source.sha256Url?.takeIf(String::isNotBlank) }
+                .distinct()
+                .ifEmpty {
+                    info.sha256Url?.takeIf(String::isNotBlank)?.let { listOf(it) }.orEmpty()
+                }
 
-            if (useChunked) {
-                val chunkedOutcome = downloadChunkedWithFailover(
-                    rankedSources = rankedSources,
-                    info = info,
-                    safeName = safeName,
-                    partFile = partFile,
-                    metaFile = metaFile,
-                    metaTmpFile = metaTmpFile,
-                    totalBytes = effectiveTotalBytes,
-                    client = client,
-                    userAgentVersion = userAgentVersion,
-                    chunkSize = chunkSize,
-                    concurrency = concurrency.coerceAtLeast(1),
-                    bufferSize = bufferSize.coerceAtLeast(16 * 1024),
-                    lowSpeedWindowMs = lowSpeedWindowMs,
-                    minSpeedBytesPerSec = minSpeedBytesPerSec,
-                    maxConsecutiveChunkFailures = maxConsecutiveChunkFailures.coerceAtLeast(1),
-                    progressIntervalMs = progressIntervalMs,
-                    onProgress = onProgress,
+            suspend fun verifyAndCommit(
+                readyPartFile: File,
+                activeLabel: String,
+                activeConcurrency: Int,
+                usedChunkedMode: Boolean,
+                holdsTargetMutex: Boolean,
+            ): File {
+                if (shaCandidates.isNotEmpty()) {
+                    val finalSize = readyPartFile.length().takeIf { it > 0L } ?: effectiveTotalBytes
+                    onProgress(
+                        AppUpdate.DownloadProgress(
+                            percent = 99,
+                            downloadedBytes = finalSize,
+                            totalBytes = finalSize,
+                            speedBytesPerSec = 0L,
+                            sourceLabel = activeLabel,
+                            concurrency = activeConcurrency,
+                            phase = "校验 SHA-256…",
+                        ),
+                    )
+                    val shaText = fetchSha256Text(shaCandidates, client, userAgentVersion)
+                    val expectedHex = AppUpdate.parseSha256Text(shaText)
+                        ?: throw IllegalStateException("SHA-256 校验文件格式无效")
+                    if (!AppUpdate.verifySha256(readyPartFile, expectedHex)) {
+                        // 校验失败必须清理损坏文件与断点元数据
+                        partFile.delete()
+                        metaFile.delete()
+                        metaTmpFile.delete()
+                        singleTempFile?.delete()
+                        throw SecurityException("安装包 SHA-256 校验失败，已删除损坏文件")
+                    }
+                }
+
+                if (destFile.exists()) destFile.delete()
+                if (!readyPartFile.renameTo(destFile)) {
+                    wroteDest = true
+                    readyPartFile.copyTo(destFile, overwrite = true)
+                    readyPartFile.delete()
+                }
+                if (usedChunkedMode) {
+                    metaFile.delete()
+                    metaTmpFile.delete()
+                } else if (holdsTargetMutex) {
+                    partFile.delete()
+                    metaFile.delete()
+                    metaTmpFile.delete()
+                } else if (targetMutex.tryLock()) {
+                    // 若此前存在残余分片缓存但本次走单流完成了，在不干扰在途分片任务的前提下顺带清理
+                    try {
+                        partFile.delete()
+                        metaFile.delete()
+                        metaTmpFile.delete()
+                    } finally {
+                        targetMutex.unlock()
+                    }
+                }
+                completed = true
+                val finalBytes = destFile.length().takeIf { it > 0L } ?: effectiveTotalBytes
+                onProgress(
+                    AppUpdate.DownloadProgress(
+                        percent = 100,
+                        downloadedBytes = finalBytes,
+                        totalBytes = finalBytes,
+                        speedBytesPerSec = 0L,
+                        sourceLabel = activeLabel,
+                        concurrency = activeConcurrency,
+                        phase = "下载完成",
+                    ),
                 )
-                if (chunkedOutcome.fallbackSingleFromIndex != null) {
-                    val temp = File.createTempFile("$safeName.", ".part", updatesDir)
-                    singleTempFile = temp
-                    val singleRes = downloadSingleStreamWithFailover(
-                        rankedSources = rankedSources.drop(chunkedOutcome.fallbackSingleFromIndex),
-                        targetFile = temp,
-                        fallbackSize = effectiveTotalBytes,
+                return destFile
+            }
+
+            val committed = if (useChunked) {
+                // 串行化同一目标文件的分片读写与清理，防止快速取消后立即切源重启时竞态破坏 .part / .meta.json
+                targetMutex.withLock {
+                    val chunkedOutcome = downloadChunkedWithFailover(
+                        rankedSources = rankedSources,
+                        info = info,
+                        safeName = safeName,
+                        partFile = partFile,
+                        metaFile = metaFile,
+                        metaTmpFile = metaTmpFile,
+                        totalBytes = effectiveTotalBytes,
                         client = client,
                         userAgentVersion = userAgentVersion,
+                        chunkSize = chunkSize,
+                        concurrency = concurrency.coerceAtLeast(1),
                         bufferSize = bufferSize.coerceAtLeast(16 * 1024),
                         lowSpeedWindowMs = lowSpeedWindowMs,
                         minSpeedBytesPerSec = minSpeedBytesPerSec,
+                        maxConsecutiveChunkFailures = maxConsecutiveChunkFailures.coerceAtLeast(1),
                         progressIntervalMs = progressIntervalMs,
+                        nowMs = nowMs,
                         onProgress = onProgress,
                     )
-                    readyPartFile = temp
-                    activeLabel = singleRes.label
-                    activeConcurrency = 1
-                } else {
-                    usedChunkedMode = true
-                    readyPartFile = partFile
-                    activeLabel = chunkedOutcome.sourceLabel
-                    activeConcurrency = chunkedOutcome.concurrency
+                    if (chunkedOutcome.fallbackSingleSources != null) {
+                        val temp = File.createTempFile("$safeName.", ".part", updatesDir)
+                        singleTempFile = temp
+                        val singleRes = downloadSingleStreamWithFailover(
+                            rankedSources = chunkedOutcome.fallbackSingleSources,
+                            targetFile = temp,
+                            fallbackSize = effectiveTotalBytes,
+                            client = client,
+                            userAgentVersion = userAgentVersion,
+                            bufferSize = bufferSize.coerceAtLeast(16 * 1024),
+                            lowSpeedWindowMs = lowSpeedWindowMs,
+                            minSpeedBytesPerSec = minSpeedBytesPerSec,
+                            progressIntervalMs = progressIntervalMs,
+                            onProgress = onProgress,
+                        )
+                        verifyAndCommit(
+                            readyPartFile = temp,
+                            activeLabel = singleRes.label,
+                            activeConcurrency = 1,
+                            usedChunkedMode = false,
+                            holdsTargetMutex = true,
+                        )
+                    } else {
+                        verifyAndCommit(
+                            readyPartFile = partFile,
+                            activeLabel = chunkedOutcome.sourceLabel,
+                            activeConcurrency = chunkedOutcome.concurrency,
+                            usedChunkedMode = true,
+                            holdsTargetMutex = true,
+                        )
+                    }
                 }
             } else {
                 val temp = File.createTempFile("$safeName.", ".part", updatesDir)
@@ -457,73 +563,15 @@ internal object AppUpdateDownloader {
                     progressIntervalMs = progressIntervalMs,
                     onProgress = onProgress,
                 )
-                readyPartFile = temp
-                activeLabel = singleRes.label
-                activeConcurrency = 1
-            }
-
-            // SHA-256 校验（按竞速后的源顺序拉取 .sha256）
-            val shaCandidates = rankedSources
-                .mapNotNull { it.source.sha256Url?.takeIf(String::isNotBlank) }
-                .distinct()
-                .ifEmpty {
-                    info.sha256Url?.takeIf(String::isNotBlank)?.let { listOf(it) }.orEmpty()
-                }
-            if (shaCandidates.isNotEmpty()) {
-                val finalSize = readyPartFile.length().takeIf { it > 0L } ?: effectiveTotalBytes
-                onProgress(
-                    AppUpdate.DownloadProgress(
-                        percent = 99,
-                        downloadedBytes = finalSize,
-                        totalBytes = finalSize,
-                        speedBytesPerSec = 0L,
-                        sourceLabel = activeLabel,
-                        concurrency = activeConcurrency,
-                        phase = "校验 SHA-256…",
-                    ),
+                verifyAndCommit(
+                    readyPartFile = temp,
+                    activeLabel = singleRes.label,
+                    activeConcurrency = 1,
+                    usedChunkedMode = false,
+                    holdsTargetMutex = false,
                 )
-                val shaText = fetchSha256Text(shaCandidates, client, userAgentVersion)
-                val expectedHex = AppUpdate.parseSha256Text(shaText)
-                    ?: throw IllegalStateException("SHA-256 校验文件格式无效")
-                if (!AppUpdate.verifySha256(readyPartFile, expectedHex)) {
-                    // 校验失败必须清理损坏文件与断点元数据
-                    partFile.delete()
-                    metaFile.delete()
-                    metaTmpFile.delete()
-                    singleTempFile?.delete()
-                    throw SecurityException("安装包 SHA-256 校验失败，已删除损坏文件")
-                }
             }
-
-            if (destFile.exists()) destFile.delete()
-            if (!readyPartFile.renameTo(destFile)) {
-                wroteDest = true
-                readyPartFile.copyTo(destFile, overwrite = true)
-                readyPartFile.delete()
-            }
-            if (usedChunkedMode) {
-                metaFile.delete()
-                metaTmpFile.delete()
-            } else {
-                // 若此前存在残余分片缓存但本次走单流完成了，顺带清理
-                partFile.delete()
-                metaFile.delete()
-                metaTmpFile.delete()
-            }
-            completed = true
-            val finalBytes = destFile.length().takeIf { it > 0L } ?: effectiveTotalBytes
-            onProgress(
-                AppUpdate.DownloadProgress(
-                    percent = 100,
-                    downloadedBytes = finalBytes,
-                    totalBytes = finalBytes,
-                    speedBytesPerSec = 0L,
-                    sourceLabel = activeLabel,
-                    concurrency = activeConcurrency,
-                    phase = "下载完成",
-                ),
-            )
-            Result.success(destFile)
+            Result.success(committed)
         } catch (e: CancellationException) {
             throw e
         } catch (e: InterruptedIOException) {
@@ -548,7 +596,7 @@ internal object AppUpdateDownloader {
     private data class ChunkedResult(
         val sourceLabel: String = "",
         val concurrency: Int = 1,
-        val fallbackSingleFromIndex: Int? = null,
+        val fallbackSingleSources: List<RankedSource>? = null,
     )
 
     private suspend fun downloadChunkedWithFailover(
@@ -568,6 +616,7 @@ internal object AppUpdateDownloader {
         minSpeedBytesPerSec: Long,
         maxConsecutiveChunkFailures: Int,
         progressIntervalMs: Long,
+        nowMs: Long,
         onProgress: suspend (AppUpdate.DownloadProgress) -> Unit,
     ): ChunkedResult {
         val totalChunks = ((totalBytes + chunkSize - 1L) / chunkSize).toInt()
@@ -581,6 +630,7 @@ internal object AppUpdateDownloader {
             totalBytes = totalBytes,
             chunkSize = chunkSize,
             totalChunks = totalChunks,
+            nowMs = nowMs,
         ) ?: run {
             partFile.delete()
             metaFile.delete()
@@ -592,17 +642,21 @@ internal object AppUpdateDownloader {
                 totalBytes = totalBytes,
                 chunkSize = chunkSize,
                 completedChunks = emptySet(),
-                updatedAtMs = System.currentTimeMillis(),
+                updatedAtMs = nowMs,
             ).also { persistMetaAtomic(metaFile, metaTmpFile, it) }
         }
 
         val completedSet = currentMeta.completedChunks.toMutableSet()
         val completedBytes = AtomicLong(completedSet.sumOf { chunkLength(it, totalBytes, chunkSize) })
+        val rangeSources = rankedSources.filter { it.supportsRange }
+        val nonRangeSources = rankedSources.filter { !it.supportsRange }
+        val singleFallbackFromRange = mutableListOf<RankedSource>()
+
         var lastSourceError: Throwable? = null
-        var lastUsedLabel = rankedSources.first().source.label
+        var lastUsedLabel = (rangeSources.firstOrNull() ?: rankedSources.first()).source.label
         var lastUsedConcurrency = minOf(concurrency, totalChunks.coerceAtLeast(1))
 
-        for ((sourceIndex, ranked) in rankedSources.withIndex()) {
+        for ((sourceIndex, ranked) in rangeSources.withIndex()) {
             coroutineContext.ensureActive()
             val pending = synchronized(metaLock) {
                 (0 until totalChunks).filter { it !in completedSet }
@@ -615,7 +669,7 @@ internal object AppUpdateDownloader {
                 logInfo("切换至备用下载源 ${ranked.source.label}，剩余 ${pending.size}/$totalChunks 个分片")
             }
 
-            val hasNextFallback = sourceIndex < rankedSources.lastIndex
+            val hasNextFallback = sourceIndex < rangeSources.lastIndex || nonRangeSources.isNotEmpty()
             val effectiveConcurrency = minOf(concurrency, pending.size).coerceAtLeast(1)
             lastUsedLabel = ranked.source.label
             lastUsedConcurrency = effectiveConcurrency
@@ -699,12 +753,14 @@ internal object AppUpdateDownloader {
                                         if (resp.code != 206) {
                                             throw IOException("分片 $chunkIdx 下载失败（HTTP ${resp.code}）")
                                         }
-                                        val contentRange = resp.header("Content-Range")
-                                        if (!contentRange.isNullOrBlank()) {
-                                            val respStart = parseContentRangeStart(contentRange)
-                                            if (respStart == null || respStart != chunkStart) {
-                                                throw IOException("服务端 Content-Range 起始偏移不匹配：$contentRange")
-                                            }
+                                        val crHeader = resp.header("Content-Range")
+                                        val cr = parseContentRange(crHeader)
+                                            ?: throw IOException("分片 $chunkIdx 缺少或无效的 Content-Range：$crHeader")
+                                        if (cr.start != chunkStart) {
+                                            throw IOException("服务端 Content-Range 起始偏移不匹配：${cr.start} != $chunkStart")
+                                        }
+                                        if (cr.total != null && cr.total != totalBytes) {
+                                            throw IOException("服务端 Content-Range 总大小不匹配：${cr.total} != $totalBytes")
                                         }
                                         val body = resp.body ?: throw IOException("分片 $chunkIdx 响应体为空")
                                         RandomAccessFile(partFile, "rw").use { raf ->
@@ -728,9 +784,8 @@ internal object AppUpdateDownloader {
                                         }
                                     }
 
+                                    coroutineContext.ensureActive()
                                     synchronized(metaLock) {
-                                        inFlightCounter.set(0L)
-                                        inFlightMap.remove(chunkIdx)
                                         if (completedSet.add(chunkIdx)) {
                                             completedBytes.addAndGet(expectedLen)
                                             val updated = currentMeta.copy(
@@ -740,6 +795,8 @@ internal object AppUpdateDownloader {
                                             currentMeta = updated
                                             persistMetaAtomic(metaFile, metaTmpFile, updated)
                                         }
+                                        inFlightCounter.set(0L)
+                                        inFlightMap.remove(chunkIdx)
                                     }
                                     consecutiveErrors.set(0)
                                 } catch (e: CancellationException) {
@@ -788,9 +845,11 @@ internal object AppUpdateDownloader {
                     continue
                 }
                 throw ce
-            } catch (_: RangeNotSupportedException) {
-                logInfo("源 ${ranked.source.label} 返回 200 非分片响应，自动降级为单流下载")
-                return ChunkedResult(fallbackSingleFromIndex = sourceIndex)
+            } catch (rns: RangeNotSupportedException) {
+                logInfo("源 ${ranked.source.label} 返回 200 非分片响应，保留已完成分片并尝试下一支持 Range 的源")
+                singleFallbackFromRange.add(ranked)
+                lastSourceError = rns
+                continue
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
                 val err = lastChunkError.get() ?: e
@@ -800,6 +859,12 @@ internal object AppUpdateDownloader {
                 }
                 throw err
             }
+        }
+
+        val fallbackSingle = (nonRangeSources + singleFallbackFromRange).distinctBy { it.source.apkUrl }
+        if (fallbackSingle.isNotEmpty()) {
+            logInfo("可用分片源已耗尽，平滑降级为单流下载（候选 ${fallbackSingle.size} 个）")
+            return ChunkedResult(fallbackSingleSources = fallbackSingle)
         }
 
         throw lastSourceError ?: IOException("安装包分片下载失败")
@@ -942,6 +1007,7 @@ internal object AppUpdateDownloader {
         val tickMs = (lowSpeedWindowMs / 6L).coerceIn(50L, progressIntervalMs.coerceAtLeast(50L))
         var lastReportMs = startMs
         var lastReportedPct = -1
+        var maxDownloadedBytes = 0L
 
         while (coroutineContext.isActive) {
             delay(tickMs)
@@ -978,7 +1044,8 @@ internal object AppUpdateDownloader {
             }
 
             val currentTotal = totalBytesProvider()
-            val dl = downloadedBytesProvider().let { if (currentTotal > 0L) it.coerceIn(0L, currentTotal) else it }
+            val rawDl = downloadedBytesProvider().let { if (currentTotal > 0L) it.coerceIn(0L, currentTotal) else it }
+            val dl = maxOf(maxDownloadedBytes, rawDl).also { maxDownloadedBytes = it }
             val pct = if (currentTotal > 0L) ((dl * 99L) / currentTotal).toInt().coerceIn(0, 99) else 0
             if ((now - lastReportMs) >= progressIntervalMs || pct != lastReportedPct) {
                 lastReportMs = now
@@ -1037,6 +1104,7 @@ internal object AppUpdateDownloader {
         totalBytes: Long,
         chunkSize: Long,
         totalChunks: Int,
+        nowMs: Long,
     ): ChunkMeta? {
         if (!partFile.isFile || !metaFile.isFile) return null
         if (partFile.length() != totalBytes) return null
@@ -1049,6 +1117,10 @@ internal object AppUpdateDownloader {
             parsed.totalBytes != totalBytes ||
             parsed.chunkSize != chunkSize
         ) {
+            return null
+        }
+        val effectiveUpdatedAtMs = if (parsed.updatedAtMs > 0L) parsed.updatedAtMs else metaFile.lastModified()
+        if (effectiveUpdatedAtMs <= 0L || (nowMs - effectiveUpdatedAtMs) > STALE_CACHE_TTL_MS) {
             return null
         }
         val validCompleted = parsed.completedChunks.filter { it in 0 until totalChunks }.toSet()
@@ -1074,8 +1146,9 @@ internal object AppUpdateDownloader {
         activePartName: String,
         activeMetaName: String,
         activeMetaTmpName: String,
+        nowMs: Long,
     ) {
-        val staleCutoffMs = System.currentTimeMillis() - STALE_CACHE_TTL_MS
+        val staleCutoffMs = nowMs - STALE_CACHE_TTL_MS
         updatesDir.listFiles()?.forEach { old ->
             if (!old.isFile) return@forEach
             val name = old.name
@@ -1100,15 +1173,15 @@ internal object AppUpdateDownloader {
         return (end - start + 1L).coerceAtLeast(0L)
     }
 
-    private fun parseContentRangeTotal(header: String?): Long? {
+    private fun parseContentRange(header: String?): ContentRangeInfo? {
         if (header.isNullOrBlank()) return null
-        val match = contentRangeRegex.find(header.trim()) ?: return null
-        return match.groupValues[3].toLongOrNull()?.takeIf { it > 0L }
-    }
-
-    private fun parseContentRangeStart(header: String): Long? {
-        val match = contentRangeRegex.find(header.trim()) ?: return null
-        return match.groupValues[1].toLongOrNull()
+        val match = contentRangeRegex.matchEntire(header.trim()) ?: return null
+        val start = match.groupValues[1].toLongOrNull() ?: return null
+        val end = match.groupValues[2].toLongOrNull() ?: return null
+        if (start > end) return null
+        val total = match.groupValues[3].toLongOrNull()?.takeIf { it > 0L }
+        if (total != null && end >= total) return null
+        return ContentRangeInfo(start = start, end = end, total = total)
     }
 
     private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L

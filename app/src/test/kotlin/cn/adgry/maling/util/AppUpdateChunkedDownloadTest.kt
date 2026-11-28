@@ -728,6 +728,442 @@ class AppUpdateChunkedDownloadTest {
         }
     }
 
+    @Test
+    fun expiredSameReleaseResumeCacheOver24HoursResetsAndRedownloadsAllChunks() = runBlocking {
+        val chunkSize = 256L * 1024L
+        val payload = ByteArray(700 * 1024) { ((it * 19 + 4) % 251).toByte() }
+        val expectedSha = sha256Hex(payload)
+        val requestedRanges = Collections.synchronizedList(mutableListOf<String>())
+
+        val executor = Executors.newCachedThreadPool()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        server.createContext("/app.apk") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range").orEmpty()
+            if (range != "bytes=0-65535") requestedRanges.add(range)
+            serveRangeOrFull(exchange, payload)
+        }
+        server.createContext("/app.apk.sha256") { exchange ->
+            val bytes = "$expectedSha  MaLingAgent-v1.2.0-arm64.apk\n".toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        val tmpDir = Files.createTempDirectory("maling_active_ttl_expiry").toFile()
+        val updatesDir = File(tmpDir, "updates").apply { mkdirs() }
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val safeName = "MaLingAgent-v1.2.0-arm64.apk"
+            val partFile = File(updatesDir, "$safeName.part")
+            val metaFile = File(updatesDir, "$safeName.meta.json")
+            val info = AppUpdate.ReleaseInfo(
+                tagName = "v1.2.0",
+                apkUrl = "$base/app.apk",
+                apkName = safeName,
+                apkSizeBytes = payload.size.toLong(),
+                sha256Url = "$base/app.apk.sha256",
+                htmlUrl = "",
+                notes = "",
+            )
+            val source = AppUpdateDownloader.DownloadSource("s1", "源1", "$base/app.apk", "$base/app.apk.sha256")
+            val nowMs = System.currentTimeMillis()
+
+            // Case 1: updatedAtMs in meta.json is older than 24h -> must expire and re-download chunk 0 & 1
+            partFile.writeBytes(ByteArray(payload.size) { 0x7F })
+            metaFile.writeText(
+                json.encodeToString(
+                    AppUpdateDownloader.ChunkMeta.serializer(),
+                    AppUpdateDownloader.ChunkMeta(
+                        tagName = "v1.2.0",
+                        apkName = safeName,
+                        totalBytes = payload.size.toLong(),
+                        chunkSize = chunkSize,
+                        completedChunks = setOf(0, 1),
+                        updatedAtMs = nowMs - 25L * 60L * 60_000L,
+                    ),
+                ),
+            )
+            val res1 = AppUpdateDownloader.downloadApkWithSources(
+                updatesDir = updatesDir,
+                info = info,
+                candidateSources = listOf(source),
+                client = OkHttpClient.Builder().build(),
+                chunkSize = chunkSize,
+                concurrency = 4,
+                nowMs = nowMs,
+                onProgress = {},
+            )
+            assertTrue("Expired updatedAtMs reset failed: ${res1.exceptionOrNull()}", res1.isSuccess)
+            assertArrayEquals(payload, res1.getOrNull()!!.readBytes())
+            assertTrue("Chunk 0 must be re-downloaded after 24h expiry", "bytes=0-${chunkSize - 1}" in requestedRanges)
+            assertTrue("Chunk 1 must be re-downloaded after 24h expiry", "bytes=$chunkSize-${chunkSize * 2 - 1}" in requestedRanges)
+
+            // Case 2: updatedAtMs == 0L falls back to metaFile.lastModified() older than 24h
+            res1.getOrNull()!!.delete()
+            requestedRanges.clear()
+            partFile.writeBytes(ByteArray(payload.size) { 0x33 })
+            metaFile.writeText(
+                json.encodeToString(
+                    AppUpdateDownloader.ChunkMeta.serializer(),
+                    AppUpdateDownloader.ChunkMeta(
+                        tagName = "v1.2.0",
+                        apkName = safeName,
+                        totalBytes = payload.size.toLong(),
+                        chunkSize = chunkSize,
+                        completedChunks = setOf(0),
+                        updatedAtMs = 0L,
+                    ),
+                ),
+            )
+            metaFile.setLastModified(nowMs - 25L * 60L * 60_000L)
+            val res2 = AppUpdateDownloader.downloadApkWithSources(
+                updatesDir = updatesDir,
+                info = info,
+                candidateSources = listOf(source),
+                client = OkHttpClient.Builder().build(),
+                chunkSize = chunkSize,
+                concurrency = 4,
+                nowMs = nowMs,
+                onProgress = {},
+            )
+            assertTrue("Expired lastModified fallback reset failed: ${res2.exceptionOrNull()}", res2.isSuccess)
+            assertArrayEquals(payload, res2.getOrNull()!!.readBytes())
+            assertTrue("Chunk 0 must be re-downloaded when metaFile.lastModified >24h", "bytes=0-${chunkSize - 1}" in requestedRanges)
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rapidCancelWithoutJoinAndImmediateRestartCompletesChunkedDownloadCleanly() = runBlocking {
+        val chunkSize = 256L * 1024L
+        val payload = ByteArray(1_200 * 1024) { ((it * 37 + 9) % 251).toByte() }
+        val expectedSha = sha256Hex(payload)
+        val allowStalled = CountDownLatch(1)
+
+        val executor = Executors.newCachedThreadPool()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        server.createContext("/slow-switch.apk") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range").orEmpty()
+            val start = parseRangeStart(range)
+            if (range != "bytes=0-65535" && start != null && start >= chunkSize) {
+                allowStalled.await(5, TimeUnit.SECONDS)
+            }
+            runCatching { serveRangeOrFull(exchange, payload) }
+        }
+        server.createContext("/fast-switch.apk") { exchange ->
+            runCatching { serveRangeOrFull(exchange, payload) }
+        }
+        server.createContext("/app.apk.sha256") { exchange ->
+            val bytes = "$expectedSha  MaLingAgent-v1.2.0-arm64.apk\n".toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        val tmpDir = Files.createTempDirectory("maling_rapid_switch_test").toFile()
+        val updatesDir = File(tmpDir, "updates")
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val safeName = "MaLingAgent-v1.2.0-arm64.apk"
+            val metaFile = File(updatesDir, "$safeName.meta.json")
+            val info = AppUpdate.ReleaseInfo(
+                tagName = "v1.2.0",
+                apkUrl = "$base/slow-switch.apk",
+                apkName = safeName,
+                apkSizeBytes = payload.size.toLong(),
+                sha256Url = "$base/app.apk.sha256",
+                htmlUrl = "",
+                notes = "",
+            )
+            val slowSrc = AppUpdateDownloader.DownloadSource("s1", "慢源", "$base/slow-switch.apk", "$base/app.apk.sha256")
+            val fastSrc = AppUpdateDownloader.DownloadSource("s2", "快源", "$base/fast-switch.apk", "$base/app.apk.sha256")
+
+            val job1 = launch(Dispatchers.IO) {
+                AppUpdateDownloader.downloadApkWithSources(
+                    updatesDir = updatesDir,
+                    info = info,
+                    candidateSources = listOf(slowSrc),
+                    client = OkHttpClient.Builder().build(),
+                    chunkSize = chunkSize,
+                    concurrency = 4,
+                    onProgress = {},
+                )
+            }
+
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (metaFile.isFile) {
+                    val saved = runCatching {
+                        json.decodeFromString(AppUpdateDownloader.ChunkMeta.serializer(), metaFile.readText())
+                    }.getOrNull()
+                    if (saved != null && saved.completedChunks.isNotEmpty()) break
+                }
+                Thread.sleep(20)
+            }
+
+            // Cancel WITHOUT waiting for job1.join() — simulate rapid UI source switch!
+            job1.cancel()
+            val res2 = AppUpdateDownloader.downloadApkWithSources(
+                updatesDir = updatesDir,
+                info = info.copy(apkUrl = "$base/fast-switch.apk"),
+                candidateSources = listOf(fastSrc),
+                client = OkHttpClient.Builder().build(),
+                chunkSize = chunkSize,
+                concurrency = 4,
+                onProgress = {},
+            )
+            allowStalled.countDown()
+            job1.join()
+
+            assertTrue("Restarted chunked download failed: ${res2.exceptionOrNull()}", res2.isSuccess)
+            val finalFile = res2.getOrNull()!!
+            assertArrayEquals(payload, finalFile.readBytes())
+            assertFalse(File(updatesDir, "$safeName.part").exists())
+            assertFalse(metaFile.exists())
+        } finally {
+            allowStalled.countDown()
+            server.stop(0)
+            executor.shutdownNow()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nonRangeTopSourceDoesNotDisableChunkedModeWhenSecondarySourceSupportsRange() = runBlocking {
+        val chunkSize = 256L * 1024L
+        val payload = ByteArray(1_200 * 1024) { ((it * 41 + 3) % 251).toByte() }
+        val expectedSha = sha256Hex(payload)
+        val rangeRequestsOnBackup = AtomicInteger(0)
+        val partialChunkRangesOnBackup = Collections.synchronizedList(mutableListOf<String>())
+
+        val executor = Executors.newCachedThreadPool()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        server.createContext("/norange-fast.apk") { exchange ->
+            // Always return 200 OK (no Range support) and fast response
+            runCatching {
+                exchange.sendResponseHeaders(200, payload.size.toLong())
+                exchange.responseBody.use { it.write(payload) }
+            }
+        }
+        server.createContext("/range-backup.apk") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range").orEmpty()
+            if (range == "bytes=0-65535") {
+                Thread.sleep(30)
+            } else if (range.startsWith("bytes=")) {
+                rangeRequestsOnBackup.incrementAndGet()
+                partialChunkRangesOnBackup.add(range)
+            }
+            serveRangeOrFull(exchange, payload)
+        }
+        server.createContext("/quirky-first.apk") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range").orEmpty()
+            if (range == "bytes=0-65535" || range == "bytes=0-${chunkSize - 1}") {
+                serveRangeOrFull(exchange, payload)
+            } else {
+                // Unexpectedly drops Range support on chunk >= 1
+                runCatching {
+                    exchange.sendResponseHeaders(200, payload.size.toLong())
+                    exchange.responseBody.use { it.write(payload) }
+                }
+            }
+        }
+        server.createContext("/app.apk.sha256") { exchange ->
+            val bytes = "$expectedSha  MaLingAgent-v1.2.0-arm64.apk\n".toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        val tmpDir = Files.createTempDirectory("maling_mixed_range_test").toFile()
+        val updatesDir = File(tmpDir, "updates")
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val info = AppUpdate.ReleaseInfo(
+                tagName = "v1.2.0",
+                apkUrl = "$base/norange-fast.apk",
+                apkName = "MaLingAgent-v1.2.0-arm64.apk",
+                apkSizeBytes = payload.size.toLong(),
+                sha256Url = "$base/app.apk.sha256",
+                htmlUrl = "",
+                notes = "",
+            )
+            // Case A: Top source returns 200 non-Range while second source supports 206 Range
+            val progressA = Collections.synchronizedList(mutableListOf<AppUpdate.DownloadProgress>())
+            val resA = AppUpdateDownloader.downloadApkWithSources(
+                updatesDir = updatesDir,
+                info = info,
+                candidateSources = listOf(
+                    AppUpdateDownloader.DownloadSource("s1", "无Range快源", "$base/norange-fast.apk", "$base/app.apk.sha256"),
+                    AppUpdateDownloader.DownloadSource("s2", "Range源", "$base/range-backup.apk", "$base/app.apk.sha256"),
+                ),
+                client = OkHttpClient.Builder().build(),
+                chunkSize = chunkSize,
+                concurrency = 4,
+                onProgress = { progressA.add(it) },
+            )
+            assertTrue("Mixed non-Range + Range download failed: ${resA.exceptionOrNull()}", resA.isSuccess)
+            assertArrayEquals(payload, resA.getOrNull()!!.readBytes())
+            assertTrue("Expected 4-way chunked download on Range-capable backup", progressA.any { it.concurrency == 4 })
+            assertTrue("Expected >= 5 Range chunk requests on backup source", rangeRequestsOnBackup.get() >= 5)
+
+            // Case B: First Range source completes chunk 0 then returns 200 on chunk 1 -> advances to second Range source preserving chunk 0
+            resA.getOrNull()!!.delete()
+            partialChunkRangesOnBackup.clear()
+            val resB = AppUpdateDownloader.downloadApkWithSources(
+                updatesDir = updatesDir,
+                info = info.copy(apkUrl = "$base/quirky-first.apk"),
+                candidateSources = listOf(
+                    AppUpdateDownloader.DownloadSource("q1", "半残Range源", "$base/quirky-first.apk", "$base/app.apk.sha256"),
+                    AppUpdateDownloader.DownloadSource("s2", "稳定Range源", "$base/range-backup.apk", "$base/app.apk.sha256"),
+                ),
+                client = OkHttpClient.Builder().build(),
+                chunkSize = chunkSize,
+                concurrency = 4,
+                onProgress = {},
+            )
+            assertTrue("Fallback between Range sources failed: ${resB.exceptionOrNull()}", resB.isSuccess)
+            assertArrayEquals(payload, resB.getOrNull()!!.readBytes())
+            assertFalse("Chunk 0 completed on q1 must not be re-requested on s2", "bytes=0-${chunkSize - 1}" in partialChunkRangesOnBackup)
+            assertTrue("Remaining chunks must complete on s2", partialChunkRangesOnBackup.isNotEmpty())
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun missingOrMismatchedContentRangeOn206TriggersValidationFailureAndFailover() = runBlocking {
+        val chunkSize = 256L * 1024L
+        val payload = ByteArray(700 * 1024) { ((it * 43 + 7) % 251).toByte() }
+        val expectedSha = sha256Hex(payload)
+
+        val executor = Executors.newCachedThreadPool()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        // Probe endpoint returning 206 with missing Content-Range (must NOT mark supportsRange=true)
+        server.createContext("/probe-missing-cr.apk") { exchange ->
+            exchange.sendResponseHeaders(206, 65536L)
+            exchange.responseBody.use { it.write(payload, 0, 65536) }
+        }
+        // Probe endpoint returning 206 with non-zero start offset (must NOT mark supportsRange=true)
+        server.createContext("/probe-bad-start.apk") { exchange ->
+            exchange.responseHeaders.add("Content-Range", "bytes 100-65635/${payload.size}")
+            exchange.sendResponseHeaders(206, 65536L)
+            exchange.responseBody.use { it.write(payload, 100, 65536) }
+        }
+        // Chunk endpoint returning valid probe 206, then 206 with mismatched total size / missing CR on chunks
+        server.createContext("/bad-chunk-cr.apk") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range").orEmpty()
+            if (range == "bytes=0-65535") {
+                serveRangeOrFull(exchange, payload)
+            } else {
+                val (start, end) = parseRangeBounds(range, payload.size.toLong())
+                val len = (end - start + 1).toInt()
+                // Mismatched total size in Content-Range!
+                exchange.responseHeaders.add("Content-Range", "bytes $start-$end/${payload.size + 12345}")
+                exchange.sendResponseHeaders(206, len.toLong())
+                exchange.responseBody.use { it.write(payload, start.toInt(), len) }
+            }
+        }
+        server.createContext("/missing-chunk-cr.apk") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range").orEmpty()
+            if (range == "bytes=0-65535") {
+                serveRangeOrFull(exchange, payload)
+            } else {
+                val (start, end) = parseRangeBounds(range, payload.size.toLong())
+                val len = (end - start + 1).toInt()
+                // Missing Content-Range header on 206!
+                exchange.sendResponseHeaders(206, len.toLong())
+                exchange.responseBody.use { it.write(payload, start.toInt(), len) }
+            }
+        }
+        server.createContext("/good.apk") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range").orEmpty()
+            if (range == "bytes=0-65535") Thread.sleep(25)
+            serveRangeOrFull(exchange, payload)
+        }
+        server.createContext("/app.apk.sha256") { exchange ->
+            val bytes = "$expectedSha  MaLingAgent-v1.2.0-arm64.apk\n".toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        val tmpDir = Files.createTempDirectory("maling_cr_validation").toFile()
+        val updatesDir = File(tmpDir, "updates")
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val probeRanked = AppUpdateDownloader.probeAndRankSources(
+                sources = listOf(
+                    AppUpdateDownloader.DownloadSource("missing", "缺CR", "$base/probe-missing-cr.apk"),
+                    AppUpdateDownloader.DownloadSource("badstart", "错起点", "$base/probe-bad-start.apk"),
+                    AppUpdateDownloader.DownloadSource("good", "正常源", "$base/good.apk"),
+                ),
+                client = OkHttpClient.Builder().build(),
+            )
+            assertEquals("good", probeRanked.first().source.id)
+            assertFalse(probeRanked.first { it.source.id == "missing" }.supportsRange)
+            assertFalse(probeRanked.first { it.source.id == "badstart" }.supportsRange)
+
+            val info = AppUpdate.ReleaseInfo(
+                tagName = "v1.2.0",
+                apkUrl = "$base/bad-chunk-cr.apk",
+                apkName = "MaLingAgent-v1.2.0-arm64.apk",
+                apkSizeBytes = payload.size.toLong(),
+                sha256Url = "$base/app.apk.sha256",
+                htmlUrl = "",
+                notes = "",
+            )
+            // Mismatched Content-Range total on chunk must fail over cleanly to good source
+            val labelsA = Collections.synchronizedSet(mutableSetOf<String>())
+            val resA = AppUpdateDownloader.downloadApkWithSources(
+                updatesDir = updatesDir,
+                info = info,
+                candidateSources = listOf(
+                    AppUpdateDownloader.DownloadSource("badtotal", "总长错源", "$base/bad-chunk-cr.apk", "$base/app.apk.sha256"),
+                    AppUpdateDownloader.DownloadSource("good", "正常源", "$base/good.apk", "$base/app.apk.sha256"),
+                ),
+                client = OkHttpClient.Builder().build(),
+                chunkSize = chunkSize,
+                concurrency = 4,
+                onProgress = { labelsA.add(it.sourceLabel) },
+            )
+            assertTrue("Expected failover on mismatched Content-Range total: ${resA.exceptionOrNull()}", resA.isSuccess)
+            assertArrayEquals(payload, resA.getOrNull()!!.readBytes())
+            assertTrue("正常源" in labelsA)
+
+            // Missing Content-Range on 206 chunk without fallback must fail cleanly
+            resA.getOrNull()!!.delete()
+            val resB = AppUpdateDownloader.downloadApkWithSources(
+                updatesDir = updatesDir,
+                info = info.copy(apkUrl = "$base/missing-chunk-cr.apk"),
+                candidateSources = listOf(
+                    AppUpdateDownloader.DownloadSource("missingcr", "缺CR源", "$base/missing-chunk-cr.apk", "$base/app.apk.sha256"),
+                ),
+                client = OkHttpClient.Builder().build(),
+                chunkSize = chunkSize,
+                concurrency = 4,
+                onProgress = {},
+            )
+            assertTrue("Expected failure when 206 chunk omits Content-Range", resB.isFailure)
+            assertTrue(
+                "Expected Content-Range error message, got: ${resB.exceptionOrNull()?.message}",
+                resB.exceptionOrNull()?.message?.contains("Content-Range") == true,
+            )
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+            tmpDir.deleteRecursively()
+        }
+    }
+
     private fun serveRangeOrFull(exchange: HttpExchange, payload: ByteArray) {
         val range = exchange.requestHeaders.getFirst("Range")
         if (range != null && range.startsWith("bytes=")) {
