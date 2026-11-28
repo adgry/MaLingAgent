@@ -64,8 +64,11 @@ object OllamaProvider {
             put("model", model)
             put("messages", messages)
             put("stream", stream)
-            if (reasoningEffort.isNotBlank()) {
-                put("think", true)
+            // Wave 11 (#161 P0 #4)：按归一化推理强度精准控制 Ollama think 字段，显式 "off" 发送 false 而非 true
+            when (normalizeReasoningEffortLevel(reasoningEffort)) {
+                "off" -> put("think", false)
+                "" -> Unit
+                else -> put("think", true)
             }
             if (temperature != null || topP != null || (maxTokens != null && maxTokens > 0)) {
                 put("options", buildJsonObject {

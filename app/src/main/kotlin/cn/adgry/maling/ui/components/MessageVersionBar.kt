@@ -86,7 +86,9 @@ fun MessageVersionBar(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.padding(horizontal = 2.dp),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .padding(horizontal = 2.dp),
             ) {
                 Text(
                     text = "${safeIndex + 1} / $totalCount",
@@ -95,6 +97,7 @@ fun MessageVersionBar(
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
+                    softWrap = false,
                 )
                 if (modelLabel.isNotBlank()) {
                     Text(
@@ -103,7 +106,9 @@ fun MessageVersionBar(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 128.dp),
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .widthIn(max = 128.dp),
                     )
                 }
             }

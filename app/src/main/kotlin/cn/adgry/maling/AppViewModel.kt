@@ -163,6 +163,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val providerHealthMap: StateFlow<Map<String, ProviderHealthResult>> = _providerHealthMap
     private val _providerHealthChecking = MutableStateFlow(false)
     val providerHealthChecking: StateFlow<Boolean> = _providerHealthChecking
+    private val _checkingProviderIds = MutableStateFlow<Set<String>>(emptySet())
+    val checkingProviderIds: StateFlow<Set<String>> = _checkingProviderIds
+    private val deletedProviderIds = ConcurrentHashMap.newKeySet<String>()
+    private val artifactSaveMutex = Mutex()
 
     private data class RegenerateBackup(
         val priorVersions: List<MessageVersion>,
@@ -172,7 +176,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     @Volatile var runningJob: Job? = null
     @Volatile private var runningSessionId: String? = null
+    private val _activeRunningSessionId = MutableStateFlow<String?>(null)
+    val activeRunningSessionId: StateFlow<String?> = _activeRunningSessionId
     val isRunning = MutableStateFlow(false)
+
+    private fun setRunningSessionId(id: String?) {
+        runningSessionId = id
+        _activeRunningSessionId.value = id
+    }
 
     // 会话写盘代数、删除集、刷新代数与打开顺序令牌（防消息/已删会话复活、Undo 竞态及冷启动新会话被覆盖）
     private val sessionGen = ConcurrentHashMap<String, Long>()
@@ -275,6 +286,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             settings.collect {
                 latestSettings = it
+                val presentIds = it.providers.mapTo(HashSet()) { p -> p.id }
+                deletedProviderIds.retainAll(presentIds)
                 // 模型能力手动覆盖灌入注册表（大小写不敏感不可变快照）
                 runCatching { ModelRegistry.setOverrides(it.modelCaps) }
             }
@@ -574,13 +587,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 if (runningJob === myJob) {
                     runningJob = null
-                    runningSessionId = null
+                    setRunningSessionId(null)
                     isRunning.value = false
                 }
             }
         }
         runningJob = myJob
-        runningSessionId = session.id
+        setRunningSessionId(session.id)
         isRunning.value = true
         myJob.start()
     }
@@ -653,7 +666,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    /** Wave 10：切换助手消息的再生历史版本（运行/对比期间静默忽略，纯版本指针变更不 bumpGen） */
+    /** Wave 10 / Wave 11 (#161 P2 #11)：切换助手消息的再生历史版本（运行/对比期间静默忽略；空闲态 bumpGen 防乱序落盘） */
     fun switchMessageVersion(messageId: String, delta: Int) {
         if (isRunning.value || arenaState.value?.isRunning == true) return
         val cur = _activeSession.value ?: return
@@ -666,10 +679,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
         _activeSession.value = updated
         updateSessionsCache(updated)
-        saveSessionBg(updated)
+        if (runningSessionId != updated.id) {
+            bumpGen(updated.id)
+            saveSessionBg(updated)
+        }
     }
 
-    /** Wave 10：删除当前激活的回复版本并切换到相邻版本（运行/对比期间静默忽略） */
+    /** Wave 10 / Wave 11 (#161 P2 #11)：删除当前激活的回复版本并切换到相邻版本（运行/对比期间静默忽略；空闲态 bumpGen 防乱序落盘） */
     fun deleteActiveMessageVersion(messageId: String) {
         if (isRunning.value || arenaState.value?.isRunning == true) return
         val cur = _activeSession.value ?: return
@@ -682,7 +698,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
         _activeSession.value = updated
         updateSessionsCache(updated)
-        saveSessionBg(updated)
+        if (runningSessionId != updated.id) {
+            bumpGen(updated.id)
+            saveSessionBg(updated)
+        }
         toast.value = "已删除当前回复版本"
     }
 
@@ -1016,7 +1035,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val isCurrentRun = runningJob === myJob
                 if (isCurrentRun) {
                     runningJob = null
-                    runningSessionId = null
+                    setRunningSessionId(null)
                     isRunning.value = false
                     _pendingApproval.value = null
                     _retryStatus.value = null
@@ -1085,26 +1104,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             )
                         }
                     }
-                    // Wave 10：再生版本挂载或 0-token 失败/取消无损恢复原回复
+                    // Wave 10 / Wave 11 (#161 P1 #8)：再生版本仅挂载至非工具调用的正文助手消息；0-token 失败/取消无损恢复原回复
                     if (regenerateBackup != null) {
                         val addedMessages = if (finalSession.messages.size > baseMessageCount) {
                             finalSession.messages.subList(baseMessageCount, finalSession.messages.size)
                         } else {
                             emptyList()
                         }
-                        val lastNewAssistant = addedMessages.lastOrNull { it.role == "assistant" }
-                        if (lastNewAssistant == null && regenerateBackup.priorTail.isNotEmpty()) {
+                        val anyNewAssistant = addedMessages.any { it.role == "assistant" }
+                        val attachTarget = addedMessages.lastOrNull {
+                            it.role == "assistant" && it.toolCalls.isEmpty() && it.content.isNotBlank()
+                        }
+                        if (!anyNewAssistant && regenerateBackup.priorTail.isNotEmpty()) {
                             finalSession = finalSession.copy(
                                 messages = finalSession.messages + regenerateBackup.priorTail,
                                 contextBoundaryMsgId = regenerateBackup.priorBoundaryMsgId ?: finalSession.contextBoundaryMsgId,
                             )
-                        } else if (lastNewAssistant != null && regenerateBackup.priorVersions.isNotEmpty()) {
+                        } else if (attachTarget != null && regenerateBackup.priorVersions.isNotEmpty()) {
                             val versioned = MessageVersionHelper.attachNewVersion(
-                                lastNewAssistant,
+                                attachTarget,
                                 regenerateBackup.priorVersions,
                             )
                             finalSession = finalSession.copy(
-                                messages = finalSession.messages.map { if (it.id == lastNewAssistant.id) versioned else it },
+                                messages = finalSession.messages.map { if (it.id == attachTarget.id) versioned else it },
                             )
                         }
                     }
@@ -1118,7 +1140,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         runningJob = myJob
-        runningSessionId = session.id
+        setRunningSessionId(session.id)
         isRunning.value = true
         myJob.start()
     }
@@ -1126,7 +1148,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun stop() {
         val job = runningJob
         runningJob = null
-        runningSessionId = null
+        setRunningSessionId(null)
         job?.cancel()
         stopArena()
         _pendingApproval.value = null
@@ -1145,7 +1167,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val job = runningJob
         val aJob = arenaJob
         runningJob = null
-        runningSessionId = null
+        setRunningSessionId(null)
         arenaJob = null
         _pendingApproval.value = null
         _retryStatus.value = null
@@ -2035,6 +2057,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ============ 提供商与设置操作 ============
     fun upsertProvider(p: ProviderConfig) {
+        deletedProviderIds.remove(p.id)
         viewModelScope.launch {
             settingsRepo.update { s ->
                 val exists = s.providers.any { it.id == p.id }
@@ -2046,9 +2069,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteProvider(id: String) {
-        _providerHealthMap.value = _providerHealthMap.value - id
+        deletedProviderIds.add(id)
+        while (true) {
+            val curMap = _providerHealthMap.value
+            if (id !in curMap) break
+            if (_providerHealthMap.compareAndSet(curMap, curMap - id)) break
+        }
         viewModelScope.launch {
-            settingsRepo.update { s -> s.copy(providers = s.providers.filter { it.id != id }) }
+            settingsRepo.update { s ->
+                s.copy(
+                    providers = s.providers.filter { it.id != id },
+                    fallbackRoutes = s.fallbackRoutes.filterNot { it.providerId == id },
+                )
+            }
         }
     }
 
@@ -2087,7 +2120,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ============ W8-1 工具配置方案 ============
 
-    /** W8-1：切换当前会话的工具配置方案（纯元数据变更，严禁 bumpGen，流式期间由 mergeMeta 无损合入） */
+    /** W8-1 / Wave 11 (#161 P2 #11)：切换当前会话的工具配置方案（空闲态 bumpGen 防乱序落盘；流式期间由 mergeMeta 无损合入） */
     fun setSessionToolProfile(profileId: String) {
         val cur = _activeSession.value ?: return
         val normalized = ToolsetProfileId.fromId(profileId)?.id.orEmpty()
@@ -2099,6 +2132,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _activeSession.value = updated
         updateSessionsCache(updated)
         if (runningSessionId != updated.id) {
+            bumpGen(updated.id)
             saveSessionBg(updated)
         }
         val label = ToolsetProfileId.fromId(normalized)?.label ?: "跟随全局"
@@ -2204,7 +2238,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         filesDir = getApplication<Application>().filesDir,
     )
 
-    /** Wave 10：切换当前会话自动检索 @知识库 开关（纯元数据变更，严禁 bumpGen） */
+    /** Wave 10 / Wave 11 (#161 P2 #11)：切换当前会话自动检索 @知识库 开关（空闲态 bumpGen 防乱序落盘；流式期间由 mergeMeta 无损合入） */
     fun setSessionWorkspaceRagEnabled(enabled: Boolean) {
         val cur = _activeSession.value ?: return
         if (cur.workspaceRagEnabled != enabled) {
@@ -2215,6 +2249,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _activeSession.value = updated
             updateSessionsCache(updated)
             if (runningSessionId != updated.id) {
+                bumpGen(updated.id)
                 saveSessionBg(updated)
             }
         }
@@ -2244,30 +2279,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Wave 10：在 Dispatchers.IO 执行工作区知识库测试检索并刷新统计 */
+    /** Wave 10 / Wave 11 (#161 P1 #5)：在 Dispatchers.IO 先增量刷新索引再执行工作区知识库测试检索并刷新统计 */
     suspend fun searchWorkspaceRag(query: String, topK: Int = 6): List<RagHit> = withContext(Dispatchers.IO) {
         val clean = query.trim()
         if (clean.isEmpty()) return@withContext emptyList()
         val idx = workspaceRagIndex()
-        val currentStats = try {
-            idx.getStats()
+        val refreshedStats = try {
+            idx.rebuildIndex(force = false)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
-            RagIndexStats(0, 0, 0L)
+        } catch (e: Throwable) {
+            DebugLog.w("RAG", "searchWorkspaceRag incremental rebuild failed: ${e.message}", e)
+            runCatching { idx.getStats() }.getOrDefault(_ragStats.value)
         }
-        if (currentStats.indexedFileCount == 0) {
-            val rebuilt = try {
-                idx.rebuildIndex(force = false)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                currentStats
-            }
-            _ragStats.value = rebuilt
-        } else {
-            _ragStats.value = currentStats
-        }
+        _ragStats.value = refreshedStats
         val hits = try {
             idx.search(clean, topK = topK.coerceIn(1, 20))
         } catch (e: CancellationException) {
@@ -2287,7 +2312,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         hits
     }
 
-    /** Wave 10：设置当前会话推理强度覆盖（null=跟随全局；非空时自动关闭旧 deepThink 避免冲突，严禁 bumpGen） */
+    /** Wave 10 / Wave 11 (#161 P2 #11)：设置当前会话推理强度覆盖（null=跟随全局；非空时自动关闭旧 deepThink；空闲态 bumpGen 防乱序落盘） */
     fun setSessionReasoningEffort(effortOverride: String?) {
         val cur = _activeSession.value ?: return
         val normalized = effortOverride?.let { normalizeReasoningEffortLevel(it).ifBlank { null } }
@@ -2301,11 +2326,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _activeSession.value = updated
         updateSessionsCache(updated)
         if (runningSessionId != updated.id) {
+            bumpGen(updated.id)
             saveSessionBg(updated)
         }
     }
 
-    /** Wave 10：设置当前会话思考预算覆盖（1024..64000，null=自动默认，严禁 bumpGen） */
+    /** Wave 10 / Wave 11 (#161 P2 #11)：设置当前会话思考预算覆盖（1024..64000，null=自动默认；空闲态 bumpGen 防乱序落盘） */
     fun setSessionThinkingBudget(budgetOverride: Int?) {
         val cur = _activeSession.value ?: return
         val clamped = budgetOverride?.coerceIn(1024, 64_000)
@@ -2317,14 +2343,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _activeSession.value = updated
         updateSessionsCache(updated)
         if (runningSessionId != updated.id) {
+            bumpGen(updated.id)
             saveSessionBg(updated)
         }
     }
 
-    /** Wave 10：批量并行巡检全部 API 提供商健康状态与延迟 */
+    private fun liveProviderIds(): Set<String> {
+        val ids = latestSettings.providers.mapTo(HashSet()) { it.id }
+        ids.removeAll(deletedProviderIds)
+        return ids
+    }
+
+    /** Wave 10 / Wave 11 (#162 P1 #6)：批量并行巡检全部 API 提供商健康状态与延迟（仅合并存活提供商，绝不复活已删项或覆盖并发单测结果） */
     fun checkAllProvidersHealth() {
         if (!_providerHealthChecking.compareAndSet(false, true)) return
-        val providers = latestSettings.providers
+        val providers = latestSettings.providers.filterNot { it.id in deletedProviderIds }
         val proxyUrl = latestSettings.globalProxyUrl
         if (providers.isEmpty()) {
             _providerHealthChecking.value = false
@@ -2336,11 +2369,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val results = withContext(Dispatchers.IO) {
                     ProviderHealthChecker.checkAll(providers, globalProxyUrl = proxyUrl)
                 }
-                _providerHealthMap.value = results
-                val ok = results.values.count {
+                val liveIds = liveProviderIds()
+                val liveResults = results.filterKeys { it in liveIds }
+                while (true) {
+                    val curMap = _providerHealthMap.value
+                    val merged = (curMap + liveResults).filterKeys { it in liveIds }
+                    if (_providerHealthMap.compareAndSet(curMap, merged)) break
+                }
+                val ok = liveResults.values.count {
                     it.status == ProviderHealthStatus.OK || it.status == ProviderHealthStatus.SLOW
                 }
-                val err = results.values.count {
+                val err = liveResults.values.count {
                     it.status == ProviderHealthStatus.AUTH_ERROR || it.status == ProviderHealthStatus.UNREACHABLE
                 }
                 toast.value = "体检完成：$ok 可用 · $err 异常"
@@ -2355,20 +2394,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Wave 10：单点探测指定 API 提供商健康状态与延迟 */
+    /** Wave 10 / Wave 11 (#162 P1 #6)：单点探测指定 API 提供商健康状态与延迟（按 providerId 并发去重并严格过滤已删项） */
     fun checkSingleProviderHealth(providerId: String) {
+        if (providerId in deletedProviderIds) return
         val provider = latestSettings.providers.firstOrNull { it.id == providerId } ?: return
+        while (true) {
+            val cur = _checkingProviderIds.value
+            if (providerId in cur) return
+            if (_checkingProviderIds.compareAndSet(cur, cur + providerId)) break
+        }
         val proxyUrl = latestSettings.globalProxyUrl
         viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
                     ProviderHealthChecker.checkSingle(provider, globalProxyUrl = proxyUrl)
                 }
-                _providerHealthMap.value = _providerHealthMap.value + (provider.id to result)
+                val liveIds = liveProviderIds()
+                while (true) {
+                    val curMap = _providerHealthMap.value
+                    val nextMap = if (provider.id in liveIds) {
+                        (curMap + (provider.id to result)).filterKeys { it in liveIds }
+                    } else {
+                        curMap.filterKeys { it in liveIds }
+                    }
+                    if (_providerHealthMap.compareAndSet(curMap, nextMap)) break
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 DebugLog.w("Health", "checkSingleProviderHealth failed id=$providerId: ${e.message}", e)
+            } finally {
+                while (true) {
+                    val cur = _checkingProviderIds.value
+                    if (providerId !in cur) break
+                    if (_checkingProviderIds.compareAndSet(cur, cur - providerId)) break
+                }
             }
         }
     }
@@ -2383,17 +2443,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast.value = "已保存 ${cleaned.size} 条备用线路"
     }
 
-    /** Wave 10：将 Artifact Studio 成品安全落盘到工作区 `artifacts/<name>`（防穿越、自动去重防覆写） */
+    /** Wave 10 / Wave 11 (#162 P1 #9)：将 Artifact Studio 成品安全落盘到工作区 `artifacts/<name>`（Mutex 串行防连点同名覆写、防穿越、自动去重） */
     fun saveArtifactToWorkspace(artifact: ChatArtifact, fileName: String) {
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    val safeName = sanitizeArtifactLeafName(fileName, artifact)
-                    val artifactsDir = File(workspaceRepo.root.canonicalFile, "artifacts").apply { mkdirs() }
-                    val uniqueName = resolveUniqueArtifactFileName(artifactsDir, safeName)
-                    val relPath = "artifacts/$uniqueName"
-                    workspaceRepo.writeTextFile(relPath, artifact.content).getOrThrow()
-                    relPath
+                artifactSaveMutex.withLock {
+                    runCatching {
+                        val safeName = sanitizeArtifactLeafName(fileName, artifact)
+                        val artifactsDir = File(workspaceRepo.root.canonicalFile, "artifacts").apply { mkdirs() }
+                        val uniqueName = resolveUniqueArtifactFileName(artifactsDir, safeName)
+                        val relPath = "artifacts/$uniqueName"
+                        workspaceRepo.writeTextFile(relPath, artifact.content).getOrThrow()
+                        relPath
+                    }
                 }
             }
             res.fold(

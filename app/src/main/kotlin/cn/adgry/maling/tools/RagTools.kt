@@ -39,14 +39,15 @@ object RagTools {
     private fun obj(block: JsonObjectBuilder.() -> Unit): JsonObject = buildJsonObject(block)
 
     /**
-     * 获取与当前工作区和索引文件绑定的共享 [WorkspaceRagIndex] 实例；
-     * 工作区目录变更时自动重建实例，供工具调用与会话 `@知识库` 注入复用同一 `filesDir/rag_index.json`。
+     * 获取与当前规范化工作区路径和索引文件严格隔离绑定的共享 [WorkspaceRagIndex] 实例；
+     * 工作区目录变更时自动切换新实例并丢弃旧工作区缓存，供工具调用与会话 `@知识库` 注入共用。
      */
     fun getIndex(
         workspaceRoot: File = BuiltinTools.workspaceRoot(),
         filesDir: File = BuiltinTools.appContext().filesDir,
     ): WorkspaceRagIndex {
-        val rootPath = runCatching { workspaceRoot.canonicalPath }.getOrDefault(workspaceRoot.absolutePath)
+        val canonicalRoot = runCatching { workspaceRoot.canonicalFile }.getOrDefault(workspaceRoot.absoluteFile)
+        val rootPath = canonicalRoot.path
         val indexFile = File(filesDir, INDEX_FILE_NAME)
         val indexPath = runCatching { indexFile.canonicalPath }.getOrDefault(indexFile.absolutePath)
 
@@ -59,7 +60,7 @@ object RagTools {
             if (again != null && cachedRootPath == rootPath && cachedIndexFilePath == indexPath) {
                 again
             } else {
-                WorkspaceRagIndex(workspaceRoot = workspaceRoot, indexFile = indexFile).also { created ->
+                WorkspaceRagIndex(workspaceRoot = canonicalRoot, indexFile = indexFile).also { created ->
                     cachedRootPath = rootPath
                     cachedIndexFilePath = indexPath
                     cachedIndex = created
@@ -69,7 +70,8 @@ object RagTools {
     }
 
     /**
-     * 纯 JVM 可测试的检索执行核心：增量刷新索引后执行 BM25+ 查询并输出带 `[来源: path#Lstart-Lend]` 引用的文本块。
+     * 纯 JVM 可测试的检索执行核心：每次检索前自动执行低开销增量 `rebuildIndex(force = false)`，
+     * 再执行 BM25+ 查询并输出带 `[来源: path#Lstart-Lend]` 引用的文本块。
      */
     internal fun executeSearch(
         index: WorkspaceRagIndex,

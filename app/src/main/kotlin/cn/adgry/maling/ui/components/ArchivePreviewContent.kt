@@ -546,12 +546,33 @@ fun ArchivePreviewContent(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         } else {
+                            var softWrapPeek by remember(res.entryName) { mutableStateOf(true) }
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (res.truncated) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
                                     Text(
-                                        text = "仅预览前 ${ArchiveInspector.MAX_PEEK_BYTES / 1024} KB 文本内容",
+                                        text = if (res.truncated) {
+                                            "仅预览前 ${ArchiveInspector.MAX_PEEK_BYTES / 1024} KB"
+                                        } else {
+                                            "文本内容预览"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (res.truncated) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = if (softWrapPeek) "已自动换行" else "不换行",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable { softWrapPeek = !softWrapPeek }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
                                     )
                                 }
                                 Surface(
@@ -564,7 +585,7 @@ fun ArchivePreviewContent(
                                     Box(
                                         modifier = Modifier
                                             .verticalScroll(rememberScrollState())
-                                            .horizontalScroll(rememberScrollState())
+                                            .then(if (softWrapPeek) Modifier else Modifier.horizontalScroll(rememberScrollState()))
                                             .padding(10.dp),
                                     ) {
                                         SelectionContainer {
@@ -576,7 +597,7 @@ fun ArchivePreviewContent(
                                                     lineHeight = 18.sp,
                                                 ),
                                                 color = MaterialTheme.colorScheme.onSurface,
-                                                softWrap = false,
+                                                softWrap = softWrapPeek,
                                             )
                                         }
                                     }

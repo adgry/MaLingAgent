@@ -65,7 +65,7 @@ object ProviderHealthChecker {
         .readTimeout(6, TimeUnit.SECONDS)
         .writeTimeout(6, TimeUnit.SECONDS)
         .callTimeout(8, TimeUnit.SECONDS)
-        .followRedirects(true)
+        .followRedirects(false)
         .followSslRedirects(false)
         .build()
 
@@ -240,6 +240,7 @@ object ProviderHealthChecker {
      * 纯函数分类探活结果（零副作用，供单元测试与 UI 展示复用）：
      * - `401`/`403` -> `AUTH_ERROR`
      * - `2xx`/`404`/`405` -> `< 2500ms` 为 `OK`，`>= 2500ms` 为 `SLOW`
+     * - `3xx` -> `UNREACHABLE`（禁止自动重定向以防凭证跨主机转发）
      * - 其余 HTTP 状态码或网络错误/超时 -> `UNREACHABLE`
      */
     fun classifyProbeOutcome(
@@ -257,6 +258,8 @@ object ProviderHealthChecker {
                 }
                 return ProviderHealthStatus.OK to "正常（${safeLatency}ms · HTTP $httpCode）"
             }
+            httpCode != null && httpCode in 300..399 ->
+                "发生重定向（HTTP $httpCode，已拒绝转发凭证）"
             httpCode == 429 ->
                 "触发限流（HTTP 429 · ${safeLatency}ms）"
             httpCode != null && httpCode in 500..599 ->

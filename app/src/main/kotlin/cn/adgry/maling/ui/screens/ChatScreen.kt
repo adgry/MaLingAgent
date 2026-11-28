@@ -155,6 +155,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -202,6 +203,7 @@ import cn.adgry.maling.m3l.LocalMarkdownRendererTheme
 import cn.adgry.maling.m3l.MarkdownRendererTheme
 import cn.adgry.maling.m3l.MixedMarkdownLatex
 import cn.adgry.maling.preview.ArtifactExtractor
+import cn.adgry.maling.preview.ChatArtifact
 import cn.adgry.maling.preview.DiagramPreviewRenderer
 import cn.adgry.maling.preview.WorkspaceFileDetector
 import cn.adgry.maling.preview.WorkspaceWebInterceptor
@@ -315,6 +317,7 @@ fun ChatScreen(vm: AppViewModel) {
     val sessions by vm.sessions.collectAsState()
     val settings by vm.settings.collectAsState(initial = AppSettings())
     val isRunning by vm.isRunning.collectAsState()
+    val activeRunningSessionId by vm.activeRunningSessionId.collectAsState()
     val pendingApproval by vm.pendingApproval.collectAsState()
     val pendingDraft by ChatDraftBridge.pending.collectAsState()
     val lastRunFailure by vm.lastRunFailure.collectAsState()
@@ -913,26 +916,44 @@ fun ChatScreen(vm: AppViewModel) {
     val toolResults = remember(messages) {
         messages.filter { it.role == "tool" && it.toolCallId != null }.associateBy { it.toolCallId!! }
     }
-    val completedArtifactKey = if (isRunning) {
-        -1
-    } else {
-        messages.fold(0) { acc, m ->
+    val isCurrentSessionRunning = isRunning &&
+        activeRunningSessionId != null &&
+        activeRunningSessionId == session?.id
+    val isCurrentSessionStreamingAssistant = isCurrentSessionRunning &&
+        messages.lastOrNull()?.role == "assistant"
+    val completedArtifactMessages = remember(messages, isCurrentSessionStreamingAssistant) {
+        if (isCurrentSessionStreamingAssistant) messages.dropLast(1) else messages
+    }
+    val completedArtifactKey = remember(session?.id, isCurrentSessionStreamingAssistant, completedArtifactMessages) {
+        completedArtifactMessages.fold(0) { acc, m ->
             acc * 31 + m.id.hashCode() + m.activeVersionIndex * 17 + m.content.hashCode()
         }
     }
-    val sessionArtifacts = remember(session?.id, messages.size, isRunning, completedArtifactKey) {
-        if (messages.isEmpty()) {
+    val sessionArtifacts by produceState<List<ChatArtifact>>(
+        initialValue = emptyList(),
+        session?.id,
+        isCurrentSessionStreamingAssistant,
+        completedArtifactMessages.size,
+        completedArtifactKey,
+    ) {
+        val snapshot = completedArtifactMessages
+        value = if (snapshot.isEmpty()) {
             emptyList()
-        } else if (isRunning) {
-            ArtifactExtractor.extractFromMessages(messages.dropLast(1))
         } else {
-            ArtifactExtractor.extractFromMessages(messages)
+            withContext(Dispatchers.Default) {
+                ArtifactExtractor.extractFromMessages(snapshot)
+            }
         }
     }
     val artifactsByMsgId = remember(sessionArtifacts) {
         sessionArtifacts.groupBy { it.messageId }
     }
-    LaunchedEffect(session?.id, sessionArtifacts.isEmpty()) {
+    LaunchedEffect(session?.id) {
+        if (showArtifactStudio) {
+            showArtifactStudio = false
+        }
+    }
+    LaunchedEffect(sessionArtifacts.isEmpty()) {
         if (showArtifactStudio && sessionArtifacts.isEmpty()) {
             showArtifactStudio = false
         }
@@ -1402,7 +1423,7 @@ fun ChatScreen(vm: AppViewModel) {
                                     fontFamily = Mono,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 210.dp),
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
                                 Icon(
                                     Icons.Filled.ArrowDropDown,
@@ -1424,6 +1445,9 @@ fun ChatScreen(vm: AppViewModel) {
                     },
                     actions = {
                         if (sessionArtifacts.isNotEmpty()) {
+                            val effectiveWidthDp = LocalConfiguration.current.screenWidthDp /
+                                settings.theme.uiScale.coerceAtLeast(0.85f)
+                            val compactArtifactPill = effectiveWidthDp < 400f
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1439,16 +1463,23 @@ fun ChatScreen(vm: AppViewModel) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier.padding(
+                                        horizontal = if (compactArtifactPill) 7.dp else 8.dp,
+                                        vertical = 4.dp,
+                                    ),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.AutoAwesome,
-                                        contentDescription = "成品工作台",
+                                        contentDescription = "成品工作台 (${sessionArtifacts.size})",
                                         tint = MaterialTheme.colorScheme.onSecondaryContainer,
                                         modifier = Modifier.size(13.dp),
                                     )
                                     Text(
-                                        text = "成品 (${sessionArtifacts.size})",
+                                        text = if (compactArtifactPill) {
+                                            sessionArtifacts.size.toString()
+                                        } else {
+                                            "成品 (${sessionArtifacts.size})"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                                         maxLines = 1,
@@ -1792,7 +1823,7 @@ fun ChatScreen(vm: AppViewModel) {
                                         "tool" -> Unit
 
                                         "assistant" -> {
-                                            val isStreamingAssistant = isRunning && idx == messages.lastIndex
+                                            val isStreamingAssistant = isCurrentSessionRunning && idx == messages.lastIndex
                                             val isToolOnlyTurn = msg.content.isBlank() && msg.toolCalls.isNotEmpty()
                                             Row(Modifier.fillMaxWidth()) {
                                                 if (settings.theme.avatarEnabled && settings.theme.nickEnabled) {
@@ -2048,9 +2079,18 @@ fun ChatScreen(vm: AppViewModel) {
                                                             totalCount = MessageVersionHelper.versionCount(msg),
                                                             modelLabel = msg.model.orEmpty().substringAfterLast('/'),
                                                             enabled = !isBusy,
-                                                            onPrev = { vm.switchMessageVersion(msg.id, -1) },
-                                                            onNext = { vm.switchMessageVersion(msg.id, +1) },
-                                                            onDeleteVersion = { vm.deleteActiveMessageVersion(msg.id) },
+                                                            onPrev = {
+                                                                if (speakingMsgId == msg.id) ttsSpeaker.stop()
+                                                                vm.switchMessageVersion(msg.id, -1)
+                                                            },
+                                                            onNext = {
+                                                                if (speakingMsgId == msg.id) ttsSpeaker.stop()
+                                                                vm.switchMessageVersion(msg.id, +1)
+                                                            },
+                                                            onDeleteVersion = {
+                                                                if (speakingMsgId == msg.id) ttsSpeaker.stop()
+                                                                vm.deleteActiveMessageVersion(msg.id)
+                                                            },
                                                             modifier = Modifier.padding(top = 6.dp),
                                                         )
                                                     }

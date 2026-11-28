@@ -4,7 +4,9 @@ import cn.adgry.maling.preview.OfficeXmlUtils
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.w3c.dom.Element
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -47,12 +49,13 @@ data class RagIndexStats(
  *
  * 特性：
  * - 严格规范化路径边界校验（不跟随符号链接、拒绝越出 [workspaceRoot] 的文件、跳过隐藏目录与二进制/超大文件）；
- * - 复用 [OfficeXmlUtils] 安全提取 `.docx` / `.pptx` / `.xlsx` 文本（防 XXE、Zip-Slip、Zip 炸弹），
- *   并支持 UTF-8 / GB18030 纯文本与主流源码文件；
- * - 中日韩双字切分（CJK bigrams）+ ASCII 小写字母数字分词；
+ * - 复用 [OfficeXmlUtils] 安全提取 `.docx` / `.pptx` / `.xlsx` 文本（防 XXE、Zip-Slip、Zip 炸弹与单包 XML 总字节上限），
+ *   并支持 UTF-8 / GB18030 纯文本与主流源码文件（流式有界读取，杜绝 TOCTOU OOM）；
+ * - 中日韩单字+双字切分（CJK unigrams + bigrams）+ ASCII 小写字母数字分词；
  * - 带行号的重叠滑窗切块（约 600 字符 / 100 字符重叠）；
  * - BM25+ 排序（`k1 = 1.5, b = 0.75, delta = 0.5`）；
- * - 基于 `mtime + size` 的增量重建与原子 JSON 持久化（`indexFile`）。
+ * - 不可变快照原子切换（重建与刷盘过程不阻塞并发 `getStats()` / `search()`）；
+ * - 基于 `(workspaceRootPath, mtime, size)` 的增量重建与原子 JSON 持久化（跨工作区切换自动失效防泄露）。
  */
 class WorkspaceRagIndex(
     private val workspaceRoot: File,
@@ -62,6 +65,7 @@ class WorkspaceRagIndex(
     @Serializable
     private data class PersistedRagIndex(
         val version: Int = INDEX_SCHEMA_VERSION,
+        val workspaceRootPath: String = "",
         val lastUpdatedMs: Long = 0L,
         val files: List<PersistedIndexedFile> = emptyList(),
     )
@@ -106,113 +110,196 @@ class WorkspaceRagIndex(
         val ext: String,
     )
 
-    private val lock = ReentrantLock()
+    private data class IndexSnapshot(
+        val loadedFromDisk: Boolean,
+        val lastUpdatedMs: Long,
+        val indexedFiles: Map<String, PersistedIndexedFile>,
+        val runtimeChunks: List<IndexedChunkRuntime>,
+        val docFreqs: Map<String, Int>,
+        val avgDocLength: Double,
+    ) {
+        companion object {
+            val UNLOADED = IndexSnapshot(
+                loadedFromDisk = false,
+                lastUpdatedMs = 0L,
+                indexedFiles = emptyMap(),
+                runtimeChunks = emptyList(),
+                docFreqs = emptyMap(),
+                avgDocLength = 1.0,
+            )
+            val EMPTY_LOADED = UNLOADED.copy(loadedFromDisk = true)
+        }
+    }
+
+    /** 仅串行化写操作（磁盘扫描 + 索引刷盘），绝不阻塞 `getStats()` / `search()` 读路径 */
+    private val rebuildLock = ReentrantLock()
+    /** 仅串行化冷启动首次加载 JSON 缓存，与 `rebuildLock` 解耦 */
+    private val diskLoadLock = ReentrantLock()
+    /** 纳秒级不可变快照指针发布锁，杜绝慢加载覆盖新重建 */
+    private val publishLock = Any()
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
-    private var loadedFromDisk = false
-    private var lastUpdatedMs: Long = 0L
-    private var indexedFiles: Map<String, PersistedIndexedFile> = emptyMap()
-    private var runtimeChunks: List<IndexedChunkRuntime> = emptyList()
-    private var docFreqs: Map<String, Int> = emptyMap()
-    private var avgDocLength: Double = 1.0
+    @Volatile
+    private var snapshot: IndexSnapshot = IndexSnapshot.UNLOADED
+
+    private fun canonicalRootPath(): String =
+        runCatching { workspaceRoot.canonicalPath }.getOrDefault(workspaceRoot.absolutePath)
 
     /**
      * 增量或全量重建工作区索引并原子持久化到 [indexFile]。
      *
+     * 新快照完全在读锁之外构建并落盘，随后原子替换内存快照，保证并发 `getStats()` / `search()` 零停顿。
+     *
      * @param force `true` 时忽略缓存强制重抽全部文件；`false` 时按 `(mtime, size)` 复用未变更文件并自动清理已删除文件。
      */
-    fun rebuildIndex(force: Boolean = false): RagIndexStats = lock.withLock {
-        rebuildIndexLocked(force = force)
+    fun rebuildIndex(force: Boolean = false): RagIndexStats = rebuildLock.withLock {
+        val baseSnap = if (force) IndexSnapshot.EMPTY_LOADED else ensureLoadedFromDisk()
+        val previous = if (force) emptyMap() else baseSnap.indexedFiles
+        val candidates = scanCandidates()
+        val updated = LinkedHashMap<String, PersistedIndexedFile>(candidates.size)
+        var totalChunks = 0
+
+        for (cand in candidates) {
+            if (totalChunks >= MAX_CHUNKS) break
+            val prev = previous[cand.relPath]
+            val chunks: List<PersistedChunk> = if (
+                prev != null &&
+                prev.lastModifiedMs == cand.lastModifiedMs &&
+                prev.sizeBytes == cand.sizeBytes
+            ) {
+                prev.chunks
+            } else {
+                val extracted = extractTextForCandidate(cand) ?: continue
+                if (extracted.isBlank()) continue
+                chunkText(extracted).map { c ->
+                    PersistedChunk(startLine = c.startLine, endLine = c.endLine, text = c.text)
+                }
+            }
+            if (chunks.isEmpty()) continue
+
+            val remaining = MAX_CHUNKS - totalChunks
+            val clipped = if (chunks.size > remaining) chunks.take(remaining) else chunks
+            updated[cand.relPath] = PersistedIndexedFile(
+                path = cand.relPath,
+                lastModifiedMs = cand.lastModifiedMs,
+                sizeBytes = cand.sizeBytes,
+                chunks = clipped,
+            )
+            totalChunks += clipped.size
+        }
+
+        val now = System.currentTimeMillis()
+        val newSnap = buildSnapshot(updated, now)
+        persistAtomically(
+            PersistedRagIndex(
+                version = INDEX_SCHEMA_VERSION,
+                workspaceRootPath = canonicalRootPath(),
+                lastUpdatedMs = now,
+                files = updated.values.toList(),
+            ),
+        )
+        synchronized(publishLock) {
+            snapshot = newSnap
+        }
+        RagIndexStats(
+            indexedFileCount = newSnap.indexedFiles.size,
+            totalChunks = newSnap.runtimeChunks.size,
+            lastUpdatedMs = newSnap.lastUpdatedMs,
+        )
     }
 
     /**
-     * 使用 BM25+ 在工作区知识库中检索与 [query] 最相关的 Top-K 片段。
+     * 使用 BM25+ 在工作区知识库中无锁检索与 [query] 最相关的 Top-K 片段。
      */
     fun search(query: String, topK: Int = 6): List<RagHit> {
         val queryTerms = tokenize(query).distinct()
         if (queryTerms.isEmpty()) return emptyList()
         val limit = topK.coerceIn(1, MAX_TOP_K)
 
-        return lock.withLock {
-            ensureLoadedLocked()
-            if (lastUpdatedMs == 0L && indexedFiles.isEmpty()) {
-                rebuildIndexLocked(force = false)
-            }
-            val chunks = runtimeChunks
-            if (chunks.isEmpty()) return@withLock emptyList()
-
-            val n = chunks.size.toDouble()
-            val avgDl = avgDocLength.coerceAtLeast(1.0)
-            val idfByTerm = HashMap<String, Double>(queryTerms.size)
-            for (term in queryTerms) {
-                val df = docFreqs[term] ?: 0
-                if (df > 0) {
-                    idfByTerm[term] = ln((n - df + 0.5) / (df + 0.5) + 1.0)
-                }
-            }
-
-            val hits = ArrayList<RagHit>()
-            for (chunk in chunks) {
-                var score = 0.0
-                val dl = chunk.tokenCount.toDouble().coerceAtLeast(1.0)
-                val lengthNorm = 1.0 - BM25_B + BM25_B * (dl / avgDl)
-
-                for ((term, idf) in idfByTerm) {
-                    val tf = chunk.termFreqs[term] ?: 0
-                    if (tf > 0) {
-                        val tfPart = ((tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * lengthNorm)) + BM25_DELTA
-                        score += idf * tfPart
-                    }
-                }
-
-                // 若文件名/相对路径本身命中查询词：在内容命中基础上提供轻微决胜权重；
-                // 对首块即使正文未重复文件名也允许低权重召回，便于按文件名定位文档。
-                var pathMatches = 0
-                for (term in queryTerms) {
-                    if (term in chunk.pathTokens) pathMatches++
-                }
-                if (pathMatches > 0) {
-                    if (score > 0.0) {
-                        score += pathMatches * PATH_TIEBREAK_BONUS
-                    } else if (chunk.chunkIndex == 0) {
-                        score += pathMatches * PATH_ONLY_FALLBACK_SCORE
-                    }
-                }
-
-                if (score > 0.0) {
-                    hits.add(
-                        RagHit(
-                            path = chunk.path,
-                            startLine = chunk.startLine,
-                            endLine = chunk.endLine,
-                            score = score,
-                            snippet = chunk.text.trim().take(MAX_SNIPPET_CHARS),
-                        ),
-                    )
-                }
-            }
-
-            hits.sortWith(
-                compareByDescending<RagHit> { it.score }
-                    .thenBy { it.path }
-                    .thenBy { it.startLine },
-            )
-            if (hits.size > limit) hits.subList(0, limit).toList() else hits
+        var snap = snapshot
+        if (!snap.loadedFromDisk) {
+            snap = ensureLoadedFromDisk()
         }
+        if (snap.lastUpdatedMs == 0L && snap.indexedFiles.isEmpty()) {
+            rebuildIndex(force = false)
+            snap = snapshot
+        }
+
+        val chunks = snap.runtimeChunks
+        if (chunks.isEmpty()) return emptyList()
+
+        val n = chunks.size.toDouble()
+        val avgDl = snap.avgDocLength.coerceAtLeast(1.0)
+        val idfByTerm = HashMap<String, Double>(queryTerms.size)
+        for (term in queryTerms) {
+            val df = snap.docFreqs[term] ?: 0
+            if (df > 0) {
+                idfByTerm[term] = ln((n - df + 0.5) / (df + 0.5) + 1.0)
+            }
+        }
+
+        val hits = ArrayList<RagHit>()
+        for (chunk in chunks) {
+            var score = 0.0
+            val dl = chunk.tokenCount.toDouble().coerceAtLeast(1.0)
+            val lengthNorm = 1.0 - BM25_B + BM25_B * (dl / avgDl)
+
+            for ((term, idf) in idfByTerm) {
+                val tf = chunk.termFreqs[term] ?: 0
+                if (tf > 0) {
+                    val tfPart = ((tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * lengthNorm)) + BM25_DELTA
+                    score += idf * tfPart
+                }
+            }
+
+            // 若文件名/相对路径本身命中查询词：在内容命中基础上提供轻微决胜权重；
+            // 对首块即使正文未重复文件名也允许低权重召回，便于按文件名定位文档。
+            var pathMatches = 0
+            for (term in queryTerms) {
+                if (term in chunk.pathTokens) pathMatches++
+            }
+            if (pathMatches > 0) {
+                if (score > 0.0) {
+                    score += pathMatches * PATH_TIEBREAK_BONUS
+                } else if (chunk.chunkIndex == 0) {
+                    score += pathMatches * PATH_ONLY_FALLBACK_SCORE
+                }
+            }
+
+            if (score > 0.0) {
+                hits.add(
+                    RagHit(
+                        path = chunk.path,
+                        startLine = chunk.startLine,
+                        endLine = chunk.endLine,
+                        score = score,
+                        snippet = chunk.text.trim().take(MAX_SNIPPET_CHARS),
+                    ),
+                )
+            }
+        }
+
+        hits.sortWith(
+            compareByDescending<RagHit> { it.score }
+                .thenBy { it.path }
+                .thenBy { it.startLine },
+        )
+        return if (hits.size > limit) hits.subList(0, limit).toList() else hits
     }
 
     /**
-     * 获取当前索引状态统计（仅按需从磁盘加载缓存，不触发全量目录扫描）。
+     * 无锁获取当前索引状态统计（仅首次按需从磁盘加载缓存，不触发目录扫描、不阻塞于并发重建）。
      */
-    fun getStats(): RagIndexStats = lock.withLock {
-        ensureLoadedLocked()
-        RagIndexStats(
-            indexedFileCount = indexedFiles.size,
-            totalChunks = runtimeChunks.size,
-            lastUpdatedMs = lastUpdatedMs,
+    fun getStats(): RagIndexStats {
+        val snap = snapshot.let { cur -> if (cur.loadedFromDisk) cur else ensureLoadedFromDisk() }
+        return RagIndexStats(
+            indexedFileCount = snap.indexedFiles.size,
+            totalChunks = snap.runtimeChunks.size,
+            lastUpdatedMs = snap.lastUpdatedMs,
         )
     }
 
@@ -248,15 +335,40 @@ class WorkspaceRagIndex(
         return sb.toString()
     }
 
-    private fun ensureLoadedLocked() {
-        if (loadedFromDisk) return
-        loadedFromDisk = true
-        if (!indexFile.isFile) return
+    private fun ensureLoadedFromDisk(): IndexSnapshot {
+        val current = snapshot
+        if (current.loadedFromDisk) return current
+        return diskLoadLock.withLock {
+            val again = snapshot
+            if (again.loadedFromDisk) return@withLock again
+            val diskSnap = loadSnapshotFromDisk()
+            synchronized(publishLock) {
+                val latest = snapshot
+                if (!latest.loadedFromDisk) {
+                    snapshot = diskSnap
+                    diskSnap
+                } else {
+                    latest
+                }
+            }
+        }
+    }
+
+    private fun loadSnapshotFromDisk(): IndexSnapshot {
+        if (!indexFile.isFile) return IndexSnapshot.EMPTY_LOADED
+        val fileLen = indexFile.length()
+        if (fileLen <= 0L || fileLen > MAX_INDEX_FILE_BYTES) return IndexSnapshot.EMPTY_LOADED
+        val bytes = readBoundedBytes(indexFile, MAX_INDEX_FILE_BYTES) ?: return IndexSnapshot.EMPTY_LOADED
         val persisted = runCatching {
-            val raw = indexFile.readText(Charsets.UTF_8)
+            val raw = String(bytes, Charsets.UTF_8)
             json.decodeFromString(PersistedRagIndex.serializer(), raw)
-        }.getOrNull() ?: return
-        if (persisted.version != INDEX_SCHEMA_VERSION) return
+        }.getOrNull() ?: return IndexSnapshot.EMPTY_LOADED
+
+        if (persisted.version != INDEX_SCHEMA_VERSION) return IndexSnapshot.EMPTY_LOADED
+        val expectedRoot = canonicalRootPath()
+        if (persisted.workspaceRootPath.isEmpty() || persisted.workspaceRootPath != expectedRoot) {
+            return IndexSnapshot.EMPTY_LOADED
+        }
 
         val map = LinkedHashMap<String, PersistedIndexedFile>(persisted.files.size)
         for (f in persisted.files) {
@@ -264,76 +376,18 @@ class WorkspaceRagIndex(
                 map[f.path] = f
             }
         }
-        indexedFiles = map
-        lastUpdatedMs = persisted.lastUpdatedMs
-        rebuildRuntimeStructuresLocked()
+        return buildSnapshot(map, persisted.lastUpdatedMs)
     }
 
-    private fun rebuildIndexLocked(force: Boolean): RagIndexStats {
-        if (!force) {
-            ensureLoadedLocked()
-        } else {
-            loadedFromDisk = true
-        }
-
-        val previous = if (force) emptyMap() else indexedFiles
-        val candidates = scanCandidates()
-        val updated = LinkedHashMap<String, PersistedIndexedFile>(candidates.size)
-        var totalChunks = 0
-
-        for (cand in candidates) {
-            if (totalChunks >= MAX_CHUNKS) break
-            val prev = previous[cand.relPath]
-            val chunks: List<PersistedChunk> = if (
-                prev != null &&
-                prev.lastModifiedMs == cand.lastModifiedMs &&
-                prev.sizeBytes == cand.sizeBytes
-            ) {
-                prev.chunks
-            } else {
-                val extracted = extractTextForCandidate(cand) ?: continue
-                if (extracted.isBlank()) continue
-                chunkText(extracted).map { c ->
-                    PersistedChunk(startLine = c.startLine, endLine = c.endLine, text = c.text)
-                }
-            }
-            if (chunks.isEmpty()) continue
-
-            val remaining = MAX_CHUNKS - totalChunks
-            val clipped = if (chunks.size > remaining) chunks.take(remaining) else chunks
-            updated[cand.relPath] = PersistedIndexedFile(
-                path = cand.relPath,
-                lastModifiedMs = cand.lastModifiedMs,
-                sizeBytes = cand.sizeBytes,
-                chunks = clipped,
-            )
-            totalChunks += clipped.size
-        }
-
-        val now = System.currentTimeMillis()
-        indexedFiles = updated
-        lastUpdatedMs = now
-        rebuildRuntimeStructuresLocked()
-        persistAtomicallyLocked(
-            PersistedRagIndex(
-                version = INDEX_SCHEMA_VERSION,
-                lastUpdatedMs = now,
-                files = updated.values.toList(),
-            ),
-        )
-        return RagIndexStats(
-            indexedFileCount = indexedFiles.size,
-            totalChunks = runtimeChunks.size,
-            lastUpdatedMs = lastUpdatedMs,
-        )
-    }
-
-    private fun rebuildRuntimeStructuresLocked() {
+    private fun buildSnapshot(
+        files: Map<String, PersistedIndexedFile>,
+        updatedMs: Long,
+    ): IndexSnapshot {
         val chunks = ArrayList<IndexedChunkRuntime>()
         val df = HashMap<String, Int>()
         var totalTokens = 0L
 
-        for (fileEntry in indexedFiles.values) {
+        for (fileEntry in files.values) {
             val pathTokens = tokenize(fileEntry.path).toSet()
             fileEntry.chunks.forEachIndexed { idx, persistedChunk ->
                 val tokens = tokenize(persistedChunk.text)
@@ -360,12 +414,18 @@ class WorkspaceRagIndex(
             }
         }
 
-        runtimeChunks = chunks
-        docFreqs = df
-        avgDocLength = if (chunks.isEmpty()) 1.0 else (totalTokens.toDouble() / chunks.size.toDouble()).coerceAtLeast(1.0)
+        val avgDl = if (chunks.isEmpty()) 1.0 else (totalTokens.toDouble() / chunks.size.toDouble()).coerceAtLeast(1.0)
+        return IndexSnapshot(
+            loadedFromDisk = true,
+            lastUpdatedMs = updatedMs,
+            indexedFiles = files,
+            runtimeChunks = chunks,
+            docFreqs = df,
+            avgDocLength = avgDl,
+        )
     }
 
-    private fun persistAtomicallyLocked(payload: PersistedRagIndex) {
+    private fun persistAtomically(payload: PersistedRagIndex) {
         runCatching {
             val parent = indexFile.parentFile
             if (parent != null && !parent.exists()) {
@@ -487,11 +547,45 @@ class WorkspaceRagIndex(
         else -> readPlainTextFile(cand.file)
     }
 
+    private class OoxmlXmlBudget(private val maxTotalBytes: Long) {
+        var usedBytes: Long = 0L
+            private set
+        var exceeded: Boolean = false
+            private set
+
+        fun readEntry(
+            zip: ZipFile,
+            entryPath: String,
+            perEntryCap: Int = MAX_OOXML_XML_BYTES,
+        ): ByteArray? {
+            val remaining = maxTotalBytes - usedBytes
+            if (remaining <= 0L) {
+                exceeded = true
+                return null
+            }
+            val allowed = minOf(perEntryCap.toLong(), remaining).toInt().coerceAtLeast(1)
+            return when (val result = OfficeXmlUtils.readEntryWithStatus(zip, entryPath, allowed)) {
+                is OfficeXmlUtils.EntryReadResult.Found -> {
+                    usedBytes += result.bytes.size.toLong()
+                    result.bytes
+                }
+                OfficeXmlUtils.EntryReadResult.TooLarge -> {
+                    exceeded = true
+                    null
+                }
+                OfficeXmlUtils.EntryReadResult.NotFound,
+                OfficeXmlUtils.EntryReadResult.InvalidPath -> null
+            }
+        }
+    }
+
     companion object {
         const val INDEX_SCHEMA_VERSION = 1
         const val MAX_FILES = 300
         const val MAX_CHUNKS = 6_000
         const val MAX_FILE_BYTES = 2L * 1024L * 1024L
+        const val MAX_INDEX_FILE_BYTES = 32L * 1024L * 1024L
+        const val MAX_OOXML_TOTAL_BYTES = 16L * 1024L * 1024L
         const val MAX_SCAN_DEPTH = 10
         const val CHUNK_TARGET_CHARS = 600
         const val CHUNK_OVERLAP_CHARS = 100
@@ -534,13 +628,14 @@ class WorkspaceRagIndex(
             name.isEmpty() || name.startsWith(".") || name == "node_modules" || name == "__pycache__"
 
         /**
-         * 中日韩字符双字切分（CJK bigrams）+ ASCII 小写字母数字分词。
+         * 中日韩单字+双字切分（CJK unigrams + bigrams）+ ASCII 小写字母数字分词。
          * - 连续 ASCII 字母/数字切分为小写词元（如 `BM25` → `"bm25"`，`workspace_rag` → `["workspace", "rag"]`）；
-         * - 连续 CJK 字符段：长度 >= 2 输出全部相邻 2-gram，单字保留 unigram。
+         * - 连续 CJK 字符段：输出全部单字 unigram（保证单字查询如 `"锁"` 命中 `"分布式锁"`）
+         *   以及长度 >= 2 时的全部相邻 2-gram（保障多字词组的精确高权重排序）。
          */
         fun tokenize(text: String): List<String> {
             if (text.isEmpty()) return emptyList()
-            val out = ArrayList<String>(text.length / 2 + 4)
+            val out = ArrayList<String>(text.length + 4)
             var i = 0
             val len = text.length
             while (i < len) {
@@ -560,6 +655,9 @@ class WorkspaceRagIndex(
                         if (runLen == 1) {
                             out.add(text.substring(start, i))
                         } else {
+                            for (j in start until i) {
+                                out.add(text.substring(j, j + 1))
+                            }
                             for (j in start until i - 1) {
                                 out.add(text.substring(j, j + 2))
                             }
@@ -670,9 +768,32 @@ class WorkspaceRagIndex(
             return out
         }
 
+        /**
+         * 有界流式读取文件字节：最多读取 [maxBytes] 字节，超出立即中止并返回 `null`（防 TOCTOU OOM）。
+         */
+        internal fun readBoundedBytes(file: File, maxBytes: Long): ByteArray? {
+            if (maxBytes <= 0L) return null
+            val initCap = minOf(maxBytes, 8_192L).toInt().coerceAtLeast(256)
+            return runCatching {
+                FileInputStream(file).use { fis ->
+                    val out = ByteArrayOutputStream(initCap)
+                    val buf = ByteArray(8_192)
+                    var total = 0L
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n < 0) break
+                        total += n.toLong()
+                        if (total > maxBytes) return@use null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            }.getOrNull()
+        }
+
         internal fun readPlainTextFile(file: File): String? = runCatching {
-            val bytes = file.readBytes()
-            if (bytes.isEmpty() || bytes.size.toLong() > MAX_FILE_BYTES) return null
+            val bytes = readBoundedBytes(file, MAX_FILE_BYTES) ?: return null
+            if (bytes.isEmpty()) return null
             if (looksBinary(bytes)) return null
             decodeTextBytes(bytes)
         }.getOrNull()
@@ -711,23 +832,55 @@ class WorkspaceRagIndex(
             }
         }
 
-        internal fun extractDocxText(file: File): String? = runCatching {
+        private fun parseRelationshipsWithBudget(
+            zip: ZipFile,
+            relsPath: String,
+            baseDir: String,
+            budget: OoxmlXmlBudget,
+        ): Map<String, OfficeXmlUtils.RelationshipInfo> {
+            val bytes = budget.readEntry(zip, relsPath) ?: return emptyMap()
+            return runCatching {
+                val doc = OfficeXmlUtils.parseXml(bytes)
+                val result = LinkedHashMap<String, OfficeXmlUtils.RelationshipInfo>()
+                for (el in OfficeXmlUtils.descendantsByLocalName(doc.documentElement, "Relationship")) {
+                    val id = OfficeXmlUtils.attr(el, "Id") ?: continue
+                    val type = OfficeXmlUtils.attr(el, "Type").orEmpty()
+                    val target = OfficeXmlUtils.attr(el, "Target").orEmpty()
+                    val isExternal = OfficeXmlUtils.attr(el, "TargetMode").equals("External", ignoreCase = true)
+                    val resolved = if (isExternal) target else OfficeXmlUtils.resolveZipTarget(baseDir, target)
+                    result[id] = OfficeXmlUtils.RelationshipInfo(
+                        id = id,
+                        type = type,
+                        resolvedZipPath = resolved,
+                        isExternal = isExternal,
+                    )
+                }
+                result
+            }.getOrDefault(emptyMap())
+        }
+
+        internal fun extractDocxText(
+            file: File,
+            maxTotalXmlBytes: Long = MAX_OOXML_TOTAL_BYTES,
+        ): String? = runCatching {
+            val budget = OoxmlXmlBudget(maxTotalXmlBytes)
             ZipFile(file).use { zip ->
-                val docBytes = OfficeXmlUtils.safeReadEntryBytes(zip, "word/document.xml", MAX_OOXML_XML_BYTES)
-                    ?: return@use null
+                val docBytes = budget.readEntry(zip, "word/document.xml") ?: return@use null
                 val doc = OfficeXmlUtils.parseXml(docBytes)
                 val lines = ArrayList<String>()
                 val body = OfficeXmlUtils.firstChildByLocalName(doc.documentElement, "body") ?: doc.documentElement
                 collectDocxContainerLines(body, lines)
 
-                val footnoteBytes = OfficeXmlUtils.safeReadEntryBytes(zip, "word/footnotes.xml", MAX_OOXML_XML_BYTES)
-                if (footnoteBytes != null) {
-                    runCatching {
-                        val fnDoc = OfficeXmlUtils.parseXml(footnoteBytes)
-                        for (fn in OfficeXmlUtils.childElementsByLocalName(fnDoc.documentElement, "footnote")) {
-                            val fnType = OfficeXmlUtils.attr(fn, "type")
-                            if (fnType == "separator" || fnType == "continuationSeparator") continue
-                            collectDocxContainerLines(fn, lines)
+                if (!budget.exceeded) {
+                    val footnoteBytes = budget.readEntry(zip, "word/footnotes.xml")
+                    if (footnoteBytes != null) {
+                        runCatching {
+                            val fnDoc = OfficeXmlUtils.parseXml(footnoteBytes)
+                            for (fn in OfficeXmlUtils.childElementsByLocalName(fnDoc.documentElement, "footnote")) {
+                                val fnType = OfficeXmlUtils.attr(fn, "type")
+                                if (fnType == "separator" || fnType == "continuationSeparator") continue
+                                collectDocxContainerLines(fn, lines)
+                            }
                         }
                     }
                 }
@@ -788,16 +941,24 @@ class WorkspaceRagIndex(
             return sb.toString()
         }
 
-        internal fun extractPptxText(file: File): String? = runCatching {
+        internal fun extractPptxText(
+            file: File,
+            maxTotalXmlBytes: Long = MAX_OOXML_TOTAL_BYTES,
+        ): String? = runCatching {
+            val budget = OoxmlXmlBudget(maxTotalXmlBytes)
             ZipFile(file).use { zip ->
-                val slidePaths = resolvePptxSlidePaths(zip).take(OfficeXmlUtils.MAX_PPTX_SLIDES)
+                val slidePaths = resolvePptxSlidePaths(zip, budget).take(OfficeXmlUtils.MAX_PPTX_SLIDES)
                 if (slidePaths.isEmpty()) return@use null
                 val lines = ArrayList<String>()
-                slidePaths.forEachIndexed { idx, slidePath ->
-                    val slideBytes = OfficeXmlUtils.safeReadEntryBytes(zip, slidePath, MAX_OOXML_XML_BYTES)
-                        ?: return@forEachIndexed
+                for ((idx, slidePath) in slidePaths.withIndex()) {
+                    if (budget.exceeded) break
+                    val slideBytes = budget.readEntry(zip, slidePath)
+                    if (slideBytes == null) {
+                        if (budget.exceeded) break
+                        continue
+                    }
                     val slideDoc = runCatching { OfficeXmlUtils.parseXml(slideBytes) }.getOrNull()
-                        ?: return@forEachIndexed
+                        ?: continue
                     val slideLines = ArrayList<String>()
                     for (p in OfficeXmlUtils.descendantsByLocalName(slideDoc.documentElement, "p")) {
                         val sb = StringBuilder()
@@ -816,12 +977,12 @@ class WorkspaceRagIndex(
             }
         }.getOrNull()
 
-        private fun resolvePptxSlidePaths(zip: ZipFile): List<String> {
-            val presBytes = OfficeXmlUtils.safeReadEntryBytes(zip, "ppt/presentation.xml", MAX_OOXML_XML_BYTES)
+        private fun resolvePptxSlidePaths(zip: ZipFile, budget: OoxmlXmlBudget): List<String> {
+            val presBytes = budget.readEntry(zip, "ppt/presentation.xml")
             if (presBytes != null) {
                 val ordered = runCatching {
                     val presDoc = OfficeXmlUtils.parseXml(presBytes)
-                    val rels = OfficeXmlUtils.parseRelationships(zip, "ppt/_rels/presentation.xml.rels", "ppt")
+                    val rels = parseRelationshipsWithBudget(zip, "ppt/_rels/presentation.xml.rels", "ppt", budget)
                     val list = ArrayList<String>()
                     for (sldId in OfficeXmlUtils.descendantsByLocalName(presDoc.documentElement, "sldId")) {
                         val rId = OfficeXmlUtils.attr(sldId, "id", "r") ?: continue
@@ -846,16 +1007,25 @@ class WorkspaceRagIndex(
             return fallback.sortedBy { it.first }.map { it.second }
         }
 
-        internal fun extractXlsxText(file: File): String? = runCatching {
+        internal fun extractXlsxText(
+            file: File,
+            maxTotalXmlBytes: Long = MAX_OOXML_TOTAL_BYTES,
+        ): String? = runCatching {
+            val budget = OoxmlXmlBudget(maxTotalXmlBytes)
             ZipFile(file).use { zip ->
-                val sharedStrings = parseXlsxSharedStrings(zip)
-                val sheets = resolveXlsxSheetMetas(zip).take(OfficeXmlUtils.MAX_SPREADSHEET_SHEETS)
+                val sharedStrings = parseXlsxSharedStrings(zip, budget)
+                if (budget.exceeded) return@use null
+                val sheets = resolveXlsxSheetMetas(zip, budget).take(OfficeXmlUtils.MAX_SPREADSHEET_SHEETS)
                 if (sheets.isEmpty()) return@use null
 
                 val lines = ArrayList<String>()
                 for ((sheetName, sheetPath) in sheets) {
-                    val sheetBytes = OfficeXmlUtils.safeReadEntryBytes(zip, sheetPath, MAX_OOXML_XML_BYTES)
-                        ?: continue
+                    if (budget.exceeded) break
+                    val sheetBytes = budget.readEntry(zip, sheetPath)
+                    if (sheetBytes == null) {
+                        if (budget.exceeded) break
+                        continue
+                    }
                     val sheetDoc = runCatching { OfficeXmlUtils.parseXml(sheetBytes) }.getOrNull()
                         ?: continue
                     val sheetData = OfficeXmlUtils.firstChildByLocalName(sheetDoc.documentElement, "sheetData")
@@ -884,9 +1054,8 @@ class WorkspaceRagIndex(
             }
         }.getOrNull()
 
-        private fun parseXlsxSharedStrings(zip: ZipFile): List<String> {
-            val bytes = OfficeXmlUtils.safeReadEntryBytes(zip, "xl/sharedStrings.xml", MAX_OOXML_XML_BYTES)
-                ?: return emptyList()
+        private fun parseXlsxSharedStrings(zip: ZipFile, budget: OoxmlXmlBudget): List<String> {
+            val bytes = budget.readEntry(zip, "xl/sharedStrings.xml") ?: return emptyList()
             return runCatching {
                 val doc = OfficeXmlUtils.parseXml(bytes)
                 OfficeXmlUtils.childElementsByLocalName(doc.documentElement, "si").map { si ->
@@ -896,12 +1065,12 @@ class WorkspaceRagIndex(
             }.getOrDefault(emptyList())
         }
 
-        private fun resolveXlsxSheetMetas(zip: ZipFile): List<Pair<String, String>> {
-            val wbBytes = OfficeXmlUtils.safeReadEntryBytes(zip, "xl/workbook.xml", MAX_OOXML_XML_BYTES)
+        private fun resolveXlsxSheetMetas(zip: ZipFile, budget: OoxmlXmlBudget): List<Pair<String, String>> {
+            val wbBytes = budget.readEntry(zip, "xl/workbook.xml")
             if (wbBytes != null) {
                 val metas = runCatching {
                     val wbDoc = OfficeXmlUtils.parseXml(wbBytes)
-                    val rels = OfficeXmlUtils.parseRelationships(zip, "xl/_rels/workbook.xml.rels", "xl")
+                    val rels = parseRelationshipsWithBudget(zip, "xl/_rels/workbook.xml.rels", "xl", budget)
                     val list = ArrayList<Pair<String, String>>()
                     for (sheetEl in OfficeXmlUtils.descendantsByLocalName(wbDoc.documentElement, "sheet")) {
                         val name = OfficeXmlUtils.attr(sheetEl, "name")?.takeIf { it.isNotBlank() } ?: "Sheet"

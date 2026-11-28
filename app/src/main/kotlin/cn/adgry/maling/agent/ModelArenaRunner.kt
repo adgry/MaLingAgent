@@ -7,7 +7,9 @@ import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.provider.ChatTurn
 import cn.adgry.maling.provider.ProviderGateway
 import cn.adgry.maling.provider.StreamEvent
+import cn.adgry.maling.provider.resolveEffectiveReasoningEffort
 import cn.adgry.maling.provider.streamPost
+import cn.adgry.maling.tools.RagTools
 import cn.adgry.maling.util.DebugLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -117,6 +119,7 @@ class ModelArenaRunner(
         pinnedFilesSection: String = "",
         appendPromptTurn: Boolean = true,
         onState: (ArenaComparisonState) -> Unit = {},
+        workspaceRagSection: String = "",
     ): ArenaComparisonState {
         val myRunId = synchronized(publishLock) { activeRunId.incrementAndGet() }
 
@@ -139,12 +142,40 @@ class ModelArenaRunner(
             return empty
         }
 
+        // Wave 11 (#161 P1 #7)：双模型对比同步支持会话 @知识库 检索注入
+        val effectiveRagSection = when {
+            !session.workspaceRagEnabled -> ""
+            workspaceRagSection.isNotBlank() -> workspaceRagSection
+            else -> {
+                val ragQuery = prompt.trim().ifEmpty {
+                    AgentEngine.extractLatestUserQuery(session.messages, session.contextBoundaryMsgId)
+                }
+                if (ragQuery.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            AgentEngine.buildWorkspaceRagSection(
+                                index = RagTools.getIndex(),
+                                query = ragQuery,
+                                topK = 6,
+                                maxChars = AgentEngine.MAX_WORKSPACE_RAG_INJECT_CHARS,
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                    }
+                } else ""
+            }
+        }
+
         val effectiveSystemPrompt = buildArenaSystemPrompt(
             session = session,
             settings = settings,
             systemPromptOverride = systemPromptOverride,
             memoryText = memoryText,
             pinnedFilesSection = pinnedFilesSection,
+            workspaceRagSection = effectiveRagSection,
         )
         val turns = buildArenaTurns(
             session = session,
@@ -359,11 +390,26 @@ class ModelArenaRunner(
         private const val MAX_FLATTENED_TOOL_ARGS = 120
         private const val MAX_FLATTENED_TOOL_RESULT = 600
 
-        /** 默认网络流式实现：经由 ProviderGateway 走代理与自定义 Header，禁用工具，0-token 400 自动降级 reasoning */
+        /** Wave 11 (#161 P1 #7)：解析对比模式的会话级推理强度与思考预算覆盖 */
+        internal fun resolveArenaReasoning(
+            session: ChatSession,
+            settings: AppSettings,
+        ): Pair<String, Int?> {
+            val eff = resolveEffectiveReasoningEffort(
+                sessionEffortOverride = session.reasoningEffortOverride,
+                sessionDeepThink = session.deepThink,
+                globalEffort = settings.reasoningEffort,
+            )
+            return eff to session.thinkingBudgetOverride
+        }
+
+        /** 默认网络流式实现：经由 ProviderGateway 走代理与自定义 Header，禁用工具，同步支持 Wave 10 会话推理与 400 自动降级 */
         val defaultStreamProvider: ArenaStreamProvider = { slot, systemPrompt, turns, settings, session, onEvent ->
             withContext(Dispatchers.IO) {
                 val client = ProviderGateway.httpClient(slot.provider, settings.globalProxyUrl)
-                var eff = if (session.deepThink) "high" else settings.reasoningEffort
+                val (initialEff, initialBudget) = resolveArenaReasoning(session, settings)
+                var eff = initialEff
+                var budgetVal = initialBudget
                 var thinkingDropped = false
                 while (true) {
                     val req = ProviderGateway.chatRequest(
@@ -377,6 +423,7 @@ class ModelArenaRunner(
                         temperature = session.temperature,
                         topP = session.topP,
                         maxTokens = session.maxTokens,
+                        thinkingBudgetOverride = budgetVal,
                     )
                     var emittedAny = false
                     try {
@@ -394,13 +441,16 @@ class ModelArenaRunner(
                     } catch (t: Throwable) {
                         val msg = t.message.orEmpty()
                         val canDropThinking = !emittedAny &&
-                            !thinkingDropped &&
-                            eff.isNotBlank() &&
-                            msg.contains("HTTP 400") &&
-                            (msg.contains("thinking", ignoreCase = true) || msg.contains("reasoning", ignoreCase = true))
+                            AgentEngine.shouldDropThinkingParamsOn400(
+                                errorMessage = msg,
+                                currentEffort = eff,
+                                currentBudgetOverride = budgetVal,
+                                alreadyDropped = thinkingDropped,
+                            )
                         if (canDropThinking) {
                             thinkingDropped = true
                             eff = ""
+                            budgetVal = null
                             DebugLog.w("Arena", "dropping thinking/reasoning for ${slot.modelId} after HTTP 400")
                             continue
                         }
@@ -410,13 +460,14 @@ class ModelArenaRunner(
             }
         }
 
-        /** 组装对比模式系统提示词（沿用 AgentEngine 规则，固定工作区文件独立于自动记忆开关） */
+        /** 组装对比模式系统提示词（沿用 AgentEngine 规则，独立支持固定工作区文件与 Wave 10 @知识库 检索段落） */
         fun buildArenaSystemPrompt(
             session: ChatSession,
             settings: AppSettings,
             systemPromptOverride: String? = null,
             memoryText: String = "",
             pinnedFilesSection: String = "",
+            workspaceRagSection: String = "",
         ): String {
             val basePrompt = systemPromptOverride?.takeIf { it.isNotBlank() }
                 ?: session.systemPrompt?.takeIf { it.isNotBlank() }
@@ -427,6 +478,7 @@ class ModelArenaRunner(
                 .filter { it.role == "system" && it.content.isNotBlank() }
                 .joinToString("\n\n") { it.content }
             val memSection = if (settings.autoInjectMemory && memoryText.isNotBlank()) memoryText else ""
+            val ragSection = if (session.workspaceRagEnabled && workspaceRagSection.isNotBlank()) workspaceRagSection else ""
             return AgentEngine.buildEffectiveSystemPrompt(
                 basePrompt = basePrompt,
                 skillSection = "",
@@ -436,6 +488,7 @@ class ModelArenaRunner(
                 webSearch = false,
                 safetyBoundary = settings.safetyBoundary,
                 pinnedFilesSection = pinnedFilesSection,
+                workspaceRagSection = ragSection,
             )
         }
 

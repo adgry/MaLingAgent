@@ -47,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,7 +79,9 @@ fun FallbackRouteSheet(
     onDismiss: () -> Unit,
 ) {
     val view = LocalView.current
-    var draftRoutes by remember(fallbackRoutes) { mutableStateOf(fallbackRoutes) }
+    var draftRoutes by remember(fallbackRoutes) {
+        mutableStateOf(fallbackRoutes.distinctBy { it.providerId to it.modelId })
+    }
     var showAddDialog by remember { mutableStateOf(false) }
 
     val providerById = remember(providers) { providers.associateBy { it.id } }
@@ -199,12 +202,13 @@ fun FallbackRouteSheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f, fill = false)
                         .heightIn(max = 320.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     itemsIndexed(
                         items = draftRoutes,
-                        key = { idx, r -> "${idx}_${r.providerId}_${r.modelId}" },
+                        key = { _, r -> "${r.providerId}_${r.modelId}" },
                     ) { idx, route ->
                         val provider = providerById[route.providerId]
                         val warningLabel = when {
@@ -296,108 +300,127 @@ private fun FallbackRouteItemCard(
         border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "#${index + 1}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        text = "#${index + 1}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                    )
+                }
+
+                ModelLogo(route.modelId, 28.dp)
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = route.modelId,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = provider?.name?.ifBlank { provider.baseUrl } ?: "未知提供商 (${route.providerId.take(8)})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
-            ModelLogo(provider?.name?.ifBlank { route.modelId } ?: route.modelId, 28.dp)
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = route.modelId,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = provider?.name?.ifBlank { provider.baseUrl } ?: "未知提供商 (${route.providerId.take(8)})",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (warningLabel != null) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.errorContainer,
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (warningLabel != null) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
                         ) {
-                            Icon(
-                                Icons.Filled.Warning,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.size(12.dp),
-                            )
-                            Text(
-                                text = warningLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = warningLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    enabled = index > 0,
-                    onClick = onMoveUp,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        Icons.Filled.ArrowUpward,
-                        contentDescription = "上移",
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                IconButton(
-                    enabled = index < total - 1,
-                    onClick = onMoveDown,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        Icons.Filled.ArrowDownward,
-                        contentDescription = "下移",
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        Icons.Filled.Delete,
-                        contentDescription = "移除线路",
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(18.dp),
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        enabled = index > 0,
+                        onClick = onMoveUp,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.ArrowUpward,
+                            contentDescription = "上移",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        enabled = index < total - 1,
+                        onClick = onMoveDown,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.ArrowDownward,
+                            contentDescription = "下移",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Delete,
+                            contentDescription = "移除线路",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
         }
@@ -435,7 +458,16 @@ private fun AddFallbackRouteDialog(
         }
         mutableStateOf(firstUnused ?: availableModels.firstOrNull().orEmpty())
     }
-    val isDuplicate = selectedProvider != null && existingRoutes.any {
+    LaunchedEffect(selectedProvider?.id, filteredModels) {
+        if (selectedModel !in filteredModels) {
+            val firstUnused = filteredModels.firstOrNull { m ->
+                existingRoutes.none { it.providerId == selectedProvider?.id && it.modelId == m }
+            }
+            selectedModel = firstUnused ?: filteredModels.firstOrNull().orEmpty()
+        }
+    }
+    val selectedInFiltered = selectedModel.isNotBlank() && selectedModel in filteredModels
+    val isDuplicate = selectedProvider != null && selectedInFiltered && existingRoutes.any {
         it.providerId == selectedProvider.id && it.modelId == selectedModel
     }
 
@@ -561,7 +593,11 @@ private fun AddFallbackRouteDialog(
                                             Text(
                                                 text = "已添加",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                color = if (picked) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
                                             )
                                         } else if (picked) {
                                             Icon(
@@ -573,6 +609,13 @@ private fun AddFallbackRouteDialog(
                                         }
                                     }
                                 }
+                            }
+                            if (filteredModels.size > 40) {
+                                Text(
+                                    text = "仅显示前 40 / ${filteredModels.size} 个模型，请输入关键字缩小范围",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
                     }
@@ -588,9 +631,10 @@ private fun AddFallbackRouteDialog(
         },
         confirmButton = {
             Button(
-                enabled = selectedProvider != null && selectedModel.isNotBlank() && !isDuplicate,
+                enabled = selectedProvider != null && selectedInFiltered && !isDuplicate,
                 onClick = {
                     val p = selectedProvider ?: return@Button
+                    if (selectedModel !in filteredModels) return@Button
                     onAdd(FallbackRoute(providerId = p.id, modelId = selectedModel))
                 },
             ) {

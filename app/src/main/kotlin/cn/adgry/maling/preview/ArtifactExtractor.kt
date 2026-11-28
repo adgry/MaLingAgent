@@ -50,22 +50,36 @@ object ArtifactExtractor {
     private val CODE_SYMBOL_REGEX = Regex("(?m)^(?:export\\s+)?(?:public\\s+|private\\s+|internal\\s+|async\\s+)?(?:class|interface|object|struct|enum|fun|def|function|fn)\\s+([A-Za-z_][A-Za-z0-9_]*)")
     private val UNSAFE_FILENAME_REGEX = Regex("[^\\p{L}\\p{N}_-]+")
 
-    // HTML 离线净化与 Nonce 注入正则
-    private val EXISTING_CSP_META_REGEX = Regex("(?is)<meta\\b[^>]*http-equiv\\s*=\\s*['\"]?content-security-policy['\"]?[^>]*>")
-    private val EXTERNAL_SCRIPT_TAG_REGEX = Regex("(?is)<script\\b[^>]*\\bsrc\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)[^>]*>.*?</script\\s*>|<script\\b[^>]*\\bsrc\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)[^>]*/?>")
-    private val EXTERNAL_LINK_TAG_REGEX = Regex("(?is)<link\\b[^>]*\\bhref\\s*=\\s*['\"]?\\s*(?:https?:|//)[^>]*>")
-    private val EXTERNAL_MEDIA_ATTR_REGEX = Regex("(?is)\\b(src|poster|srcset|action|formaction)\\s*=\\s*(?:\"([^\"]*(?:https?:|//)[^\"]*)\"|'([^']*(?:https?:|//)[^']*)')")
+    // HTML 离线净化与 Nonce 注入正则（按 HTML5 原文块规则同步掩码注释、<script> 与 <style>）
+    private val RAW_BLOCK_OR_COMMENT_REGEX = Regex(
+        "(?is)<!--.*?-->|<script\\b([^>]*)>(.*?)</script\\s*>|<style\\b([^>]*)>(.*?)</style\\s*>",
+    )
+    private val STRAY_SCRIPT_OR_STYLE_TAG_REGEX = Regex("(?is)</?(?:script|style)\\b[^>]*>")
+    private val SCRIPT_SRC_ATTR_REGEX = Regex("(?is)\\bsrc\\s*=")
+    private val EXISTING_CSP_OR_REFRESH_META_REGEX = Regex(
+        "(?is)<meta\\b[^>]*http-equiv\\s*=\\s*['\"]?\\s*(?:content-security-policy|refresh)\\b[^>]*>",
+    )
+    private val EXTERNAL_LINK_TAG_REGEX = Regex(
+        "(?is)<link\\b[^>]*\\bhref\\s*=\\s*(?:\"\\s*(?:https?:|//)[^\"]*\"|'\\s*(?:https?:|//)[^']*'|\\s*(?:https?:|//)[^\\s>]+)[^>]*>",
+    )
+    private val URI_ATTR_REGEX = Regex(
+        "(?is)\\b((?:xlink:)?href|src|poster|srcset|action|formaction)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
+    )
     private val DANGEROUS_EMBED_BLOCK_REGEX = Regex("(?is)<(iframe|object|embed|applet|base)\\b[^>]*>.*?</\\1\\s*>")
     private val DANGEROUS_EMBED_SINGLE_REGEX = Regex("(?is)</?(iframe|object|embed|applet|base)\\b[^>]*>")
-    private val CSS_EXTERNAL_URL_REGEX = Regex("(?is)@import\\b[^;]*;?|expression\\s*\\([^)]*\\)|url\\s*\\(\\s*['\"]?\\s*(?:https?:|//|javascript:|vbscript:|file:)[^)]*\\)")
-    private val INLINE_SCRIPT_OPEN_REGEX = Regex("(?is)<script\\b([^>]*)>")
-    private val INLINE_STYLE_OPEN_REGEX = Regex("(?is)<style\\b([^>]*)>")
-    private val INLINE_STYLE_BLOCK_REGEX = Regex("(?is)(<style\\b[^>]*>)(.*?)(</style\\s*>)")
+    private val CSS_DANGEROUS_REGEX = Regex(
+        "(?is)@import\\b[^;]*;?|expression\\s*\\([^)]*\\)|behavior\\s*:[^;\"']+|url\\s*\\(\\s*['\"]?\\s*(?:https?:|//|javascript:|vbscript:|file:|data\\s*:\\s*text/html|data\\s*:\\s*image/svg\\+xml)[^)]*\\)",
+    )
     private val INLINE_STYLE_ATTR_TAG_REGEX = Regex("(?is)<([a-zA-Z][a-zA-Z0-9:-]*)\\b([^>]*?)\\sstyle\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')([^>]*)>")
     private val CLASS_ATTR_REGEX = Regex("(?is)\\bclass\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
     private val NONCE_ATTR_REGEX = Regex("(?is)\\bnonce\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)")
     private val HEAD_OPEN_REGEX = Regex("(?is)<head\\b[^>]*>")
     private val HTML_OPEN_REGEX = Regex("(?is)<html\\b[^>]*>")
+    private val HTML_ENTITY_DEC_REGEX = Regex("&#(\\d+);?")
+    private val HTML_ENTITY_HEX_REGEX = Regex("&#[xX]([0-9a-fA-F]+);?")
+    private val DANGEROUS_URI_SCHEME_REGEX = Regex(
+        "(?i)^\\s*(?:javascript|vbscript|livescript|mocha|file|https?|data\\s*:\\s*text/html|data\\s*:\\s*image/svg\\+xml)\\s*:|^\\s*//",
+    )
 
     private val CODE_EXT_MAP = mapOf(
         "kt" to "kt", "kotlin" to "kt",
@@ -451,25 +465,95 @@ object ArtifactExtractor {
         .replace("\"", "&quot;")
         .replace("'", "&#39;")
 
+    private fun decodeUriEntities(input: String): String {
+        var out = HTML_ENTITY_HEX_REGEX.replace(input) { m ->
+            val cp = m.groupValues[1].toIntOrNull(16) ?: return@replace ""
+            if (cp in 1..0x10FFFF) String(Character.toChars(cp)) else ""
+        }
+        out = HTML_ENTITY_DEC_REGEX.replace(out) { m ->
+            val cp = m.groupValues[1].toIntOrNull(10) ?: return@replace ""
+            if (cp in 1..0x10FFFF) String(Character.toChars(cp)) else ""
+        }
+        return out
+            .replace("&colon;", ":", ignoreCase = true)
+            .replace("&tab;", "\t", ignoreCase = true)
+            .replace("&newline;", "\n", ignoreCase = true)
+    }
+
+    private fun isDangerousOrExternalUri(raw: String): Boolean {
+        val decoded = decodeUriEntities(raw)
+            .filter { it.code >= 0x20 && it != '\u007F' }
+            .replace(" ", "")
+            .replace("\t", "")
+            .trim()
+        if (decoded.isEmpty()) return false
+        return DANGEROUS_URI_SCHEME_REGEX.containsMatchIn(decoded)
+    }
+
     private fun buildOfflineHtmlArtifact(rawHtml: String, title: String, isDark: Boolean): String {
         val nonce = generateCspNonce()
         var doc = rawHtml.replace('\u0000', ' ')
 
-        // 1. 清除原有 CSP、外部脚本/样式链接、外部媒体 URL 与危险嵌套标签
-        doc = EXISTING_CSP_META_REGEX.replace(doc, "")
-        doc = EXTERNAL_SCRIPT_TAG_REGEX.replace(doc, "")
+        // 1. 先单遍左至右掩码所有 HTML 注释、内联 <script> 与 <style>（外链 <script src=...> 直接移除）：
+        //    - 防止 <!-- <head> --> 欺骗 CSP 注入；
+        //    - 防止 style="..." 提升误改写 <script> 内的 JS 字符串引发 SyntaxError；
+        //    - 防止 <style> 内部的伪 <script> 文本被误当成脚本授予 nonce。
+        val placeholders = ArrayList<Pair<String, String>>()
+        doc = RAW_BLOCK_OR_COMMENT_REGEX.replace(doc) { m ->
+            val full = m.value
+            when {
+                full.startsWith("<!--") -> {
+                    val token = "\u0000MLPH_${nonce}_${placeholders.size}\u0000"
+                    placeholders.add(token to full)
+                    token
+                }
+                full.startsWith("<script", ignoreCase = true) -> {
+                    val rawAttrs = m.groupValues[1]
+                    val body = m.groupValues[2]
+                    if (SCRIPT_SRC_ATTR_REGEX.containsMatchIn(rawAttrs)) {
+                        ""
+                    } else {
+                        val cleanAttrs = NONCE_ATTR_REGEX.replace(rawAttrs, "").trim()
+                        val openTag = if (cleanAttrs.isEmpty()) {
+                            "<script nonce=\"$nonce\">"
+                        } else {
+                            "<script $cleanAttrs nonce=\"$nonce\">"
+                        }
+                        val token = "\u0000MLPH_${nonce}_${placeholders.size}\u0000"
+                        placeholders.add(token to "$openTag$body</script>")
+                        token
+                    }
+                }
+                else -> {
+                    val rawAttrs = m.groupValues[3]
+                    val cleanCss = CSS_DANGEROUS_REGEX.replace(m.groupValues[4], "")
+                    val cleanAttrs = NONCE_ATTR_REGEX.replace(rawAttrs, "").trim()
+                    val openTag = if (cleanAttrs.isEmpty()) {
+                        "<style nonce=\"$nonce\">"
+                    } else {
+                        "<style $cleanAttrs nonce=\"$nonce\">"
+                    }
+                    val token = "\u0000MLPH_${nonce}_${placeholders.size}\u0000"
+                    placeholders.add(token to "$openTag$cleanCss</style>")
+                    token
+                }
+            }
+        }
+        // 移除任何未闭合的孤立 <script> / <style> 标签
+        doc = STRAY_SCRIPT_OR_STYLE_TAG_REGEX.replace(doc, "")
+
+        // 2. 清除原有 CSP / meta refresh、外部样式表链接、危险嵌套标签及危险/外链 URI 属性（含无引号形式）
+        doc = EXISTING_CSP_OR_REFRESH_META_REGEX.replace(doc, "")
         doc = EXTERNAL_LINK_TAG_REGEX.replace(doc, "")
         doc = DANGEROUS_EMBED_BLOCK_REGEX.replace(doc, "")
         doc = DANGEROUS_EMBED_SINGLE_REGEX.replace(doc, "")
-        doc = EXTERNAL_MEDIA_ATTR_REGEX.replace(doc) { m -> "${m.groupValues[1]}=\"\"" }
-
-        // 2. 清洗 <style> 内的外链 @import / url(http...)
-        doc = INLINE_STYLE_BLOCK_REGEX.replace(doc) { m ->
-            val cleanCss = CSS_EXTERNAL_URL_REGEX.replace(m.groupValues[2], "")
-            "${m.groupValues[1]}$cleanCss${m.groupValues[3]}"
+        doc = URI_ATTR_REGEX.replace(doc) { m ->
+            val attrName = m.groupValues[1]
+            val rawVal = m.groupValues[2].ifEmpty { m.groupValues[3].ifEmpty { m.groupValues[4] } }
+            if (isDangerousOrExternalUri(rawVal)) "$attrName=\"\"" else m.value
         }
 
-        // 3. 将元素上的静态 style="..." 提取至带 nonce 的 <style> 中，实现严格无内联放行 CSP 且保持原样排版
+        // 3. 将元素上的静态 style="..." 安全提升至带 nonce 的 <style>（严禁 </style> / < > { } 逃逸）
         val hoistedRules = StringBuilder()
         var styleCounter = 0
         doc = INLINE_STYLE_ATTR_TAG_REGEX.replace(doc) { m ->
@@ -481,7 +565,15 @@ object ArtifactExtractor {
             val selfClosing = trimmedAfter.endsWith("/")
             val after = if (selfClosing) trimmedAfter.dropLast(1) else rawAfter
             val closeSuffix = if (selfClosing) " />" else ">"
-            val cleanDecl = CSS_EXTERNAL_URL_REGEX.replace(rawStyle, "").trim()
+            val truncatedStyle = rawStyle
+                .substringBefore('<')
+                .substringBefore('>')
+                .substringBefore('{')
+                .substringBefore('}')
+            val cleanDecl = CSS_DANGEROUS_REGEX.replace(truncatedStyle, "")
+                .replace(Regex("(?i)</?style"), "")
+                .replace(Regex("[<>{}]"), "")
+                .trim()
             if (cleanDecl.isEmpty()) {
                 "<$tag$before$after$closeSuffix"
             } else {
@@ -499,16 +591,6 @@ object ArtifactExtractor {
             }
         }
 
-        // 4. 给所有内联 <script> 与 <style> 统一注入当次随机 nonce
-        doc = INLINE_SCRIPT_OPEN_REGEX.replace(doc) { m ->
-            val attrs = NONCE_ATTR_REGEX.replace(m.groupValues[1], "").trim()
-            if (attrs.isEmpty()) "<script nonce=\"$nonce\">" else "<script $attrs nonce=\"$nonce\">"
-        }
-        doc = INLINE_STYLE_OPEN_REGEX.replace(doc) { m ->
-            val attrs = NONCE_ATTR_REGEX.replace(m.groupValues[1], "").trim()
-            if (attrs.isEmpty()) "<style nonce=\"$nonce\">" else "<style $attrs nonce=\"$nonce\">"
-        }
-
         val cspMeta =
             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'nonce-$nonce'; style-src 'nonce-$nonce'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';\">"
         val hoistedStyleTag = if (hoistedRules.isNotEmpty()) {
@@ -518,23 +600,22 @@ object ArtifactExtractor {
         }
 
         val headMatch = HEAD_OPEN_REGEX.find(doc)
-        if (headMatch != null) {
-            return doc.replaceRange(
+        var assembled = when {
+            headMatch != null -> doc.replaceRange(
                 headMatch.range,
                 "${headMatch.value}\n<meta charset=\"utf-8\">\n$cspMeta$hoistedStyleTag",
             )
-        }
-        val htmlMatch = HTML_OPEN_REGEX.find(doc)
-        if (htmlMatch != null) {
-            return doc.replaceRange(
-                htmlMatch.range,
-                "${htmlMatch.value}\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">$cspMeta$hoistedStyleTag</head>",
-            )
-        }
-
-        val bg = if (isDark) "#0D1117" else "#FFFFFF"
-        val fg = if (isDark) "#E6EDF3" else "#0F172A"
-        return """
+            else -> {
+                val htmlMatch = HTML_OPEN_REGEX.find(doc)
+                if (htmlMatch != null) {
+                    doc.replaceRange(
+                        htmlMatch.range,
+                        "${htmlMatch.value}\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">$cspMeta$hoistedStyleTag</head>",
+                    )
+                } else {
+                    val bg = if (isDark) "#0D1117" else "#FFFFFF"
+                    val fg = if (isDark) "#E6EDF3" else "#0F172A"
+                    """
 <!doctype html>
 <html lang="zh-CN">
 <head>
@@ -552,6 +633,15 @@ $doc
 </body>
 </html>
 """.trimIndent()
+                }
+            }
+        }
+
+        // 6. 还原掩码后的 HTML 注释与已注入 nonce 的内联脚本
+        for ((token, original) in placeholders) {
+            assembled = assembled.replace(token, original)
+        }
+        return assembled
     }
 
     private fun buildOfflineMarkdownHtml(markdown: String, title: String, isDark: Boolean): String {
@@ -676,6 +766,26 @@ $rows</tbody></table></div>
     private val ITALIC_REGEX = Regex("(?<!\\*)\\*([^*]+)\\*(?!\\*)")
     private val STRIKE_REGEX = Regex("~~(.+?)~~")
     private val LINK_REGEX = Regex("\\[([^\\]]+)\\]\\(([^)]+)\\)")
+    private val MD_HEADING_LINE_REGEX = Regex("^(#{1,6})\\s+(.+)$")
+    private val MD_HR_LINE_REGEX = Regex("^(?:-{3,}|\\*{3,}|_{3,})$")
+    private val MD_UL_LINE_REGEX = Regex("^[-*+]\\s+.+$")
+    private val MD_UL_PREFIX_REGEX = Regex("^[-*+]\\s+")
+    private val MD_OL_LINE_REGEX = Regex("^\\d+\\.\\s+.+$")
+    private val MD_OL_PREFIX_REGEX = Regex("^\\d+\\.\\s+")
+    private val MD_TABLE_SEP_REGEX = Regex("^\\|?[\\s:-]+\\|[\\s|:-]+$")
+
+    private fun isMarkdownBlockStart(lines: List<String>, idx: Int): Boolean {
+        val cur = lines[idx].trim()
+        if (cur.isEmpty()) return true
+        if (cur.startsWith("```") || cur.startsWith("~~~")) return true
+        if (MD_HEADING_LINE_REGEX.matches(cur)) return true
+        if (MD_HR_LINE_REGEX.matches(cur)) return true
+        if (cur.startsWith(">")) return true
+        if (cur.contains('|') && idx + 1 < lines.size && MD_TABLE_SEP_REGEX.matches(lines[idx + 1].trim())) return true
+        if (MD_UL_LINE_REGEX.matches(cur)) return true
+        if (MD_OL_LINE_REGEX.matches(cur)) return true
+        return false
+    }
 
     private fun renderMarkdownToSafeHtml(markdown: String): String {
         val lines = markdown.replace("\r\n", "\n").replace('\r', '\n').split('\n')
@@ -702,7 +812,7 @@ $rows</tbody></table></div>
                 continue
             }
             // Heading
-            val hm = Regex("^(#{1,6})\\s+(.+)$").matchEntire(trimmed)
+            val hm = MD_HEADING_LINE_REGEX.matchEntire(trimmed)
             if (hm != null) {
                 val lvl = hm.groupValues[1].length
                 out.append("<h$lvl>").append(formatInlineMarkdown(hm.groupValues[2])).append("</h$lvl>\n")
@@ -710,7 +820,7 @@ $rows</tbody></table></div>
                 continue
             }
             // Horizontal rule
-            if (Regex("^(?:-{3,}|\\*{3,}|_{3,})$").matches(trimmed)) {
+            if (MD_HR_LINE_REGEX.matches(trimmed)) {
                 out.append("<hr>\n")
                 i++
                 continue
@@ -726,7 +836,7 @@ $rows</tbody></table></div>
                 continue
             }
             // Markdown Table
-            if (trimmed.contains('|') && i + 1 < lines.size && Regex("^\\|?[\\s:-]+\\|[\\s|:-]+$").matches(lines[i + 1].trim())) {
+            if (trimmed.contains('|') && i + 1 < lines.size && MD_TABLE_SEP_REGEX.matches(lines[i + 1].trim())) {
                 val headers = splitTableRow(trimmed)
                 i += 2
                 out.append("<table><thead><tr>")
@@ -745,10 +855,10 @@ $rows</tbody></table></div>
                 continue
             }
             // Unordered list
-            if (Regex("^[-*+]\\s+.+$").matches(trimmed)) {
+            if (MD_UL_LINE_REGEX.matches(trimmed)) {
                 out.append("<ul>")
-                while (i < lines.size && Regex("^[-*+]\\s+(.+)$").matches(lines[i].trim())) {
-                    val item = lines[i].trim().replaceFirst(Regex("^[-*+]\\s+"), "")
+                while (i < lines.size && MD_UL_LINE_REGEX.matches(lines[i].trim())) {
+                    val item = lines[i].trim().replaceFirst(MD_UL_PREFIX_REGEX, "")
                     out.append("<li>").append(formatInlineMarkdown(item)).append("</li>")
                     i++
                 }
@@ -756,28 +866,21 @@ $rows</tbody></table></div>
                 continue
             }
             // Ordered list
-            if (Regex("^\\d+\\.\\s+.+$").matches(trimmed)) {
+            if (MD_OL_LINE_REGEX.matches(trimmed)) {
                 out.append("<ol>")
-                while (i < lines.size && Regex("^\\d+\\.\\s+(.+)$").matches(lines[i].trim())) {
-                    val item = lines[i].trim().replaceFirst(Regex("^\\d+\\.\\s+"), "")
+                while (i < lines.size && MD_OL_LINE_REGEX.matches(lines[i].trim())) {
+                    val item = lines[i].trim().replaceFirst(MD_OL_PREFIX_REGEX, "")
                     out.append("<li>").append(formatInlineMarkdown(item)).append("</li>")
                     i++
                 }
                 out.append("</ol>\n")
                 continue
             }
-            // Paragraph
+            // Paragraph: 始终至少消费首行，且仅在 para 非空且遇到与外层完全一致的块起始时中止，杜绝死循环
             val para = ArrayList<String>()
             while (i < lines.size) {
-                val cur = lines[i].trim()
-                if (cur.isEmpty() || cur.startsWith("#") || cur.startsWith(">") ||
-                    cur.startsWith("```") || cur.startsWith("~~~") ||
-                    Regex("^[-*+]\\s+").containsMatchIn(cur) ||
-                    Regex("^\\d+\\.\\s+").containsMatchIn(cur)
-                ) {
-                    break
-                }
-                para.add(cur)
+                if (para.isNotEmpty() && isMarkdownBlockStart(lines, i)) break
+                para.add(lines[i].trim())
                 i++
             }
             out.append("<p>").append(para.joinToString("<br>") { formatInlineMarkdown(it) }).append("</p>\n")

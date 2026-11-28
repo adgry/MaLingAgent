@@ -113,6 +113,7 @@ object MessageVersionHelper {
             content = target.content,
             thinking = target.thinking.ifBlank { null },
             thinkingSignature = null,
+            toolCalls = emptyList(),
             model = target.model.ifBlank { msg.model },
             inputTokens = target.inputTokens.toLong().coerceAtLeast(0L),
             outputTokens = target.outputTokens.toLong().coerceAtLeast(0L),

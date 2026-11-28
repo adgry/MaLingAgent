@@ -104,6 +104,7 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     val settings by vm.settings.collectAsState(initial = AppSettings())
     val providerHealthMap by vm.providerHealthMap.collectAsState()
     val providerHealthChecking by vm.providerHealthChecking.collectAsState()
+    val checkingProviderIds by vm.checkingProviderIds.collectAsState()
     val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
     var editing by remember { mutableStateOf<ProviderConfig?>(null) }
@@ -133,30 +134,48 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     TextButton(
                         enabled = !providerHealthChecking && settings.providers.isNotEmpty(),
                         onClick = { vm.checkAllProvidersHealth() },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                     ) {
                         if (providerHealthChecking) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(14.dp),
                                 strokeWidth = 2.dp,
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text("体检中", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "体检中",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         } else {
-                            Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("一键体检", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            Icon(Icons.Filled.Speed, contentDescription = "一键体检", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = "体检",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                     TextButton(
                         onClick = { showFallbackSheet = true },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                     ) {
-                        Icon(Icons.Filled.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("备用线路", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        Icon(Icons.Filled.SwapHoriz, contentDescription = "备用线路", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = "容灾",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         if (settings.fallbackRoutes.isNotEmpty()) {
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(3.dp))
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
                                 color = MaterialTheme.colorScheme.primaryContainer,
@@ -166,7 +185,9 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                                 )
                             }
                         }
@@ -263,18 +284,9 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    val health = providerHealthMap[p.id]
-                                    if (health != null) {
-                                        Spacer(Modifier.height(6.dp))
-                                        ProviderHealthBadgeRow(
-                                            result = health,
-                                            isDarkTheme = isDarkTheme,
-                                            detailColor = cardSubtleColor,
-                                            enabled = !providerHealthChecking,
-                                            onPing = { vm.checkSingleProviderHealth(p.id) },
-                                        )
-                                    }
                                 }
+                                val isSingleChecking = p.id in checkingProviderIds
+                                val isCardProbing = providerHealthChecking || isSingleChecking
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text(
                                         "${p.enabledModels.size}/${p.models.size}",
@@ -284,11 +296,18 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                     Text("模型", style = MaterialTheme.typography.labelSmall, color = cardSubtleColor)
                                     Row {
                                         IconButton(
-                                            enabled = !providerHealthChecking,
+                                            enabled = !isCardProbing,
                                             onClick = { vm.checkSingleProviderHealth(p.id) },
                                             modifier = Modifier.size(32.dp),
                                         ) {
-                                            Icon(Icons.Filled.Speed, "探测连通性", Modifier.size(18.dp))
+                                            if (isSingleChecking) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(16.dp),
+                                                    strokeWidth = 2.dp,
+                                                )
+                                            } else {
+                                                Icon(Icons.Filled.Speed, "探测连通性", Modifier.size(18.dp))
+                                            }
                                         }
                                         IconButton(onClick = { vm.setDefaultProvider(p.id) }, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Filled.CheckCircle, "设为默认", Modifier.size(18.dp))
@@ -298,6 +317,18 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                         }
                                     }
                                 }
+                            }
+                            val health = providerHealthMap[p.id]
+                            if (health != null) {
+                                val isSingleChecking = p.id in checkingProviderIds
+                                Spacer(Modifier.height(8.dp))
+                                ProviderHealthBadgeRow(
+                                    result = health,
+                                    isDarkTheme = isDarkTheme,
+                                    detailColor = cardSubtleColor,
+                                    enabled = !providerHealthChecking && !isSingleChecking,
+                                    onPing = { vm.checkSingleProviderHealth(p.id) },
+                                )
                             }
                         }
                     }
@@ -410,6 +441,7 @@ private fun ProviderHealthBadgeRow(
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Surface(
             shape = RoundedCornerShape(999.dp),

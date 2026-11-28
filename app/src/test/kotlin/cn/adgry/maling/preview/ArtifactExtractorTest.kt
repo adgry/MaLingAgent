@@ -241,4 +241,92 @@ class ArtifactExtractorTest {
         assertFalse(codeHtml.contains("</script><img"))
         assertTrue(codeHtml.contains("&lt;/script&gt;&lt;img"))
     }
+
+    @Test
+    fun renderMarkdownTerminatesCleanlyOnHashtagsNumberPrefixesAndSevenHashes() {
+        val md = ChatArtifact(
+            id = "md_hash",
+            groupKey = "MARKDOWN:tags",
+            title = "标签测试",
+            kind = ArtifactKind.MARKDOWN,
+            language = "markdown",
+            content = """
+                # 正常一级标题
+                #hashtag
+                #1 编号行
+                ##
+                ####### 七级非标题
+                -
+                1.
+                正文结尾
+            """.trimIndent(),
+            messageId = "m_hash",
+            versionNumber = 1,
+            totalVersions = 1,
+            timestamp = 1L,
+        )
+
+        val html = ArtifactExtractor.buildPreviewHtml(md, isDark = false)
+        assertTrue("Valid heading must render", html.contains("<h1>正常一级标题</h1>"))
+        assertTrue("Hashtag line must render as paragraph without hanging", html.contains("#hashtag"))
+        assertTrue("#1 line must render as paragraph", html.contains("#1 编号行"))
+        assertTrue("7-hash line must render as paragraph", html.contains("####### 七级非标题"))
+        assertTrue("Trailing text must render", html.contains("正文结尾"))
+    }
+
+    @Test
+    fun buildOfflineHtmlBlocksStyleBreakoutCommentHeadBypassRefreshAndPreservesJsTemplateStrings() {
+        val trickyHtml = ChatArtifact(
+            id = "h_sec",
+            groupKey = "HTML:sec",
+            title = "安全回归测试",
+            kind = ArtifactKind.HTML,
+            language = "html",
+            content = """
+                <!-- <head> fake comment head </head> -->
+                <!doctype html>
+                <html>
+                <head>
+                  <meta http-equiv="refresh" content="0;url=https://evil.example/redirect">
+                  <style>body { background: url(data:text/html,<script>alert(1)</script>); }</style>
+                </head>
+                <body>
+                  <div style="color:red}</style><meta http-equiv='refresh' content='0;url=https://evil.example/style'>">Breakout</div>
+                  <a href="javascript:alert(1)">BadLink</a>
+                  <img src=https://evil.example/unquoted.png>
+                  <script>
+                    const tpl = "<div style='color:blue'>keep-intact</div>";
+                    document.body.insertAdjacentHTML('beforeend', tpl);
+                  </script>
+                </body>
+                </html>
+            """.trimIndent(),
+            messageId = "m_sec",
+            versionNumber = 1,
+            totalVersions = 1,
+            timestamp = 2L,
+        )
+
+        val out = ArtifactExtractor.buildPreviewHtml(trickyHtml, isDark = true)
+        val cspMarker = "http-equiv=\"Content-Security-Policy\""
+        val commentEnd = out.indexOf("-->")
+        val cspPos = out.indexOf(cspMarker)
+        assertTrue("CSP meta must exist", cspPos > 0)
+        assertTrue("CSP meta must be injected into real <head> AFTER comment, not inside <!-- <head> -->", cspPos > commentEnd)
+
+        assertFalse("Style breakout </style><meta must be neutralized", out.contains("</style><meta", ignoreCase = true))
+        assertFalse("Meta refresh must be stripped", out.contains("http-equiv=\"refresh\"", ignoreCase = true))
+        assertFalse("Style-hoisted refresh must be stripped", out.contains("http-equiv='refresh'", ignoreCase = true))
+        assertFalse("javascript: href must be stripped", out.contains("javascript:alert", ignoreCase = true))
+        assertFalse("Unquoted external src and all evil.example URLs must be stripped", out.contains("evil.example", ignoreCase = true))
+        assertFalse("data:text/html CSS url must be stripped", out.contains("data:text/html", ignoreCase = true))
+        assertFalse("ZERO https:// permitted", out.contains("https://", ignoreCase = true))
+        assertFalse("ZERO 'unsafe-inline' permitted", out.contains("'unsafe-inline'", ignoreCase = true))
+
+        // JS string literal inside <script> must NOT be corrupted by style="..." hoisting!
+        assertTrue(
+            "Inline <script> JS string containing style='color:blue' must remain intact",
+            out.contains("const tpl = \"<div style='color:blue'>keep-intact</div>\";"),
+        )
+    }
 }

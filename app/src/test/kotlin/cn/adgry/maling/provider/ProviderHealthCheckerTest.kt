@@ -3,8 +3,12 @@ package cn.adgry.maling.provider
 import cn.adgry.maling.data.FallbackRoute
 import cn.adgry.maling.data.KeyEntry
 import cn.adgry.maling.data.KeyRotator
+import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.MessageVersion
+import cn.adgry.maling.data.MessageVersionHelper
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.ProviderType
+import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.ui.components.addFallbackRouteUnique
 import cn.adgry.maling.ui.components.moveFallbackRoute
 import cn.adgry.maling.ui.components.removeFallbackRouteAt
@@ -27,6 +31,7 @@ import java.net.ServerSocket
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class ProviderHealthCheckerTest {
 
@@ -51,6 +56,14 @@ class ProviderHealthCheckerTest {
         // 401/403 -> AUTH_ERROR
         assertEquals(ProviderHealthStatus.AUTH_ERROR, ProviderHealthChecker.classifyProbeOutcome(401, 90L, null).first)
         assertEquals(ProviderHealthStatus.AUTH_ERROR, ProviderHealthChecker.classifyProbeOutcome(403, 90L, null).first)
+
+        // 3xx redirects -> UNREACHABLE (refused without forwarding credentials)
+        for (code in listOf(301, 302, 307, 308)) {
+            val (redirStatus, redirDetail) = ProviderHealthChecker.classifyProbeOutcome(code, 80L, null)
+            assertEquals(ProviderHealthStatus.UNREACHABLE, redirStatus)
+            assertTrue("3xx detail should mention redirect: $redirDetail", redirDetail.contains("重定向"))
+            assertTrue(redirDetail.contains(code.toString()))
+        }
 
         // 5xx & 429 & network errors -> UNREACHABLE
         assertEquals(ProviderHealthStatus.UNREACHABLE, ProviderHealthChecker.classifyProbeOutcome(502, 100L, null).first)
@@ -237,6 +250,8 @@ class ProviderHealthCheckerTest {
         assertSame("Probe client must share LlmClient ConnectionPool", LlmClient.connectionPool, directClient.connectionPool)
         assertSame("Proxied probe client must share LlmClient ConnectionPool", LlmClient.connectionPool, globalProxied.connectionPool)
         assertSame("Proxied probe client must share LlmClient Dispatcher", LlmClient.dispatcher, globalProxied.dispatcher)
+        assertFalse("Probe client must never follow HTTP redirects", directClient.followRedirects)
+        assertFalse(globalProxied.followRedirects)
         assertFalse("Probe client must block HTTPS->HTTP downgrade redirects", directClient.followSslRedirects)
         assertFalse(globalProxied.followSslRedirects)
         assertEquals(Proxy.Type.HTTP, globalProxied.proxy?.type())
@@ -253,6 +268,129 @@ class ProviderHealthCheckerTest {
             caughtCancel = true
         }
         assertTrue("checkSingle must rethrow CancellationException", caughtCancel)
+    }
+
+    @Test
+    fun checkSingleBlocksCrossHostRedirectAndNeverForwardsSecrets() = runBlocking {
+        val running = AtomicBoolean(true)
+        val targetHits = AtomicInteger(0)
+        val targetCapturedHeaders = CopyOnWriteArrayList<String>()
+
+        val targetServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val originServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val targetPort = targetServer.localPort
+        val originPort = originServer.localPort
+
+        val targetThread = Thread {
+            while (running.get()) {
+                val sock = runCatching { targetServer.accept() }.getOrNull() ?: break
+                targetHits.incrementAndGet()
+                Thread {
+                    sock.use { s ->
+                        runCatching {
+                            val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                            reader.readLine()
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                                targetCapturedHeaders.add(h)
+                            }
+                            val resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                            s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                            s.getOutputStream().flush()
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        val originThread = Thread {
+            while (running.get()) {
+                val sock = runCatching { originServer.accept() }.getOrNull() ?: break
+                Thread {
+                    sock.use { s ->
+                        runCatching {
+                            val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                            val reqLine = reader.readLine() ?: return@runCatching
+                            while (true) {
+                                val h = reader.readLine() ?: break
+                                if (h.isEmpty()) break
+                            }
+                            val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                            val status = if (path.startsWith("/oai/")) "HTTP/1.1 307 Temporary Redirect" else "HTTP/1.1 302 Found"
+                            val resp = "$status\r\nLocation: http://127.0.0.1:$targetPort/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                            s.getOutputStream().flush()
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val anthProvider = ProviderConfig(
+                id = "p-anth-redir",
+                name = "AnthropicRedirect",
+                type = ProviderType.ANTHROPIC,
+                baseUrl = "http://127.0.0.1:$originPort",
+                apiKey = "sk-ant-never-forward-secret-999999",
+                customHeaders = mapOf("X-Secret-Header" to "custom-secret-val-888888"),
+            )
+            val anthRes = ProviderHealthChecker.checkSingle(anthProvider, globalProxyUrl = "", timeoutMs = 2_000L)
+            assertEquals(ProviderHealthStatus.UNREACHABLE, anthRes.status)
+            assertEquals(302, anthRes.httpCode)
+            assertTrue("Expected redirect message, got: ${anthRes.detail}", anthRes.detail.contains("重定向"))
+            assertFalse(anthRes.detail.contains("sk-ant-never-forward-secret-999999"))
+            assertFalse(anthRes.detail.contains("custom-secret-val-888888"))
+
+            val oaiProvider = ProviderConfig(
+                id = "p-oai-redir",
+                name = "OpenAIRedirect",
+                type = ProviderType.OPENAI_COMPAT,
+                baseUrl = "http://127.0.0.1:$originPort/oai",
+                apiKey = "sk-oai-never-forward-secret-777777",
+                customHeaders = mapOf("X-Tenant-Token" to "tenant-secret-666666"),
+            )
+            val oaiRes = ProviderHealthChecker.checkSingle(oaiProvider, globalProxyUrl = "", timeoutMs = 2_000L)
+            assertEquals(ProviderHealthStatus.UNREACHABLE, oaiRes.status)
+            assertEquals(307, oaiRes.httpCode)
+            assertTrue("Expected redirect message, got: ${oaiRes.detail}", oaiRes.detail.contains("重定向"))
+
+            assertEquals("Redirect target server must receive ZERO requests", 0, targetHits.get())
+            assertTrue("No credentials or customHeaders may be forwarded on redirect", targetCapturedHeaders.isEmpty())
+        } finally {
+            running.set(false)
+            runCatching { originServer.close() }
+            runCatching { targetServer.close() }
+            originThread.interrupt()
+            targetThread.interrupt()
+        }
+    }
+
+    @Test
+    fun messageVersionHelperClearsStaleToolCallsOnSwitchAndDelete() {
+        val staleCalls = listOf(ToolCall(id = "tc-1", name = "read_file", argsJson = """{"path":"README.md"}"""))
+        val msg = Message(
+            id = "m-1",
+            role = "assistant",
+            content = "second answer",
+            toolCalls = staleCalls,
+            versions = listOf(
+                MessageVersion(content = "first answer", model = "m1"),
+                MessageVersion(content = "second answer", model = "m2"),
+            ),
+            activeVersionIndex = 1,
+        )
+
+        val switched = MessageVersionHelper.switchVersion(msg, -1)
+        assertEquals("first answer", switched.content)
+        assertEquals(0, switched.activeVersionIndex)
+        assertTrue("Switching version must clear stale toolCalls", switched.toolCalls.isEmpty())
+
+        val deleted = MessageVersionHelper.deleteActiveVersion(msg)
+        assertEquals("first answer", deleted.content)
+        assertTrue("Deleting active version must clear stale toolCalls", deleted.toolCalls.isEmpty())
+        assertTrue("Single remaining version collapses versions list", deleted.versions.isEmpty())
     }
 
     @Test

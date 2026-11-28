@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -133,6 +134,9 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     var renaming by remember { mutableStateOf<WorkspaceRepo.Entry?>(null) }
     var deleting by remember { mutableStateOf<WorkspaceRepo.Entry?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
+    var scrollToTopPending by remember { mutableStateOf(false) }
+    var scrollToTopSeq by remember { mutableIntStateOf(0) }
+    val listState = rememberLazyListState()
     var showNewMenu by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showNewFile by remember { mutableStateOf(false) }
@@ -320,6 +324,16 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 }
                 WorkspaceRowItem(e, badge)
             }
+        }
+        if (scrollToTopPending) {
+            scrollToTopPending = false
+            scrollToTopSeq++
+        }
+    }
+
+    LaunchedEffect(scrollToTopSeq) {
+        if (scrollToTopSeq > 0 && rows.isNotEmpty()) {
+            runCatching { listState.animateScrollToItem(0) }
         }
     }
 
@@ -585,7 +599,8 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 }
             } else {
                 LazyColumn(
-                    Modifier.fillMaxSize(),
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = if (batchMode) 16.dp else 88.dp),
                 ) {
                     items(rows, key = { it.entry.relativePath }) { item ->
@@ -978,7 +993,10 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     }
                 }
             },
-            onWorkspaceMutated = { refresh++ },
+            onWorkspaceMutated = {
+                scrollToTopPending = true
+                refresh++
+            },
             onClose = { preview = null },
         )
     }

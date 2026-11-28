@@ -260,14 +260,11 @@ class AgentEngine(
                 put("parameters", t.parameters)
             }
         }
-        // 无 TOOL 能力的已知模型不携带 tools（防 400）；提前计算供提示词门控与出站工具轮次展平共用
-        val supportsTools = ModelRegistry.supportsTools(activeModel)
-
         // 提示词优先级：会话角色卡/会话自定义设定 > 全局自定义（设置页导入/编辑）> 内置默认
         val builtinPrompt = builtinSystemPrompt(s.jianshangMode)
         val basePrompt = session.systemPrompt?.takeIf { it.isNotBlank() } ?: s.customSystemPrompt.ifBlank { builtinPrompt }
-        // Wave 9 (#131 P1 #4)：仅当生效工具集含 skill_read 且模型支持工具时注入技能列表
-        val skillSection = if (shouldInjectSkillSection(effectiveTools, supportsTools)) {
+        // Wave 9 (#131 P1 #4) & Wave 11 (#161 P2 #12)：若工具集含 skill_read 则预加载技能目录，按当前生效路由的模型能力动态门控
+        val rawSkillSection = if ("skill_read" in effectiveTools) {
             withContext(Dispatchers.IO) {
                 try {
                     val repo = cn.adgry.maling.data.SkillRepo(BuiltinTools.appContext())
@@ -303,7 +300,7 @@ class AgentEngine(
                 }
             }
         } else ""
-        // Wave 10：会话启用 @知识库 时，基于最新用户消息执行本地离线 BM25 检索并注入带引用标注的片段
+        // Wave 10 / Wave 11 (#161 P1 #5)：会话启用 @知识库 时，增量刷新并基于最新用户消息检索带引用标注的片段
         val workspaceRagSection = if (session.workspaceRagEnabled) {
             val ragQuery = extractLatestUserQuery(session.messages, session.contextBoundaryMsgId)
             if (ragQuery.isNotBlank()) {
@@ -328,17 +325,22 @@ class AgentEngine(
             .filter { it.role == "system" && it.content.isNotBlank() }
             .joinToString("\n\n") { it.content }
 
-        val systemPrompt = buildEffectiveSystemPrompt(
-            basePrompt = basePrompt,
-            skillSection = skillSection,
-            memorySection = memorySection,
-            extraSessionSystem = extraSys,
-            sessionSummary = session.summary,
-            webSearch = shouldInjectWebSearchGuidance(session.webSearch, effectiveTools, supportsTools),
-            safetyBoundary = s.safetyBoundary,
-            pinnedFilesSection = pinnedFilesSection,
-            workspaceRagSection = workspaceRagSection,
-        )
+        fun buildSystemPromptForModel(targetModel: String): String {
+            val routeSupportsTools = ModelRegistry.supportsTools(targetModel)
+            return buildEffectiveSystemPrompt(
+                basePrompt = basePrompt,
+                skillSection = if (shouldInjectSkillSection(effectiveTools, routeSupportsTools)) rawSkillSection else "",
+                memorySection = memorySection,
+                extraSessionSystem = extraSys,
+                sessionSummary = session.summary,
+                webSearch = shouldInjectWebSearchGuidance(session.webSearch, effectiveTools, routeSupportsTools),
+                safetyBoundary = s.safetyBoundary,
+                pinnedFilesSection = pinnedFilesSection,
+                workspaceRagSection = workspaceRagSection,
+            )
+        }
+
+        var activeSystemPrompt = buildSystemPromptForModel(activeModel)
 
         val effort = resolveEffectiveReasoningEffort(
             sessionEffortOverride = session.reasoningEffortOverride,
@@ -415,33 +417,32 @@ class AgentEngine(
                         }
                     }
                 }
-                // #102 P1 #7 + Wave 9 (#131 P1 #4)：
-                // - allowTools=true：安全配对工具调用并归一化相邻同角色轮次；
-                // - allowTools=false（chat_only 或无工具模型）：将历史 toolCalls/tool 轮次展平为纯文本摘要，防严格后端 HTTP 400
+                // #102 P1 #7 + Wave 9 (#131 P1 #4) + Wave 11 (#161 P1 #6):
+                // - 保留未压缩的 preCompactTurns 与精准对齐的 sanitizedPinnedIndices，以便故障转移至更小/更大窗口备用模型时按目标模型重算适配
                 var routeSchemas = if (ModelRegistry.supportsTools(activeModel)) toolSchemas else emptyList()
                 val (sanitizedConv, sanitizedPinnedIndices) = buildOutboundConvTurns(
                     rawConvTurns = rawConvTurns,
                     rawPinnedConvIndices = rawPinnedConvIndices,
                     allowTools = routeSchemas.isNotEmpty(),
                 )
-                var baseTurns: List<ChatTurn> = listOf(ChatTurn("system", systemPrompt)) + sanitizedConv
+                val preCompactTurns: List<ChatTurn> = listOf(ChatTurn("system", activeSystemPrompt)) + sanitizedConv
+                var activeTurns: List<ChatTurn> = preCompactTurns
 
                 // 自动压缩：按会话上下文档位（覆盖或模型上限）的 65% 触发，绝不拆散 assistant(toolCalls)+tool 对且豁免钉选消息
                 if (s.autoCompact) {
                     val ctxLimit = (current.contextOverride.takeIf { it > 0 }
                         ?: ModelRegistry.lookup(activeModel).contextLength
                         ?: 128_000)
-                    val estTokens = estimateTurnsTokens(baseTurns)
+                    val estTokens = estimateTurnsTokens(activeTurns)
                     if (estTokens > (ctxLimit * AUTO_COMPACT_TRIGGER_RATIO).toLong()) {
-                        baseTurns = compactTurnsSafe(
-                            turns = baseTurns,
+                        activeTurns = compactTurnsSafe(
+                            turns = activeTurns,
                             keepHeadGroups = 2,
                             keepTailGroups = 4,
                             pinnedConvTurnIndices = sanitizedPinnedIndices,
                         )
                     }
                 }
-                var activeTurns: List<ChatTurn> = baseTurns
 
                 val assistantId = UUID.randomUUID().toString()
                 lastAssistantId = assistantId
@@ -466,6 +467,7 @@ class AgentEngine(
                 fun buildRequest(
                     routeProvider: ProviderConfig,
                     routeModel: String,
+                    routeSystemPrompt: String,
                     routeTurns: List<ChatTurn>,
                     toolsList: List<JsonObject>,
                     effortVal: String,
@@ -474,7 +476,7 @@ class AgentEngine(
                     val req = ProviderGateway.chatRequest(
                         p = routeProvider,
                         model = routeModel,
-                        systemPrompt = systemPrompt,
+                        systemPrompt = routeSystemPrompt,
                         turns = routeTurns,
                         tools = toolsList,
                         stream = true,
@@ -507,10 +509,10 @@ class AgentEngine(
                     )
                 }
 
-                // W4-7 / Wave 10 请求、重试与零输出自动备用线路切换：
+                // W4-7 / Wave 10 / Wave 11 请求、重试与零输出自动备用线路切换：
                 // - 0 可见 token 时针对瞬断/5xx/408/529/429 指数退避自动重试（1500ms / 3500ms）；
-                // - 重试耗尽或主线路致命失败且严格 0 输出（0 正文/0 思考/0 工具调用）时，按序切至 settings.fallbackRoutes；
-                // - 已输出部分内容时严禁清屏或切换线路，完整保留已流出内容并触发 onFailure 供 UI 展示「继续生成」恢复条。
+                // - 重试耗尽或主线路致命失败且严格 0 输出（0 正文/0 思考/0 工具调用）时，冷却限流密钥并按序切至 settings.fallbackRoutes；
+                // - 切换至备用线路时同步重算目标模型 systemPrompt、剥离非视觉模型图片并按目标上下文上限重做安全压缩。
                 val triedRouteKeys = linkedSetOf(activeProvider.id to activeModel)
                 var fallbackCount = 0
                 var attempt = 0
@@ -521,6 +523,7 @@ class AgentEngine(
                 var (request, usedKey) = buildRequest(
                     routeProvider = activeProvider,
                     routeModel = activeModel,
+                    routeSystemPrompt = activeSystemPrompt,
                     routeTurns = activeTurns,
                     toolsList = if (toolsDropped) emptyList() else routeSchemas,
                     effortVal = eff,
@@ -604,6 +607,7 @@ class AgentEngine(
                         val rebuilt = buildRequest(
                             routeProvider = activeProvider,
                             routeModel = activeModel,
+                            routeSystemPrompt = activeSystemPrompt,
                             routeTurns = activeTurns,
                             toolsList = if (toolsDropped) emptyList() else routeSchemas,
                             effortVal = eff,
@@ -622,6 +626,7 @@ class AgentEngine(
                         val rebuilt = buildRequest(
                             routeProvider = activeProvider,
                             routeModel = activeModel,
+                            routeSystemPrompt = activeSystemPrompt,
                             routeTurns = activeTurns,
                             toolsList = emptyList(),
                             effortVal = eff,
@@ -662,6 +667,7 @@ class AgentEngine(
                             val rebuilt = buildRequest(
                                 routeProvider = activeProvider,
                                 routeModel = activeModel,
+                                routeSystemPrompt = activeSystemPrompt,
                                 routeTurns = activeTurns,
                                 toolsList = if (toolsDropped) emptyList() else routeSchemas,
                                 effortVal = eff,
@@ -671,7 +677,11 @@ class AgentEngine(
                             usedKey = rebuilt.second
                         }
                         RetryDecision.ABORT_KEEP_PARTIAL, RetryDecision.ABORT_FATAL -> {
-                            // Wave 10：严格零输出故障转移（0 正文、0 思考、0 工具调用），按序切换可用备用线路
+                            // Wave 11 (#161 P2 #12)：最终一次 HTTP 429 耗尽重试后同样标记当前密钥冷却，避免下轮重复命中限流密钥
+                            if (isRateLimitError(err)) {
+                                KeyRotator.reportLimit(activeProvider, usedKey)
+                            }
+                            // Wave 10 / Wave 11 (#161 P1 #6 & P2 #12)：严格零输出故障转移（0 正文、0 思考、0 工具调用），按序切换可用备用线路
                             val allowFailover = canAttemptFallback(
                                 emittedTextLen = streamState.text.length,
                                 emittedThinkingLen = streamState.think.length,
@@ -692,9 +702,20 @@ class AgentEngine(
                                 activeProvider = nextFallback.provider
                                 activeModel = nextFallback.modelId
                                 activeHttpClient = ProviderGateway.httpClient(activeProvider, s.globalProxyUrl)
-                                routeSchemas = if (ModelRegistry.supportsTools(activeModel)) toolSchemas else emptyList()
+                                activeSystemPrompt = buildSystemPromptForModel(activeModel)
+                                val fallbackSupportsTools = ModelRegistry.supportsTools(activeModel)
+                                routeSchemas = if (fallbackSupportsTools) toolSchemas else emptyList()
                                 toolsDropped = routeSchemas.isEmpty()
-                                activeTurns = if (toolsDropped) flattenSystemAndConvTurns(baseTurns) else baseTurns
+                                activeTurns = adaptTurnsForFallbackRoute(
+                                    baseTurns = preCompactTurns,
+                                    fallbackSystemPrompt = activeSystemPrompt,
+                                    fallbackModel = activeModel,
+                                    fallbackSupportsTools = !toolsDropped,
+                                    fallbackSupportsVision = ModelRegistry.lookup(activeModel).vision,
+                                    autoCompact = s.autoCompact,
+                                    contextOverride = current.contextOverride,
+                                    pinnedConvTurnIndices = sanitizedPinnedIndices,
+                                )
                                 attempt = 0
                                 eff = effort
                                 budgetVal = budgetOverride
@@ -722,6 +743,7 @@ class AgentEngine(
                                 val rebuilt = buildRequest(
                                     routeProvider = activeProvider,
                                     routeModel = activeModel,
+                                    routeSystemPrompt = activeSystemPrompt,
                                     routeTurns = activeTurns,
                                     toolsList = if (toolsDropped) emptyList() else routeSchemas,
                                     effortVal = eff,
@@ -1105,6 +1127,14 @@ class AgentEngine(
         }
 
         /** W4-7：流式请求失败决策——已输出可见内容时保留正文中止重试，0 token 时按瞬态策略最多重试 2 次 */
+        /** Wave 11 (#161 P2 #12)：判定异常是否为限流（HTTP 429 / Too Many / 服务端 rate limit） */
+        internal fun isRateLimitError(err: Throwable): Boolean {
+            val msg = err.message ?: err.toString()
+            return msg.contains("HTTP 429") ||
+                msg.contains("Too Many", ignoreCase = true) ||
+                (msg.contains("rate", ignoreCase = true) && !CLIENT_HTTP_4XX_REGEX.containsMatchIn(msg))
+        }
+
         internal fun decideStreamRetry(
             err: Throwable,
             hasPartialOutput: Boolean,
@@ -1115,10 +1145,7 @@ class AgentEngine(
             if (err is CancellationException || err.cause is CancellationException) return RetryDecision.ABORT_FATAL
             if (attemptIndex >= maxTransientRetries) return RetryDecision.ABORT_FATAL
             val msg = err.message ?: err.toString()
-            val isRateLimit = msg.contains("HTTP 429") ||
-                msg.contains("Too Many", ignoreCase = true) ||
-                (msg.contains("rate", ignoreCase = true) && !CLIENT_HTTP_4XX_REGEX.containsMatchIn(msg))
-            if (isRateLimit) return RetryDecision.RETRY_RATE_LIMIT
+            if (isRateLimitError(err)) return RetryDecision.RETRY_RATE_LIMIT
             return if (isTransientNetworkError(err, msg)) RetryDecision.RETRY_TRANSIENT else RetryDecision.ABORT_FATAL
         }
 
@@ -1360,6 +1387,60 @@ class AgentEngine(
             emittedToolCallCount: Int,
         ): Boolean = emittedTextLen == 0 && emittedThinkingLen == 0 && emittedToolCallCount == 0
 
+        /**
+         * Wave 11 (#161 P1 #6 & P2 #12)：零输出故障转移时为目标备用模型适配出站轮次：
+         * 1. 替换 system 轮次为面向备用模型能力重算后的 [fallbackSystemPrompt]；
+         * 2. 若目标备用模型不支持工具（[fallbackSupportsTools] == false），展平历史工具轮次；
+         * 3. 若目标备用模型不支持视觉（[fallbackSupportsVision] == false），剥离 `images` 并为纯图消息补文本占位，防止 HTTP 400；
+         * 4. 若开启 [autoCompact] 且超过备用模型上下文上限的 65%，执行 [compactTurnsSafe] 并保护钉选轮次。
+         */
+        internal fun adaptTurnsForFallbackRoute(
+            baseTurns: List<ChatTurn>,
+            fallbackSystemPrompt: String,
+            fallbackModel: String,
+            fallbackSupportsTools: Boolean,
+            fallbackSupportsVision: Boolean = ModelRegistry.lookup(fallbackModel).vision,
+            autoCompact: Boolean = true,
+            contextOverride: Int = 0,
+            pinnedConvTurnIndices: Set<Int> = emptySet(),
+            fallbackContextLimitOverride: Int? = null,
+        ): List<ChatTurn> {
+            val convSource = baseTurns.filter { it.role != "system" }
+            val (toolAdaptedConv, adaptedPins) = if (!fallbackSupportsTools) {
+                flattenConvTurnsToPlainText(convSource, pinnedConvTurnIndices)
+            } else {
+                convSource to pinnedConvTurnIndices
+            }
+            val visionAdaptedConv = if (!fallbackSupportsVision) {
+                toolAdaptedConv.map { t ->
+                    if (t.images.isNotEmpty()) {
+                        val fallbackText = t.content.ifBlank { "（用户发送了图片，当前备用模型不支持图片输入）" }
+                        t.copy(content = fallbackText, images = emptyList())
+                    } else {
+                        t
+                    }
+                }
+            } else {
+                toolAdaptedConv
+            }
+            var adapted: List<ChatTurn> = listOf(ChatTurn("system", fallbackSystemPrompt)) + visionAdaptedConv
+            if (autoCompact) {
+                val ctxLimit = fallbackContextLimitOverride?.takeIf { it > 0 }
+                    ?: contextOverride.takeIf { it > 0 }
+                    ?: ModelRegistry.lookup(fallbackModel).contextLength
+                    ?: 128_000
+                if (estimateTurnsTokens(adapted) > (ctxLimit * AUTO_COMPACT_TRIGGER_RATIO).toLong()) {
+                    adapted = compactTurnsSafe(
+                        turns = adapted,
+                        keepHeadGroups = 2,
+                        keepTailGroups = 4,
+                        pinnedConvTurnIndices = adaptedPins,
+                    )
+                }
+            }
+            return adapted
+        }
+
         /** Wave 10：判断 HTTP 400 是否由上游不支持思考/推理参数触发，需剥离 effort 与 thinkingBudgetOverride 后重试 */
         internal fun shouldDropThinkingParamsOn400(
             errorMessage: String,
@@ -1390,7 +1471,7 @@ class AgentEngine(
             return lastUser?.content?.trim().orEmpty()
         }
 
-        /** Wave 10：执行本地离线 BM25 工作区知识库检索并拼装带 `[来源: 路径#L起-L止]` 指引的系统提示词段落 */
+        /** Wave 10 / Wave 11 (#161 P1 #5)：先增量刷新工作区索引，再执行本地离线 BM25 检索并拼装带 `[来源: 路径#L起-L止]` 指引的系统提示段落 */
         internal fun buildWorkspaceRagSection(
             index: WorkspaceRagIndex,
             query: String,
@@ -1399,6 +1480,7 @@ class AgentEngine(
         ): String {
             val q = query.trim()
             if (q.isEmpty()) return ""
+            index.rebuildIndex(force = false)
             val hits = index.search(q, topK = topK.coerceIn(1, 12))
             if (hits.isEmpty()) return ""
             val formatted = index.formatPromptContext(hits, maxChars = maxChars).trim()

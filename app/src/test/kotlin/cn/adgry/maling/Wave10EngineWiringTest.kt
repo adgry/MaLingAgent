@@ -1,17 +1,24 @@
 package cn.adgry.maling
 
 import cn.adgry.maling.agent.AgentEngine
+import cn.adgry.maling.agent.ArenaSlotConfig
 import cn.adgry.maling.agent.ContextBudgetAnalyzer
+import cn.adgry.maling.agent.ModelArenaRunner
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.FallbackRoute
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.ProviderType
+import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.WorkspaceRagIndex
 import cn.adgry.maling.provider.ChatTurn
+import cn.adgry.maling.provider.ImagePart
 import cn.adgry.maling.provider.LlmJson
+import cn.adgry.maling.provider.OllamaProvider
 import cn.adgry.maling.provider.ProviderGateway
+import cn.adgry.maling.provider.StreamEvent
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -29,6 +36,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 
 /**
  * Wave 10 Stage B Track B1 单元测试：
@@ -348,5 +356,212 @@ class Wave10EngineWiringTest {
             ),
             remaining.map { it.provider.id to it.modelId },
         )
+    }
+
+    // ============ 4. Wave 11 (#161 P0 #4): OllamaProvider think 开关精准映射 ============
+
+    @Test
+    fun ollamaProviderSendsThinkFalseOnExplicitOffAndOmitsOnBlank() {
+        val p = ProviderConfig(
+            id = "oll",
+            name = "Local Ollama",
+            type = ProviderType.OLLAMA,
+            baseUrl = "http://127.0.0.1:11434",
+        )
+        val offBody = readBodyJson(
+            OllamaProvider.chatRequest(
+                p = p,
+                model = "qwen3:8b",
+                turns = listOf(ChatTurn("user", "你好")),
+                tools = emptyList(),
+                stream = true,
+                reasoningEffort = "off",
+            ),
+        )
+        assertEquals(false, (offBody["think"] as JsonPrimitive).booleanOrNull)
+
+        val blankBody = readBodyJson(
+            OllamaProvider.chatRequest(
+                p = p,
+                model = "qwen3:8b",
+                turns = listOf(ChatTurn("user", "你好")),
+                tools = emptyList(),
+                stream = true,
+                reasoningEffort = "",
+            ),
+        )
+        assertNull("Default blank effort must omit Ollama think field", blankBody["think"])
+
+        val onBody = readBodyJson(
+            OllamaProvider.chatRequest(
+                p = p,
+                model = "qwen3:8b",
+                turns = listOf(ChatTurn("user", "推理")),
+                tools = emptyList(),
+                stream = true,
+                reasoningEffort = "high",
+            ),
+        )
+        assertEquals(true, (onBody["think"] as JsonPrimitive).booleanOrNull)
+    }
+
+    // ============ 5. Wave 11 (#161 P1 #5): buildWorkspaceRagSection 增量刷新 ============
+
+    @Test
+    fun buildWorkspaceRagSectionIncrementallyRefreshesAddedAndDeletedFiles() {
+        val ws = tmp.newFolder("rag_inc_ws")
+        val idxFile = File(tmp.newFolder("rag_inc_meta"), "rag_index.json")
+        val alpha = File(ws, "alpha.md").apply {
+            writeText("初代麒麟芯片架构文档：包含低功耗核心设计。", Charsets.UTF_8)
+        }
+        val index = WorkspaceRagIndex(workspaceRoot = ws, indexFile = idxFile)
+        index.rebuildIndex(force = true)
+
+        val firstHit = AgentEngine.buildWorkspaceRagSection(index, "初代麒麟芯片架构")
+        assertTrue(firstHit.contains("[来源: alpha.md#L"))
+
+        // 不手动调用 rebuildIndex：新增 beta.md 并删除 alpha.md
+        assertTrue(alpha.delete())
+        File(ws, "beta.md").writeText("量子加密网关协议白皮书：零信任端到端校验。", Charsets.UTF_8)
+
+        val newHit = AgentEngine.buildWorkspaceRagSection(index, "量子加密网关协议")
+        assertTrue("Newly written file must be searchable immediately", newHit.contains("[来源: beta.md#L"))
+
+        val deletedHit = AgentEngine.buildWorkspaceRagSection(index, "初代麒麟芯片架构")
+        assertEquals("Deleted file must not produce phantom citations", "", deletedHit)
+    }
+
+    // ============ 6. Wave 11 (#161 P1 #6 & P2 #12): 备用线路图片剥离、再压缩、提示词重算与 429 冷却 ============
+
+    @Test
+    fun adaptTurnsForFallbackRouteStripsImagesRecompactsFlattensAndUpdatesSystemPrompt() {
+        val img = ImagePart("image/png", "QUJDREVGRw==")
+        val pinnedMarker = "核心钉选约束：严禁更改导出格式"
+        val baseTurns = buildList {
+            add(ChatTurn("system", "主线路提示词（含 skill_read 与 web_search）"))
+            add(ChatTurn("user", "看图并检查工作区", images = listOf(img)))
+            add(ChatTurn("assistant", "先查目录", toolCalls = listOf(ToolCall("c1", "fs_list", "{}"))))
+            add(ChatTurn("tool", "a.txt\nb.txt", toolCallId = "c1", name = "fs_list"))
+            add(ChatTurn("assistant", "目录已查看"))
+            add(ChatTurn("user", "", images = listOf(img))) // 纯图消息
+            add(ChatTurn("assistant", "已识别图片内容"))
+            // 构造长对话触发更小备用上下文窗口的自动压缩，同时钉选中间一条关键消息
+            add(ChatTurn("user", "长历史段落一：" + "详细分析报告内容。".repeat(80)))
+            add(ChatTurn("assistant", "长历史回答一：" + "阶段性推理结果。".repeat(80)))
+            add(ChatTurn("user", pinnedMarker)) // convIdx = 8 -> pinned
+            add(ChatTurn("assistant", "已牢记核心约束"))
+            add(ChatTurn("user", "长历史段落二：" + "补充数据指标。".repeat(80)))
+            add(ChatTurn("assistant", "长历史回答二：" + "完整表格对比。".repeat(80)))
+            add(ChatTurn("user", "最新一轮提问"))
+            add(ChatTurn("assistant", "最新一轮简答"))
+            add(ChatTurn("user", "请给出最终结论"))
+        }
+
+        val fallbackSys = "备用纯文本模型提示词（无工具指引）"
+        val adapted = AgentEngine.adaptTurnsForFallbackRoute(
+            baseTurns = baseTurns,
+            fallbackSystemPrompt = fallbackSys,
+            fallbackModel = "deepseek-chat",
+            fallbackSupportsTools = false,
+            fallbackSupportsVision = false,
+            autoCompact = true,
+            pinnedConvTurnIndices = setOf(8),
+            fallbackContextLimitOverride = 1_200,
+        )
+
+        // 1. system 轮次已替换为备用模型重算后的 systemPrompt
+        assertEquals("system", adapted.first().role)
+        assertEquals(fallbackSys, adapted.first().content)
+        // 2. 所有图片已被剥离，且无空白 user 消息
+        assertTrue("Non-vision fallback must strip all images", adapted.all { it.images.isEmpty() })
+        assertTrue(adapted.filter { it.role == "user" }.all { it.content.isNotBlank() })
+        // 3. 工具轮次已展平，无 toolCalls 与 role="tool"
+        assertTrue(adapted.none { it.role == "tool" })
+        assertTrue(adapted.all { it.toolCalls.isEmpty() })
+        // 4. 触发再压缩且保护钉选消息不被丢弃
+        assertTrue("Expected compaction for smaller fallback context window", adapted.size < baseTurns.size)
+        assertTrue("Pinned turn must survive fallback re-compaction", adapted.any { it.content.contains(pinnedMarker) })
+
+        // 支持视觉的备用模型应完整保留图片
+        val visionAdapted = AgentEngine.adaptTurnsForFallbackRoute(
+            baseTurns = baseTurns.take(3),
+            fallbackSystemPrompt = fallbackSys,
+            fallbackModel = "gpt-5",
+            fallbackSupportsTools = true,
+            fallbackSupportsVision = true,
+            autoCompact = false,
+        )
+        assertEquals(1, visionAdapted[1].images.size)
+
+        // HTTP 429 判定辅助函数校验（用于最终 429 冷却密钥）
+        assertTrue(AgentEngine.isRateLimitError(IOException("HTTP 429: Too Many Requests")))
+        assertTrue(AgentEngine.isRateLimitError(IOException("HTTP 503: rate limit exceeded")))
+        assertFalse(AgentEngine.isRateLimitError(IOException("HTTP 400: invalid rate parameter")))
+    }
+
+    // ============ 7. Wave 11 (#161 P1 #7): ModelArenaRunner 同步支持会话推理与 @知识库 ============
+
+    @Test
+    fun modelArenaRunnerHonorsPerSessionReasoningBudgetAndWorkspaceRag() = runBlocking {
+        val globalSettings = AppSettings(reasoningEffort = "ultra")
+        val sessOff = ChatSession(
+            id = "arena-off",
+            deepThink = true,
+            reasoningEffortOverride = "off",
+            thinkingBudgetOverride = 16_000,
+            workspaceRagEnabled = true,
+        )
+        assertEquals("off" to 16_000, ModelArenaRunner.resolveArenaReasoning(sessOff, globalSettings))
+
+        val sessLow = ChatSession(
+            id = "arena-low",
+            deepThink = false,
+            reasoningEffortOverride = "low",
+            thinkingBudgetOverride = 8192,
+            workspaceRagEnabled = false,
+        )
+        assertEquals("low" to 8192, ModelArenaRunner.resolveArenaReasoning(sessLow, globalSettings))
+
+        val ragSnippet = "\n\n【工作区知识库自动检索（@知识库）】\n" +
+            AgentEngine.WORKSPACE_RAG_CITATION_GUIDANCE + "\n\n[来源: docs/spec.md#L1-L5]\n架构规范"
+        val promptWithRag = ModelArenaRunner.buildArenaSystemPrompt(
+            session = sessOff,
+            settings = globalSettings,
+            systemPromptOverride = "基础系统提示",
+            workspaceRagSection = ragSnippet,
+        )
+        assertTrue(promptWithRag.contains(AgentEngine.WORKSPACE_RAG_CITATION_GUIDANCE))
+        assertTrue(promptWithRag.contains("[来源: docs/spec.md#L1-L5]"))
+
+        val promptWithoutRag = ModelArenaRunner.buildArenaSystemPrompt(
+            session = sessLow,
+            settings = globalSettings,
+            systemPromptOverride = "基础系统提示",
+            workspaceRagSection = ragSnippet,
+        )
+        assertFalse(promptWithoutRag.contains("[来源: docs/spec.md#L1-L5]"))
+
+        val seenSystemPrompts = mutableListOf<String>()
+        val runner = ModelArenaRunner(
+            streamProvider = { _, sysPrompt, _, _, _, onEvent ->
+                synchronized(seenSystemPrompts) { seenSystemPrompts.add(sysPrompt) }
+                onEvent(StreamEvent.Delta("对比回复"))
+                onEvent(StreamEvent.Done("stop"))
+            },
+            throttleMs = 0L,
+        )
+        val p1 = ProviderConfig(id = "p1", name = "P1", type = ProviderType.OPENAI_COMPAT, enabledModels = listOf("m1"))
+        val p2 = ProviderConfig(id = "p2", name = "P2", type = ProviderType.ANTHROPIC, enabledModels = listOf("m2"))
+        val finalState = runner.compare(
+            session = sessOff,
+            prompt = "总结架构规范",
+            slots = listOf(ArenaSlotConfig(p1, "m1"), ArenaSlotConfig(p2, "m2")),
+            settings = globalSettings,
+            systemPromptOverride = "基础系统提示",
+            workspaceRagSection = ragSnippet,
+        )
+        assertEquals(2, finalState.slots.size)
+        assertEquals(2, seenSystemPrompts.size)
+        assertTrue(seenSystemPrompts.all { it.contains("[来源: docs/spec.md#L1-L5]") })
     }
 }

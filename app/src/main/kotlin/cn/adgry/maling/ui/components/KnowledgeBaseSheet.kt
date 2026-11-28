@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,6 +20,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Refresh
@@ -39,7 +39,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -56,6 +60,7 @@ import cn.adgry.maling.data.RagHit
 import cn.adgry.maling.data.RagIndexStats
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -64,7 +69,7 @@ import java.util.Locale
 /**
  * 离线工作区知识库管理与检索测试底栏面板。
  *
- * 展示索引文件/片段统计、一键刷新索引、当前对话自动 `@知识库` 注入开关，
+ * 展示索引文件/片段统计、一键刷新索引（带面板内可见完成提示）、当前对话自动 `@知识库` 注入开关，
  * 以及可点击跳转到对应工作区文件的 Top-K 实时检索测试框。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -81,6 +86,7 @@ fun KnowledgeBaseSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
@@ -88,25 +94,65 @@ fun KnowledgeBaseSheet(
     var searchError by remember { mutableStateOf<String?>(null) }
     var hits by remember { mutableStateOf<List<RagHit>>(emptyList()) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
+    var searchToken by remember { mutableIntStateOf(0) }
+
+    var wasIndexing by remember { mutableStateOf(indexing) }
+    var pendingManualRefresh by remember { mutableStateOf(false) }
+    var lastObservedUpdatedMs by remember { mutableStateOf(stats.lastUpdatedMs) }
+    var refreshFeedback by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(indexing, stats.lastUpdatedMs, stats.indexedFileCount, stats.totalChunks) {
+        val finishedTransition = wasIndexing && !indexing
+        val fastManualComplete = pendingManualRefresh && !indexing && stats.lastUpdatedMs != lastObservedUpdatedMs
+        if (finishedTransition || fastManualComplete) {
+            refreshFeedback = "索引已刷新：共 ${stats.indexedFileCount} 个文件 · ${stats.totalChunks} 个片段"
+            pendingManualRefresh = false
+        }
+        wasIndexing = indexing
+        lastObservedUpdatedMs = stats.lastUpdatedMs
+    }
+
+    LaunchedEffect(refreshFeedback) {
+        if (refreshFeedback != null) {
+            delay(3_500L)
+            refreshFeedback = null
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            searchJob?.cancel()
+            searchJob = null
+        }
+    }
 
     fun triggerSearch() {
         val cleaned = query.trim()
         if (cleaned.isEmpty()) return
+        keyboardController?.hide()
         searchJob?.cancel()
+        val token = ++searchToken
+        searching = true
+        searchError = null
         searchJob = scope.launch {
-            searching = true
-            searchError = null
             try {
-                hits = onTestSearch(cleaned)
-                hasSearched = true
+                val result = onTestSearch(cleaned)
+                if (searchToken == token) {
+                    hits = result
+                    hasSearched = true
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                searchError = t.message?.takeIf { it.isNotBlank() } ?: "检索失败，请稍后重试"
-                hits = emptyList()
-                hasSearched = true
+                if (searchToken == token) {
+                    searchError = t.message?.takeIf { it.isNotBlank() } ?: "检索失败，请稍后重试"
+                    hits = emptyList()
+                    hasSearched = true
+                }
             } finally {
-                searching = false
+                if (searchToken == token) {
+                    searching = false
+                }
             }
         }
     }
@@ -193,7 +239,11 @@ fun KnowledgeBaseSheet(
                         )
                     }
                     FilledTonalButton(
-                        onClick = onRebuildIndex,
+                        onClick = {
+                            pendingManualRefresh = true
+                            refreshFeedback = null
+                            onRebuildIndex()
+                        },
                         enabled = !indexing,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
@@ -212,6 +262,50 @@ fun KnowledgeBaseSheet(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text("立即刷新索引")
+                        }
+                    }
+                }
+            }
+
+            // 面板内可见刷新完成提示条（不被遮罩挡住）
+            val feedbackText = refreshFeedback
+            if (feedbackText != null) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = feedbackText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        IconButton(
+                            onClick = { refreshFeedback = null },
+                            modifier = Modifier.size(24.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "关闭提示",
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(14.dp),
+                            )
                         }
                     }
                 }
@@ -290,6 +384,10 @@ fun KnowledgeBaseSheet(
                             {
                                 IconButton(
                                     onClick = {
+                                        searchJob?.cancel()
+                                        searchJob = null
+                                        searchToken++
+                                        searching = false
                                         query = ""
                                         hits = emptyList()
                                         hasSearched = false
@@ -393,7 +491,7 @@ fun KnowledgeBaseSheet(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 300.dp),
+                            .weight(1f, fill = false),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         itemsIndexed(

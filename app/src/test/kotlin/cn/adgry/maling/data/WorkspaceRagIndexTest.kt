@@ -348,6 +348,165 @@ class WorkspaceRagIndexTest {
         assertTrue(RagTools.executeSearch(WorkspaceRagIndex(ws, idxFile), "   ").startsWith("ERROR:"))
     }
 
+    @Test
+    fun singleCharCjkQueryMatchesMultiCharTextAndBigramsRankExactPhraseHigher() {
+        val ws = tmp.newFolder("ws_cjk1")
+        val idxFile = File(tmp.newFolder("idx_cjk1"), "rag_index.json")
+
+        File(ws, "locks.md").writeText("高并发架构使用 Redis 分布式锁与分段读写锁控制竞争。")
+        File(ws, "cat_exact.md").writeText("黑猫警长在夜间巡逻守护森林安全。")
+        File(ws, "cat_split.md").writeText("院子里有一只白猫和一条黑狗在晒太阳。")
+
+        val index = WorkspaceRagIndex(ws, idxFile)
+        index.rebuildIndex(force = true)
+
+        val lockHits = index.search("锁", topK = 5)
+        assertTrue("1-char CJK query '锁' must match '分布式锁'", lockHits.isNotEmpty())
+        assertEquals("locks.md", lockHits.first().path)
+
+        val catSingleHits = index.search("猫", topK = 5)
+        assertEquals(2, catSingleHits.size)
+
+        val catPhraseHits = index.search("黑猫", topK = 5)
+        assertTrue(catPhraseHits.isNotEmpty())
+        assertEquals("Exact bigram '黑猫' must rank above split chars", "cat_exact.md", catPhraseHits.first().path)
+    }
+
+    @Test
+    fun crossWorkspaceSharedIndexFileDiscardsStaleCacheAndPreventsLeak() {
+        val wsA = tmp.newFolder("ws_dir_a")
+        val wsB = tmp.newFolder("ws_dir_b")
+        val sharedFilesDir = tmp.newFolder("shared_files_dir")
+
+        File(wsA, "secret_a.md").writeText("机密档案甲专属内容：alpha_only_secret")
+        File(wsB, "public_b.md").writeText("公开手册乙说明：beta_public_guide")
+
+        val indexA = RagTools.getIndex(workspaceRoot = wsA, filesDir = sharedFilesDir)
+        val statsA = indexA.rebuildIndex(force = true)
+        assertEquals(1, statsA.indexedFileCount)
+        assertEquals("secret_a.md", indexA.search("alpha_only_secret").firstOrNull()?.path)
+
+        // 切换到工作区 B，即使共享同一 filesDir/rag_index.json 也绝不加载或泄露工作区 A 的缓存
+        val indexB = RagTools.getIndex(workspaceRoot = wsB, filesDir = sharedFilesDir)
+        assertEquals(0, indexB.getStats().indexedFileCount)
+        val leakHits = indexB.search("alpha_only_secret")
+        assertTrue(leakHits.isEmpty())
+        assertTrue(leakHits.none { it.path == "secret_a.md" })
+        assertEquals("public_b.md", indexB.search("beta_public_guide").firstOrNull()?.path)
+        assertEquals(1, indexB.getStats().indexedFileCount)
+    }
+
+    @Test
+    fun incrementalAutoRefreshPicksUpAddedEditedAndDeletedFiles() {
+        val ws = tmp.newFolder("ws_auto")
+        val filesDir = tmp.newFolder("files_auto")
+        val index = RagTools.getIndex(workspaceRoot = ws, filesDir = filesDir)
+
+        val firstFile = File(ws, "notes.md").apply { writeText("初始条目：initial_alpha_item") }
+        val r1 = RagTools.executeSearch(index, "initial_alpha_item")
+        assertTrue(r1.contains("[来源: notes.md#L1-L1]"))
+
+        // 新增文件后直接查询，必须自动增量刷新命中
+        val secondFile = File(ws, "added.md").apply { writeText("新增条目：fresh_gamma_arrival") }
+        val r2 = RagTools.executeSearch(index, "fresh_gamma_arrival")
+        assertTrue(r2.contains("[来源: added.md#L1-L1]"))
+
+        // 删除旧文件后直接查询，绝不返回幽灵引用
+        assertTrue(firstFile.delete())
+        val r3 = RagTools.executeSearch(index, "initial_alpha_item")
+        assertFalse("Deleted file must not appear as phantom citation", r3.contains("notes.md"))
+        assertTrue(secondFile.exists())
+    }
+
+    @Test
+    fun ooxmlTotalXmlByteCapAndBoundedPlainFileReadPreventExplosion() {
+        val ws = tmp.newFolder("ws_ooxml_cap")
+        val pad = "X".repeat(600)
+
+        val pptxFile = File(ws, "many_slides.pptx")
+        createZip(
+            pptxFile,
+            mapOf(
+                "ppt/slides/slide1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                           xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                      <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>SLIDE_ONE_OK $pad</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+                    </p:sld>
+                """.trimIndent(),
+                "ppt/slides/slide2.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                           xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                      <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>SLIDE_TWO_BLOCKED $pad</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+                    </p:sld>
+                """.trimIndent(),
+            ),
+        )
+        val pptxCapped = WorkspaceRagIndex.extractPptxText(pptxFile, maxTotalXmlBytes = 1_100L)
+        assertTrue(pptxCapped != null && pptxCapped.contains("SLIDE_ONE_OK"))
+        assertFalse("Slide 2 must stop when archive total XML budget is exhausted", pptxCapped!!.contains("SLIDE_TWO_BLOCKED"))
+
+        val xlsxFile = File(ws, "many_sheets.xlsx")
+        createZip(
+            xlsxFile,
+            mapOf(
+                "xl/worksheets/sheet1.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                      <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>SHEET_ONE_OK $pad</t></is></c></row></sheetData>
+                    </worksheet>
+                """.trimIndent(),
+                "xl/worksheets/sheet2.xml" to """<?xml version="1.0" encoding="UTF-8"?>
+                    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                      <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>SHEET_TWO_BLOCKED $pad</t></is></c></row></sheetData>
+                    </worksheet>
+                """.trimIndent(),
+            ),
+        )
+        val xlsxCapped = WorkspaceRagIndex.extractXlsxText(xlsxFile, maxTotalXmlBytes = 1_000L)
+        assertTrue(xlsxCapped != null && xlsxCapped.contains("SHEET_ONE_OK"))
+        assertFalse("Sheet 2 must stop when archive total XML budget is exhausted", xlsxCapped!!.contains("SHEET_TWO_BLOCKED"))
+
+        // 验证有界读取超出上限即返回 null，不加载完整内容
+        val probeFile = File(ws, "bounded_probe.txt").apply { writeText("0123456789ABCDEF") }
+        assertEquals(16, WorkspaceRagIndex.readBoundedBytes(probeFile, 16L)?.size)
+        assertEquals(null, WorkspaceRagIndex.readBoundedBytes(probeFile, 10L))
+    }
+
+    @Test
+    fun concurrentReadsDuringRebuildUseConsistentSnapshotWithoutBlockingOrErrors() {
+        val ws = tmp.newFolder("ws_conc")
+        val idxFile = File(tmp.newFolder("idx_conc"), "rag_index.json")
+        for (i in 1..20) {
+            File(ws, "doc_$i.md").writeText("文档编号 $i：并发读写快照验证并发测试内容 token_$i")
+        }
+        val index = WorkspaceRagIndex(ws, idxFile)
+        index.rebuildIndex(force = true)
+
+        val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
+        val writer = Thread {
+            repeat(8) { round ->
+                runCatching {
+                    File(ws, "doc_1.md").writeText("文档编号 1：更新轮次 $round 并发读写快照验证 token_1")
+                    index.rebuildIndex(force = true)
+                }.onFailure { errors.add(it) }
+            }
+        }
+        val reader = Thread {
+            repeat(40) {
+                runCatching {
+                    val s = index.getStats()
+                    assertTrue(s.indexedFileCount >= 1)
+                    val hits = index.search("并发读写快照", topK = 5)
+                    assertTrue(hits.isNotEmpty())
+                }.onFailure { errors.add(it) }
+            }
+        }
+        writer.start()
+        reader.start()
+        writer.join(10_000L)
+        reader.join(10_000L)
+        assertTrue("Unexpected concurrency errors: $errors", errors.isEmpty())
+    }
+
     private fun createZip(dest: File, entries: Map<String, String>) {
         ZipOutputStream(FileOutputStream(dest)).use { zos ->
             for ((path, content) in entries) {
