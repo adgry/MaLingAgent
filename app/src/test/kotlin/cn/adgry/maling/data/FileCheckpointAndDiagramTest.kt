@@ -321,6 +321,98 @@ class FileCheckpointAndDiagramTest {
         assertTrue("Must preserve valid <svg>", cleaned.contains("<svg"))
         assertTrue("Must preserve valid <rect>", cleaned.contains("<rect"))
         assertTrue("Must preserve valid <text>", cleaned.contains("Safe Label"))
+
+        // P0 #3: slash/quote-delimited event handlers, <img>, and <animate>/<set> on* triggers MUST be blocked!
+        val slashBypassSvg = """
+            <svg/onload=alert(1) viewBox="0 0 80 80">
+              <img/src=x/onerror=alert(2)>
+              <img src="x" onerror="alert(3)"/>
+              <rect width="20" height="20"fill="#000"onclick="alert(4)"/>
+              <animate attributeName="onbegin" to="alert(5)"/>
+              <set attributeName="onmouseover" to="alert(6)"/>
+              <animateTransform attributeName="href" to="javascript:alert(7)"/>
+              <circle cx="40" cy="40" r="15" fill="#10B981"/>
+            </svg>
+        """.trimIndent()
+        val cleanedBypass = DiagramPreviewRenderer.sanitizeSvg(slashBypassSvg)
+        assertFalse("Must strip slash-delimited onload=", cleanedBypass.contains("onload=", ignoreCase = true))
+        assertFalse("Must strip <img> tag", cleanedBypass.contains("<img", ignoreCase = true))
+        assertFalse("Must strip onerror=", cleanedBypass.contains("onerror=", ignoreCase = true))
+        assertFalse("Must strip quote-adjacent onclick=", cleanedBypass.contains("onclick=", ignoreCase = true))
+        assertFalse("Must strip <animate attributeName=onbegin>", cleanedBypass.contains("onbegin", ignoreCase = true))
+        assertFalse("Must strip <set attributeName=onmouseover>", cleanedBypass.contains("onmouseover", ignoreCase = true))
+        assertFalse("Must strip <animateTransform attributeName=href>", cleanedBypass.contains("animateTransform", ignoreCase = true))
+        assertTrue("Must preserve legitimate <circle>", cleanedBypass.contains("<circle"))
+    }
+
+    @Test
+    fun diagramHtmlUsesRandomCspNonceWithoutUnsafeInlineAndLeftTopZoomOrigin() {
+        val html1 = DiagramPreviewRenderer.renderMermaidHtml("flowchart TD\nA[Start] --> B[End]", darkTheme = true)
+        val html2 = DiagramPreviewRenderer.renderMermaidHtml("flowchart TD\nA[Start] --> B[End]", darkTheme = true)
+        val svgHtml = DiagramPreviewRenderer.renderSvgHtml("<svg viewBox=\"0 0 100 100\"><rect width=\"50\" height=\"50\"/></svg>", darkTheme = false)
+
+        val cspScriptNonceRegex = Regex("script-src 'nonce-([0-9a-f]{32})'")
+        val cspStyleNonceRegex = Regex("style-src 'nonce-([0-9a-f]{32})'")
+
+        for (doc in listOf(html1, html2, svgHtml)) {
+            assertFalse("Generated HTML CSP must contain ZERO 'unsafe-inline'", doc.contains("'unsafe-inline'", ignoreCase = true))
+            val scriptMatch = cspScriptNonceRegex.find(doc)
+            val styleMatch = cspStyleNonceRegex.find(doc)
+            assertNotNull("CSP must declare script-src 'nonce-<32hex>'", scriptMatch)
+            assertNotNull("CSP must declare style-src 'nonce-<32hex>'", styleMatch)
+            val nonce = scriptMatch!!.groupValues[1]
+            assertEquals("style-src and script-src nonces should match per render", nonce, styleMatch!!.groupValues[1])
+            assertTrue("Viewer script must carry matching nonce attribute", doc.contains("<script nonce=\"$nonce\">"))
+            assertTrue("Viewer style must carry matching nonce attribute", doc.contains("<style nonce=\"$nonce\">"))
+            assertTrue("Data script tag must NOT carry executable nonce", doc.contains("<script id=\"ml-source-b64\" type=\"application/octet-stream\">"))
+            assertTrue("Zoom must use left top transform-origin to avoid negative-left clip", doc.contains("transform-origin: left top"))
+            assertFalse("Zoom must not use center top transform-origin", doc.contains("transform-origin: center top"))
+        }
+
+        val nonce1 = cspScriptNonceRegex.find(html1)!!.groupValues[1]
+        val nonce2 = cspScriptNonceRegex.find(html2)!!.groupValues[1]
+        assertFalse("Per-render cryptographic CSP nonces must differ", nonce1 == nonce2)
+    }
+
+    @Test
+    fun readBeforeContentIsStrictlyReadOnlyAndCompactMyersDiffMatchesMultiHunkEdits() {
+        val tmpDir = Files.createTempDirectory("maling_cp_ro").toFile()
+        try {
+            val wsRoot = File(tmpDir, "workspace").apply { mkdirs() }
+            val cpDir = File(tmpDir, "checkpoints")
+            val repo = FileCheckpointRepo(cpDir)
+
+            val f1 = File(wsRoot, "a.txt").apply { writeText("alpha\n") }
+            val f2 = File(wsRoot, "b.txt").apply { writeText("beta\n") }
+            val cp1 = repo.captureBeforeChange(wsRoot, f1.name, "fs_write")!!
+            repo.captureBeforeChange(wsRoot, f2.name, "fs_write")!!
+
+            val idxFile = File(cpDir, FileCheckpointRepo.INDEX_FILE_NAME)
+            val sentinelTime = idxFile.lastModified() - 10_000L
+            assertTrue(idxFile.setLastModified(sentinelTime))
+            val mtimeBefore = idxFile.lastModified()
+
+            // Reading non-head checkpoint (idx > 0) MUST NOT rewrite/fsync index.json
+            assertEquals("alpha\n", repo.readBeforeContent(cp1.id))
+            assertEquals("readBeforeContent must not modify index.json", mtimeBefore, idxFile.lastModified())
+
+            // Verify compact triangular-slice Myers diff on multi-hunk file
+            val oldLines = (1..120).map { "row-$it" }.joinToString("\n")
+            val newLines = (1..120).map { i ->
+                when (i) {
+                    10 -> "row-10-edited"
+                    60 -> "row-60-edited\nrow-60-inserted"
+                    110 -> "row-110-edited"
+                    else -> "row-$i"
+                }
+            }.joinToString("\n")
+            val summary = FileCheckpointRepo.computeUnifiedDiff(oldLines, newLines, contextLines = 1)
+            assertEquals(4, summary.added)
+            assertEquals(3, summary.removed)
+            assertTrue(summary.lines.any { it.kind == DiffLine.Kind.ADD && it.text == "row-60-inserted" })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     @Test

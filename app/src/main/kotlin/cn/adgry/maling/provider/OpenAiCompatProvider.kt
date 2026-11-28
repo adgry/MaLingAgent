@@ -4,6 +4,7 @@ import cn.adgry.maling.data.KeyRotator
 import cn.adgry.maling.data.ModelTestResult
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.util.describe
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -44,6 +45,9 @@ object OpenAiCompatProvider {
                 when {
                     t.role == "assistant" && t.toolCalls.isNotEmpty() -> {
                         put("content", if (t.content.isBlank()) JsonNull else JsonPrimitive(t.content))
+                        if (!t.thinking.isNullOrBlank()) {
+                            put("reasoning_content", t.thinking)
+                        }
                         put("tool_calls", buildJsonArray {
                             t.toolCalls.forEach { tc ->
                                 add(buildJsonObject {
@@ -194,7 +198,7 @@ object OpenAiCompatProvider {
     }
 
     /** 连接测试：GET {base}/models */
-    suspend fun testConnection(p: ProviderConfig, globalProxyUrl: String = ""): Result<String> = runCatching {
+    suspend fun testConnection(p: ProviderConfig, globalProxyUrl: String = ""): Result<String> = try {
         val key = KeyRotator.acquire(p)
         val req = Request.Builder()
             .url("${p.endpoint()}/models")
@@ -207,8 +211,12 @@ object OpenAiCompatProvider {
             val count = runCatching {
                 ((LlmJson.parseToJsonElement(body) as? JsonObject)?.get("data") as? JsonArray)?.size
             }.getOrNull()
-            if (count != null) "HTTP ${resp.code}（$count 个模型）" else "HTTP ${resp.code}"
+            Result.success(if (count != null) "HTTP ${resp.code}（$count 个模型）" else "HTTP ${resp.code}")
         }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
     }
 
     /** 单模型三项测试：延迟 / 流式 / 工具支持（对标 rikkahub ProviderConnectionTester） */
@@ -269,6 +277,8 @@ object OpenAiCompatProvider {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             result = result.copy(error = result.error?.let { "$it; 工具测试失败: ${e.describe()}" } ?: "工具测试失败: ${e.describe()}")
         }

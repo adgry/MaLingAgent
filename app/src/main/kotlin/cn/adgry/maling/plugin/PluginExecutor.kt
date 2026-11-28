@@ -6,6 +6,7 @@ import cn.adgry.maling.provider.LlmClient
 import cn.adgry.maling.provider.await
 import cn.adgry.maling.util.JsonArg
 import cn.adgry.maling.util.ProxySupport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -21,11 +22,16 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
+import java.io.ByteArrayOutputStream
+import java.io.InterruptedIOException
 import java.net.URLEncoder
 import java.util.Locale
 
-/** 插件工具执行器：HTTP 模板 + {{param}} 安全替换 + 数组路径提取 + 全局代理 */
+/** 插件工具执行器：HTTP 模板 + {{param}} 安全替换 + 数组路径提取 + 全局代理 + 有界响应体读取 */
 object PluginExecutor {
+
+    internal const val MAX_RESPONSE_BYTES = 512 * 1024
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val placeholderKeyRegex = Regex("^[A-Za-z0-9_.-]+$")
@@ -34,6 +40,33 @@ object PluginExecutor {
 
     @Volatile
     private var cachedProxyClient: Pair<String, OkHttpClient>? = null
+
+    /** 有界读取 HTTP 响应体（默认 512KB 上限），避免超大或二进制响应 OOM */
+    internal fun readBoundedBody(body: ResponseBody?, maxBytes: Int = MAX_RESPONSE_BYTES): Pair<String, Boolean> {
+        if (body == null) return "" to false
+        val limit = maxBytes.coerceAtLeast(1024)
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        var truncated = false
+        body.byteStream().use { input ->
+            while (true) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedIOException("cancelled")
+                val toRead = minOf(buf.size, (limit - total) + 1)
+                val n = input.read(buf, 0, toRead)
+                if (n < 0) break
+                if (total + n > limit) {
+                    val remain = limit - total
+                    if (remain > 0) baos.write(buf, 0, remain)
+                    truncated = true
+                    break
+                }
+                baos.write(buf, 0, n)
+                total += n
+            }
+        }
+        return baos.toString(Charsets.UTF_8.name()) to truncated
+    }
 
     /** 把插件工具定义转成 ToolDef */
     fun toToolDef(t: PluginTool): ToolDef {
@@ -62,9 +95,13 @@ object PluginExecutor {
         return created
     }
 
-    private suspend fun resolveGlobalProxyUrl(): String = runCatching {
+    private suspend fun resolveGlobalProxyUrl(): String = try {
         cn.adgry.maling.MaLingApp.instance.settingsRepo.settings.first().globalProxyUrl
-    }.getOrDefault("")
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        ""
+    }
 
     /** 执行插件工具 */
     private suspend fun executeTool(t: PluginTool, argsJson: String): String = withContext(Dispatchers.IO) {
@@ -72,11 +109,13 @@ object PluginExecutor {
             val req = buildRequest(t, argsJson)
             val client = clientForProxy(resolveGlobalProxyUrl())
             client.newCall(req).await().use { resp ->
-                val body = resp.body?.string() ?: ""
+                val (body, _) = readBoundedBody(resp.body)
                 if (!resp.isSuccessful) return@withContext "HTTP ${resp.code}: ${body.take(500)}"
                 val resolvedPath = t.endpoint.resultPath?.let { substitutePlain(it, parseArgsObj(argsJson)) }
                 extractResult(resolvedPath, body)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             "ERROR: ${e.message}"
         }
@@ -265,9 +304,16 @@ object PluginExecutor {
             }
             val client = clientForProxy(resolveGlobalProxyUrl())
             client.newCall(builder.build()).await().use { resp ->
-                val respBody = resp.body?.string() ?: ""
-                if (!resp.isSuccessful) "HTTP ${resp.code}: ${respBody.take(500)}" else respBody.take(20000)
+                val (respBody, truncated) = readBoundedBody(resp.body)
+                if (!resp.isSuccessful) {
+                    "HTTP ${resp.code}: ${respBody.take(500)}"
+                } else {
+                    val out = respBody.take(20000)
+                    if (truncated && respBody.length <= 20000) "$out\n…（响应体超过 ${MAX_RESPONSE_BYTES / 1024} KB，已截断）" else out
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             "ERROR: ${e.message}"
         }

@@ -92,6 +92,7 @@ data class DayUsage(
     val output: Long = 0,
     val cached: Long = 0,
     val requests: Int = 0,
+    val toolCalls: Int = 0,
 )
 
 data class ModelUsage(
@@ -129,7 +130,8 @@ fun StatsScreen(
             sessions.forEach { s ->
                 s.messages.forEach { m ->
                     val hasTokens = m.inputTokens + m.outputTokens > 0L
-                    if (!hasTokens && m.role != "user") return@forEach
+                    val msgTools = m.toolCalls.size
+                    if (!hasTokens && m.role != "user" && msgTools == 0) return@forEach
                     total++
                     val c = Calendar.getInstance()
                     c.timeInMillis = if (m.timestamp > 0) m.timestamp else s.updatedAt
@@ -141,6 +143,7 @@ fun StatsScreen(
                         output = day.output + m.outputTokens,
                         cached = day.cached + m.cachedTokens,
                         requests = day.requests + if (m.outputTokens > 0) 1 else 0,
+                        toolCalls = day.toolCalls + msgTools,
                     )
                     if (hasTokens) {
                         val modelName = m.model?.takeIf { it.isNotBlank() } ?: "未知"
@@ -193,14 +196,12 @@ fun StatsScreen(
                 inTok += it.input
                 outTok += it.output
                 cacheTok += it.cached
+                tools += it.toolCalls
             }
             var peak = 0L
             byDay.values.forEach {
                 val t = it.input + it.output
                 if (t > peak) peak = t
-            }
-            sessions.forEach { s ->
-                s.messages.forEach { m -> tools += m.toolCalls.size + if (m.role == "tool") 1 else 0 }
             }
             FullStats(byDay, byModel, total, sessions.size, inTok, outTok, cacheTok, peak, cur, maxS, tools)
         }
@@ -227,6 +228,7 @@ fun StatsScreen(
         val fOut = filtered.values.sumOf { it.output }
         val fCached = filtered.values.sumOf { it.cached }
         val fReq = filtered.values.sumOf { it.requests }
+        val fTools = filtered.values.sumOf { it.toolCalls }
         val fCost = run {
             val ratio = if (st.totalTokens > 0) (fIn + fOut).toDouble() / st.totalTokens else 0.0
             st.byModel.entries.sumOf { (model, u) ->
@@ -234,6 +236,10 @@ fun StatsScreen(
             }
         }
         val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+        // High-contrast theme-aware KPI & chart colors (>= 4.8:1 in both Light and Dark/AMOLED, #70 P1 #18)
+        val inputAccent = if (isDark) Color(0xFF7CACF8) else Color(0xFF1A56DB)
+        val cachedAccent = if (isDark) Color(0xFFD4D44E) else Color(0xFF5F6B00)
+        val outputAccent = if (isDark) Color(0xFFFFB04C) else Color(0xFFB35300)
 
         Column(
             bodyModifier
@@ -280,7 +286,7 @@ fun StatsScreen(
                     Spacer(Modifier.height(6.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         StatSmall("请求", "$fReq")
-                        StatSmall("工具调用", "${st.toolCalls}")
+                        StatSmall("工具调用", "$fTools")
                         StatSmall("缓存命中", if (fIn > 0) "${fCached * 100 / fIn}%" else "-")
                     }
                     if (fCost > 0.0) {
@@ -299,13 +305,13 @@ fun StatsScreen(
                 Card(Modifier.weight(1f)) {
                     Column(Modifier.padding(12.dp)) {
                         Text("缓存节省", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(fmtTok(fCached), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color(0xFF9E9E24))
+                        Text(fmtTok(fCached), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cachedAccent)
                     }
                 }
                 Card(Modifier.weight(1f)) {
                     Column(Modifier.padding(12.dp)) {
                         Text("周期输出", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(fmtTok(fOut), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color(0xFFEA8600))
+                        Text(fmtTok(fOut), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = outputAccent)
                     }
                 }
             }
@@ -356,13 +362,13 @@ fun StatsScreen(
                         val fresh = st.freshInputOf(fIn, fCached)
                         Row(Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(7.dp))) {
                             if (fresh > 0L) {
-                                Box(Modifier.weight(fresh.toFloat()).fillMaxHeight().background(Color(0xFF4285F4)))
+                                Box(Modifier.weight(fresh.toFloat()).fillMaxHeight().background(inputAccent))
                             }
                             if (fCached > 0L) {
-                                Box(Modifier.weight(fCached.toFloat()).fillMaxHeight().background(Color(0xFF9E9E24)))
+                                Box(Modifier.weight(fCached.toFloat()).fillMaxHeight().background(cachedAccent))
                             }
                             if (fOut > 0L) {
-                                Box(Modifier.weight(fOut.toFloat()).fillMaxHeight().background(Color(0xFFEA8600)))
+                                Box(Modifier.weight(fOut.toFloat()).fillMaxHeight().background(outputAccent))
                             }
                         }
                         Spacer(Modifier.height(8.dp))
@@ -371,9 +377,9 @@ fun StatsScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            LegendDot(Color(0xFF4285F4), "未缓存输入 ${fmtTok(fresh)}")
-                            LegendDot(Color(0xFF9E9E24), "缓存读取 ${fmtTok(fCached)}")
-                            LegendDot(Color(0xFFEA8600), "输出 ${fmtTok(fOut)}")
+                            LegendDot(inputAccent, "未缓存输入 ${fmtTok(fresh)}")
+                            LegendDot(cachedAccent, "缓存读取 ${fmtTok(fCached)}")
+                            LegendDot(outputAccent, "输出 ${fmtTok(fOut)}")
                         }
                     }
                 }

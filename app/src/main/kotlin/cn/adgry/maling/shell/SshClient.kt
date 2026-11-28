@@ -2,6 +2,7 @@ package cn.adgry.maling.shell
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -163,21 +164,31 @@ object SshClient {
         val cfg = config ?: return@withContext "ERROR: SSH 未配置"
         var session: com.jcraft.jsch.Session? = null
         try {
+            // 指定固定本地端口时先关闭已有同端口隧道，避免重绑触发 BindException
+            if (localPort > 0) {
+                closeForward(localPort)
+            }
             val s = runInterruptible(Dispatchers.IO) { newSession(cfg) }
             session = s
             val assigned = runInterruptible(Dispatchers.IO) {
                 s.setPortForwardingL(localPort, remoteHost, remotePort)
             }
-            closeForward(assigned)
-            val ttlJob = forwardScope.launch {
+            lateinit var entry: Pair<com.jcraft.jsch.Session, Job>
+            val ttlJob = forwardScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     delay(FORWARD_TTL_MS)
                 } finally {
-                    activeForwards.remove(assigned)
+                    activeForwards.remove(assigned, entry)
                     runCatching { s.disconnect() }
                 }
             }
-            activeForwards[assigned] = s to ttlJob
+            entry = s to ttlJob
+            val prev = activeForwards.put(assigned, entry)
+            if (prev != null && prev !== entry) {
+                prev.second.cancel()
+                runCatching { prev.first.disconnect() }
+            }
+            ttlJob.start()
             "OK: 隧道 127.0.0.1:$assigned → ${cfg.host} → $remoteHost:$remotePort（15 分钟内有效）"
         } catch (e: CancellationException) {
             runCatching { session?.disconnect() }

@@ -31,6 +31,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -38,6 +39,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.text.SimpleDateFormat
@@ -46,6 +48,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /** W4-1 失败/中断恢复信息（驱动聊天页底部内联「继续生成 / 重试 / 换模型」恢复条） */
@@ -110,10 +113,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var runningSessionId: String? = null
     val isRunning = MutableStateFlow(false)
 
-    // 会话写盘代数与删除集：用户主动修改/删除后 +1；引擎与异步写盘在校验不匹配时直接丢弃（防消息/已删会话复活）
+    // 会话写盘代数、删除集与打开顺序令牌（防消息/已删会话复活及乱序异步切换覆写）
     private val sessionGen = ConcurrentHashMap<String, Long>()
     private val deletedSessions = ConcurrentHashMap.newKeySet<String>()
     private val sessionSaveLocks = ConcurrentHashMap<String, Mutex>()
+    private val initialSessionsLoaded = AtomicBoolean(false)
+    @Volatile private var bootstrapBlankSessionId: String? = null
+    private val openSessionSeq = AtomicLong(0L)
 
     private fun bumpGen(id: String): Long = sessionGen.merge(id, 1L, Long::plus) ?: 1L
     private fun saveLockFor(id: String): Mutex = sessionSaveLocks.computeIfAbsent(id) { Mutex() }
@@ -178,8 +184,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         runCatching { CharacterRepo.init(getApplication()) }
         AgentForegroundService.onStopRequested = { stop() }
-        AgentForegroundService.onApprovalAction = { approve ->
-            respondApproval(granted = approve, always = false)
+        AgentForegroundService.onApprovalAction = { toolCallId, approve ->
+            respondApproval(granted = approve, always = false, expectedToolCallId = toolCallId)
         }
         viewModelScope.launch {
             settings.collect {
@@ -195,9 +201,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { settingsRepo.migrateNavImmersiveIfNeeded() }
             runCatching { settingsRepo.migrateJianshangModeIfNeeded() }
         }
-        // 首屏初始化会话列表供 AppRoot 立即恢复上次会话；插件与检查点列表走后台 IO
-        _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
-        reloadPlugins()
+        // P1 #16：首屏会话列表移至后台 IO 线程加载（避免冷启动阻塞主线程）；若 AppRoot 先创建了未动用的空白占位会话则无痛替换
+        viewModelScope.launch(Dispatchers.IO) {
+            val loaded = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
+                .filterNot { deletedSessions.contains(it.id) }
+            withContext(Dispatchers.Main.immediate) {
+                initialSessionsLoaded.set(true)
+                val curActive = _activeSession.value
+                val bootId = bootstrapBlankSessionId
+                if (loaded.isNotEmpty() && bootId != null && curActive?.id == bootId &&
+                    curActive.messages.isEmpty() && curActive.title == "新会话" &&
+                    curActive.modelId == null && !curActive.deepThink && !curActive.webSearch && !isRunning.value
+                ) {
+                    bootstrapBlankSessionId = null
+                    openSessionSeq.incrementAndGet()
+                    _sessions.value = loaded
+                    _activeSession.value = loaded.first()
+                } else {
+                    val merged = if (curActive != null && loaded.none { it.id == curActive.id } && !deletedSessions.contains(curActive.id)) {
+                        sortSessions(loaded + curActive)
+                    } else {
+                        loaded
+                    }
+                    _sessions.value = merged
+                    if (curActive == null && loaded.isNotEmpty()) {
+                        openSessionSeq.incrementAndGet()
+                        _activeSession.value = loaded.first()
+                    }
+                }
+            }
+        }
+        // 等待内置插件/技能预置完成后再加载插件列表（消除首启空列表竞态）
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { withTimeoutOrNull(10_000L) { MaLingApp.seedReady.await() } }
+            _plugins.value = runCatching { pluginRepo.list() }.getOrDefault(emptyList())
+        }
         refreshCheckpoints()
         viewModelScope.launch {
             engine.events.collect { ev ->
@@ -210,10 +248,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openSession(id: String?) {
+        val reqSeq = openSessionSeq.incrementAndGet()
         if (_lastRunFailure.value?.sessionId != id) {
             _lastRunFailure.value = null
         }
         if (id == null) {
+            val isColdBootstrap = !initialSessionsLoaded.get() && _activeSession.value == null && _sessions.value.isEmpty()
             val s = ChatSession(
                 id = UUID.randomUUID().toString(),
                 contextOverride = if (pendingContext > 0) pendingContext else 0,
@@ -221,11 +261,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (pendingContext > 0) pendingContext = 0
             deletedSessions.remove(s.id)
             bumpGen(s.id)
+            bootstrapBlankSessionId = if (isColdBootstrap) s.id else null
             _activeSession.value = s
             updateSessionsCache(s)
-            saveSessionBg(s, refreshList = true)
+            if (!isColdBootstrap) {
+                saveSessionBg(s, refreshList = true)
+            }
             return
         }
+        bootstrapBlankSessionId = null
         deletedSessions.remove(id)
         val cached = _sessions.value.firstOrNull { it.id == id }
         if (cached != null) {
@@ -234,6 +278,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             viewModelScope.launch {
                 val loaded = withContext(Dispatchers.IO) { sessionRepo.get(id) }
+                if (openSessionSeq.get() != reqSeq || deletedSessions.contains(id)) return@launch
                 val target = loaded ?: ChatSession(id = UUID.randomUUID().toString()).also { saveSessionBg(it, refreshList = true) }
                 _activeSession.value = target
                 updateSessionsCache(target)
@@ -313,9 +358,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
         val updated = session.copy(
             messages = session.messages + userMsg,
-            title = if (session.title == "新会话") display.take(20) else session.title,
+            title = if (session.title == "新会话") deriveAutoSessionTitle(display) else session.title,
             updatedAt = System.currentTimeMillis(),
         )
+        bootstrapBlankSessionId = null
         deletedSessions.remove(updated.id)
         _lastRunFailure.value = null
         _activeSession.value = updated
@@ -466,7 +512,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val updated = cur.copy(
             messages = cur.messages.map { m ->
                 if (m.id == msgId) {
-                    if (m.role == "user") m.copy(content = trimmed, llmContent = null)
+                    if (m.role == "user") m.copy(content = trimmed, llmContent = null, imagePaths = emptyList())
                     else m.copy(content = trimmed)
                 } else m
             },
@@ -521,6 +567,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             pinned = false,
             contextBoundaryMsgId = cur.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
         )
+        bootstrapBlankSessionId = null
+        openSessionSeq.incrementAndGet()
         deletedSessions.remove(forked.id)
         bumpGen(forked.id)
         _activeSession.value = forked
@@ -619,6 +667,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 恢复备份或全量刷新后重载会话、插件、角色卡与检查点数据 */
     fun reloadAllData() {
         viewModelScope.launch {
+            bootstrapBlankSessionId = null
+            openSessionSeq.incrementAndGet()
+            val preIds = buildSet {
+                addAll(sessionGen.keys)
+                _sessions.value.forEach { add(it.id) }
+                _activeSession.value?.id?.let { add(it) }
+            }
+            preIds.forEach { bumpGen(it) }
             val (loadedSessions, loadedPlugins, loadedCheckpoints) = withContext(Dispatchers.IO) {
                 runCatching { CharacterRepo.init(getApplication()) }
                 val s = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
@@ -626,7 +682,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val c = runCatching { checkpointRepo.list() }.getOrDefault(emptyList())
                 Triple(s, p, c)
             }
+            initialSessionsLoaded.set(true)
             deletedSessions.clear()
+            loadedSessions.forEach { bumpGen(it.id) }
             _sessions.value = loadedSessions
             _plugins.value = loadedPlugins
             _checkpoints.value = loadedCheckpoints
@@ -656,6 +714,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     statusText = lastFgsStatus,
                     stepCount = lastFgsStep,
                     elapsedSec = 0,
+                    isNewRun = true,
                 )
                 // 若含 @引用，在 IO 线程展开工作区附件内容，不阻塞主线程
                 if (expandMentionsForMsgId != null) {
@@ -854,6 +913,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         AgentForegroundService.stop(getApplication())
         // 会话结束：清工具会话授权（下次重新审批）
         engine.engineSessionAllows.clear()
+    }
+
+    /**
+     * P0 #4：停止并等待运行中的智能体彻底收尾，同时递增全量会话代数并排空在途会话落盘锁，
+     * 确保备份恢复（BackupSyncScreen）写入磁盘时不会与任何残留 saveSessionBg 并发竞态。
+     */
+    suspend fun stopAndJoin() {
+        val job = runningJob
+        runningJob = null
+        runningSessionId = null
+        _pendingApproval.value = null
+        _retryStatus.value = null
+        isRunning.value = false
+        AgentForegroundService.stop(getApplication())
+        engine.engineSessionAllows.clear()
+        val knownIds = buildSet {
+            addAll(sessionGen.keys)
+            _sessions.value.forEach { add(it.id) }
+            _activeSession.value?.id?.let { add(it) }
+        }
+        knownIds.forEach { bumpGen(it) }
+        job?.cancelAndJoin()
+        withContext(Dispatchers.IO) {
+            val allIds = buildSet {
+                addAll(knownIds)
+                addAll(sessionSaveLocks.keys)
+            }
+            allIds.forEach { id ->
+                bumpGen(id)
+                saveLockFor(id).withLock { /* drain any in-flight disk save/delete */ }
+            }
+        }
     }
 
     /** 串行化异步落盘（按 sessionId 互斥锁防并发撕裂，校验代数与删除标记防已删会话复活） */
@@ -1167,6 +1258,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             createdAt = now,
             updatedAt = now,
         )
+        bootstrapBlankSessionId = null
+        openSessionSeq.incrementAndGet()
         deletedSessions.remove(withChar.id)
         bumpGen(withChar.id)
         _activeSession.value = withChar
@@ -1220,10 +1313,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(updated)
     }
 
-    /** P0-4：删除会话前标记已删、递增代数并取消该会话上运行中的任务，同时清理关联草稿与失败条 */
+    /** P0-4 / P0 #2：删除会话前标记已删、递增代数并取消该会话上运行中的任务；锁内复验代数与删除标记防 Undo 竞态误删 */
     fun deleteSession(id: String) {
         deletedSessions.add(id)
-        bumpGen(id)
+        val delGen = bumpGen(id)
+        if (bootstrapBlankSessionId == id) {
+            bootstrapBlankSessionId = null
+        }
         if (runningSessionId == id) {
             stop()
         }
@@ -1235,16 +1331,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         _sessions.value = _sessions.value.filter { it.id != id }
         viewModelScope.launch(Dispatchers.IO) {
-            saveLockFor(id).withLock {
+            val actuallyDeleted = saveLockFor(id).withLock {
+                if (!deletedSessions.contains(id) || (sessionGen[id] ?: 0L) != delGen) {
+                    return@withLock false
+                }
                 runCatching { sessionRepo.delete(id) }
+                runCatching { draftRepo.clear(id) }
+                true
             }
-            runCatching { draftRepo.clear(id) }
-            _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
+            if (actuallyDeleted) {
+                val diskList = runCatching { sessionRepo.list() }.getOrDefault(emptyList())
+                _sessions.value = sortSessions(diskList.filterNot { deletedSessions.contains(it.id) })
+            }
         }
     }
 
     /** P0-4 / S2：支持 Snackbar Undo 撤销删除会话 */
     fun restoreDeletedSession(session: ChatSession) {
+        bootstrapBlankSessionId = null
+        openSessionSeq.incrementAndGet()
         deletedSessions.remove(session.id)
         bumpGen(session.id)
         _activeSession.value = session
@@ -1258,10 +1363,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             approvalWaiters[req.toolCall.id] = { granted ->
                 if (cont.isActive) cont.resume(granted)
             }
-            val providerName = latestSettings.providers.find { p -> p.id == _activeSession.value?.providerId }?.name ?: ""
+            val runningSession = runningSessionId?.let { rid ->
+                _sessions.value.firstOrNull { it.id == rid }
+            } ?: _activeSession.value
+            val providerName = latestSettings.providers.find { p -> p.id == runningSession?.providerId }?.name ?: ""
             _pendingApproval.value = req to providerName
             if (!appInForeground.get()) {
-                AgentForegroundService.notifyApprovalNeeded(getApplication(), req.toolCall.name, req.reason)
+                AgentForegroundService.notifyApprovalNeeded(
+                    context = getApplication(),
+                    toolName = req.toolCall.name,
+                    reason = req.reason,
+                    toolCallId = req.toolCall.id,
+                )
             }
             cont.invokeOnCancellation {
                 approvalWaiters.remove(req.toolCall.id)
@@ -1272,9 +1385,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-    fun respondApproval(granted: Boolean, always: Boolean = false) {
-        AgentForegroundService.cancelApprovalNotification(getApplication())
+    fun respondApproval(granted: Boolean, always: Boolean = false, expectedToolCallId: String? = null) {
         val pending = _pendingApproval.value ?: return
+        if (!AgentForegroundService.matchesPendingApproval(expectedToolCallId, pending.first.toolCall.id)) {
+            return
+        }
+        AgentForegroundService.cancelApprovalNotification(getApplication())
         if (granted && always) {
             val toolName = pending.first.toolCall.name
             // 仅本会话内记住（引擎内存集合，重启/停止后失效），不永久写入 DataStore
@@ -1347,6 +1463,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private val LEADING_MENTION_REGEX = Regex("^(?:\\s*@[^\\s]+)+[\\s,，、:：\\-—]*")
+
+        /** #72 P2-1：推导自动会话标题时剥离前导 @文件名 附件标记，避免标题变成 "@annotated_1795..." */
+        internal fun deriveAutoSessionTitle(rawInput: String, maxLen: Int = 20): String {
+            val trimmed = rawInput.trim()
+            if (trimmed.isEmpty()) return "新会话"
+            val stripped = trimmed.replace(LEADING_MENTION_REGEX, "").trim()
+            val base = if (stripped.isNotEmpty()) stripped else trimmed
+            val firstLine = base.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: base
+            return firstLine.take(maxLen).ifBlank { "新会话" }
+        }
+
         val FACTORY: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =

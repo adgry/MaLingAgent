@@ -7,6 +7,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
 import android.net.Uri
@@ -57,6 +59,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -197,7 +200,7 @@ private const val SHARE_CACHE_TTL_MS = 30L * 60L * 1000L
 private const val PDF_MAX_WIDTH_PX = 1440
 private const val PDF_MAX_HEIGHT_PX = 4096
 private const val PDF_MAX_CACHED_PAGES = 6
-private const val IMAGE_MAX_DIMENSION = 4096
+private const val IMAGE_MAX_DIMENSION = 2048
 private const val MAX_PREVIEW_TEXT_CHARS = 250_000
 private const val MAX_PREVIEW_CODE_LINES = 4_000
 
@@ -442,21 +445,25 @@ fun FilePreviewDialog(
     val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
     var reloadTick by remember(file.absolutePath) { mutableIntStateOf(0) }
-    var fileSizeBytes by remember(file.absolutePath, reloadTick) { mutableStateOf(file.length()) }
+    var fileSizeBytes by remember(file.absolutePath, reloadTick) { mutableStateOf(0L) }
 
-    var previewType by remember(file.absolutePath, file.lastModified(), reloadTick) {
+    var previewType by remember(file.absolutePath, reloadTick) {
         mutableStateOf(FilePreviewClassifier.classify(file))
     }
-    LaunchedEffect(file.absolutePath, file.lastModified(), reloadTick) {
-        fileSizeBytes = withContext(Dispatchers.IO) { file.length() }
-        val shouldProbeSample = file.isFile && (
-            previewType == FilePreviewType.PLAIN_TEXT ||
-                (previewType == FilePreviewType.BINARY && fileSizeBytes > 4096L)
+    LaunchedEffect(file.absolutePath, reloadTick) {
+        val (size, isRegularFile, initialType) = withContext(Dispatchers.IO) {
+            Triple(file.length(), file.isFile, FilePreviewClassifier.classify(file))
+        }
+        fileSizeBytes = size
+        previewType = initialType
+        val shouldProbeSample = isRegularFile && (
+            initialType == FilePreviewType.PLAIN_TEXT ||
+                (initialType == FilePreviewType.BINARY && size > 4096L)
             )
         if (shouldProbeSample) {
             val refined = withContext(Dispatchers.IO) {
                 val sample = readHeadSample(file)
-                if (sample != null) FilePreviewClassifier.classify(file, sample) else previewType
+                if (sample != null) FilePreviewClassifier.classify(file, sample) else initialType
             }
             if (refined != previewType) {
                 previewType = refined
@@ -568,7 +575,7 @@ fun FilePreviewDialog(
 
     Dialog(
         onDismissRequest = {
-            if (isEditing) requestExitEdit(closeDialogAfter = true) else onClose()
+            if (isEditing) requestExitEdit(closeDialogAfter = false) else onClose()
         },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
@@ -942,8 +949,24 @@ fun WorkspaceFileChips(
     val duplicateNames = remember(files) {
         files.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
     }
-    val rootCanon = remember(workspaceRoot.absolutePath) {
-        runCatching { workspaceRoot.canonicalFile }.getOrNull()
+    val displayNames by produceState<Map<String, String>>(
+        initialValue = emptyMap(),
+        files,
+        duplicateNames,
+        workspaceRoot.absolutePath,
+    ) {
+        value = if (duplicateNames.isEmpty()) {
+            emptyMap()
+        } else {
+            withContext(Dispatchers.IO) {
+                val rootCanon = runCatching { workspaceRoot.canonicalFile }.getOrNull() ?: return@withContext emptyMap()
+                files.filter { it.name in duplicateNames }.associate { f ->
+                    val label = runCatching { f.canonicalFile.relativeTo(rootCanon).invariantSeparatorsPath }
+                        .getOrElse { f.name }
+                    f.absolutePath to label
+                }
+            }
+        }
     }
 
     FlowRow(
@@ -952,20 +975,14 @@ fun WorkspaceFileChips(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         files.forEach { file ->
-            val type = remember(file.absolutePath, file.lastModified(), file.length()) {
+            // Pure path/extension classification: zero main-thread stat() calls inside composition (#70 P2 #21).
+            val type = remember(file.absolutePath) {
                 FilePreviewClassifier.classify(file)
             }
             val badge = remember(type, file.extension) {
                 previewBadgeStyle(type, file.extension)
             }
-            val displayName = remember(file.absolutePath, duplicateNames, rootCanon) {
-                if (file.name in duplicateNames && rootCanon != null) {
-                    runCatching { file.canonicalFile.relativeTo(rootCanon).invariantSeparatorsPath }
-                        .getOrElse { file.name }
-                } else {
-                    file.name
-                }
-            }
+            val displayName = displayNames[file.absolutePath] ?: file.name
 
             Surface(
                 shape = RoundedCornerShape(10.dp),
@@ -1828,6 +1845,7 @@ private sealed interface TextLoadUiState {
         val textTruncated: Boolean,
         val linesTruncated: Boolean,
         val totalLinesRead: Int,
+        val fileSizeBytes: Long = 0L,
     ) : TextLoadUiState
     data class Error(val message: String) : TextLoadUiState
 }
@@ -1840,8 +1858,6 @@ private fun loadPreviewTextState(
     produceState<TextLoadUiState>(
         initialValue = TextLoadUiState.Loading,
         file.absolutePath,
-        file.lastModified(),
-        file.length(),
         reloadTick,
     ) {
         value = withContext(Dispatchers.IO) {
@@ -1849,6 +1865,7 @@ private fun loadPreviewTextState(
                 if (!file.exists() || !file.isFile) {
                     throw IllegalArgumentException("文件不存在")
                 }
+                val fileSizeBytes = file.length()
                 val builder = StringBuilder()
                 var textTruncated = false
                 file.bufferedReader(Charsets.UTF_8).use { reader ->
@@ -1874,6 +1891,7 @@ private fun loadPreviewTextState(
                     textTruncated = textTruncated,
                     linesTruncated = linesTruncated,
                     totalLinesRead = allLines.size,
+                    fileSizeBytes = fileSizeBytes,
                 )
             }.getOrElse { err ->
                 TextLoadUiState.Error("无法读取文件内容：${err.message ?: "未知错误"}")
@@ -1989,7 +2007,7 @@ private fun TextAndCodePreviewContent(
                                 )
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = "${state.totalLinesRead} 行 · ${formatPreviewFileSize(file.length())}",
+                                        text = "${state.totalLinesRead} 行 · ${formatPreviewFileSize(state.fileSizeBytes)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.muted,
                                         fontFamily = FontFamily.Monospace,
@@ -2049,6 +2067,39 @@ private fun TextAndCodePreviewContent(
     }
 }
 
+private fun visualMonospaceColumns(line: String): Int {
+    var cols = 0
+    for (ch in line) {
+        cols += when {
+            ch == '\t' -> 4
+            ch.code > 0x7F -> 2
+            else -> 1
+        }
+    }
+    return cols
+}
+
+@Composable
+private fun rememberCodeLineMetrics(lines: List<String>): Pair<androidx.compose.ui.unit.Dp, androidx.compose.ui.unit.Dp> {
+    val density = LocalDensity.current
+    val fontScale = density.fontScale.coerceIn(0.8f, 2.2f)
+    val charWidthPx = remember(density.density, fontScale) {
+        Paint().apply {
+            typeface = Typeface.MONOSPACE
+            textSize = with(density) { 12.sp.toPx() }
+        }.measureText("M").coerceAtLeast(1f)
+    }
+    val digits = remember(lines.size) { lines.size.toString().length.coerceAtLeast(2) }
+    val gutterWidth = remember(digits, fontScale) {
+        ((digits * 8.5f * fontScale) + 22f).coerceAtLeast(44f).dp
+    }
+    val maxCols = remember(lines) { lines.maxOfOrNull(::visualMonospaceColumns) ?: 0 }
+    val contentWidth = remember(maxCols, charWidthPx, density.density) {
+        with(density) { (maxCols * charWidthPx).toDp() } + 36.dp
+    }
+    return gutterWidth to contentWidth
+}
+
 @Composable
 private fun DiffLinesViewer(
     lines: List<String>,
@@ -2064,51 +2115,67 @@ private fun DiffLinesViewer(
     val metaFg = MaterialTheme.colorScheme.onSurfaceVariant
     val normalFg = MaterialTheme.colorScheme.onSurface
     val hScroll = rememberScrollState()
+    val (gutterWidth, maxCodeWidth) = rememberCodeLineMetrics(lines)
 
-    SelectionContainer {
-        LazyColumn(
-            modifier = modifier.background(MaterialTheme.colorScheme.surface),
-            contentPadding = PaddingValues(vertical = 6.dp),
+    // Single outer horizontalScroll container wrapping one width-stable LazyColumn so
+    // short visible rows never reset hScroll.maxValue to 0 (#70 P1 #5).
+    BoxWithConstraints(modifier = modifier.background(MaterialTheme.colorScheme.surface)) {
+        val totalWidth = maxOf(maxWidth, gutterWidth + maxCodeWidth)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .horizontalScroll(hScroll),
         ) {
-            itemsIndexed(lines) { index, line ->
-                val (bg, fg) = when {
-                    line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") ->
-                        Color.Transparent to metaFg
-                    line.startsWith("+") -> addBg to addFg
-                    line.startsWith("-") -> delBg to delFg
-                    line.startsWith("@@") -> hunkBg to hunkFg
-                    else -> Color.Transparent to normalFg
-                }
-                Row(
+            SelectionContainer {
+                LazyColumn(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .background(bg)
-                        .padding(horizontal = 8.dp, vertical = 1.dp),
+                        .width(totalWidth)
+                        .fillMaxHeight(),
+                    contentPadding = PaddingValues(vertical = 6.dp),
                 ) {
-                    Text(
-                        text = "${index + 1}",
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                        textAlign = TextAlign.End,
-                        modifier = Modifier
-                            .width(40.dp)
-                            .padding(end = 8.dp),
-                    )
-                    Text(
-                        text = line.ifEmpty { " " },
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                        ),
-                        color = fg,
-                        softWrap = false,
-                        modifier = Modifier
-                            .weight(1f)
-                            .horizontalScroll(hScroll),
-                    )
+                    itemsIndexed(lines) { index, line ->
+                        val (bg, fg) = when {
+                            line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") ->
+                                Color.Transparent to metaFg
+                            line.startsWith("+") -> addBg to addFg
+                            line.startsWith("-") -> delBg to delFg
+                            line.startsWith("@@") -> hunkBg to hunkFg
+                            else -> Color.Transparent to normalFg
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(bg)
+                                .padding(horizontal = 8.dp, vertical = 1.dp),
+                        ) {
+                            DisableSelection {
+                                Text(
+                                    text = "${index + 1}",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                    textAlign = TextAlign.End,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier
+                                        .width(gutterWidth)
+                                        .padding(end = 8.dp),
+                                )
+                            }
+                            Text(
+                                text = line.ifEmpty { " " },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                ),
+                                color = fg,
+                                softWrap = false,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2127,6 +2194,7 @@ private fun CodeLinesViewer(
 ) {
     val context = LocalContext.current
     val hScroll = rememberScrollState()
+    val (gutterWidth, maxCodeWidth) = rememberCodeLineMetrics(lines)
     val gutterBg = remember(palette.background) {
         if (palette.background.luminance() < 0.5f) {
             Color(0xFF010409)
@@ -2148,41 +2216,102 @@ private fun CodeLinesViewer(
         }
     }
 
-    SelectionContainer {
-        LazyColumn(
-            modifier = modifier.background(palette.background),
-            contentPadding = PaddingValues(vertical = 6.dp),
-        ) {
-            itemsIndexed(lines) { index, line ->
-                val highlighted = tmHighlighted?.getOrNull(index)
-                    ?: remember(line, palette) { highlightCodeLine(line, palette) }
-                Row(Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "${index + 1}",
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                        ),
-                        color = palette.muted,
-                        textAlign = TextAlign.End,
+    if (softWrap) {
+        SelectionContainer {
+            LazyColumn(
+                modifier = modifier.background(palette.background),
+                contentPadding = PaddingValues(vertical = 6.dp),
+            ) {
+                itemsIndexed(lines) { index, line ->
+                    val highlighted = tmHighlighted?.getOrNull(index)
+                        ?: remember(line, palette) { highlightCodeLine(line, palette) }
+                    Row(Modifier.fillMaxWidth()) {
+                        DisableSelection {
+                            Text(
+                                text = "${index + 1}",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                ),
+                                color = palette.muted,
+                                textAlign = TextAlign.End,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .width(gutterWidth)
+                                    .background(gutterBg)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                            )
+                        }
+                        Text(
+                            text = highlighted.ifEmpty { AnnotatedString(" ") },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                color = palette.text,
+                            ),
+                            softWrap = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        // Single outer horizontalScroll container wrapping one width-stable LazyColumn so
+        // short visible rows never reset hScroll.maxValue to 0 (#70 P1 #5).
+        BoxWithConstraints(modifier = modifier.background(palette.background)) {
+            val totalWidth = maxOf(maxWidth, gutterWidth + maxCodeWidth)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .horizontalScroll(hScroll),
+            ) {
+                SelectionContainer {
+                    LazyColumn(
                         modifier = Modifier
-                            .width(46.dp)
-                            .background(gutterBg)
-                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                    )
-                    Text(
-                        text = highlighted.ifEmpty { AnnotatedString(" ") },
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            color = palette.text,
-                        ),
-                        softWrap = softWrap,
-                        modifier = Modifier
-                            .weight(1f)
-                            .then(if (softWrap) Modifier else Modifier.horizontalScroll(hScroll))
-                            .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
-                    )
+                            .width(totalWidth)
+                            .fillMaxHeight(),
+                        contentPadding = PaddingValues(vertical = 6.dp),
+                    ) {
+                        itemsIndexed(lines) { index, line ->
+                            val highlighted = tmHighlighted?.getOrNull(index)
+                                ?: remember(line, palette) { highlightCodeLine(line, palette) }
+                            Row(Modifier.fillMaxWidth()) {
+                                DisableSelection {
+                                    Text(
+                                        text = "${index + 1}",
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                        ),
+                                        color = palette.muted,
+                                        textAlign = TextAlign.End,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier
+                                            .width(gutterWidth)
+                                            .background(gutterBg)
+                                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                                Text(
+                                    text = highlighted.ifEmpty { AnnotatedString(" ") },
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        color = palette.text,
+                                    ),
+                                    softWrap = false,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2340,6 +2469,9 @@ private fun UnsupportedFileCard(
     onOpenExternal: () -> Unit,
     onCopyRef: (() -> Unit)?,
 ) {
+    val sizeBytes by produceState(initialValue = 0L, file.absolutePath) {
+        value = withContext(Dispatchers.IO) { runCatching { file.length() }.getOrDefault(0L) }
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -2378,7 +2510,7 @@ private fun UnsupportedFileCard(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "${file.name} · ${formatPreviewFileSize(file.length())}",
+                    text = "${file.name} · ${formatPreviewFileSize(sizeBytes)}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,

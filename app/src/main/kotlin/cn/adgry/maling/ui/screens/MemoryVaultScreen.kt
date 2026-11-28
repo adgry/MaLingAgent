@@ -8,18 +8,23 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -382,8 +387,10 @@ fun MemoryVaultScreen(
             initialKey = "",
             initialContent = "",
             keyEditable = true,
-            onDismiss = { showCreateDialog = false },
+            busy = busy,
+            onDismiss = { if (!busy) showCreateDialog = false },
             onSave = { key, content ->
+                if (busy) return@MemoryEditorDialog
                 busy = true
                 scope.launch {
                     val res = withContext(Dispatchers.IO) { repo.save(key, content) }
@@ -408,8 +415,10 @@ fun MemoryVaultScreen(
             initialKey = target.key,
             initialContent = target.content,
             keyEditable = false,
-            onDismiss = { editingEntry = null },
+            busy = busy,
+            onDismiss = { if (!busy) editingEntry = null },
             onSave = { key, content ->
+                if (busy) return@MemoryEditorDialog
                 busy = true
                 scope.launch {
                     val res = withContext(Dispatchers.IO) { repo.save(key, content) }
@@ -434,10 +443,16 @@ fun MemoryVaultScreen(
         val keyError = keyValidation.exceptionOrNull()?.message
 
         AlertDialog(
-            onDismissRequest = { renamingEntry = null },
+            onDismissRequest = { if (!busy) renamingEntry = null },
             title = { Text("重命名记忆") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .imePadding(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
                         "原键名：${target.key}",
                         style = MaterialTheme.typography.bodySmall,
@@ -446,6 +461,7 @@ fun MemoryVaultScreen(
                     OutlinedTextField(
                         value = newKeyInput,
                         onValueChange = { newKeyInput = it },
+                        enabled = !busy,
                         label = { Text("新键名") },
                         singleLine = true,
                         isError = newKeyInput.isNotBlank() && keyError != null,
@@ -479,7 +495,7 @@ fun MemoryVaultScreen(
                 ) { Text("确认") }
             },
             dismissButton = {
-                TextButton(onClick = { renamingEntry = null }) { Text("取消") }
+                TextButton(enabled = !busy, onClick = { renamingEntry = null }) { Text("取消") }
             },
         )
     }
@@ -487,7 +503,7 @@ fun MemoryVaultScreen(
     // 删除确认对话框
     deletingEntry?.let { target ->
         AlertDialog(
-            onDismissRequest = { deletingEntry = null },
+            onDismissRequest = { if (!busy) deletingEntry = null },
             title = { Text("删除长期记忆") },
             text = {
                 Text(
@@ -519,12 +535,13 @@ fun MemoryVaultScreen(
                 ) { Text("删除") }
             },
             dismissButton = {
-                TextButton(onClick = { deletingEntry = null }) { Text("取消") }
+                TextButton(enabled = !busy, onClick = { deletingEntry = null }) { Text("取消") }
             },
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MemoryEntryCard(
     entry: MemoryEntry,
@@ -585,40 +602,53 @@ private fun MemoryEntryCard(
                 overflow = TextOverflow.Ellipsis,
             )
 
-            Row(
+            // FlowRow 自适应换行：窄屏或 1.3× 大字号时操作按钮自动折行，绝不挤压日期文字
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Text(
-                    text = "更新于 $timeText",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    onClick = onEdit,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                Box(
+                    modifier = Modifier.padding(top = 8.dp, bottom = 8.dp, end = 8.dp),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
-                    Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("编辑", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        text = "更新于 $timeText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
-                TextButton(
-                    onClick = onRename,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Icon(Icons.Filled.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("重命名", style = MaterialTheme.typography.labelMedium)
-                }
-                TextButton(
-                    onClick = onDelete,
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                ) {
-                    Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("删除", style = MaterialTheme.typography.labelMedium)
+                    TextButton(
+                        onClick = onEdit,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("编辑", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(
+                        onClick = onRename,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(Icons.Filled.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("重命名", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(
+                        onClick = onDelete,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("删除", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
         }
@@ -631,6 +661,7 @@ private fun MemoryEditorDialog(
     initialKey: String,
     initialContent: String,
     keyEditable: Boolean,
+    busy: Boolean,
     onDismiss: () -> Unit,
     onSave: (key: String, content: String) -> Unit,
 ) {
@@ -642,14 +673,24 @@ private fun MemoryEditorDialog(
     val contentBytes = contentInput.toByteArray(Charsets.UTF_8).size.toLong()
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (busy) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
                 if (keyEditable) {
                     OutlinedTextField(
                         value = keyInput,
                         onValueChange = { keyInput = it },
+                        enabled = !busy,
                         label = { Text("记忆键名（如 user_profile）") },
                         singleLine = true,
                         isError = keyErr != null,
@@ -677,6 +718,7 @@ private fun MemoryEditorDialog(
                 OutlinedTextField(
                     value = contentInput,
                     onValueChange = { contentInput = it },
+                    enabled = !busy,
                     label = { Text("记忆内容（支持 Markdown）") },
                     minLines = 5,
                     maxLines = 12,
@@ -690,12 +732,12 @@ private fun MemoryEditorDialog(
         },
         confirmButton = {
             Button(
-                enabled = validation.isSuccess,
+                enabled = !busy && validation.isSuccess,
                 onClick = { onSave(keyInput.trim(), contentInput) },
-            ) { Text("保存") }
+            ) { Text(if (busy) "保存中…" else "保存") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") }
         },
     )
 }

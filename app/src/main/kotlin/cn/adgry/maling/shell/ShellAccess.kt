@@ -1,10 +1,13 @@
 package cn.adgry.maling.shell
 
 import android.content.Context
+import cn.adgry.maling.plugin.PluginExecutor
 import cn.adgry.maling.provider.LlmClient
+import cn.adgry.maling.provider.await
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -105,9 +108,36 @@ object ShellAccess {
                 .execute()
                 .use { resp ->
                     if (resp.code !in 200..299) "ERROR(axs): HTTP ${resp.code}"
-                    else resp.body?.string()?.take(30000) ?: "(空响应)"
+                    else PluginExecutor.readBoundedBody(resp.body, maxBytes = 256 * 1024).first
+                        .take(30000).ifEmpty { "(空响应)" }
                 }
         }.getOrElse { "ERROR(axs): ${it.message}" }
+    }
+
+    /** 可取消的 AXS HTTP 桥接执行：协程取消时立即 cancel OkHttp Call，防止后台悬挂 */
+    internal suspend fun axsExecSuspend(command: String, timeoutSec: Long = 15, urlOverride: String? = null): String {
+        val url = (urlOverride ?: axsUrl).trim().takeIf { it.isNotBlank() }
+            ?: return "ERROR: AXS 未配置（设置→工具与权限）"
+        return withContext(Dispatchers.IO) {
+            try {
+                val body = command.toRequestBody("text/plain; charset=utf-8".toMediaType())
+                val req = Request.Builder().url(url).post(body).build()
+                val safeTimeout = timeoutSec.coerceIn(1L, 600L)
+                val client = axsBaseClient.newBuilder()
+                    .readTimeout(Duration.ofSeconds(safeTimeout))
+                    .callTimeout(Duration.ofSeconds(safeTimeout + 5L))
+                    .build()
+                client.newCall(req).await().use { resp ->
+                    if (resp.code !in 200..299) "ERROR(axs): HTTP ${resp.code}"
+                    else PluginExecutor.readBoundedBody(resp.body, maxBytes = 256 * 1024).first
+                        .take(30000).ifEmpty { "(空响应)" }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "ERROR(axs): ${e.message}"
+            }
+        }
     }
 
     /** 判断 TermuxRuntime 输出是否表示引擎启动/执行二进制失败（应降级至 localExec） */
@@ -281,7 +311,7 @@ object ShellAccess {
 
     /** 统一免提权执行链：AXS[若已配] → PRoot Ubuntu → 内嵌 Termux/BusyBox → localExec */
     suspend fun exec(command: String): String {
-        if (axsUrl.isNotBlank()) return runInterruptible(Dispatchers.IO) { axsExec(command) }
+        if (axsUrl.isNotBlank()) return axsExecSuspend(command)
         val ctx = cn.adgry.maling.tools.BuiltinTools.appContext()
         return execSandboxChain(
             ctx = ctx,

@@ -81,8 +81,11 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
     val maxLineNumberWidth = lineCount.toString().length
     val appContext = context.applicationContext
     val codeHScroll = rememberScrollState()
-    var softWrap by remember(code) { mutableStateOf(false) }
-    val hasOverflow = !softWrap && codeHScroll.maxValue > 0
+    // Preserve user wrap preference during streaming updates (#70 P1 #8)
+    var softWrap by remember { mutableStateOf(false) }
+    val hasOverflow by remember(codeHScroll) {
+        derivedStateOf { codeHScroll.maxValue > 0 }
+    }
     // Diff 渲染：+++/--- 元数据灰 / + 绿 / - 红 / @@ 蓝，其余默认色（不走 TextMate）
     val diffLines: List<AnnotatedString>? = remember(isDiff, codeLines) {
         if (!isDiff) null
@@ -171,7 +174,7 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
                 BasicText(
                     text = when {
                         softWrap -> "$lineCount 行 · 已自动换行"
-                        hasOverflow -> "$lineCount 行 · 可左右滑动"
+                        !softWrap && hasOverflow -> "$lineCount 行 · 可左右滑动"
                         else -> "$lineCount 行"
                     },
                     style = TextStyle(color = palette.muted, fontSize = 11.sp),
@@ -331,11 +334,16 @@ fun CodeBlockBody(
                             }
                         }
                     }
-                    // Subtle right-edge scroll fade when long lines extend past the viewport.
-                    if (backgroundColor != Color.Transparent &&
-                        horizontalState.maxValue > 0 &&
-                        horizontalState.value < horizontalState.maxValue
-                    ) {
+                    // Subtle right-edge scroll fade derived cleanly so horizontal scrolling never
+                    // triggers per-pixel full-block recomposition (#70 P1 #8).
+                    val showRightFade by remember(horizontalState, backgroundColor) {
+                        derivedStateOf {
+                            backgroundColor != Color.Transparent &&
+                                horizontalState.maxValue > 0 &&
+                                horizontalState.value < horizontalState.maxValue
+                        }
+                    }
+                    if (showRightFade) {
                         Box(
                             modifier = Modifier.matchParentSize(),
                             contentAlignment = Alignment.CenterEnd,

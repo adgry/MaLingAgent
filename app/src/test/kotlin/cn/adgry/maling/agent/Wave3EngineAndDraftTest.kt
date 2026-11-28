@@ -1,11 +1,16 @@
 package cn.adgry.maling.agent
 
 import cn.adgry.maling.AgentFailureInfo
+import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.DraftRepo
 import cn.adgry.maling.data.FileCheckpointRepo
+import cn.adgry.maling.data.ToolCall
+import cn.adgry.maling.provider.ChatTurn
 import cn.adgry.maling.provider.ModelKind
+import cn.adgry.maling.provider.ModelMeta
 import cn.adgry.maling.provider.ModelRegistry
+import cn.adgry.maling.service.AgentForegroundService
 import cn.adgry.maling.tools.BuiltinTools
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.buildJsonObject
@@ -264,5 +269,185 @@ class Wave3EngineAndDraftTest {
         )
         assertTrue(midStream.hasPartialOutput)
         assertEquals("msg-42", midStream.msgId)
+    }
+
+    // ============ Wave 5: FGS Lifecycle, Custom Tool Shell Quoting, Usage, Checkpoints, Title & ModelRegistry ============
+
+    @Test
+    fun fgsLifecycleDefersFastStopSuppressesAfterRejectAndMatchesToolCallId() {
+        var fakeNow = 10_000L
+        val state = AgentForegroundService.FgsLifecycleState(clock = { fakeNow })
+
+        // 1. 新任务启动 -> 发出 START_FGS；在 onStartCommand 尚未回调前就快速失败/停止 -> 挂起停止而非立刻 stopService
+        assertEquals(AgentForegroundService.FgsLifecycleState.StartAction.START_FGS, state.decideStartOrUpdate(isNewRun = true))
+        assertEquals(AgentForegroundService.FgsLifecycleState.StartAction.SKIP_IN_FLIGHT, state.decideStartOrUpdate(isNewRun = false))
+        assertEquals(AgentForegroundService.FgsLifecycleState.StopAction.DEFER_UNTIL_ON_START, state.decideStop())
+        assertTrue(state.pendingStop)
+
+        // 2. onStartCommand 到达：必须先调用 startForeground，随后立即自停
+        val cmdDecision = state.onStartCommandEnter(isInternalStopAction = false)
+        assertTrue(cmdDecision.mustCallStartForegroundFirst)
+        assertTrue(cmdDecision.shouldStopImmediatelyAfter)
+        state.onStartCommandHandled(promoted = true, stoppedImmediately = true)
+        assertFalse(state.isServiceRunning)
+        assertFalse(state.startRequested)
+        assertFalse(state.pendingStop)
+
+        // 3. 即使收到 ACTION_INTERNAL_STOP，也必须先 startForeground 再停止
+        val internalStopDecision = state.onStartCommandEnter(isInternalStopAction = true)
+        assertTrue(internalStopDecision.mustCallStartForegroundFirst)
+        assertTrue(internalStopDecision.shouldStopImmediatelyAfter)
+
+        // 4. OS 拒绝后台拉起 -> 本轮剩余期间抑制 FGS 重试（退化为 FALLBACK_NOTIFY），直到新一轮 isNewRun=true 重置
+        assertEquals(AgentForegroundService.FgsLifecycleState.StartAction.START_FGS, state.decideStartOrUpdate(isNewRun = true))
+        state.onStartServiceFailed()
+        assertTrue(state.fgsSuppressedForRun)
+        assertEquals(AgentForegroundService.FgsLifecycleState.StartAction.FALLBACK_NOTIFY, state.decideStartOrUpdate(isNewRun = false))
+        assertEquals(AgentForegroundService.FgsLifecycleState.StartAction.START_FGS, state.decideStartOrUpdate(isNewRun = true))
+        assertFalse(state.fgsSuppressedForRun)
+
+        // 5. 正常运行态 -> 原位刷新；onTimeout 触发后同样抑制本轮重复拉起
+        val normalEnter = state.onStartCommandEnter(isInternalStopAction = false)
+        assertTrue(normalEnter.mustCallStartForegroundFirst)
+        assertFalse(normalEnter.shouldStopImmediatelyAfter)
+        state.onStartCommandHandled(promoted = true, stoppedImmediately = false)
+        assertTrue(state.isServiceRunning)
+        assertEquals(AgentForegroundService.FgsLifecycleState.StartAction.UPDATE_IN_PLACE, state.decideStartOrUpdate(isNewRun = false))
+        state.onTimeout()
+        assertFalse(state.isServiceRunning)
+        assertTrue(state.fgsSuppressedForRun)
+        assertEquals(AgentForegroundService.FgsLifecycleState.StartAction.FALLBACK_NOTIFY, state.decideStartOrUpdate(isNewRun = false))
+
+        // 6. 审批通知 toolCallId 精确匹配校验（防止旧通知误放行新工具）
+        assertTrue(AgentForegroundService.matchesPendingApproval("tc-1", "tc-1"))
+        assertFalse(AgentForegroundService.matchesPendingApproval("tc-old", "tc-new"))
+        assertTrue(AgentForegroundService.matchesPendingApproval(null, "tc-new"))
+        assertFalse(AgentForegroundService.matchesPendingApproval("tc-1", null))
+    }
+
+    @Test
+    fun renderCustomToolCommandPreventsDoubleAndSingleQuoteShellInjection() {
+        // 双引号内部插值：阻断 $()、反引号、破双引号与反斜杠逃逸注入
+        assertEquals(
+            "echo \"hello \\\$(id)\"",
+            renderCustomToolCommand("echo \"hello {{name}}\"", "{\"name\":\"\$(id)\"}"),
+        )
+        assertEquals(
+            "echo \"hello \\\"; rm -rf /; #\"",
+            renderCustomToolCommand("echo \"hello {{name}}\"", "{\"name\":\"\\\"; rm -rf /; #\"}"),
+        )
+        assertEquals(
+            "echo \"hello \\\\\\\$(whoami) \\`uname\\`\"",
+            renderCustomToolCommand("echo \"hello {{name}}\"", "{\"name\":\"\\\\\$(whoami) `uname`\"}"),
+        )
+        assertEquals(
+            "curl \"https://api.example.com/\\\$(id)?k=1\"",
+            renderCustomToolCommand("curl \"https://api.example.com/{{q}}?k=1\"", "{\"q\":\"\$(id)\"}"),
+        )
+
+        // 独立占位符（无引号 / 整段 "{{var}}" / 整段 '{{var}}'）继续使用 POSIX 单引号包裹
+        assertEquals(
+            "echo 'world; id'",
+            renderCustomToolCommand("echo {{name}}", "{\"name\":\"world; id\"}"),
+        )
+        assertEquals(
+            "echo '\$(id)'",
+            renderCustomToolCommand("echo \"{{name}}\"", "{\"name\":\"\$(id)\"}"),
+        )
+
+        // 更大单引号字符串内部插值：仅对单引号执行 '\'' 转义
+        assertEquals(
+            "echo 'hello x'\\''; id; #'",
+            renderCustomToolCommand("echo 'hello {{name}}'", "{\"name\":\"x'; id; #\"}"),
+        )
+    }
+
+    @Test
+    fun mergeUsageUsesMaxOfAcrossCumulativeAndSplitFrames() {
+        // OpenAI 累计多帧不重复累加
+        val u1 = AgentEngine.mergeUsage(0L, 0L, 0L, 500L, 20L, 100L)
+        val u2 = AgentEngine.mergeUsage(u1.first, u1.second, u1.third, 500L, 45L, 100L)
+        assertEquals(Triple(500L, 45L, 100L), u2)
+
+        // Anthropic message_start(in, 0, cached) + message_delta(0, out, 0) 合并精确
+        val a1 = AgentEngine.mergeUsage(0L, 0L, 0L, 8600L, 0L, 8000L)
+        val a2 = AgentEngine.mergeUsage(a1.first, a1.second, a1.third, 0L, 240L, 0L)
+        assertEquals(Triple(8600L, 240L, 8000L), a2)
+    }
+
+    @Test
+    fun sanitizeStreamedToolCallsDropsHalfJsonAndCleanupDeletesFailedToolCheckpoints() {
+        val calls = listOf(
+            ToolCall("c1", "fs_read", "{\"path\":\"a.txt\"}"),
+            ToolCall("c2", "fs_write", "{\"path\":\"broken"),
+            ToolCall("c3", "", "{}"),
+            ToolCall("c4", "fs_list", "{}"),
+        )
+        val sanitized = AgentEngine.sanitizeStreamedToolCalls(calls)
+        assertEquals(listOf("c1", "c4"), sanitized.map { it.id })
+
+        // 工具执行返回 ERROR 时必须清理该次预捕获的悬空检查点（防 existedBefore=false 误删后续用户文件）
+        val ws = tmp.newFolder("ws_cp")
+        val cpDir = tmp.newFolder("cp_cleanup")
+        val cpRepo = FileCheckpointRepo(cpDir)
+
+        val cpFail = cpRepo.captureBeforeChange(ws, "never_created.txt", "fs_write", "sess-err")!!
+        assertNotNull(cpRepo.get(cpFail.id))
+        val keptOnError = AgentEngine.cleanupCheckpointsOnToolResult(cpRepo, listOf(cpFail.id), "ERROR: permission denied")
+        assertFalse(keptOnError)
+        assertNull("Dangling checkpoint from failed tool must be deleted", cpRepo.get(cpFail.id))
+
+        val cpOk = cpRepo.captureBeforeChange(ws, "created.txt", "fs_write", "sess-ok")!!
+        val keptOnSuccess = AgentEngine.cleanupCheckpointsOnToolResult(cpRepo, listOf(cpOk.id), "OK: 已写入 created.txt")
+        assertTrue(keptOnSuccess)
+        assertNotNull(cpRepo.get(cpOk.id))
+    }
+
+    @Test
+    fun deriveAutoSessionTitleStripsLeadingFileMentions() {
+        assertEquals("帮我看图", AppViewModel.deriveAutoSessionTitle("@annotated_179586749.jpg\n帮我看图"))
+        assertEquals("总结重点", AppViewModel.deriveAutoSessionTitle("@a.png @docs/spec.md 总结重点"))
+        assertEquals("@annotated_179586749", AppViewModel.deriveAutoSessionTitle("@annotated_179586749.jpg"))
+        assertEquals("分析一下 @report.md", AppViewModel.deriveAutoSessionTitle("分析一下 @report.md"))
+        assertEquals("新会话", AppViewModel.deriveAutoSessionTitle("   \n  "))
+    }
+
+    @Test
+    fun compactTurnsSafeAvoidsAdjacentSameRolesAndUses65PercentThreshold() {
+        assertEquals(0.65, AgentEngine.AUTO_COMPACT_TRIGGER_RATIO, 0.0001)
+        val turns = listOf(
+            ChatTurn("system", "sys"),
+            ChatTurn("user", "u1"),
+            ChatTurn("assistant", "a1"),
+            ChatTurn("user", "u2"),
+            ChatTurn("assistant", "a2"),
+            ChatTurn("user", "u3"),
+            ChatTurn("assistant", "a3"),
+            ChatTurn("user", "u4"),
+            ChatTurn("assistant", "a4"),
+            ChatTurn("user", "u5"),
+            ChatTurn("assistant", "a5"),
+        )
+        // head 结束于 user(u1), tail 开始于 assistant(a4) -> 桥接不得产生相邻同角色
+        val compacted = AgentEngine.compactTurnsSafe(turns, keepHeadGroups = 1, keepTailGroups = 3)
+        val conv = compacted.filter { it.role != "system" }
+        for (i in 1 until conv.size) {
+            val prev = conv[i - 1].role
+            val curr = conv[i].role
+            assertFalse("Adjacent same role $prev -> $curr at index $i: $conv", prev == curr && prev != "tool")
+            assertFalse("Direct tool -> user transition at index $i: $conv", prev == "tool" && curr == "user")
+        }
+    }
+
+    @Test
+    fun modelRegistryUsesWordBoundariesForOpenAiOSeries() {
+        listOf("o1", "o1-mini", "o3-mini", "openai/o4-mini-high").forEach { id ->
+            val meta = ModelRegistry.lookupDefault(id)
+            assertEquals("$id should support tools", true, meta.tools)
+            assertTrue("$id should be marked reasoning", meta.reasoning)
+        }
+        listOf("foo1-chat", "pro3-mini", "turbo4", "mimo3-pro").forEach { id ->
+            assertEquals("$id must not false-match OpenAI o1/o3/o4", ModelMeta.UNKNOWN, ModelRegistry.lookupDefault(id))
+        }
     }
 }

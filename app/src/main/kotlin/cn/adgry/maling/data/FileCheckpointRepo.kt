@@ -157,25 +157,15 @@ class FileCheckpointRepo(
     }
 
     /**
-     * 读取检查点保存的变更前文本内容。
+     * 读取检查点保存的变更前文本内容（纯只读操作，绝不重写或 fsync `index.json`）。
      *
      * 若检查点不存在、变更前文件本不存在（`existedBefore == false`）或因二进制/超大文件跳过了快照，则返回 `null`。
      */
     fun readBeforeContent(checkpointId: String): String? = lock.withLock {
-        val entries = loadIndexLocked()
-        val idx = entries.indexOfFirst { it.id == checkpointId }
-        if (idx < 0) return null
-        val cp = entries[idx]
+        val cp = loadIndexLocked().firstOrNull { it.id == checkpointId } ?: return null
         if (!cp.existedBefore || cp.snapshotFileName.isBlank()) return null
         val snapFile = safeSnapshotFile(cp.snapshotFileName) ?: return null
         if (!snapFile.isFile) return null
-        // 命中即刷新 LRU 访问位置（保留时间戳不变，仅将条目提升至队头）
-        if (idx > 0) {
-            val reordered = entries.toMutableList()
-            reordered.removeAt(idx)
-            reordered.add(0, cp)
-            runCatching { saveIndexLocked(reordered) }
-        }
         runCatching { snapFile.readText(Charsets.UTF_8) }.getOrNull()
     }
 
@@ -402,7 +392,7 @@ class FileCheckpointRepo(
         const val DEFAULT_MAX_SINGLE_FILE_BYTES = 2L * 1024L * 1024L
 
         private const val BINARY_SAMPLE_BYTES = 8192
-        private const val MAX_MYERS_EDIT_DISTANCE = 2000
+        private const val MAX_MYERS_EDIT_DISTANCE = 1024
         private val SAFE_SNAPSHOT_NAME_REGEX = Regex("^[a-zA-Z0-9._-]{1,128}\\.snap$")
 
         private fun dirPrefix(dirCanon: File): String =
@@ -613,11 +603,14 @@ class FileCheckpointRepo(
             val maxD = minOf(n + m, MAX_MYERS_EDIT_DISTANCE)
             val offset = maxD
             val v = IntArray(2 * maxD + 1)
-            val trace = ArrayList<IntArray>(minOf(maxD + 1, 256))
+            // 仅存储每步实际活跃对角线切片 [-d..+d]（长度 2*d+1），避免 O(maxD^2) 全量复制尖峰
+            val trace = ArrayList<IntArray>(minOf(maxD + 1, 128))
             var foundD = -1
 
             outer@ for (d in 0..maxD) {
-                trace.add(v.copyOf())
+                val slice = IntArray(2 * d + 1)
+                System.arraycopy(v, offset - d, slice, 0, slice.size)
+                trace.add(slice)
                 var k = -d
                 while (k <= d) {
                     val idx = k + offset
@@ -658,12 +651,12 @@ class FileCheckpointRepo(
             for (d in foundD downTo 1) {
                 val prevV = trace[d]
                 val k = x - y
-                val prevK = if (k == -d || (k != d && prevV[k - 1 + offset] < prevV[k + 1 + offset])) {
+                val prevK = if (k == -d || (k != d && prevV[k - 1 + d] < prevV[k + 1 + d])) {
                     k + 1
                 } else {
                     k - 1
                 }
-                val prevX = prevV[prevK + offset]
+                val prevX = prevV[prevK + d]
                 val prevY = prevX - prevK
 
                 while (x > prevX && y > prevY) {

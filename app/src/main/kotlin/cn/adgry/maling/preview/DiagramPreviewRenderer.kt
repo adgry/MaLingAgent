@@ -1,6 +1,7 @@
 package cn.adgry.maling.preview
 
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 import java.util.Base64
 import java.util.Locale
 
@@ -27,18 +28,19 @@ object DiagramPreviewRenderer {
     private val SCRIPT_SELF_REGEX = Regex("(?is)<script\\b[^>]*/>|<script\\b[^>]*>")
     private val FOREIGN_OBJ_BLOCK_REGEX = Regex("(?is)<foreignObject\\b[^>]*>.*?</foreignObject\\s*>")
     private val FOREIGN_OBJ_SELF_REGEX = Regex("(?is)<foreignObject\\b[^>]*/>|<foreignObject\\b[^>]*>")
+    private val SECURE_RANDOM = SecureRandom()
     private val DANGEROUS_PAIR_TAGS_REGEX = Regex(
-        "(?is)<(iframe|object|embed|applet|audio|video|form|input|button|textarea|select)\\b[^>]*>.*?</\\1\\s*>",
+        "(?is)<(img|iframe|object|embed|applet|audio|video|form|input|button|textarea|select)\\b[^>]*>.*?</\\1\\s*>",
     )
     private val DANGEROUS_SINGLE_TAGS_REGEX = Regex(
-        "(?is)</?(iframe|object|embed|applet|meta|base|link|form|input|button|textarea|select)\\b[^>]*>",
+        "(?is)</?(img|iframe|object|embed|applet|meta|base|link|form|input|button|textarea|select)\\b[^>]*>",
     )
     private val DOCTYPE_ENTITY_REGEX = Regex("(?is)<!(?:DOCTYPE|ENTITY)\\b[^>]*>")
     private val ANIMATE_HREF_REGEX = Regex(
-        "(?is)<(?:animate|set)\\b[^>]*attributeName\\s*=\\s*['\"]?\\s*(?:xlink:)?href\\b[^>]*>(?:.*?</(?:animate|set)\\s*>)?",
+        "(?is)<(?:animate|animateTransform|animateMotion|set)\\b[^>]*attributeName\\s*=\\s*['\"]?\\s*(?:(?:xlink:)?href|on[a-zA-Z0-9_-]*)\\b[^>]*>(?:.*?</(?:animate|animateTransform|animateMotion|set)\\s*>)?",
     )
     private val EVENT_ATTR_REGEX = Regex(
-        "(?is)(?<=\\s)on[a-zA-Z0-9_-]+\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)",
+        "(?is)(?<=[\\s/\"'])on[a-zA-Z0-9_-]+\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+?(?=/?>|\\s|$))",
     )
     private val URI_ATTR_REGEX = Regex(
         "(?is)((?:xlink:)?href|src|action|formaction)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
@@ -157,7 +159,7 @@ object DiagramPreviewRenderer {
             s = ANIMATE_HREF_REGEX.replace(s, "")
             s = DANGEROUS_PAIR_TAGS_REGEX.replace(s, "")
             s = DANGEROUS_SINGLE_TAGS_REGEX.replace(s, "")
-            s = EVENT_ATTR_REGEX.replace(s, "")
+            s = EVENT_ATTR_REGEX.replace(s, " ")
             if (s == prev) return@repeat
         }
 
@@ -278,6 +280,19 @@ object DiagramPreviewRenderer {
         .replace("\"", "&quot;")
         .replace("'", "&#39;")
 
+    private fun generateCspNonce(): String {
+        val bytes = ByteArray(16)
+        SECURE_RANDOM.nextBytes(bytes)
+        val sb = StringBuilder(32)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            sb.append(HEX_CHARS[v ushr 4]).append(HEX_CHARS[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    private val HEX_CHARS = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f')
+
     private fun buildViewerShell(
         title: String,
         badge: String,
@@ -286,6 +301,7 @@ object DiagramPreviewRenderer {
         initialStageHtml: String,
         bootstrapJs: String,
     ): String {
+        val nonce = generateCspNonce()
         val bg = if (darkTheme) "#0D1117" else "#F8FAFC"
         val surface = if (darkTheme) "#161B22" else "#FFFFFF"
         val border = if (darkTheme) "#30363D" else "#CBD5E1"
@@ -300,6 +316,7 @@ object DiagramPreviewRenderer {
         val gridDot = if (darkTheme) "#21262D" else "#E2E8F0"
 
         return VIEWER_HTML_TEMPLATE
+            .replace("__CSP_NONCE__", nonce)
             .replace("__TITLE__", escapeHtml(title))
             .replace("__BADGE__", escapeHtml(badge))
             .replace("__DARK__", if (darkTheme) "true" else "false")
@@ -326,9 +343,9 @@ object DiagramPreviewRenderer {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=4,user-scalable=yes">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-__CSP_NONCE__'; script-src 'nonce-__CSP_NONCE__'; img-src data:;">
 <title>__TITLE__</title>
-<style>
+<style nonce="__CSP_NONCE__">
   :root {
     --bg: __BG__;
     --surface: __SURFACE__;
@@ -379,12 +396,18 @@ object DiagramPreviewRenderer {
     background-size: 18px 18px;
   }
   .stage-wrap {
-    min-width: 100%; min-height: 100%;
-    display: flex; align-items: center; justify-content: center;
+    display: flex;
+    min-width: 100%;
+    min-height: 100%;
     padding: 24px;
   }
+  .stage-sizer {
+    margin: auto;
+    position: relative;
+    flex-shrink: 0;
+  }
   .stage {
-    transform-origin: center top;
+    transform-origin: left top;
     transition: transform 0.12s ease-out;
     display: inline-block;
   }
@@ -419,11 +442,13 @@ object DiagramPreviewRenderer {
 </div>
 <div class="viewport" id="ml-viewport">
   <div class="stage-wrap">
-    <div class="stage" id="ml-stage">__INITIAL_STAGE__</div>
+    <div class="stage-sizer" id="ml-sizer">
+      <div class="stage" id="ml-stage">__INITIAL_STAGE__</div>
+    </div>
   </div>
 </div>
 <script id="ml-source-b64" type="application/octet-stream">__SOURCE_B64__</script>
-<script>
+<script nonce="__CSP_NONCE__">
 (function() {
   var DARK = __DARK__;
   var b64El = document.getElementById('ml-source-b64');
@@ -442,12 +467,45 @@ object DiagramPreviewRenderer {
   }
   var RAW_SOURCE = decodeUtf8B64(rawB64);
   var stage = document.getElementById('ml-stage');
+  var sizer = document.getElementById('ml-sizer');
   var subtitle = document.getElementById('ml-subtitle');
   var zoom = 1;
+  var baseW = 0;
+  var baseH = 0;
+
+  function syncBaseSize() {
+    if (!stage) return;
+    var svgEl = stage.querySelector ? stage.querySelector('svg') : null;
+    if (svgEl) {
+      var wRaw = String(svgEl.getAttribute('width') || '').trim();
+      var hRaw = String(svgEl.getAttribute('height') || '').trim();
+      var wAttr = /%$/.test(wRaw) ? NaN : parseFloat(wRaw);
+      var hAttr = /%$/.test(hRaw) ? NaN : parseFloat(hRaw);
+      if (wAttr > 0 && hAttr > 0) {
+        baseW = wAttr;
+        baseH = hAttr;
+      } else {
+        var vb = String(svgEl.getAttribute('viewBox') || '').trim().split(/[\s,]+/);
+        if (vb.length === 4 && parseFloat(vb[2]) > 0 && parseFloat(vb[3]) > 0) {
+          baseW = parseFloat(vb[2]);
+          baseH = parseFloat(vb[3]);
+        }
+      }
+    }
+    if ((!baseW || !baseH) && stage.scrollWidth > 0 && stage.scrollHeight > 0) {
+      baseW = stage.scrollWidth;
+      baseH = stage.scrollHeight;
+    }
+  }
 
   function applyZoom(next) {
+    syncBaseSize();
     zoom = Math.max(0.35, Math.min(3.5, next));
     stage.style.transform = 'scale(' + zoom.toFixed(2) + ')';
+    if (sizer && baseW > 0 && baseH > 0) {
+      sizer.style.width = Math.ceil(baseW * zoom) + 'px';
+      sizer.style.height = Math.ceil(baseH * zoom) + 'px';
+    }
     document.getElementById('btn-zreset').textContent = Math.round(zoom * 100) + '%';
   }
   function escXml(s) {
@@ -470,6 +528,7 @@ object DiagramPreviewRenderer {
   document.getElementById('btn-zin').addEventListener('click', function() { applyZoom(zoom + 0.2); });
   document.getElementById('btn-zreset').addEventListener('click', function() { applyZoom(1); });
   __BOOTSTRAP_JS__
+  applyZoom(zoom);
 })();
 </script>
 </body>

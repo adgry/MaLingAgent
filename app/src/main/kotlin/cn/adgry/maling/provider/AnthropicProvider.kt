@@ -4,6 +4,7 @@ import cn.adgry.maling.data.KeyRotator
 import cn.adgry.maling.data.ModelTestResult
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.util.describe
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -258,13 +259,18 @@ object AnthropicProvider {
             }
             "message_start" -> {
                 val u = (obj["message"] as? JsonObject)?.get("usage") as? JsonObject
-                if (u != null) listOf(
-                    StreamEvent.Usage(
-                        inputTokens = (u["input_tokens"] as? JsonPrimitive)?.longOrNull ?: 0L,
-                        outputTokens = 0L,
-                        cachedTokens = (u["cache_read_input_tokens"] as? JsonPrimitive)?.longOrNull ?: 0L,
+                if (u != null) {
+                    val uncachedIn = (u["input_tokens"] as? JsonPrimitive)?.longOrNull ?: 0L
+                    val cacheRead = (u["cache_read_input_tokens"] as? JsonPrimitive)?.longOrNull ?: 0L
+                    val cacheCreation = (u["cache_creation_input_tokens"] as? JsonPrimitive)?.longOrNull ?: 0L
+                    listOf(
+                        StreamEvent.Usage(
+                            inputTokens = uncachedIn + cacheRead + cacheCreation,
+                            outputTokens = 0L,
+                            cachedTokens = cacheRead,
+                        )
                     )
-                ) else emptyList()
+                } else emptyList()
             }
             "message_delta" -> {
                 val u = obj["usage"] as? JsonObject
@@ -300,7 +306,7 @@ object AnthropicProvider {
     }
 
     /** 连接测试：使用 Anthropic 真实 /v1/models 端点 + x-api-key + anthropic-version */
-    suspend fun testConnection(p: ProviderConfig, globalProxyUrl: String = ""): Result<String> = runCatching {
+    suspend fun testConnection(p: ProviderConfig, globalProxyUrl: String = ""): Result<String> = try {
         val key = KeyRotator.acquire(p)
         val req = Request.Builder()
             .url(modelsUrl(p.baseUrl))
@@ -314,8 +320,12 @@ object AnthropicProvider {
             val count = runCatching {
                 ((LlmJson.parseToJsonElement(body) as? JsonObject)?.get("data") as? JsonArray)?.size
             }.getOrNull()
-            if (count != null) "HTTP ${resp.code}（$count 个模型）" else "HTTP ${resp.code}"
+            Result.success(if (count != null) "HTTP ${resp.code}（$count 个模型）" else "HTTP ${resp.code}")
         }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
     }
 
     suspend fun testModel(p: ProviderConfig, model: String, globalProxyUrl: String = ""): ModelTestResult {
@@ -371,6 +381,8 @@ object AnthropicProvider {
                     if (hasToolUse) result = result.copy(toolsOk = true)
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             result = result.copy(error = result.error?.let { "$it; 工具测试失败: ${e.describe()}" } ?: "工具测试失败: ${e.describe()}")
         }

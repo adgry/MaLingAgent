@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -37,12 +38,14 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,9 +69,19 @@ import cn.adgry.maling.shell.TermuxRuntime
 import cn.adgry.maling.term.canvas.TerminalCanvasView
 import cn.adgry.maling.term.emulator.TerminalEmulator
 import cn.adgry.maling.util.AppConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Keeps manual terminal scrollback & command history alive across tab/route switches (#70 P2 #23). */
+private object TerminalSessionCache {
+    val emulator = TerminalEmulator(cols = 80, rows = 24)
+    val history = mutableStateListOf<String>()
+    var initialized by mutableStateOf(false)
+    var activeMode by mutableStateOf(ShellAccess.Mode.LOCAL_SANDBOX)
+}
 
 /** 将纯文本输出中的裸 LF 规范化为 CRLF，避免无 PTY ONLCR 时终端光标阶梯错位 */
 internal fun normalizeTerminalNewlines(raw: String): String =
@@ -79,15 +92,24 @@ internal fun normalizeTerminalNewlines(raw: String): String =
 @Composable
 fun TerminalScreen(vm: AppViewModel) {
     // 双 Tab：0 = Agent 活动实时输出流 / 1 = 手动终端（VT 模拟器）
-    var tab by remember { mutableIntStateOf(1) }
+    var tab by rememberSaveable { mutableIntStateOf(1) }
     val feed by TerminalFeed.lines.collectAsState()
+    val agentListState = rememberLazyListState()
+    val agentNearBottom by remember(agentListState) {
+        derivedStateOf {
+            val total = agentListState.layoutInfo.totalItemsCount
+            val lastVisible = agentListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total == 0 || lastVisible >= total - 3
+        }
+    }
 
-    val emulator = remember { TerminalEmulator(cols = 80, rows = 24) }
+    val emulator = TerminalSessionCache.emulator
+    val history = TerminalSessionCache.history
     var cmd by remember { mutableStateOf(TextFieldValue("")) }
     var busy by remember { mutableStateOf(false) }
-    var probing by remember { mutableStateOf(true) }
-    var activeMode by remember { mutableStateOf(ShellAccess.Mode.LOCAL_SANDBOX) }
-    val history = remember { mutableStateListOf<String>() }
+    var runningJob by remember { mutableStateOf<Job?>(null) }
+    var probing by remember { mutableStateOf(!TerminalSessionCache.initialized) }
+    var activeMode by remember { mutableStateOf(TerminalSessionCache.activeMode) }
     var histIdx by remember { mutableIntStateOf(-1) }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
@@ -101,6 +123,11 @@ fun TerminalScreen(vm: AppViewModel) {
     }
 
     LaunchedEffect(Unit) {
+        if (TerminalSessionCache.initialized) {
+            activeMode = TerminalSessionCache.activeMode
+            probing = false
+            return@LaunchedEffect
+        }
         val green = "\u001B[32m"
         val yellow = "\u001B[33m"
         val reset = "\u001B[0m"
@@ -128,9 +155,19 @@ fun TerminalScreen(vm: AppViewModel) {
             }
             mode to text
         }
+        TerminalSessionCache.activeMode = modeNow
+        TerminalSessionCache.initialized = true
         activeMode = modeNow
         probing = false
         emulator.feed(normalizeTerminalNewlines(bannerText).toByteArray())
+    }
+
+    fun cancelRunningCommand() {
+        val job = runningJob ?: return
+        job.cancel()
+        runningJob = null
+        busy = false
+        emulator.feed("\r\n\u001B[33m^C [已取消]\u001B[0m\r\n$ ".toByteArray())
     }
 
     fun runCommand(c: String) {
@@ -139,33 +176,40 @@ fun TerminalScreen(vm: AppViewModel) {
         // Echo submitted command right after `$ ` so scrollback preserves full command history (#7 P0 #9, #13 P1-12)
         emulator.scrollOffset = 0
         emulator.feed((normalizeTerminalNewlines(c) + "\r\n").toByteArray())
-        scope.launch {
-            val (out, modeNow) = withContext(Dispatchers.IO) {
-                val res = try {
-                    ShellAccess.linuxExec(c)
-                } catch (ce: kotlinx.coroutines.CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    "ERROR: ${t.message}"
+        runningJob = scope.launch {
+            try {
+                val (out, modeNow) = withContext(Dispatchers.IO) {
+                    val res = try {
+                        ShellAccess.linuxExec(c)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        "ERROR: ${t.message}"
+                    }
+                    val m = runCatching { ShellAccess.sandboxMode(ctx) }.getOrDefault(activeMode)
+                    res to m
                 }
-                val m = runCatching { ShellAccess.sandboxMode(ctx) }.getOrDefault(activeMode)
-                res to m
-            }
-            val prevMode = activeMode
-            activeMode = modeNow
-            if (modeNow != prevMode) {
-                emulator.feed(
-                    normalizeTerminalNewlines("\u001B[36m[通道已切换: ${modeLabelOf(modeNow)}]\u001B[0m\n").toByteArray(),
-                )
-            }
-            if (out.isNotEmpty()) {
-                emulator.feed(normalizeTerminalNewlines(out).toByteArray())
-                if (!out.endsWith("\n") && !out.endsWith("\r")) {
-                    emulator.feed("\r\n".toByteArray())
+                val prevMode = activeMode
+                TerminalSessionCache.activeMode = modeNow
+                activeMode = modeNow
+                if (modeNow != prevMode) {
+                    emulator.feed(
+                        normalizeTerminalNewlines("\u001B[36m[通道已切换: ${modeLabelOf(modeNow)}]\u001B[0m\n").toByteArray(),
+                    )
                 }
+                if (out.isNotEmpty()) {
+                    emulator.feed(normalizeTerminalNewlines(out).toByteArray())
+                    if (!out.endsWith("\n") && !out.endsWith("\r")) {
+                        emulator.feed("\r\n".toByteArray())
+                    }
+                }
+                emulator.feed("$ ".toByteArray())
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                runningJob = null
+                busy = false
             }
-            emulator.feed("$ ".toByteArray())
-            busy = false
         }
     }
 
@@ -226,9 +270,11 @@ fun TerminalScreen(vm: AppViewModel) {
             }
 
             if (tab == 0) {
-                val listState = rememberLazyListState()
+                // Smart-scroll only when already near bottom so manual upward scrolling is never hijacked (#70 P2 #23).
                 LaunchedEffect(feed.size) {
-                    if (feed.isNotEmpty()) listState.animateScrollToItem(feed.size - 1)
+                    if (feed.isNotEmpty() && agentNearBottom) {
+                        agentListState.animateScrollToItem(feed.size - 1)
+                    }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth().background(Color(0xFF0A0E14))) {
                     if (feed.isEmpty()) {
@@ -240,7 +286,7 @@ fun TerminalScreen(vm: AppViewModel) {
                         )
                     } else {
                         LazyColumn(
-                            state = listState,
+                            state = agentListState,
                             modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp),
                         ) {
                             items(feed.size) { i ->
@@ -422,10 +468,16 @@ fun TerminalScreen(vm: AppViewModel) {
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { submitCommand() }),
                     )
-                    IconButton(
-                        enabled = !busy && !probing && cmd.text.isNotBlank(),
-                        onClick = { submitCommand() },
-                    ) { Icon(Icons.Filled.PlayArrow, "执行") }
+                    if (busy) {
+                        IconButton(onClick = { cancelRunningCommand() }) {
+                            Icon(Icons.Filled.Stop, "取消运行", tint = MaterialTheme.colorScheme.error)
+                        }
+                    } else {
+                        IconButton(
+                            enabled = !probing && cmd.text.isNotBlank(),
+                            onClick = { submitCommand() },
+                        ) { Icon(Icons.Filled.PlayArrow, "执行") }
+                    }
                 }
             }
         }

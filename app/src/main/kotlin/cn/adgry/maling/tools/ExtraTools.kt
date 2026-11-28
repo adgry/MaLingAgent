@@ -15,6 +15,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import cn.adgry.maling.MaLingApp
 import cn.adgry.maling.agent.ToolDef
+import cn.adgry.maling.plugin.PluginExecutor
 import cn.adgry.maling.provider.LlmClient
 import cn.adgry.maling.provider.await
 import cn.adgry.maling.service.MlAccessibilityService
@@ -88,6 +89,13 @@ object ExtraTools {
     }
 
     private fun resolveW(path: String): String = BuiltinTools.resolvePath(path, BuiltinTools.workspaceRoot())
+
+    /** 校验图片读取路径：禁止相对路径越出工作区，禁止访问应用私有 dataDir（含 shared_prefs/databases/cache/files） */
+    internal fun resolveSafeImageSource(
+        rawPath: String,
+        wsRoot: File,
+        appDataDir: File?,
+    ): Result<File> = BuiltinTools.validateAccessPath(rawPath, wsRoot, appDataDir, allowEmptyAsWorkspace = false)
 
     /** 严格校验 URL 仅允许 http:// 或 https://，拒绝 file:// / content:// / javascript: / data: 等危险协议 */
     internal fun validateHttpUrl(rawUrl: String?): Result<String> {
@@ -184,9 +192,13 @@ object ExtraTools {
         .replace(Regex("\\s+"), " ")
         .trim()
 
-    private suspend fun readGlobalProxyUrl(): String = runCatching {
+    private suspend fun readGlobalProxyUrl(): String = try {
         MaLingApp.instance.settingsRepo.settings.first().globalProxyUrl
-    }.getOrDefault("")
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        ""
+    }
 
     internal fun parseDuckDuckGoHtml(html: String): String {
         val anchorRegex = Regex("<a\\b([^>]*\\bclass=\"[^\"]*result__a[^\"]*\"[^>]*)>(.*?)</a>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -244,7 +256,7 @@ object ExtraTools {
             val html = withContext(Dispatchers.IO) {
                 client.newCall(req).await().use { resp ->
                     if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    resp.body?.string()?.take(400_000) ?: ""
+                    PluginExecutor.readBoundedBody(resp.body, maxBytes = 400_000).first
                 }
             }
             val results = parseDuckDuckGoHtml(html)
@@ -395,14 +407,22 @@ object ExtraTools {
         val timeoutMs = (JsonArg.int(args, "timeout_sec") ?: 12).coerceIn(2, 60) * 1000L
         val wantShot = JsonArg.bool(args, "screenshot") == true
         var webViewRef: WebView? = null
+        var pendingShotBitmap: Bitmap? = null
         try {
             val rendered = withTimeoutOrNull(timeoutMs) {
                 withContext(Dispatchers.Main) {
-                    suspendCancellableCoroutine<Triple<String, String, String>> { cont ->
+                    suspendCancellableCoroutine<Triple<String, String, Bitmap?>> { cont ->
                         val settled = AtomicBoolean(false)
-                        fun finish(title: String, body: String, shotPath: String) {
-                            if (settled.compareAndSet(false, true) && cont.isActive) {
-                                cont.resume(Triple(title, body, shotPath))
+                        fun finish(title: String, body: String, shotBmp: Bitmap?) {
+                            if (settled.compareAndSet(false, true)) {
+                                if (cont.isActive) {
+                                    pendingShotBitmap = shotBmp
+                                    cont.resume(Triple(title, body, shotBmp))
+                                } else {
+                                    runCatching { shotBmp?.recycle() }
+                                }
+                            } else {
+                                runCatching { shotBmp?.recycle() }
                             }
                         }
                         try {
@@ -447,7 +467,7 @@ object ExtraTools {
                                                 pageText = raw?.trim('"')?.replace("\\n", "\n") ?: ""
                                             }
                                         }
-                                        var shotPath = ""
+                                        var capturedBmp: Bitmap? = null
                                         if (wantShot) {
                                             runCatching {
                                                 val targetW = 1080.coerceAtMost(MAX_BROWSER_SHOT_W)
@@ -461,16 +481,14 @@ object ExtraTools {
                                                 val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                                                 try {
                                                     view.draw(Canvas(b))
-                                                    val f = File(BuiltinTools.workspaceRoot(), "shot_${System.currentTimeMillis()}.png")
-                                                    f.parentFile?.mkdirs()
-                                                    f.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 90, it) }
-                                                    shotPath = f.absolutePath
-                                                } finally {
+                                                    capturedBmp = b
+                                                } catch (e: Throwable) {
                                                     runCatching { b.recycle() }
+                                                    throw e
                                                 }
                                             }
                                         }
-                                        finish(pageTitle, pageText, shotPath)
+                                        finish(pageTitle, pageText, capturedBmp)
                                     }
                                 }
                             }
@@ -479,7 +497,7 @@ object ExtraTools {
                             }
                             wv.loadUrl(safeUrl)
                         } catch (e: Exception) {
-                            finish("", "ERROR: ${e.message}", "")
+                            finish("", "ERROR: ${e.message}", null)
                         }
                     }
                 }
@@ -487,7 +505,21 @@ object ExtraTools {
             if (rendered == null) {
                 "ERROR: 页面加载超时（${timeoutMs / 1000}s）"
             } else {
-                val (title, text, shotPath) = rendered
+                val (title, text, shotBmp) = rendered
+                val shotPath = if (shotBmp != null) {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val f = File(BuiltinTools.workspaceRoot(), "shot_${System.currentTimeMillis()}.png")
+                            f.parentFile?.mkdirs()
+                            f.outputStream().use { shotBmp.compress(Bitmap.CompressFormat.PNG, 90, it) }
+                            f.absolutePath
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        ""
+                    }
+                } else ""
                 val base = text.ifBlank { "ERROR: 页面无文本内容" }.let { if (it.startsWith("ERROR:")) it else "[$title]\n$it" }
                 if (shotPath.isNotBlank()) "$base\n[截图已保存: $shotPath]" else base
             }
@@ -496,6 +528,9 @@ object ExtraTools {
         } catch (e: Exception) {
             "ERROR: ${e.message}"
         } finally {
+            val bmpToRecycle = pendingShotBitmap
+            pendingShotBitmap = null
+            runCatching { bmpToRecycle?.recycle() }
             withContext(NonCancellable + Dispatchers.Main) {
                 runCatching {
                     webViewRef?.stopLoading()
@@ -519,7 +554,8 @@ object ExtraTools {
         },
     ) { args ->
         val p = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
-        val f = File(resolveW(p))
+        val f = resolveSafeImageSource(p, BuiltinTools.workspaceRoot(), BuiltinTools.appPrivateDataDir())
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
         if (!f.isFile) return@ToolDef "ERROR: 文件不存在 $p"
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(f.absolutePath, opts)
@@ -542,7 +578,8 @@ object ExtraTools {
         },
     ) { args ->
         val p = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
-        val src = File(resolveW(p))
+        val src = resolveSafeImageSource(p, BuiltinTools.workspaceRoot(), BuiltinTools.appPrivateDataDir())
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
         if (!src.isFile) return@ToolDef "ERROR: 文件不存在 $p"
         val maxW = (JsonArg.int(args, "max_width") ?: 0).coerceIn(0, 4096)
         val quality = (JsonArg.int(args, "quality") ?: 85).coerceIn(1, 100)
@@ -916,17 +953,22 @@ object ExtraTools {
     private val sandboxInstalling = ConcurrentHashMap<String, Boolean>()
 
     private fun sandboxInstall(bin: String, installCmd: String): String? {
-        if (sandboxInstalling[bin] == true) {
+        if (sandboxInstalling.putIfAbsent(bin, true) != null) {
             return "$bin 正在后台安装（首次约 1-3 分钟）。请稍后重新运行刚才的工具（不要重复触发安装），期间可以先做其他事"
         }
-        sandboxInstalling[bin] = true
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val c = ctx()
-                var r = runCatching {
-                    if (cn.adgry.maling.shell.PRootUbuntu.ensure(c)) cn.adgry.maling.shell.PRootUbuntu.exec(c, installCmd, 600)
+                var r = try {
+                    val prootUsable = cn.adgry.maling.shell.PRootUbuntu.ensure(c) &&
+                        cn.adgry.maling.shell.PRootUbuntu.status(c).first
+                    if (prootUsable) cn.adgry.maling.shell.PRootUbuntu.exec(c, installCmd, 600)
                     else cn.adgry.maling.shell.TermuxRuntime.exec(c, installCmd, 600)
-                }.getOrDefault("ERROR: 安装协程异常")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    "ERROR: 安装协程异常"
+                }
                 cn.adgry.maling.util.DebugLog.i("SandboxInstall", "$bin => ${r.take(300)}")
                 val aptBlocked = r.contains("ERROR") || r.contains("Unable to determine") || r.contains("seccomp")
                 if (aptBlocked && bin == "python3" && !StaticToolchain.isPythonReady(c)) {
@@ -936,7 +978,7 @@ object ExtraTools {
                     cn.adgry.maling.util.DebugLog.i("SandboxInstall", "$bin static => ${r.take(200)}")
                 }
             } finally {
-                sandboxInstalling[bin] = false
+                sandboxInstalling.remove(bin)
             }
         }
         return "$bin 首次安装已转后台（约 1-3 分钟，官方源）。请稍等 1-3 分钟后重新运行刚才的工具；若多次仍提示未安装，向用户说明并请其检查网络后重试"

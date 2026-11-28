@@ -1,6 +1,12 @@
 package cn.adgry.maling.shell
 
 import cn.adgry.maling.service.MlAccessibilityService
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,7 +15,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class ShellSecurityAndRuntimeTest {
 
@@ -162,5 +171,69 @@ class ShellSecurityAndRuntimeTest {
             assertTrue("Coordinate must stay positive even in small split-screen: $coord", coord >= 1f)
         }
         assertTrue(splitUp[3] < 400f)
+    }
+
+    @Test
+    fun prootEnsureResultReturnsFalseWhenProbeIsBroken() {
+        assertFalse(
+            PRootUbuntu.evaluateEnsureResult(
+                rootfsBinExists = true,
+                probe = PRootUbuntu.ProbeState(broken = true, error = "SIGSYS(159)"),
+            ),
+        )
+        assertTrue(
+            PRootUbuntu.evaluateEnsureResult(
+                rootfsBinExists = true,
+                probe = PRootUbuntu.ProbeState(broken = false, error = null),
+            ),
+        )
+        assertTrue(
+            PRootUbuntu.evaluateEnsureResult(
+                rootfsBinExists = true,
+                probe = null,
+            ),
+        )
+        assertFalse(
+            PRootUbuntu.evaluateEnsureResult(
+                rootfsBinExists = false,
+                probe = PRootUbuntu.ProbeState(broken = false, error = null),
+            ),
+        )
+    }
+
+    @Test
+    fun axsExecSuspendCancelsOkHttpCallPromptlyOnCoroutineCancellation() = runBlocking {
+        val releaseServer = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/exec") { exchange ->
+            releaseServer.await(5, TimeUnit.SECONDS)
+            runCatching {
+                val out = "late".toByteArray()
+                exchange.sendResponseHeaders(200, out.size.toLong())
+                exchange.responseBody.use { it.write(out) }
+            }
+        }
+        server.start()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/exec"
+            val t0 = System.currentTimeMillis()
+            val deferred = async(Dispatchers.IO) {
+                ShellAccess.axsExecSuspend("sleep 5", timeoutSec = 10, urlOverride = url)
+            }
+            delay(120)
+            deferred.cancel()
+            var cancelled = false
+            try {
+                deferred.await()
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            val elapsed = System.currentTimeMillis() - t0
+            assertTrue("axsExecSuspend must propagate CancellationException", cancelled)
+            assertTrue("axsExecSuspend should cancel promptly (<2500ms), took ${elapsed}ms", elapsed < 2500L)
+        } finally {
+            releaseServer.countDown()
+            server.stop(0)
+        }
     }
 }

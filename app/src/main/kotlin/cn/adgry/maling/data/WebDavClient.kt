@@ -3,15 +3,22 @@ package cn.adgry.maling.data
 import android.content.Context
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.ProxySupport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Credentials
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.ByteArrayOutputStream
@@ -24,6 +31,9 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** WebDAV 云同步配置（独立持久化于私有 webdav_config.json，不改动 Models.kt） */
 @Serializable
@@ -46,6 +56,8 @@ data class RemoteBackupItem(
 
 /**
  * 纯 OkHttp WebDAV 同步客户端（兼容坚果云 / Nextcloud / OwnCloud / Alist / 群晖等标准 WebDAV）。
+ * - 共享单一 `baseClient` 连接池与调度器（按代理经 `baseClient.newBuilder()` 派生，杜绝线程/连接池泄漏）
+ * - 协程取消实时触发 `call.cancel()` 且显式重抛 `CancellationException`
  * - 统一复用 ProxySupport 全局代理（适配鸿蒙卓易通网络环境）
  * - 强制 `followSslRedirects(false)` 拦截 HTTPS → HTTP 降级重定向
  * - 纯 JVM XML 解析，零第三方 SDK，支持完整单元测试
@@ -53,8 +65,19 @@ data class RemoteBackupItem(
 object WebDavClient {
 
     private const val CONFIG_FILE_NAME = "webdav_config.json"
+    private const val MAX_PROPFIND_XML_BYTES = 4L * 1024L * 1024L // 4 MB
+    private const val IO_BUFFER_SIZE = 16 * 1024
+
     private val XML_MEDIA_TYPE = "application/xml; charset=utf-8".toMediaType()
     private val OCTET_MEDIA_TYPE = "application/octet-stream".toMediaType()
+
+    private val baseClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(false)
+        .build()
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -197,17 +220,57 @@ object WebDavClient {
         return builder.build().toString()
     }
 
-    // ============ OkHttp 客户端构建 ============
+    // ============ OkHttp 共享连接池客户端与可取消执行 ============
 
     internal fun buildClient(proxyUrl: String? = null): OkHttpClient {
-        val builder = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(false)
-        ProxySupport.applyProxy(builder, proxyUrl)
-        return builder.build()
+        val proxy = ProxySupport.parseProxy(proxyUrl) ?: return baseClient
+        return baseClient.newBuilder()
+            .proxy(proxy)
+            .build()
+    }
+
+    private suspend fun <T> executeCancellable(
+        client: OkHttpClient,
+        request: Request,
+        block: suspend (Response) -> T,
+    ): T {
+        coroutineContext.ensureActive()
+        val call = client.newCall(request)
+        val response = suspendCancellableCoroutine<Response> { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
+        val cancelHandle = coroutineContext.job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { call.cancel() }
+            }
+        }
+        return try {
+            response.use { resp ->
+                coroutineContext.ensureActive()
+                checkSslDowngrade(request.url.toString(), resp)
+                block(resp)
+            }
+        } catch (e: IOException) {
+            coroutineContext.ensureActive()
+            throw e
+        } finally {
+            cancelHandle.dispose()
+        }
     }
 
     private fun Request.Builder.withAuth(config: WebDavConfig): Request.Builder {
@@ -236,12 +299,37 @@ object WebDavClient {
         else -> "$action 失败（HTTP $code）"
     }
 
+    private suspend fun readResponseUtf8Capped(resp: Response, maxBytes: Long): String {
+        val body = resp.body ?: return ""
+        val declaredLen = body.contentLength()
+        if (declaredLen > maxBytes) {
+            throw SecurityException("响应内容超过安全限制（最大 ${maxBytes / (1024 * 1024)}MB）")
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(IO_BUFFER_SIZE)
+        var total = 0L
+        body.byteStream().use { ins ->
+            while (true) {
+                coroutineContext.ensureActive()
+                val n = ins.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw SecurityException("响应内容超过安全限制（最大 ${maxBytes / (1024 * 1024)}MB）")
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toString("UTF-8")
+    }
+
     // ============ WebDAV 协议操作 ============
 
     /** 测试 WebDAV 服务器连通性与凭证有效性 */
     suspend fun testConnection(config: WebDavConfig, proxyUrl: String = ""): Result<String> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
+                coroutineContext.ensureActive()
                 validateUrl(config.url)?.let { throw IllegalArgumentException(it) }
                 val targetUrl = normalizeBaseUrl(config.url) + "/"
                 val client = buildClient(proxyUrl)
@@ -252,15 +340,18 @@ object WebDavClient {
                     .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
                     .build()
 
-                client.newCall(propReq).execute().use { resp ->
-                    checkSslDowngrade(targetUrl, resp)
+                val propOutcome: String? = executeCancellable(client, propReq) { resp ->
                     if (resp.code in 200..299) {
                         val hint = if (isInsecureHttp(config.url)) "（当前为明文 HTTP，建议改用 HTTPS）" else ""
-                        return@runCatching "连接成功（HTTP ${resp.code}）$hint"
-                    }
-                    if (resp.code != 405) {
+                        "连接成功（HTTP ${resp.code}）$hint"
+                    } else if (resp.code == 405) {
+                        null
+                    } else {
                         throw IOException(friendlyHttpError(resp.code, "连接测试"))
                     }
+                }
+                if (propOutcome != null) {
+                    return@withContext Result.success(propOutcome)
                 }
 
                 // 部分 WebDAV 根路径禁止 PROPFIND，降级用 OPTIONS 探测
@@ -269,8 +360,7 @@ object WebDavClient {
                     .withAuth(config)
                     .method("OPTIONS", null)
                     .build()
-                client.newCall(optReq).execute().use { resp ->
-                    checkSslDowngrade(targetUrl, resp)
+                val optOutcome = executeCancellable(client, optReq) { resp ->
                     if (resp.code in 200..299) {
                         val hint = if (isInsecureHttp(config.url)) "（当前为明文 HTTP，建议改用 HTTPS）" else ""
                         "连接成功（HTTP ${resp.code}）$hint"
@@ -278,6 +368,11 @@ object WebDavClient {
                         throw IOException(friendlyHttpError(resp.code, "连接测试"))
                     }
                 }
+                Result.success(optOutcome)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
             }
         }
 
@@ -287,14 +382,16 @@ object WebDavClient {
         remotePath: String = config.remoteDir,
         proxyUrl: String = "",
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            coroutineContext.ensureActive()
             validateUrl(config.url)?.let { throw IllegalArgumentException(it) }
             val normDir = normalizeRemoteDir(remotePath)
-            if (normDir.isEmpty()) return@runCatching
+            if (normDir.isEmpty()) return@withContext Result.success(Unit)
             val client = buildClient(proxyUrl)
             val segments = normDir.removePrefix("/").split('/')
             val currentPath = StringBuilder()
             for (seg in segments) {
+                coroutineContext.ensureActive()
                 currentPath.append('/').append(seg)
                 val dirUrl = buildRemoteUrl(config.url, currentPath.toString()).trimEnd('/') + "/"
                 val req = Request.Builder()
@@ -302,14 +399,50 @@ object WebDavClient {
                     .withAuth(config)
                     .method("MKCOL", null)
                     .build()
-                client.newCall(req).execute().use { resp ->
-                    checkSslDowngrade(dirUrl, resp)
+                executeCancellable(client, req) { resp ->
                     // 201 Created / 200 / 204 / 405(已存在) / 301(目录已存在规范化重定向) 均视为就绪
                     if (resp.code !in 200..299 && resp.code != 405 && resp.code != 301) {
                         throw IOException(friendlyHttpError(resp.code, "创建远端目录 $currentPath"))
                     }
                 }
             }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
+    /** 流式上传本地备份文件至 WebDAV（直接从磁盘 PUT，避免整包加载进堆内存） */
+    suspend fun uploadFile(
+        config: WebDavConfig,
+        remoteFileName: String,
+        file: File,
+        proxyUrl: String = "",
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            coroutineContext.ensureActive()
+            val safeName = validateRemoteFileName(remoteFileName)
+            require(file.isFile) { "待上传备份文件不存在" }
+            ensureDirectory(config, config.remoteDir, proxyUrl).getOrThrow()
+            val targetUrl = buildRemoteUrl(config.url, config.remoteDir, safeName)
+            val client = buildClient(proxyUrl)
+            val req = Request.Builder()
+                .url(targetUrl)
+                .withAuth(config)
+                .put(file.asRequestBody(OCTET_MEDIA_TYPE))
+                .build()
+            executeCancellable(client, req) { resp ->
+                if (resp.code !in 200..299) {
+                    throw IOException(friendlyHttpError(resp.code, "上传备份"))
+                }
+            }
+            Result.success(safeName)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
         }
     }
 
@@ -320,7 +453,8 @@ object WebDavClient {
         bytes: ByteArray,
         proxyUrl: String = "",
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            coroutineContext.ensureActive()
             val safeName = validateRemoteFileName(remoteFileName)
             ensureDirectory(config, config.remoteDir, proxyUrl).getOrThrow()
             val targetUrl = buildRemoteUrl(config.url, config.remoteDir, safeName)
@@ -330,13 +464,72 @@ object WebDavClient {
                 .withAuth(config)
                 .put(bytes.toRequestBody(OCTET_MEDIA_TYPE))
                 .build()
-            client.newCall(req).execute().use { resp ->
-                checkSslDowngrade(targetUrl, resp)
+            executeCancellable(client, req) { resp ->
                 if (resp.code !in 200..299) {
                     throw IOException(friendlyHttpError(resp.code, "上传备份"))
                 }
             }
-            safeName
+            Result.success(safeName)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
+    /** 流式下载 WebDAV 备份直接落盘至目标文件（零堆峰值 + 严格限额防 OOM） */
+    suspend fun downloadToFile(
+        config: WebDavConfig,
+        remoteFileName: String,
+        destFile: File,
+        proxyUrl: String = "",
+        maxBytes: Long = BackupManager.MAX_ENCRYPTED_BYTES,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        try {
+            coroutineContext.ensureActive()
+            val safeName = validateRemoteFileName(remoteFileName)
+            val targetUrl = buildRemoteUrl(config.url, config.remoteDir, safeName)
+            val client = buildClient(proxyUrl)
+            val req = Request.Builder()
+                .url(targetUrl)
+                .withAuth(config)
+                .get()
+                .build()
+            executeCancellable(client, req) { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException(friendlyHttpError(resp.code, "下载备份"))
+                }
+                val body = resp.body ?: throw IOException("下载备份失败：响应体为空")
+                val declaredLen = body.contentLength()
+                if (declaredLen > maxBytes) {
+                    throw SecurityException("云端备份体积超过安全限制（最大 ${maxBytes / (1024 * 1024)}MB）")
+                }
+                destFile.parentFile?.mkdirs()
+                val buf = ByteArray(IO_BUFFER_SIZE)
+                var total = 0L
+                body.byteStream().use { ins ->
+                    destFile.outputStream().buffered(IO_BUFFER_SIZE).use { out ->
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val n = ins.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                throw SecurityException("云端备份体积超过安全限制（最大 ${maxBytes / (1024 * 1024)}MB）")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.flush()
+                    }
+                }
+            }
+            Result.success(destFile)
+        } catch (e: CancellationException) {
+            runCatching { destFile.delete() }
+            throw e
+        } catch (e: Throwable) {
+            runCatching { destFile.delete() }
+            Result.failure(e)
         }
     }
 
@@ -347,7 +540,8 @@ object WebDavClient {
         proxyUrl: String = "",
         maxBytes: Long = BackupManager.MAX_ENCRYPTED_BYTES,
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            coroutineContext.ensureActive()
             val safeName = validateRemoteFileName(remoteFileName)
             val targetUrl = buildRemoteUrl(config.url, config.remoteDir, safeName)
             val client = buildClient(proxyUrl)
@@ -356,8 +550,7 @@ object WebDavClient {
                 .withAuth(config)
                 .get()
                 .build()
-            client.newCall(req).execute().use { resp ->
-                checkSslDowngrade(targetUrl, resp)
+            val bytes = executeCancellable(client, req) { resp ->
                 if (!resp.isSuccessful) {
                     throw IOException(friendlyHttpError(resp.code, "下载备份"))
                 }
@@ -367,10 +560,11 @@ object WebDavClient {
                     throw SecurityException("云端备份体积超过安全限制（最大 ${maxBytes / (1024 * 1024)}MB）")
                 }
                 val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
+                val buf = ByteArray(IO_BUFFER_SIZE)
                 var total = 0L
                 body.byteStream().use { ins ->
                     while (true) {
+                        coroutineContext.ensureActive()
                         val n = ins.read(buf)
                         if (n < 0) break
                         total += n
@@ -382,13 +576,19 @@ object WebDavClient {
                 }
                 out.toByteArray()
             }
+            Result.success(bytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
         }
     }
 
     /** 列出远端目录下的备份文件（PROPFIND Depth: 1，按修改时间倒序） */
     suspend fun listBackups(config: WebDavConfig, proxyUrl: String = ""): Result<List<RemoteBackupItem>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
+                coroutineContext.ensureActive()
                 validateUrl(config.url)?.let { throw IllegalArgumentException(it) }
                 val targetUrl = buildRemoteUrl(config.url, config.remoteDir).trimEnd('/') + "/"
                 val client = buildClient(proxyUrl)
@@ -398,17 +598,21 @@ object WebDavClient {
                     .header("Depth", "1")
                     .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
                     .build()
-                client.newCall(req).execute().use { resp ->
-                    checkSslDowngrade(targetUrl, resp)
+                val list = executeCancellable(client, req) { resp ->
                     if (resp.code == 404) {
-                        return@runCatching emptyList()
-                    }
-                    if (resp.code !in 200..299) {
+                        emptyList()
+                    } else if (resp.code !in 200..299) {
                         throw IOException(friendlyHttpError(resp.code, "拉取云端备份列表"))
+                    } else {
+                        val xml = readResponseUtf8Capped(resp, MAX_PROPFIND_XML_BYTES)
+                        parsePropfindResponse(xml, filterBackupsOnly = true)
                     }
-                    val xml = resp.body?.string().orEmpty()
-                    parsePropfindResponse(xml, filterBackupsOnly = true)
                 }
+                Result.success(list)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
             }
         }
 
@@ -418,7 +622,8 @@ object WebDavClient {
         remoteFileName: String,
         proxyUrl: String = "",
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            coroutineContext.ensureActive()
             val safeName = validateRemoteFileName(remoteFileName)
             val targetUrl = buildRemoteUrl(config.url, config.remoteDir, safeName)
             val client = buildClient(proxyUrl)
@@ -427,12 +632,16 @@ object WebDavClient {
                 .withAuth(config)
                 .delete()
                 .build()
-            client.newCall(req).execute().use { resp ->
-                checkSslDowngrade(targetUrl, resp)
+            executeCancellable(client, req) { resp ->
                 if (resp.code !in 200..299 && resp.code != 404) {
                     throw IOException(friendlyHttpError(resp.code, "删除云端备份"))
                 }
             }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
         }
     }
 

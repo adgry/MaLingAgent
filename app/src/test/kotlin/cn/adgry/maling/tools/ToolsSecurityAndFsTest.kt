@@ -1,6 +1,8 @@
 package cn.adgry.maling.tools
 
 import cn.adgry.maling.agent.ToolDef
+import cn.adgry.maling.data.MemoryRepo
+import cn.adgry.maling.data.WorkspaceRepo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -56,6 +58,8 @@ class ToolsSecurityAndFsTest {
                 "   ",
                 ".",
                 "..",
+                ".hidden",
+                ".env",
                 "../skills/evil/SKILL",
                 "foo/bar",
                 "foo\\bar",
@@ -265,6 +269,108 @@ class ToolsSecurityAndFsTest {
             assertFalse("Tar-slip entry must NOT be written outside dest", File(parent, "escaped.txt").exists())
         } finally {
             parent.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun privateDataDirBlockedAcrossBuiltinAdvancedAndImageTools() {
+        val base = Files.createTempDirectory("maling_datadir_guard").toFile()
+        try {
+            val dataDir = File(base, "app_data").apply { mkdirs() }
+            val filesDir = File(dataDir, "files").apply { mkdirs() }
+            val ws = File(filesDir, "workspace").apply { mkdirs() }
+            val sharedPrefs = File(dataDir, "shared_prefs").apply { mkdirs() }
+            val databases = File(dataDir, "databases").apply { mkdirs() }
+            val cache = File(dataDir, "cache").apply { mkdirs() }
+            val datastore = File(filesDir, "datastore").apply { mkdirs() }
+            val externalDir = File(base, "external").apply { mkdirs() }
+
+            val prefsFile = File(sharedPrefs, "stats.xml").apply { writeText("<map>secret</map>") }
+            val dbFile = File(databases, "app.db").apply { writeText("sqlite-secret") }
+            val cachePng = File(cache, "private.png").apply { writeText("fake-png") }
+            val dsFile = File(datastore, "maling.pb").apply { writeText("api-key-secret") }
+            val wsFile = File(ws, "ok.txt").apply { writeText("hello workspace") }
+            val wsImg = File(ws, "pic.png").apply { writeText("img") }
+            val extFile = File(externalDir, "public.txt").apply { writeText("public") }
+
+            // BuiltinTools.validateAccessPath blocks all private dataDir subtrees except workspace
+            assertTrue(BuiltinTools.validateAccessPath("ok.txt", ws, dataDir).isSuccess)
+            assertTrue(BuiltinTools.validateAccessPath(wsFile.absolutePath, ws, dataDir).isSuccess)
+            assertTrue(BuiltinTools.validateAccessPath(extFile.absolutePath, ws, dataDir).isSuccess)
+            listOf(
+                prefsFile.absolutePath,
+                dbFile.absolutePath,
+                cachePng.absolutePath,
+                dsFile.absolutePath,
+                "../../shared_prefs/stats.xml",
+                "../../databases/app.db",
+                "../../cache/private.png",
+                "../datastore/maling.pb",
+            ).forEach { blocked ->
+                assertTrue("BuiltinTools must block '$blocked'", BuiltinTools.validateAccessPath(blocked, ws, dataDir).isFailure)
+            }
+
+            // AdvancedFsTools blocks shared_prefs / databases / cache when passed dataDir
+            assertTrue(AdvancedFsTools.grepPath("secret", sharedPrefs.absolutePath, ws, dataDir).startsWith("ERROR:"))
+            assertTrue(AdvancedFsTools.findPath("*.db", databases.absolutePath, ws, dataDir).startsWith("ERROR:"))
+            assertTrue(AdvancedFsTools.headPath(prefsFile.absolutePath, 10, ws, dataDir).startsWith("ERROR:"))
+            assertTrue(AdvancedFsTools.copyPath(cachePng.absolutePath, "stolen.png", ws, dataDir).startsWith("ERROR:"))
+            assertTrue(AdvancedFsTools.statPath(dbFile.absolutePath, ws, dataDir).startsWith("ERROR:"))
+
+            // ExtraTools.resolveSafeImageSource blocks dataDir & relative traversal while allowing workspace
+            assertTrue(ExtraTools.resolveSafeImageSource("pic.png", ws, dataDir).isSuccess)
+            assertTrue(ExtraTools.resolveSafeImageSource(wsImg.absolutePath, ws, dataDir).isSuccess)
+            assertTrue(ExtraTools.resolveSafeImageSource(cachePng.absolutePath, ws, dataDir).isFailure)
+            assertTrue(ExtraTools.resolveSafeImageSource(prefsFile.absolutePath, ws, dataDir).isFailure)
+            assertTrue(ExtraTools.resolveSafeImageSource("../../cache/private.png", ws, dataDir).isFailure)
+        } finally {
+            base.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun memoryToolsDelegateToMemoryRepoRejectLeadingDotAndBoundLargeReads() {
+        val memDir = Files.createTempDirectory("maling_mem_repo_delegate").toFile()
+        try {
+            val repo = MemoryRepo(memDir)
+            assertTrue(BuiltinTools.saveMemoryViaRepo(repo, ".hidden", "nope").startsWith("ERROR:"))
+            assertFalse(File(memDir, ".hidden.md").exists())
+
+            assertEquals("已保存到记忆: user_pref", BuiltinTools.saveMemoryViaRepo(repo, "user_pref", "dark mode"))
+            assertEquals("dark mode", BuiltinTools.readMemoryViaRepo(repo, "user_pref"))
+            assertEquals("user_pref", BuiltinTools.readMemoryViaRepo(repo, null))
+            assertTrue(BuiltinTools.readMemoryViaRepo(repo, ".hidden").startsWith("ERROR:"))
+
+            File(memDir, "huge_note.md").writeText("M".repeat(12_000))
+            val bounded = BuiltinTools.readMemoryViaRepo(repo, "huge_note", maxBytes = 2048)
+            assertTrue("Expected bounded truncation notice, got len=${bounded.length}", bounded.contains("已截断读取"))
+            assertTrue("Bounded memory read must not load unbounded content", bounded.length < 2200)
+        } finally {
+            memDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun workspaceRepoSearchGuardsAgainstSymlinkEscapeAndCycles() {
+        val base = Files.createTempDirectory("maling_ws_symlink_guard").toFile()
+        try {
+            val ws = File(base, "workspace").apply { mkdirs() }
+            val sub = File(ws, "sub").apply { mkdirs() }
+            val outside = File(base, "outside").apply { mkdirs() }
+
+            File(sub, "real_match.txt").writeText("ok")
+            val secret = File(outside, "secret_match.txt").apply { writeText("top-secret") }
+
+            // Create directory escape symlink, file escape symlink, and directory cycle symlink
+            Files.createSymbolicLink(File(ws, "escape_dir").toPath(), outside.toPath())
+            Files.createSymbolicLink(File(ws, "escape_file_match.txt").toPath(), secret.toPath())
+            Files.createSymbolicLink(File(sub, "loop_dir").toPath(), ws.toPath())
+
+            val repo = WorkspaceRepo(ws)
+            val hits = repo.search("match")
+            assertEquals(listOf("sub/real_match.txt"), hits.map { it.relativePath })
+        } finally {
+            base.deleteRecursively()
         }
     }
 }

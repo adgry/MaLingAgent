@@ -192,11 +192,29 @@ object PRootUbuntu {
     private fun prootTmpDir(ctx: Context): File =
         File(ctx.cacheDir, "proot-tmp").apply { mkdirs() }
 
-    /** 首次解压 proot 二进制 + rootfs（~80MB 解压后），进度回调 0..100 */
+    /** 判断 ensure() 最终是否应返回可用（若已探测到 ptrace/seccomp 不可用则必须返回 false，以便降级 Termux） */
+    internal fun evaluateEnsureResult(rootfsBinExists: Boolean, probe: ProbeState?): Boolean =
+        rootfsBinExists && probe?.broken != true
+
+    /** 首次解压 proot 二进制 + rootfs（~80MB 解压后），进度回调 0..100；若 ptrace 被禁用返回 false 以便降级 Termux */
     fun ensure(ctx: Context, onProgress: (Int) -> Unit = {}): Boolean {
-        if (initialized && rootfsDir(ctx).resolve("bin").exists()) return true
+        if (initialized && rootfsDir(ctx).resolve("bin").exists()) {
+            val probe = probeState ?: readDiskProbeState(
+                rootfsDir(ctx),
+                rootfsBinExists = true,
+                prootBinExists = File(ctx.filesDir, "proot-bin/proot").exists(),
+            )
+            return evaluateEnsureResult(rootfsBinExists = true, probe = probe)
+        }
         return synchronized(initLock) {
-            if (initialized && rootfsDir(ctx).resolve("bin").exists()) return@synchronized true
+            if (initialized && rootfsDir(ctx).resolve("bin").exists()) {
+                val probe = probeState ?: readDiskProbeState(
+                    rootfsDir(ctx),
+                    rootfsBinExists = true,
+                    prootBinExists = File(ctx.filesDir, "proot-bin/proot").exists(),
+                )
+                return@synchronized evaluateEnsureResult(rootfsBinExists = true, probe = probe)
+            }
             // 失败缓存（进程级）：初始化/解压失败后不再重试——否则每次调用都重解 80MB rootfs
             ensureFatal?.let { return@synchronized false }
             runCatching {
@@ -243,11 +261,12 @@ object PRootUbuntu {
                 initialized = true
                 // 首次完成初始化时顺带执行一次真实 ptrace 探测并落盘 marker
                 val prootBin = File(ctx.filesDir, "proot-bin/proot")
-                if (probeState == null && root.resolve("bin").exists() && prootBin.exists()) {
+                val binExists = root.resolve("bin").exists()
+                if (probeState == null && binExists && prootBin.exists()) {
                     runCatching { probeProot(ctx, prootBin.absolutePath, root) }
                 }
                 onProgress(100)
-                root.resolve("bin").exists()
+                evaluateEnsureResult(rootfsBinExists = binExists, probe = probeState)
             }.onFailure {
                 ensureFatal = "初始化失败: ${it.message}"
                 cn.adgry.maling.util.DebugLog.e("PRoot", "ensure FAILED: ${it.message}", it)

@@ -294,4 +294,22 @@ class M3lRenderingTest {
         assertEquals("$0.125", ModelPricing.formatCost(0.125))
         assertEquals("$1.48", ModelPricing.formatCost(1.48))
     }
+
+    @Test
+    fun inlineLatexProseEscapesGenericsWhilePreservingTokensHtmlAndCodeSpans() {
+        // #70 P1 #13: Paragraphs mixing generics (`List<String>`, `Map<K, V>`) with inline LaTeX (`$O(n \log n)$`)
+        // must escape non-HTML angle brackets before Markwon's HtmlPlugin runs, without mangling LaTeX tokens.
+        val line = "List<String> 和 Map<K, V> 的复杂度是 \$O(n \\log n)\$，详见 <b>文档</b> 与 `Set<Int>`"
+        val (tokenizedProse, formulas) = tokenizeInlineLatex(line)
+        assertEquals(1, formulas.size)
+        assertEquals("O(n \\log n)", formulas[0].latex)
+        assertTrue(tokenizedProse.contains(formulas[0].token))
+
+        val normalized = normalizeInlineLatexProse(tokenizedProse)
+        assertTrue(normalized.contains("List&lt;String>"))
+        assertTrue(normalized.contains("Map&lt;K, V>"))
+        assertTrue(normalized.contains(formulas[0].token))
+        assertTrue(normalized.contains("<b>文档</b>"))
+        assertTrue(normalized.contains("`Set<Int>`"))
+    }
 }

@@ -235,7 +235,9 @@ class AgentEngine(
                     } catch (_: Throwable) {
                         null
                     }
-                    McpClient.callTool(cfg, mt.name, argsJson, sid, curSettings.globalProxyUrl)
+                    withTimeoutOrNull(MCP_TOOL_CALL_TIMEOUT_MS) {
+                        McpClient.callTool(cfg, mt.name, argsJson, sid, curSettings.globalProxyUrl)
+                    } ?: "ERROR: MCP 工具调用超时（${MCP_TOOL_CALL_TIMEOUT_MS / 1000}秒）"
                 }
             } +
             BuiltinTools.pluginTools(plugins())
@@ -295,6 +297,7 @@ class AgentEngine(
         var lastToolSig = ""
         var loopStreak = 0
         var lastAssistantId: String? = null
+        var streamingAssistantId: String? = null
         var lastHasPartial = false
         val runStartMs = System.currentTimeMillis()
         try {
@@ -355,13 +358,13 @@ class AgentEngine(
                 }
                 var turns = sanitizeTurns(rawTurns)
 
-                // 自动压缩：按会话上下文档位（覆盖或模型上限）的 20% 触发，绝不拆散 assistant(toolCalls)+tool 对
+                // 自动压缩：按会话上下文档位（覆盖或模型上限）的 65% 触发，包含思考与工具参数估算，绝不拆散 assistant(toolCalls)+tool 对
                 if (s.autoCompact) {
                     val ctxLimit = (current.contextOverride.takeIf { it > 0 }
                         ?: ModelRegistry.lookup(model).contextLength
                         ?: 128_000)
-                    val estTokens = turns.sumOf { (it.content.length / 2.5 + it.toolCalls.size * 50).toLong() }
-                    if (estTokens > (ctxLimit * 0.2).toLong()) {
+                    val estTokens = estimateTurnsTokens(turns)
+                    if (estTokens > (ctxLimit * AUTO_COMPACT_TRIGGER_RATIO).toLong()) {
                         turns = compactTurnsSafe(turns, keepHeadGroups = 2, keepTailGroups = 4)
                     }
                 }
@@ -416,7 +419,12 @@ class AgentEngine(
                         assistantId = assistantId,
                         currentRef = current,
                         onUpdate = onUpdate,
-                        onUsage = { i, o, c -> inTok += i; outTok += o; cacheTok += c },
+                        onUsage = { i, o, c ->
+                            val merged = mergeUsage(inTok, outTok, cacheTok, i, o, c)
+                            inTok = merged.first
+                            outTok = merged.second
+                            cacheTok = merged.third
+                        },
                         onFirstDelta = { if (firstTokMs == 0L) firstTokMs = System.currentTimeMillis() - turnT0 },
                     )
                 }
@@ -429,6 +437,7 @@ class AgentEngine(
                 var thinkingDropped = false
                 var (request, usedKey) = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
 
+                streamingAssistantId = assistantId
                 while (true) {
                     coroutineContext.ensureActive()
                     val r = try {
@@ -440,6 +449,7 @@ class AgentEngine(
                         Result.failure<Unit>(e)
                     }
                     if (r.isSuccess) {
+                        streamingAssistantId = null
                         onStatus(null)
                         cn.adgry.maling.util.DebugLog.i(
                             "LLM",
@@ -454,20 +464,23 @@ class AgentEngine(
                     if (err.cause is CancellationException) throw err.cause as CancellationException
 
                     val msg = err.message ?: err.toString()
-                    val hasPartialOutput = streamState.text.isNotEmpty() || streamState.think.isNotEmpty() || streamState.toolAgg.isNotEmpty()
-                    lastHasPartial = hasPartialOutput
+                    // 仅当已有可见正文或思考内容时才视为可续写的部分输出；流中断时必须丢弃未结算的半截 toolCalls 防下轮 400
+                    val hasVisiblePartial = streamState.text.isNotEmpty() || streamState.think.isNotEmpty()
+                    lastHasPartial = hasVisiblePartial
                     cn.adgry.maling.util.DebugLog.w(
                         "Agent",
-                        "request failed attempt=${attempt + 1} model=$model toolsDropped=$toolsDropped partial=$hasPartialOutput: $msg",
+                        "request failed attempt=${attempt + 1} model=$model toolsDropped=$toolsDropped partial=$hasVisiblePartial rawTools=${streamState.toolAgg.size}: $msg",
                         err,
                     )
 
-                    // 已输出部分可见内容：完整保留正文与思考，停止重试并交由恢复条引导「继续生成」
-                    if (hasPartialOutput) {
+                    // 已输出部分可见内容：完整保留正文与思考，丢弃未完成的流式 toolCalls，停止重试并交由恢复条引导「继续生成」
+                    if (hasVisiblePartial) {
+                        streamingAssistantId = null
                         onStatus(null)
                         current = current.patch(assistantId) {
                             it.copy(
                                 content = streamState.text.toString(),
+                                toolCalls = emptyList(),
                                 inputTokens = inTok,
                                 outputTokens = outTok,
                                 cachedTokens = cacheTok,
@@ -481,6 +494,11 @@ class AgentEngine(
                         events.emit(UiEvent.Error(reason))
                         events.emit(UiEvent.Finished(current.id))
                         return
+                    }
+
+                    // 0 可见文本但可能已收到半截 tool_call 增量：清理半截 toolCalls 再决策降级/重试/中止
+                    if (streamState.toolAgg.isNotEmpty()) {
+                        current = current.patch(assistantId) { it.copy(toolCalls = emptyList()) }
                     }
 
                     // 0 可见 token 下的 400 兼容性降级（thinking/reasoning → tools）
@@ -538,6 +556,7 @@ class AgentEngine(
                             usedKey = rebuilt.second
                         }
                         RetryDecision.ABORT_KEEP_PARTIAL, RetryDecision.ABORT_FATAL -> {
+                            streamingAssistantId = null
                             onStatus(null)
                             val reason = if (attempt > 0) "请求失败（已自动重试 $attempt 次）：$msg" else "请求失败：$msg"
                             onFailure(reason, false, assistantId)
@@ -549,8 +568,16 @@ class AgentEngine(
                     }
                 }
 
-                val toolCalls = streamState.toolAgg.values.filter { it.second.isNotBlank() }.map {
+                val rawToolCalls = streamState.toolAgg.values.filter { it.second.isNotBlank() }.map {
                     ToolCall(id = it.first, name = it.second, argsJson = it.third.toString().ifBlank { "{}" })
+                }
+                val toolCalls = sanitizeStreamedToolCalls(rawToolCalls)
+                if (toolCalls.size != rawToolCalls.size) {
+                    cn.adgry.maling.util.DebugLog.w(
+                        "Agent",
+                        "dropped ${rawToolCalls.size - toolCalls.size} malformed/incomplete streamed toolCalls",
+                    )
+                    current = current.patch(assistantId) { it.copy(toolCalls = toolCalls) }
                 }
 
                 // 软熔断②：连续相同工具调用检测——同一签名（工具+参数）连续 6 轮说明模型陷入死循环
@@ -678,16 +705,15 @@ class AgentEngine(
                         } else "\$ ${tc.name} ${tc.argsJson.take(60)}"
                         cn.adgry.maling.data.TerminalFeed.push(cmdLine)
                     }
-                    // A5 文件变更检查点：对变更类 FS 工具在执行前捕获快照，便于一键对比 Diff 与回滚
-                    var capturedCheckpoint = false
-                    if (checkpointRepo != null && tc.name in CHECKPOINT_MUTATING_TOOLS) {
+                    // A5 文件变更检查点：对变更类 FS 工具在执行前捕获快照，若工具最终返回 ERROR 则删除悬空检查点
+                    val capturedCheckpointIds = if (checkpointRepo != null && tc.name in CHECKPOINT_MUTATING_TOOLS) {
                         val targets = extractCheckpointTargetPaths(tc.name, tc.argsJson)
                         if (targets.isNotEmpty()) {
-                            capturedCheckpoint = withContext(Dispatchers.IO) {
+                            withContext(Dispatchers.IO) {
                                 val wsRoot = BuiltinTools.workspaceRoot()
                                 val dstRaw = JsonArg.string(tc.argsJson, "dst")?.trim()
                                 val srcName = JsonArg.string(tc.argsJson, "src")?.trim()?.let { File(it).name }
-                                var anyCaptured = false
+                                val collected = mutableListOf<String>()
                                 targets.forEach { targetPath ->
                                     try {
                                         val effectivePath = if ((tc.name == "fs_copy" || tc.name == "fs_move") &&
@@ -699,8 +725,8 @@ class AgentEngine(
                                         } else {
                                             targetPath
                                         }
-                                        if (checkpointRepo.captureBeforeChange(wsRoot, effectivePath, tc.name, current.id) != null) {
-                                            anyCaptured = true
+                                        checkpointRepo.captureBeforeChange(wsRoot, effectivePath, tc.name, current.id)?.let { cp ->
+                                            collected.add(cp.id)
                                         }
                                     } catch (e: CancellationException) {
                                         throw e
@@ -708,10 +734,10 @@ class AgentEngine(
                                         // 检查点失败不阻断工具执行
                                     }
                                 }
-                                anyCaptured
+                                collected.toList()
                             }
-                        }
-                    }
+                        } else emptyList()
+                    } else emptyList()
                     // P0-5 修复：工具执行中不得吞掉 CancellationException
                     val result = try {
                         withContext(Dispatchers.IO) { def.execute(tc.argsJson) }
@@ -721,8 +747,13 @@ class AgentEngine(
                         cn.adgry.maling.util.DebugLog.e("Tool", "exception in ${tc.name} id=${tc.id}", e)
                         "ERROR: ${e.message}"
                     }
-                    if (capturedCheckpoint) {
-                        runCatching { onCheckpointCaptured() }
+                    if (capturedCheckpointIds.isNotEmpty()) {
+                        val kept = withContext(Dispatchers.IO) {
+                            cleanupCheckpointsOnToolResult(checkpointRepo, capturedCheckpointIds, result)
+                        }
+                        if (kept) {
+                            runCatching { onCheckpointCaptured() }
+                        }
                     }
                     cn.adgry.maling.util.DebugLog.i(
                         "Tool",
@@ -744,14 +775,22 @@ class AgentEngine(
             onFailure(limitMsg, lastHasPartial, lastAssistantId)
             events.emit(UiEvent.Error(limitMsg))
         } catch (e: CancellationException) {
-            // 中断收尾：保留已流出的部分正文，仅将未完成工具补齐为「已中断」以维持下轮请求合法，随后重新抛出 CancellationException
-            val answered = current.messages.filter { it.role == "tool" }.mapNotNull { it.toolCallId }.toSet()
-            val patched = current.messages.map { m ->
-                if (m.role == "tool" && (m.toolStatus == ToolStatus.RUNNING || m.toolStatus == ToolStatus.AWAITING_APPROVAL)) {
-                    m.copy(toolStatus = ToolStatus.ERROR, toolResult = "已中断")
-                } else m
+            // 中断收尾：保留已流出的部分正文；若在流式阶段被中断则丢弃未结算的半截 toolCalls，
+            // 并过滤掉畸形 JSON toolCalls，仅对已合法结算且未完成的工具补齐「已中断」以维持下轮请求合法
+            val inFlightStreamId = streamingAssistantId
+            val sanitizedMsgs = current.messages.map { m ->
+                when {
+                    inFlightStreamId != null && m.id == inFlightStreamId && m.role == "assistant" ->
+                        m.copy(toolCalls = emptyList())
+                    m.role == "assistant" && m.toolCalls.isNotEmpty() ->
+                        m.copy(toolCalls = sanitizeStreamedToolCalls(m.toolCalls))
+                    m.role == "tool" && (m.toolStatus == ToolStatus.RUNNING || m.toolStatus == ToolStatus.AWAITING_APPROVAL) ->
+                        m.copy(toolStatus = ToolStatus.ERROR, toolResult = "已中断")
+                    else -> m
+                }
             }
-            val missing = patched.filter { it.role == "assistant" }.flatMap { it.toolCalls }
+            val answered = sanitizedMsgs.filter { it.role == "tool" }.mapNotNull { it.toolCallId }.toSet()
+            val missing = sanitizedMsgs.filter { it.role == "assistant" }.flatMap { it.toolCalls }
                 .filter { it.id !in answered }
                 .map { tc ->
                     Message(
@@ -764,7 +803,7 @@ class AgentEngine(
                         timestamp = System.currentTimeMillis(),
                     )
                 }
-            current = current.copy(messages = patched + missing)
+            current = current.copy(messages = sanitizedMsgs + missing)
             onUpdate(current)
             throw e
         } catch (e: Exception) {
@@ -780,11 +819,62 @@ class AgentEngine(
 
     companion object {
         internal const val MAX_MEMORY_INJECT_BYTES = 4096
+        internal const val MCP_TOOL_CALL_TIMEOUT_MS = 60_000L
+        internal const val AUTO_COMPACT_TRIGGER_RATIO = 0.65
         internal val CHECKPOINT_MUTATING_TOOLS: Set<String> =
             setOf("fs_write", "fs_delete", "fs_move", "fs_rename", "fs_copy")
         internal val TRANSIENT_RETRY_DELAYS_MS: LongArray = longArrayOf(1500L, 3500L)
         private val TRANSIENT_HTTP_REGEX = Regex("\\bHTTP\\s+(408|429|500|502|503|504|529)\\b", RegexOption.IGNORE_CASE)
         private val CLIENT_HTTP_4XX_REGEX = Regex("\\bHTTP\\s+4\\d\\d\\b", RegexOption.IGNORE_CASE)
+
+        /** P1 #7：合并单轮流式用量（使用 maxOf 防止累计多帧重复累加，同时完美兼容 Anthropic 分帧返回 input/output） */
+        internal fun mergeUsage(
+            curIn: Long,
+            curOut: Long,
+            curCached: Long,
+            evIn: Long,
+            evOut: Long,
+            evCached: Long,
+        ): Triple<Long, Long, Long> = Triple(
+            maxOf(curIn, evIn.coerceAtLeast(0L)),
+            maxOf(curOut, evOut.coerceAtLeast(0L)),
+            maxOf(curCached, evCached.coerceAtLeast(0L)),
+        )
+
+        /** P1 #8：校验参数字符串是否为完整合法 JSON 对象 */
+        internal fun isValidJsonObject(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || !trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
+            return runCatching { Json.parseToJsonElement(trimmed) is JsonObject }.getOrDefault(false)
+        }
+
+        /** P1 #8：过滤流式阶段未完整或畸形 JSON 参数的 toolCalls，避免下轮请求触发 HTTP 400 */
+        internal fun sanitizeStreamedToolCalls(calls: List<ToolCall>): List<ToolCall> =
+            calls.filter { tc -> tc.id.isNotBlank() && tc.name.isNotBlank() && isValidJsonObject(tc.argsJson) }
+
+        /** P1 #8：变更类工具返回 ERROR 时清理其刚捕获的悬空检查点；返回 true 表示保留，false 表示已清理 */
+        internal fun cleanupCheckpointsOnToolResult(
+            checkpointRepo: FileCheckpointRepo?,
+            capturedIds: List<String>,
+            toolResult: String,
+        ): Boolean {
+            if (capturedIds.isEmpty()) return false
+            if (toolResult.startsWith("ERROR")) {
+                if (checkpointRepo != null) {
+                    capturedIds.forEach { cpId -> runCatching { checkpointRepo.delete(cpId) } }
+                }
+                return false
+            }
+            return true
+        }
+
+        /** P2：估算上下文 token 数（计入正文、思考过程与工具调用参数） */
+        internal fun estimateTurnsTokens(turns: List<ChatTurn>): Long = turns.sumOf { t ->
+            val chars = t.content.length +
+                (t.thinking?.length ?: 0) +
+                t.toolCalls.sumOf { it.name.length + it.argsJson.length }
+            (chars / 2.5 + t.toolCalls.size * 24).toLong()
+        }
 
         /** A5：从变更类文件工具参数中提取待捕获快照的目标工作区路径 */
         internal fun extractCheckpointTargetPaths(toolName: String, argsJson: String): List<String> {
@@ -880,7 +970,8 @@ class AgentEngine(
             val sb = StringBuilder()
             var usedBytes = 0
             for (f in files) {
-                val content = runCatching { f.readText(Charsets.UTF_8).trim() }.getOrNull() ?: continue
+                val readCap = (maxBytes - usedBytes).coerceAtLeast(0) + 1024
+                val content = runCatching { readTextBoundedUtf8(f, readCap).trim() }.getOrNull() ?: continue
                 if (content.isEmpty()) continue
                 val entry = "### ${f.nameWithoutExtension}\n$content\n\n"
                 val entryBytes = entry.toByteArray(Charsets.UTF_8).size
@@ -902,6 +993,36 @@ class AgentEngine(
             }
             val body = sb.toString().trim()
             return if (body.isEmpty()) "" else header + body
+        }
+
+        private fun readTextBoundedUtf8(file: File, maxBytes: Int): String {
+            if (maxBytes <= 0) return ""
+            val buf = ByteArray(maxBytes)
+            var total = 0
+            var truncated = false
+            file.inputStream().use { ins ->
+                while (total < maxBytes) {
+                    val n = ins.read(buf, total, maxBytes - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                if (total == maxBytes) {
+                    truncated = ins.read() != -1
+                }
+            }
+            if (total <= 0) return ""
+            var validLen = total
+            if (truncated) {
+                var cont = 0
+                while (cont < 3 && validLen > 0 && (buf[validLen - 1].toInt() and 0xC0) == 0x80) {
+                    validLen--
+                    cont++
+                }
+                if (validLen > 0 && (buf[validLen - 1].toInt() and 0x80) != 0) {
+                    validLen--
+                }
+            }
+            return String(buf, 0, validLen.coerceAtLeast(0), Charsets.UTF_8)
         }
 
         private fun truncateUtf8(text: String, maxBytes: Int): String {
@@ -954,7 +1075,11 @@ class AgentEngine(
                 val t = conversationTurns[i]
                 when {
                     t.role == "assistant" && t.toolCalls.isNotEmpty() -> {
-                        val expectedIds = t.toolCalls.map { it.id }.toSet()
+                        val safeToolCalls = t.toolCalls.map { tc ->
+                            if (isValidJsonObject(tc.argsJson)) tc else tc.copy(argsJson = "{}")
+                        }
+                        val safeTurn = if (safeToolCalls == t.toolCalls) t else t.copy(toolCalls = safeToolCalls)
+                        val expectedIds = safeToolCalls.map { it.id }.toSet()
                         val matchedTools = LinkedHashMap<String, ChatTurn>()
                         var j = i + 1
                         while (j < conversationTurns.size && conversationTurns[j].role == "tool") {
@@ -966,8 +1091,8 @@ class AgentEngine(
                             j++
                         }
                         val atom = mutableListOf<ChatTurn>()
-                        atom.add(t)
-                        t.toolCalls.forEach { tc ->
+                        atom.add(safeTurn)
+                        safeToolCalls.forEach { tc ->
                             atom.add(
                                 matchedTools[tc.id] ?: ChatTurn(
                                     role = "tool",
@@ -1038,10 +1163,17 @@ class AgentEngine(
                     }
                 }
             }
-            return systemTurns +
-                head +
-                listOf(ChatTurn("user", summary), ChatTurn("assistant", "（已了解前文摘要，继续）")) +
-                tail
+            // 构造角色严格交替的摘要桥接，避免产生相邻 user/user、assistant/assistant 或 tool->user 边界
+            val bridge = mutableListOf<ChatTurn>()
+            when (head.lastOrNull()?.role) {
+                "user" -> bridge.add(ChatTurn("assistant", "（前文已记录）"))
+                "tool" -> bridge.add(ChatTurn("assistant", "（已处理前文工具结果）"))
+            }
+            bridge.add(ChatTurn("user", summary))
+            if (tail.firstOrNull()?.role != "assistant") {
+                bridge.add(ChatTurn("assistant", "（已了解前文摘要，继续）"))
+            }
+            return systemTurns + head + bridge + tail
         }
 
         /**
@@ -1102,9 +1234,145 @@ class AgentEngine(
     }
 }
 
+private enum class ShellQuoteState { NONE, SINGLE, DOUBLE }
+
 private fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 
-/** 自定义工具（用户 shell 模板）→ ToolDef（所有模板参数经 POSIX 单引号转义防命令注入） */
+private fun escapeForDoubleQuotes(s: String): String = buildString(s.length + 8) {
+    for (ch in s) {
+        when (ch) {
+            '\\', '"', '$', '`' -> {
+                append('\\')
+                append(ch)
+            }
+            else -> append(ch)
+        }
+    }
+}
+
+private fun escapeForSingleQuotes(s: String): String = s.replace("'", "'\\''")
+
+private fun matchTemplatePlaceholder(template: String, start: Int): Pair<String, Int>? {
+    if (start + 4 >= template.length) return null
+    if (template[start] != '{' || template[start + 1] != '{') return null
+    var p = start + 2
+    val keyStart = p
+    while (p < template.length) {
+        val c = template[p]
+        if (c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_') p++ else break
+    }
+    if (p == keyStart || p + 1 >= template.length) return null
+    if (template[p] == '}' && template[p + 1] == '}') {
+        return template.substring(keyStart, p) to (p + 2)
+    }
+    return null
+}
+
+/**
+ * P0 #3：按外层 Shell 引号上下文安全渲染自定义工具模板：
+ * - 未加引号或整体被 `"{{var}}"` / `'{{var}}'` 包裹：使用 POSIX 单引号 [shellQuote]；
+ * - 位于更大双引号字符串内（如 `echo "hello {{name}}"`）：对 `\`, `"`, `$`, `` ` `` 转义，阻断 `$(...)`/反引号/破引号注入；
+ * - 位于更大单引号字符串内（如 `echo 'hello {{name}}'`）：对 `'` 执行 `'\''` 转义。
+ */
+internal fun renderCustomToolCommand(template: String, argsJson: String): String {
+    val n = template.length
+    val out = StringBuilder(n + 32)
+    var state = ShellQuoteState.NONE
+    var i = 0
+    while (i < n) {
+        val ch = template[i]
+        when (state) {
+            ShellQuoteState.NONE -> {
+                if (ch == '\\') {
+                    out.append(ch)
+                    if (i + 1 < n) {
+                        out.append(template[i + 1])
+                        i += 2
+                    } else {
+                        i++
+                    }
+                } else if (ch == '"') {
+                    val m = matchTemplatePlaceholder(template, i + 1)
+                    if (m != null && m.second < n && template[m.second] == '"') {
+                        val raw = cn.adgry.maling.util.JsonArg.string(argsJson, m.first) ?: ""
+                        out.append(shellQuote(raw))
+                        i = m.second + 1
+                    } else {
+                        out.append(ch)
+                        state = ShellQuoteState.DOUBLE
+                        i++
+                    }
+                } else if (ch == '\'') {
+                    val m = matchTemplatePlaceholder(template, i + 1)
+                    if (m != null && m.second < n && template[m.second] == '\'') {
+                        val raw = cn.adgry.maling.util.JsonArg.string(argsJson, m.first) ?: ""
+                        out.append(shellQuote(raw))
+                        i = m.second + 1
+                    } else {
+                        out.append(ch)
+                        state = ShellQuoteState.SINGLE
+                        i++
+                    }
+                } else {
+                    val m = matchTemplatePlaceholder(template, i)
+                    if (m != null) {
+                        val raw = cn.adgry.maling.util.JsonArg.string(argsJson, m.first) ?: ""
+                        out.append(shellQuote(raw))
+                        i = m.second
+                    } else {
+                        out.append(ch)
+                        i++
+                    }
+                }
+            }
+            ShellQuoteState.DOUBLE -> {
+                if (ch == '\\') {
+                    out.append(ch)
+                    if (i + 1 < n) {
+                        out.append(template[i + 1])
+                        i += 2
+                    } else {
+                        i++
+                    }
+                } else if (ch == '"') {
+                    out.append(ch)
+                    state = ShellQuoteState.NONE
+                    i++
+                } else {
+                    val m = matchTemplatePlaceholder(template, i)
+                    if (m != null) {
+                        val raw = cn.adgry.maling.util.JsonArg.string(argsJson, m.first) ?: ""
+                        out.append(escapeForDoubleQuotes(raw))
+                        i = m.second
+                    } else {
+                        out.append(ch)
+                        i++
+                    }
+                }
+            }
+            ShellQuoteState.SINGLE -> {
+                if (ch == '\'') {
+                    out.append(ch)
+                    state = ShellQuoteState.NONE
+                    i++
+                } else {
+                    val m = matchTemplatePlaceholder(template, i)
+                    if (m != null) {
+                        val raw = cn.adgry.maling.util.JsonArg.string(argsJson, m.first) ?: ""
+                        out.append(escapeForSingleQuotes(raw))
+                        i = m.second
+                    } else {
+                        out.append(ch)
+                        i++
+                    }
+                }
+            }
+        }
+    }
+    return out.toString()
+}
+
+/** 自定义工具（用户 shell 模板）→ ToolDef（按引号上下文严格转义防命令注入） */
 private fun customToolDefs(defs: List<cn.adgry.maling.data.CustomToolDef>): List<ToolDef> =
     defs.filter { it.enabled }.map { ct ->
         val schema = runCatching {
@@ -1119,11 +1387,7 @@ private fun customToolDefs(defs: List<cn.adgry.maling.data.CustomToolDef>): List
             parameters = schema,
             risk = ToolDef.Risk.MEDIUM,
         ) { argsJson ->
-            val cmd = ct.command.replace(Regex("\"\\{\\{(\\w+)\\}\\}\"|'\\{\\{(\\w+)\\}\\}'|\\{\\{(\\w+)\\}\\}")) { m ->
-                val key = m.groupValues[1].ifEmpty { m.groupValues[2].ifEmpty { m.groupValues[3] } }
-                val raw = cn.adgry.maling.util.JsonArg.string(argsJson, key) ?: ""
-                shellQuote(raw)
-            }
+            val cmd = renderCustomToolCommand(ct.command, argsJson)
             cn.adgry.maling.shell.ShellAccess.exec(cmd).take(15000)
         }
     }

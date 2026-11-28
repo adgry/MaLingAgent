@@ -7,9 +7,8 @@ import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -42,6 +41,7 @@ import cn.adgry.maling.term.emulator.TextAttributes
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.hypot
 
 private class CachedTypefaces(
     val regular: Typeface,
@@ -138,8 +138,6 @@ fun TerminalCanvasView(
         }
     }
 
-    val version by emulator.version
-
     var scrollAccumPx by remember { mutableFloatStateOf(0f) }
     var flingJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
@@ -173,78 +171,112 @@ fun TerminalCanvasView(
                     latestOnResize(newCols, newRows)
                 }
             }
-            .pointerInput(cellHeight) {
-                val tracker = VelocityTracker()
-                detectVerticalDragGestures(
-                    onDragStart = {
-                        flingJob?.cancel()
-                        flingJob = null
-                        tracker.resetTracking()
-                        scrollAccumPx = 0f
-                    },
-                    onDragEnd = {
-                        val velocity = tracker.calculateVelocity().y
-                        flingJob?.cancel()
-                        flingJob = scope.launch {
-                            var lastValue = 0f
-                            AnimationState(initialValue = 0f, initialVelocity = velocity)
-                                .animateDecay(exponentialDecay(frictionMultiplier = 0.15f)) {
-                                    val frameDelta = value - lastValue
-                                    lastValue = value
-                                    if (!applyScroll(frameDelta)) cancelAnimation()
-                                }
-                        }
-                    },
-                    onDragCancel = {
-                        flingJob?.cancel()
-                        flingJob = null
-                        tracker.resetTracking()
-                    },
-                ) { change, dragAmount ->
-                    tracker.addPosition(change.uptimeMillis, change.position)
-                    applyScroll(dragAmount)
-                }
-            }
+            // Single unified gesture state machine: tap, vertical scroll + fling, and long-press
+            // multi-line drag selection never hijack each other (#70 P1 #10).
             .pointerInput(cellWidth, cellHeight) {
-                var startCol = 0
-                var startRow = 0
-                var curCol = 0
-                var curRow = 0
-                detectDragGesturesAfterLongPress(
-                    onDragStart = { offset ->
-                        flingJob?.cancel()
-                        startCol = (offset.x / cellWidth).toInt().coerceIn(0, (cols - 1).coerceAtLeast(0))
-                        startRow = (offset.y / cellHeight).toInt().coerceIn(0, (rows - 1).coerceAtLeast(0))
-                        curCol = startCol
-                        curRow = startRow
-                        emulator.setSelectionRect(startCol, startRow, curCol, curRow)
-                    },
-                    onDrag = { change, _ ->
-                        change.consume()
-                        curCol = (change.position.x / cellWidth).toInt().coerceIn(0, (cols - 1).coerceAtLeast(0))
-                        curRow = (change.position.y / cellHeight).toInt().coerceIn(0, (rows - 1).coerceAtLeast(0))
-                        emulator.setSelectionRect(startCol, startRow, curCol, curRow)
-                    },
-                    onDragEnd = {
-                        val selected = emulator.getSelectedText(startCol, startRow, curCol, curRow)
-                        if (selected.isNotBlank()) {
-                            latestOnCopySelection?.invoke(selected)
+                val tracker = VelocityTracker()
+                val touchSlop = viewConfiguration.touchSlop
+                val longPressTimeoutMs = viewConfiguration.longPressTimeoutMillis
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    flingJob?.cancel()
+                    flingJob = null
+                    tracker.resetTracking()
+                    scrollAccumPx = 0f
+
+                    val pointerId = down.id
+                    var lastPos = down.position
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var gestureMode = 0 // 0=undecided, 1=vertical scroll, 2=long-press selection
+
+                    val earlyDecision = withTimeoutOrNull(longPressTimeoutMs) {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: return@withTimeoutOrNull 0
+                            if (!change.pressed) {
+                                emulator.clearSelectionRect()
+                                latestOnTap()
+                                return@withTimeoutOrNull 0
+                            }
+                            val dx = change.position.x - lastPos.x
+                            val dy = change.position.y - lastPos.y
+                            lastPos = change.position
+                            totalDx += dx
+                            totalDy += dy
+                            if (hypot(totalDx.toDouble(), totalDy.toDouble()) > touchSlop) {
+                                change.consume()
+                                tracker.addPosition(change.uptimeMillis, change.position)
+                                applyScroll(dy)
+                                return@withTimeoutOrNull 1
+                            }
                         }
-                        emulator.clearSelectionRect()
-                    },
-                    onDragCancel = {
-                        emulator.clearSelectionRect()
-                    },
-                )
-            }
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = {
-                    emulator.clearSelectionRect()
-                    latestOnTap()
-                })
+                        @Suppress("UNREACHABLE_CODE")
+                        0
+                    }
+
+                    gestureMode = earlyDecision ?: 2
+
+                    when (gestureMode) {
+                        1 -> {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (!change.pressed) {
+                                    val velocity = tracker.calculateVelocity().y
+                                    flingJob?.cancel()
+                                    flingJob = scope.launch {
+                                        var lastValue = 0f
+                                        AnimationState(initialValue = 0f, initialVelocity = velocity)
+                                            .animateDecay(exponentialDecay(frictionMultiplier = 0.15f)) {
+                                                val frameDelta = value - lastValue
+                                                lastValue = value
+                                                if (!applyScroll(frameDelta)) cancelAnimation()
+                                            }
+                                    }
+                                    break
+                                }
+                                val dy = change.position.y - lastPos.y
+                                lastPos = change.position
+                                if (dy != 0f) {
+                                    change.consume()
+                                    tracker.addPosition(change.uptimeMillis, change.position)
+                                    applyScroll(dy)
+                                }
+                            }
+                        }
+                        2 -> {
+                            val startCol = (lastPos.x / cellWidth).toInt().coerceIn(0, (cols - 1).coerceAtLeast(0))
+                            val startRow = (lastPos.y / cellHeight).toInt().coerceIn(0, (rows - 1).coerceAtLeast(0))
+                            var curCol = startCol
+                            var curRow = startRow
+                            emulator.setSelectionRect(startCol, startRow, curCol, curRow)
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (!change.pressed) {
+                                        val selected = emulator.getSelectedText(startCol, startRow, curCol, curRow)
+                                        if (selected.isNotBlank()) {
+                                            latestOnCopySelection?.invoke(selected)
+                                        }
+                                        break
+                                    }
+                                    change.consume()
+                                    curCol = (change.position.x / cellWidth).toInt().coerceIn(0, (cols - 1).coerceAtLeast(0))
+                                    curRow = (change.position.y / cellHeight).toInt().coerceIn(0, (rows - 1).coerceAtLeast(0))
+                                    emulator.setSelectionRect(startCol, startRow, curCol, curRow)
+                                }
+                            } finally {
+                                emulator.clearSelectionRect()
+                            }
+                        }
+                    }
+                }
             },
     ) {
-        @Suppress("UNUSED_EXPRESSION") version
+        // Read emulator.version inside draw scope so terminal output invalidates draw only (#70 P1 #10).
+        @Suppress("UNUSED_EXPRESSION") emulator.version.value
 
         val lines = emulator.visibleLines()
         val defaultBgArgb = TerminalPalette.defaultBackground.toArgb()

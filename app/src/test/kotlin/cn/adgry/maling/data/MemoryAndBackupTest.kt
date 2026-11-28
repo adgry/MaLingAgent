@@ -1,18 +1,23 @@
 package cn.adgry.maling.data
 
 import cn.adgry.maling.provider.McpClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.Proxy
 import java.nio.file.Files
 import java.util.zip.ZipEntry
@@ -388,6 +393,124 @@ class MemoryAndBackupTest {
     }
 
     @Test
+    fun backupManagerStreamingFileRoundTripAndCrossCompatibility() = runBlocking {
+        val tmp = Files.createTempDirectory("maling_bk_stream").toFile()
+        try {
+            val srcFiles = File(tmp, "src_files").apply { mkdirs() }
+            val dstPlain = File(tmp, "dst_plain").apply { mkdirs() }
+            val dstEnc = File(tmp, "dst_enc").apply { mkdirs() }
+            seedFullFilesDir(srcFiles)
+            val origSettings = sampleSettings()
+            val password = "Stream#GCM!Password99"
+
+            // 1. Streaming plain ZIP file round-trip
+            val plainFile = File(tmp, "stream_backup.zip")
+            val plainSummary = BackupManager.createBackupToFile(
+                filesDir = srcFiles,
+                settings = origSettings,
+                destFile = plainFile,
+                password = null,
+                includeSecrets = true,
+            ).getOrThrow()
+            assertTrue(plainFile.isFile && plainFile.length() == plainSummary.totalBytes)
+            assertFalse(BackupManager.isEncryptedFile(plainFile))
+            assertTrue(BackupManager.isPlainZipFile(plainFile))
+
+            var plainSettings: AppSettings? = null
+            val plainRestore = BackupManager.restoreBackupFromFile(
+                filesDir = dstPlain,
+                archiveFile = plainFile,
+                password = null,
+                onRestoreSettings = { plainSettings = it },
+            ).getOrThrow()
+            assertEquals(origSettings, plainSettings)
+            assertEquals(1, plainRestore.sessionsCount)
+            assertEquals("喜欢简洁回复，用 Kotlin 17。", File(dstPlain, "memory/user_pref.md").readText(Charsets.UTF_8))
+
+            // 2. Streaming AES-256-GCM MLBK1 file round-trip + cross-compatibility with decrypt(ByteArray)
+            val encFile = File(tmp, "stream_backup.mlbak")
+            val encSummary = BackupManager.createBackupToFile(
+                filesDir = srcFiles,
+                settings = origSettings,
+                destFile = encFile,
+                password = password,
+                includeSecrets = true,
+            ).getOrThrow()
+            assertTrue(encSummary.encrypted)
+            assertTrue(BackupManager.isEncryptedFile(encFile))
+            assertFalse(BackupManager.isPlainZipFile(encFile))
+            assertEquals(encFile.length(), encSummary.totalBytes)
+
+            // Stream-encrypted file MUST be byte-format compatible with in-memory decrypt()
+            val decryptedPlainBytes = BackupManager.decrypt(encFile.readBytes(), password).getOrThrow()
+            assertTrue(BackupManager.isPlainZip(decryptedPlainBytes))
+
+            // Wrong password on streaming restore must fail cleanly & leave zero temp files
+            val wrongRes = BackupManager.restoreBackupFromFile(dstEnc, encFile, password = "nope")
+            assertTrue(wrongRes.isFailure)
+            assertTrue(wrongRes.exceptionOrNull()?.message?.contains("密码错误") == true)
+            assertEquals(0, (dstEnc.listFiles { f -> f.name.startsWith(".backup_") } ?: emptyArray()).size)
+
+            // Correct password streaming restore succeeds cleanly
+            var encSettings: AppSettings? = null
+            val encRestore = BackupManager.restoreBackupFromFile(
+                filesDir = dstEnc,
+                archiveFile = encFile,
+                password = password,
+                onRestoreSettings = { encSettings = it },
+            ).getOrThrow()
+            assertTrue(encRestore.encrypted)
+            assertEquals(origSettings, encSettings)
+            assertEquals("喜欢简洁回复，用 Kotlin 17。", File(dstEnc, "memory/user_pref.md").readText(Charsets.UTF_8))
+            assertEquals(0, (dstEnc.listFiles { f -> f.name.startsWith(".backup_") } ?: emptyArray()).size)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun backupManagerRollsBackLiveDirsAtomicallyWhenSettingsWriteFails() = runBlocking {
+        val tmp = Files.createTempDirectory("maling_bk_rollback").toFile()
+        try {
+            val srcFiles = File(tmp, "src_files").apply { mkdirs() }
+            val liveFiles = File(tmp, "live_files").apply { mkdirs() }
+            seedFullFilesDir(srcFiles)
+
+            // Live device has its own existing memory + sessions, and NO plugins directory yet
+            File(liveFiles, "memory").apply { mkdirs() }
+                .also { File(it, "live_only.md").writeText("original-live-memory", Charsets.UTF_8) }
+            File(liveFiles, "sessions").apply { mkdirs() }
+                .also { File(it, "live_s1.json").writeText("""{"id":"live_s1"}""", Charsets.UTF_8) }
+
+            val archiveFile = File(tmp, "bk.mlbak")
+            BackupManager.createBackupToFile(
+                filesDir = srcFiles,
+                settings = sampleSettings(),
+                destFile = archiveFile,
+                password = "rollback-test-password",
+            ).getOrThrow()
+
+            // Simulate failure in onRestoreSettings AFTER all directories have been swapped
+            val res = BackupManager.restoreBackupFromFile(
+                filesDir = liveFiles,
+                archiveFile = archiveFile,
+                password = "rollback-test-password",
+                onRestoreSettings = { throw IOException("Simulated DataStore write failure") },
+            )
+
+            assertTrue("Restore must fail when settings callback throws", res.isFailure)
+            assertEquals("original-live-memory", File(liveFiles, "memory/live_only.md").readText(Charsets.UTF_8))
+            assertFalse("Restored memory must be rolled back", File(liveFiles, "memory/user_pref.md").exists())
+            assertEquals("""{"id":"live_s1"}""", File(liveFiles, "sessions/live_s1.json").readText(Charsets.UTF_8))
+            assertFalse("Restored session must be rolled back", File(liveFiles, "sessions/s1.json").exists())
+            assertFalse("Directory absent before restore must be removed on rollback", File(liveFiles, "plugins").exists())
+            assertEquals(0, (liveFiles.listFiles { f -> f.name.startsWith(".backup_") } ?: emptyArray()).size)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
     fun backupManagerIncludeSecretsFalseStripsCredentialsWhileKeepingConfig() = runBlocking {
         val tmp = Files.createTempDirectory("maling_bk_nosecret").toFile()
         try {
@@ -506,7 +629,7 @@ class MemoryAndBackupTest {
         }
     }
 
-    // ============ A2: WebDavClient XML Parsing, URL Normalization, Proxy & Config ============
+    // ============ A2: WebDavClient XML Parsing, URL Normalization, Proxy & Shared Pool ============
 
     @Test
     fun webDavClientValidatesAndNormalizesUrlsAndPaths() {
@@ -630,7 +753,7 @@ class MemoryAndBackupTest {
     }
 
     @Test
-    fun webDavClientPersistsConfigAndAppliesProxyAndSslRedirectGuard() {
+    fun webDavClientPersistsConfigSharesClientPoolsAndRethrowsCancellation() = runBlocking {
         val tmp = Files.createTempDirectory("maling_dav_cfg").toFile()
         try {
             val defaultCfg = WebDavClient.loadConfig(tmp)
@@ -648,11 +771,32 @@ class MemoryAndBackupTest {
             assertTrue(WebDavClient.clearConfig(tmp))
             assertEquals(WebDavConfig(), WebDavClient.loadConfig(tmp))
 
-            // OkHttp client config verification
-            val proxied = WebDavClient.buildClient("http://127.0.0.1:7890")
-            assertFalse("WebDAV client must block HTTPS->HTTP SSL redirects", proxied.followSslRedirects)
-            assertEquals(Proxy.Type.HTTP, proxied.proxy?.type())
-            assertNotEquals(Proxy.NO_PROXY, proxied.proxy)
+            // Shared baseClient pool + dispatcher verification (no leaked pools per call)
+            val direct1 = WebDavClient.buildClient("")
+            val direct2 = WebDavClient.buildClient(null)
+            val proxiedHttp = WebDavClient.buildClient("http://127.0.0.1:7890")
+            val proxiedSocks = WebDavClient.buildClient("socks5://127.0.0.1:1080")
+
+            assertSame("Direct calls must reuse the singleton baseClient", direct1, direct2)
+            assertSame("Proxied client must share baseClient ConnectionPool", direct1.connectionPool, proxiedHttp.connectionPool)
+            assertSame("Proxied client must share baseClient Dispatcher", direct1.dispatcher, proxiedHttp.dispatcher)
+            assertSame("SOCKS client must share baseClient ConnectionPool", direct1.connectionPool, proxiedSocks.connectionPool)
+            assertFalse("WebDAV client must block HTTPS->HTTP SSL redirects", proxiedHttp.followSslRedirects)
+            assertEquals(Proxy.Type.HTTP, proxiedHttp.proxy?.type())
+            assertEquals(Proxy.Type.SOCKS, proxiedSocks.proxy?.type())
+            assertNotEquals(Proxy.NO_PROXY, proxiedHttp.proxy)
+
+            // CancellationException must be rethrown rather than swallowed into Result.failure
+            val cancelledJob = Job().apply { cancel() }
+            var caughtCancel = false
+            try {
+                withContext(cancelledJob) {
+                    WebDavClient.testConnection(savedCfg)
+                }
+            } catch (_: CancellationException) {
+                caughtCancel = true
+            }
+            assertTrue("WebDavClient must rethrow CancellationException", caughtCancel)
         } finally {
             tmp.deleteRecursively()
         }

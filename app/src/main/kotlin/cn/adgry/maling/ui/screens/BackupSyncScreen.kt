@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -56,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -72,22 +74,28 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.BackupManager
+import cn.adgry.maling.data.BackupSummary
 import cn.adgry.maling.data.RemoteBackupItem
 import cn.adgry.maling.data.RestoreResult
 import cn.adgry.maling.data.WebDavClient
 import cn.adgry.maling.data.WebDavConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 private class PendingRestorePayload(
     val sourceLabel: String,
-    val bytes: ByteArray,
+    val archiveFile: File,
     val encrypted: Boolean,
 )
 
@@ -97,9 +105,8 @@ fun BackupSyncScreen(
     vm: AppViewModel,
     onBack: () -> Unit,
 ) {
-    BackHandler(onBack = onBack)
-
     val ctx = LocalContext.current
+    val appCtx = ctx.applicationContext
     val scope = rememberCoroutineScope()
     val settings by vm.settings.collectAsState(initial = AppSettings())
 
@@ -124,9 +131,50 @@ fun BackupSyncScreen(
     var pendingRestore by remember { mutableStateOf<PendingRestorePayload?>(null) }
     var restorePasswordInput by remember { mutableStateOf("") }
     var restorePasswordVisible by remember { mutableStateOf(false) }
+    var restoreDialogError by remember { mutableStateOf<String?>(null) }
+
+    val isAlive = remember { AtomicBoolean(true) }
+    val restoreInFlight = remember { AtomicBoolean(false) }
+    val isBusy = busyMessage != null
+
+    fun discardPendingRestore() {
+        val stale = pendingRestore
+        pendingRestore = null
+        restorePasswordInput = ""
+        restoreDialogError = null
+        if (stale != null && !restoreInFlight.get()) {
+            vm.viewModelScope.launch(Dispatchers.IO) {
+                runCatching { stale.archiveFile.delete() }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            isAlive.set(false)
+            if (!restoreInFlight.get()) {
+                val staleFile = pendingRestore?.archiveFile
+                if (staleFile != null) {
+                    vm.viewModelScope.launch(Dispatchers.IO) {
+                        runCatching { staleFile.delete() }
+                    }
+                }
+            }
+        }
+    }
+
+    fun handleBackPress() {
+        if (isBusy) {
+            vm.toast.value = "操作进行中，请稍候"
+        } else {
+            onBack()
+        }
+    }
+
+    BackHandler(enabled = true) { handleBackPress() }
 
     LaunchedEffect(Unit) {
-        val loaded = withContext(Dispatchers.IO) { WebDavClient.loadConfig(ctx) }
+        val loaded = withContext(Dispatchers.IO) { WebDavClient.loadConfig(appCtx) }
         davUrl = loaded.url
         davUser = loaded.username
         davPass = loaded.password
@@ -151,38 +199,59 @@ fun BackupSyncScreen(
         }
     }
 
+    /** 在 vm.viewModelScope 上执行完整恢复与 reloadAllData，即使页面重建/退出也不会打断内存同步 */
     fun executeRestore(payload: PendingRestorePayload, password: String?) {
-        busyMessage = "正在校验并原子恢复数据…"
+        if (!restoreInFlight.compareAndSet(false, true)) return
+        busyMessage = "正在停止当前任务并恢复备份…"
+        restoreDialogError = null
         statusBanner = null
-        scope.launch {
-            if (vm.isRunning.value) {
-                vm.stop()
+        vm.viewModelScope.launch {
+            var restoreSucceeded = false
+            try {
+                vm.stopAndJoin()
+                if (isAlive.get()) {
+                    busyMessage = "正在校验并原子恢复数据…"
+                }
+                val result = withContext(Dispatchers.IO) {
+                    BackupManager.restoreBackupFromFileToApp(
+                        context = appCtx,
+                        settingsRepo = vm.settingsRepo,
+                        archiveFile = payload.archiveFile,
+                        password = password,
+                    )
+                }
+                if (result.isSuccess) {
+                    restoreSucceeded = true
+                    vm.reloadAllData()
+                    val summaryMsg = formatRestoreMessage(result.getOrThrow())
+                    vm.toast.value = "备份恢复完成"
+                    if (isAlive.get()) {
+                        pendingRestore = null
+                        restorePasswordInput = ""
+                        restoreDialogError = null
+                        statusBanner = false to summaryMsg
+                    }
+                } else {
+                    val errMsg = result.exceptionOrNull()?.message ?: "恢复失败"
+                    vm.toast.value = errMsg
+                    if (isAlive.get()) {
+                        restoreDialogError = errMsg
+                        statusBanner = true to errMsg
+                    }
+                }
+            } finally {
+                restoreInFlight.set(false)
+                if (restoreSucceeded || !isAlive.get()) {
+                    withContext(NonCancellable + Dispatchers.IO) { runCatching { payload.archiveFile.delete() } }
+                }
+                if (isAlive.get()) {
+                    busyMessage = null
+                }
             }
-            val result = withContext(Dispatchers.IO) {
-                BackupManager.restoreBackupToApp(
-                    context = ctx,
-                    settingsRepo = vm.settingsRepo,
-                    archiveBytes = payload.bytes,
-                    password = password,
-                )
-            }
-            if (result.isSuccess) {
-                vm.reloadAllData()
-                val summaryMsg = formatRestoreMessage(result.getOrThrow())
-                pendingRestore = null
-                restorePasswordInput = ""
-                statusBanner = false to summaryMsg
-                vm.toast.value = "备份恢复完成"
-            } else {
-                val errMsg = result.exceptionOrNull()?.message ?: "恢复失败"
-                statusBanner = true to errMsg
-                vm.toast.value = errMsg
-            }
-            busyMessage = null
         }
     }
 
-    // SAF 导出本地备份
+    // SAF 流式导出本地备份（经临时文件流式写盘再流式写入 SAF，避免 OOM 堆峰值）
     val exportBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
@@ -190,18 +259,28 @@ fun BackupSyncScreen(
         busyMessage = "正在打包并导出本地备份…"
         statusBanner = null
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                BackupManager.createBackupFromApp(
-                    context = ctx,
-                    settingsRepo = vm.settingsRepo,
-                    password = localPassword.ifEmpty { null },
-                    includeSecrets = includeSecrets,
-                ).mapCatching { archive ->
+            val res: Result<BackupSummary> = withContext(Dispatchers.IO) {
+                val tmpOut = File(appCtx.cacheDir, "bk_export_${UUID.randomUUID().toString().take(8)}.tmp")
+                try {
+                    val summary = BackupManager.createBackupToFileFromApp(
+                        context = appCtx,
+                        settingsRepo = vm.settingsRepo,
+                        destFile = tmpOut,
+                        password = localPassword.ifEmpty { null },
+                        includeSecrets = includeSecrets,
+                    ).getOrElse { return@withContext Result.failure<BackupSummary>(it) }
                     ctx.contentResolver.openOutputStream(uri)?.use { os ->
-                        os.write(archive.bytes)
+                        tmpOut.inputStream().buffered(16 * 1024).use { ins ->
+                            ins.copyTo(os, bufferSize = 16 * 1024)
+                        }
                         os.flush()
                     } ?: error("无法写入目标文件")
-                    archive.summary
+                    Result.success(summary)
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    Result.failure(e)
+                } finally {
+                    runCatching { tmpOut.delete() }
                 }
             }
             busyMessage = null
@@ -222,7 +301,7 @@ fun BackupSyncScreen(
         }
     }
 
-    // SAF 导入本地备份
+    // SAF 流式导入本地备份到临时文件（零整包 ByteArray 堆峰值）
     val importBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -231,23 +310,32 @@ fun BackupSyncScreen(
         statusBanner = null
         scope.launch {
             val readRes = withContext(Dispatchers.IO) {
-                readUriBytesCapped(ctx, uri, BackupManager.MAX_ENCRYPTED_BYTES)
+                val dest = File(appCtx.cacheDir, "bk_import_${UUID.randomUUID().toString().take(8)}.tmp")
+                copyUriToFileCapped(ctx, uri, dest, BackupManager.MAX_ENCRYPTED_BYTES)
             }
             busyMessage = null
             readRes.fold(
-                onSuccess = { bytes ->
-                    val enc = BackupManager.isEncrypted(bytes)
-                    val zip = BackupManager.isPlainZip(bytes)
+                onSuccess = { tmpFile ->
+                    val (enc, zip, sizeBytes) = withContext(Dispatchers.IO) {
+                        Triple(
+                            BackupManager.isEncryptedFile(tmpFile),
+                            BackupManager.isPlainZipFile(tmpFile),
+                            tmpFile.length(),
+                        )
+                    }
                     if (!enc && !zip) {
+                        withContext(Dispatchers.IO) { runCatching { tmpFile.delete() } }
                         val msg = "无效的备份文件（仅支持 .mlbak 或 .zip 备份）"
                         statusBanner = true to msg
                         vm.toast.value = msg
                     } else {
+                        discardPendingRestore()
                         restorePasswordInput = if (enc) localPassword else ""
                         restorePasswordVisible = false
+                        restoreDialogError = null
                         pendingRestore = PendingRestorePayload(
-                            sourceLabel = "本地备份（${formatBackupBytes(bytes.size.toLong())}）",
-                            bytes = bytes,
+                            sourceLabel = "本地备份（${formatBackupBytes(sizeBytes)}）",
+                            archiveFile = tmpFile,
                             encrypted = enc,
                         )
                     }
@@ -261,7 +349,6 @@ fun BackupSyncScreen(
         }
     }
 
-    val isBusy = busyMessage != null
     val davUrlErr = if (davUrl.isNotBlank()) WebDavClient.validateUrl(davUrl) else null
     val davInsecureHttp = davUrl.isNotBlank() && davUrlErr == null && WebDavClient.isInsecureHttp(davUrl)
     val davReady = davUrl.isNotBlank() && davUrlErr == null
@@ -274,7 +361,7 @@ fun BackupSyncScreen(
             TopAppBar(
                 title = { Text("备份与云同步") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = { handleBackPress() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
@@ -566,7 +653,7 @@ fun BackupSyncScreen(
                                 onClick = {
                                     val cfg = currentDavConfig()
                                     scope.launch {
-                                        val res = withContext(Dispatchers.IO) { WebDavClient.saveConfig(ctx, cfg) }
+                                        val res = withContext(Dispatchers.IO) { WebDavClient.saveConfig(appCtx, cfg) }
                                         vm.toast.value = if (res.isSuccess) "WebDAV 配置已保存" else "保存失败：${res.exceptionOrNull()?.message}"
                                     }
                                 },
@@ -583,7 +670,7 @@ fun BackupSyncScreen(
                                     busyMessage = "正在测试 WebDAV 连接…"
                                     statusBanner = null
                                     scope.launch {
-                                        withContext(Dispatchers.IO) { WebDavClient.saveConfig(ctx, cfg) }
+                                        withContext(Dispatchers.IO) { WebDavClient.saveConfig(appCtx, cfg) }
                                         val res = WebDavClient.testConnection(cfg, settings.globalProxyUrl)
                                         busyMessage = null
                                         res.fold(
@@ -619,47 +706,55 @@ fun BackupSyncScreen(
                                     busyMessage = "正在打包并上传至 WebDAV…"
                                     statusBanner = null
                                     scope.launch {
-                                        withContext(Dispatchers.IO) { WebDavClient.saveConfig(ctx, cfg) }
-                                        val packRes = withContext(Dispatchers.IO) {
-                                            BackupManager.createBackupFromApp(
-                                                context = ctx,
-                                                settingsRepo = vm.settingsRepo,
-                                                password = pwd,
-                                                includeSecrets = includeSecrets,
-                                            )
-                                        }
-                                        val archive = packRes.getOrElse { e ->
-                                            busyMessage = null
-                                            val msg = "打包失败：${e.message ?: "未知错误"}"
-                                            statusBanner = true to msg
-                                            vm.toast.value = msg
-                                            return@launch
-                                        }
-                                        val fileName = BackupManager.defaultBackupFileName(
-                                            encrypted = archive.summary.encrypted,
-                                            nowMs = archive.summary.createdAt,
+                                        val tmpUpload = File(
+                                            appCtx.cacheDir,
+                                            "bk_upload_${UUID.randomUUID().toString().take(8)}.tmp",
                                         )
-                                        val upRes = WebDavClient.uploadBytes(
-                                            config = cfg,
-                                            remoteFileName = fileName,
-                                            bytes = archive.bytes,
-                                            proxyUrl = settings.globalProxyUrl,
-                                        )
-                                        if (upRes.isSuccess) {
-                                            val listRes = WebDavClient.listBackups(cfg, settings.globalProxyUrl)
-                                            if (listRes.isSuccess) {
-                                                remoteBackups = listRes.getOrDefault(emptyList())
-                                                remoteListLoaded = true
+                                        try {
+                                            withContext(Dispatchers.IO) { WebDavClient.saveConfig(appCtx, cfg) }
+                                            val packRes = withContext(Dispatchers.IO) {
+                                                BackupManager.createBackupToFileFromApp(
+                                                    context = appCtx,
+                                                    settingsRepo = vm.settingsRepo,
+                                                    destFile = tmpUpload,
+                                                    password = pwd,
+                                                    includeSecrets = includeSecrets,
+                                                )
                                             }
-                                            val msg = "已上传至云端：$fileName（${formatBackupBytes(archive.summary.totalBytes)}）"
-                                            statusBanner = false to msg
-                                            vm.toast.value = "云端备份上传成功"
-                                        } else {
-                                            val msg = upRes.exceptionOrNull()?.message ?: "上传失败"
-                                            statusBanner = true to msg
-                                            vm.toast.value = msg
+                                            val summary = packRes.getOrElse { e ->
+                                                val msg = "打包失败：${e.message ?: "未知错误"}"
+                                                statusBanner = true to msg
+                                                vm.toast.value = msg
+                                                return@launch
+                                            }
+                                            val fileName = BackupManager.defaultBackupFileName(
+                                                encrypted = summary.encrypted,
+                                                nowMs = summary.createdAt,
+                                            )
+                                            val upRes = WebDavClient.uploadFile(
+                                                config = cfg,
+                                                remoteFileName = fileName,
+                                                file = tmpUpload,
+                                                proxyUrl = settings.globalProxyUrl,
+                                            )
+                                            if (upRes.isSuccess) {
+                                                val listRes = WebDavClient.listBackups(cfg, settings.globalProxyUrl)
+                                                if (listRes.isSuccess) {
+                                                    remoteBackups = listRes.getOrDefault(emptyList())
+                                                    remoteListLoaded = true
+                                                }
+                                                val msg = "已上传至云端：$fileName（${formatBackupBytes(summary.totalBytes)}）"
+                                                statusBanner = false to msg
+                                                vm.toast.value = "云端备份上传成功"
+                                            } else {
+                                                val msg = upRes.exceptionOrNull()?.message ?: "上传失败"
+                                                statusBanner = true to msg
+                                                vm.toast.value = msg
+                                            }
+                                        } finally {
+                                            withContext(NonCancellable + Dispatchers.IO) { runCatching { tmpUpload.delete() } }
+                                            busyMessage = null
                                         }
-                                        busyMessage = null
                                     }
                                 },
                                 modifier = Modifier.weight(1f),
@@ -675,7 +770,7 @@ fun BackupSyncScreen(
                                     busyMessage = "正在拉取云端备份列表…"
                                     statusBanner = null
                                     scope.launch {
-                                        withContext(Dispatchers.IO) { WebDavClient.saveConfig(ctx, cfg) }
+                                        withContext(Dispatchers.IO) { WebDavClient.saveConfig(appCtx, cfg) }
                                         val res = WebDavClient.listBackups(cfg, settings.globalProxyUrl)
                                         busyMessage = null
                                         res.fold(
@@ -729,26 +824,39 @@ fun BackupSyncScreen(
                                                 busyMessage = "正在下载 ${item.name}…"
                                                 statusBanner = null
                                                 scope.launch {
-                                                    val dlRes = WebDavClient.downloadBytes(
+                                                    val dest = File(
+                                                        appCtx.cacheDir,
+                                                        "bk_dl_${UUID.randomUUID().toString().take(8)}.tmp",
+                                                    )
+                                                    val dlRes = WebDavClient.downloadToFile(
                                                         config = cfg,
                                                         remoteFileName = item.name,
+                                                        destFile = dest,
                                                         proxyUrl = settings.globalProxyUrl,
                                                     )
                                                     busyMessage = null
                                                     dlRes.fold(
-                                                        onSuccess = { bytes ->
-                                                            val enc = BackupManager.isEncrypted(bytes)
-                                                            val zip = BackupManager.isPlainZip(bytes)
+                                                        onSuccess = { tmpFile ->
+                                                            val (enc, zip, sizeBytes) = withContext(Dispatchers.IO) {
+                                                                Triple(
+                                                                    BackupManager.isEncryptedFile(tmpFile),
+                                                                    BackupManager.isPlainZipFile(tmpFile),
+                                                                    tmpFile.length(),
+                                                                )
+                                                            }
                                                             if (!enc && !zip) {
+                                                                withContext(Dispatchers.IO) { runCatching { tmpFile.delete() } }
                                                                 val msg = "云端文件不是有效的码灵助手备份：${item.name}"
                                                                 statusBanner = true to msg
                                                                 vm.toast.value = msg
                                                             } else {
+                                                                discardPendingRestore()
                                                                 restorePasswordInput = if (enc) localPassword else ""
                                                                 restorePasswordVisible = false
+                                                                restoreDialogError = null
                                                                 pendingRestore = PendingRestorePayload(
-                                                                    sourceLabel = "云端备份 ${item.name}（${formatBackupBytes(bytes.size.toLong())}）",
-                                                                    bytes = bytes,
+                                                                    sourceLabel = "云端备份 ${item.name}（${formatBackupBytes(sizeBytes)}）",
+                                                                    archiveFile = tmpFile,
                                                                     encrypted = enc,
                                                                 )
                                                             }
@@ -775,13 +883,19 @@ fun BackupSyncScreen(
         }
     }
 
-    // 导入 / 下载恢复确认对话框（加密备份自动要求输入解密密码）
+    // 导入 / 下载恢复确认对话框（内置进度条与错误提示，且恢复期间禁用关闭）
     pendingRestore?.let { payload ->
         AlertDialog(
-            onDismissRequest = { if (!isBusy) pendingRestore = null },
+            onDismissRequest = { if (!isBusy) discardPendingRestore() },
             title = { Text(if (payload.encrypted) "解密并恢复备份" else "确认恢复备份") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .imePadding(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
                         text = "来源：${payload.sourceLabel}",
                         style = MaterialTheme.typography.bodySmall,
@@ -795,13 +909,21 @@ fun BackupSyncScreen(
                     if (payload.encrypted) {
                         OutlinedTextField(
                             value = restorePasswordInput,
-                            onValueChange = { restorePasswordInput = it },
+                            onValueChange = {
+                                restorePasswordInput = it
+                                if (restoreDialogError != null) restoreDialogError = null
+                            },
+                            enabled = !isBusy,
                             label = { Text("解密密码") },
                             placeholder = { Text("请输入打包时设置的加密密码") },
                             singleLine = true,
+                            isError = restoreDialogError != null,
                             visualTransformation = if (restorePasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                             trailingIcon = {
-                                IconButton(onClick = { restorePasswordVisible = !restorePasswordVisible }) {
+                                IconButton(
+                                    enabled = !isBusy,
+                                    onClick = { restorePasswordVisible = !restorePasswordVisible },
+                                ) {
                                     Icon(
                                         if (restorePasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
                                         contentDescription = if (restorePasswordVisible) "隐藏密码" else "显示密码",
@@ -811,6 +933,41 @@ fun BackupSyncScreen(
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
                         )
+                    }
+                    if (isBusy) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text(
+                                text = busyMessage.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    restoreDialogError?.let { errText ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = errText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                            }
+                        }
                     }
                 }
             },
@@ -826,11 +983,11 @@ fun BackupSyncScreen(
                 ) {
                     Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("确认恢复")
+                    Text(if (isBusy) "恢复中…" else "确认恢复")
                 }
             },
             dismissButton = {
-                TextButton(enabled = !isBusy, onClick = { pendingRestore = null }) { Text("取消") }
+                TextButton(enabled = !isBusy, onClick = { discardPendingRestore() }) { Text("取消") }
             },
         )
     }
@@ -838,7 +995,7 @@ fun BackupSyncScreen(
     // 删除云端备份确认对话框
     deletingRemoteItem?.let { item ->
         AlertDialog(
-            onDismissRequest = { deletingRemoteItem = null },
+            onDismissRequest = { if (!isBusy) deletingRemoteItem = null },
             title = { Text("删除云端备份") },
             text = { Text("确定从 WebDAV 服务器删除「${item.name}」吗？此操作不可撤销。") },
             confirmButton = {
@@ -866,7 +1023,7 @@ fun BackupSyncScreen(
                 ) { Text("删除") }
             },
             dismissButton = {
-                TextButton(onClick = { deletingRemoteItem = null }) { Text("取消") }
+                TextButton(enabled = !isBusy, onClick = { deletingRemoteItem = null }) { Text("取消") }
             },
         )
     }
@@ -967,22 +1124,29 @@ private fun RemoteBackupRow(
     }
 }
 
-private fun readUriBytesCapped(context: Context, uri: Uri, maxBytes: Long): Result<ByteArray> = runCatching {
+private fun copyUriToFileCapped(context: Context, uri: Uri, destFile: File, maxBytes: Long): Result<File> = try {
+    destFile.parentFile?.mkdirs()
     context.contentResolver.openInputStream(uri)?.use { ins ->
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(16 * 1024)
-        var total = 0L
-        while (true) {
-            val n = ins.read(buf)
-            if (n < 0) break
-            total += n
-            if (total > maxBytes) {
-                throw SecurityException("所选备份文件超过安全限制（最大 ${maxBytes / (1024 * 1024)}MB）")
+        destFile.outputStream().buffered(16 * 1024).use { out ->
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val n = ins.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw SecurityException("所选备份文件超过安全限制（最大 ${maxBytes / (1024 * 1024)}MB）")
+                }
+                out.write(buf, 0, n)
             }
-            out.write(buf, 0, n)
+            out.flush()
         }
-        out.toByteArray()
     } ?: error("无法打开所选文件")
+    Result.success(destFile)
+} catch (e: Throwable) {
+    runCatching { destFile.delete() }
+    if (e is CancellationException) throw e
+    Result.failure(e)
 }
 
 private fun formatBackupBytes(bytes: Long): String = when {

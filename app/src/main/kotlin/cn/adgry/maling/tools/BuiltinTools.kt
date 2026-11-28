@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import cn.adgry.maling.agent.ToolDef
+import cn.adgry.maling.data.MemoryRepo
 import cn.adgry.maling.data.PluginManifest
 import cn.adgry.maling.data.PluginTool
 import cn.adgry.maling.plugin.PluginExecutor
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 /** 内置工具集 + 插件工具装配 */
@@ -27,8 +29,23 @@ object BuiltinTools {
     @Volatile
     var navigateCallback: ((String) -> Unit)? = null
 
-    private val MEMORY_KEY_REGEX = Regex("^[a-zA-Z0-9._\\u4e00-\\u9fff-]+$")
-    private const val MAX_MEMORY_KEY_LEN = 128
+    internal const val MAX_MEMORY_READ_BYTES = 256 * 1024
+
+    @Volatile
+    private var cachedMemoryRepo: MemoryRepo? = null
+
+    private fun memoryRepo(): MemoryRepo {
+        val dir = File(appContext.filesDir, "memory")
+        val existing = cachedMemoryRepo
+        if (existing != null && existing.rootDir == dir) return existing
+        return MemoryRepo(dir).also { cachedMemoryRepo = it }
+    }
+
+    /** 获取应用私有数据根目录（优先 dataDir，统一覆盖 shared_prefs/databases/cache/files） */
+    internal fun appPrivateDataDir(): File? = runCatching {
+        val ctx = appContext
+        ctx.dataDir ?: ctx.filesDir.parentFile ?: ctx.filesDir
+    }.getOrNull()
 
     private fun obj(block: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit): kotlinx.serialization.json.JsonObject = buildJsonObject(block)
 
@@ -53,30 +70,82 @@ object BuiltinTools {
         return runCatching { rawFile.canonicalPath }.getOrDefault(rawFile.absolutePath)
     }
 
-    /** 校验长期记忆键名（白名单字符、禁止路径分隔符与 ..、限制长度 <= 128） */
-    fun validateMemoryKey(rawKey: String?): Result<String> {
-        val key = rawKey?.trim() ?: return Result.failure(IllegalArgumentException("缺少 key"))
-        if (key.isEmpty()) return Result.failure(IllegalArgumentException("key 不能为空"))
-        if (key.length > MAX_MEMORY_KEY_LEN) return Result.failure(IllegalArgumentException("key 长度不能超过 $MAX_MEMORY_KEY_LEN 字符"))
-        if (key == "." || key == ".." || key.contains("..") || key.contains('/') || key.contains('\\')) {
-            return Result.failure(IllegalArgumentException("key 不能包含路径分隔符或 .."))
+    /**
+     * 统一校验工具文件路径安全性：
+     * - 相对路径严禁越出工作区
+     * - 位于应用私有 dataDir（含 shared_prefs/databases/cache/files/datastore）但不在工作区内的路径一律拒绝
+     */
+    internal fun validateAccessPath(
+        rawPath: String,
+        wsRoot: File,
+        appDataDir: File?,
+        allowEmptyAsWorkspace: Boolean = false,
+    ): Result<File> {
+        if (rawPath.contains('\u0000')) {
+            return Result.failure(IllegalArgumentException("路径包含非法空字节"))
         }
-        if (!MEMORY_KEY_REGEX.matches(key)) {
-            return Result.failure(IllegalArgumentException("key 仅允许字母、数字、中文及 . _ -"))
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) {
+            return if (allowEmptyAsWorkspace) Result.success(wsRoot.canonicalFile)
+            else Result.failure(IllegalArgumentException("路径不能为空"))
         }
-        return Result.success(key)
+        val resolved = File(resolvePath(trimmed, wsRoot))
+        val insideWs = isPathInside(resolved, wsRoot)
+        if (!trimmed.startsWith("/") && !insideWs) {
+            return Result.failure(IllegalArgumentException("相对路径禁止越出工作区"))
+        }
+        if (!insideWs && appDataDir != null && isPathInside(resolved, appDataDir)) {
+            return Result.failure(IllegalArgumentException("禁止访问应用内部私有目录，请使用工作区路径"))
+        }
+        return Result.success(resolved)
     }
 
-    /** 解析并验证长期记忆文件路径严格位于 memoryDir 内 */
-    internal fun resolveMemoryFile(memoryDir: File, rawKey: String?): Result<File> {
-        val safeKey = validateMemoryKey(rawKey).getOrElse { return Result.failure(it) }
-        val target = File(memoryDir, "$safeKey.md")
-        val dirCanon = runCatching { memoryDir.canonicalFile }.getOrDefault(memoryDir.absoluteFile)
-        val targetCanon = runCatching { target.canonicalFile }.getOrDefault(target.absoluteFile)
-        if (!isPathInside(targetCanon, dirCanon) || targetCanon == dirCanon) {
-            return Result.failure(IllegalArgumentException("记忆文件路径越界"))
+    /** 校验长期记忆键名（统一委托 MemoryRepo，禁止前导点、路径分隔符、.. 与超长键名） */
+    fun validateMemoryKey(rawKey: String?): Result<String> = MemoryRepo.validateKey(rawKey)
+
+    /** 解析并验证长期记忆文件路径严格位于 memoryDir 内（统一委托 MemoryRepo） */
+    internal fun resolveMemoryFile(memoryDir: File, rawKey: String?): Result<File> =
+        MemoryRepo(memoryDir).resolveFile(rawKey)
+
+    /** 通过 MemoryRepo 原子保存记忆 */
+    internal fun saveMemoryViaRepo(repo: MemoryRepo, rawKey: String?, value: String): String {
+        val safeKey = MemoryRepo.validateKey(rawKey).getOrElse { return "ERROR: ${it.message}" }
+        return repo.save(safeKey, value).fold(
+            onSuccess = { "已保存到记忆: ${it.key}" },
+            onFailure = { "ERROR: 保存记忆失败: ${it.message}" },
+        )
+    }
+
+    /** 通过 MemoryRepo 读取记忆（支持列出全部有效键或有界读取单条记忆，默认上限 256KB 防 OOM） */
+    internal fun readMemoryViaRepo(
+        repo: MemoryRepo,
+        rawKey: String?,
+        maxBytes: Int = MAX_MEMORY_READ_BYTES,
+    ): String {
+        if (rawKey.isNullOrBlank()) {
+            val entries = repo.list()
+            return if (entries.isEmpty()) "(记忆为空)" else entries.joinToString("\n") { it.key }
         }
-        return Result.success(targetCanon)
+        val file = repo.resolveFile(rawKey).getOrElse { return "ERROR: ${it.message}" }
+        if (!file.isFile) return "(无此记忆: ${rawKey.trim()})"
+        val limit = maxBytes.coerceAtLeast(1024)
+        if (file.length() > limit) {
+            return runCatching {
+                val baos = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                file.inputStream().use { ins ->
+                    while (total < limit) {
+                        val n = ins.read(buf, 0, minOf(buf.size, limit - total))
+                        if (n < 0) break
+                        baos.write(buf, 0, n)
+                        total += n
+                    }
+                }
+                baos.toString(Charsets.UTF_8.name()).take(8000) + "\n…（记忆超过 ${limit / 1024} KB，已截断读取）"
+            }.getOrElse { "ERROR: 读取记忆失败: ${it.message}" }
+        }
+        return repo.read(rawKey.trim())?.content?.take(8000) ?: "(无此记忆: ${rawKey.trim()})"
     }
 
     // ============ 文件读写工具 ============
@@ -92,17 +161,9 @@ object BuiltinTools {
         },
     ) { args ->
         val path = cn.adgry.maling.util.JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path 参数"
-        val wsRoot = workspaceRoot()
-        val resolved = resolvePath(path, wsRoot)
-        val resolvedFile = File(resolved)
-        val insideWs = isPathInside(resolvedFile, wsRoot)
-        if (!path.trim().startsWith("/") && !insideWs) {
-            return@ToolDef "ERROR: 相对路径禁止越出工作区"
-        }
-        if (!insideWs && isPathInside(resolvedFile, appContext.filesDir)) {
-            return@ToolDef "ERROR: 禁止读取应用内部私有配置目录，请使用工作区路径"
-        }
-        ShellAccess.readFile(resolved).take(20000)
+        val resolvedFile = validateAccessPath(path, workspaceRoot(), appPrivateDataDir())
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        ShellAccess.readFile(resolvedFile.path).take(20000)
     }
 
     val fsWrite = ToolDef(
@@ -123,13 +184,10 @@ object BuiltinTools {
         val path = cn.adgry.maling.util.JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
         val content = cn.adgry.maling.util.JsonArg.string(args, "content") ?: ""
         val wsRoot = workspaceRoot()
-        val resolved = resolvePath(path, wsRoot)
-        val resolvedFile = File(resolved)
-        val insideWs = isPathInside(resolvedFile, wsRoot)
-        if (!path.trim().startsWith("/") && !insideWs) {
-            return@ToolDef "ERROR: 相对路径禁止越出工作区"
-        }
-        if (insideWs) {
+        val resolvedFile = validateAccessPath(path, wsRoot, appPrivateDataDir())
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        val resolved = resolvedFile.path
+        if (isPathInside(resolvedFile, wsRoot)) {
             runCatching {
                 resolvedFile.parentFile?.mkdirs()
                 resolvedFile.writeText(content)
@@ -142,9 +200,6 @@ object BuiltinTools {
                 "OK（工作区: $rel）"
             }, onFailure = { "ERROR: ${it.message}" })
         } else {
-            if (isPathInside(resolvedFile, appContext.filesDir)) {
-                return@ToolDef "ERROR: 禁止写入应用内部私有目录，请改写到工作区内"
-            }
             ShellAccess.writeFile(resolved, content)
         }
     }
@@ -160,17 +215,9 @@ object BuiltinTools {
         },
     ) { args ->
         val path = cn.adgry.maling.util.JsonArg.string(args, "path") ?: ""
-        val wsRoot = workspaceRoot()
-        val resolved = resolvePath(path, wsRoot)
-        val resolvedFile = File(resolved)
-        val insideWs = isPathInside(resolvedFile, wsRoot)
-        if (path.isNotBlank() && !path.trim().startsWith("/") && !insideWs) {
-            return@ToolDef "ERROR: 相对路径禁止越出工作区"
-        }
-        if (!insideWs && isPathInside(resolvedFile, appContext.filesDir)) {
-            return@ToolDef "ERROR: 禁止列出应用内部私有目录，请使用工作区路径"
-        }
-        ShellAccess.listDir(resolved).take(8000)
+        val resolvedFile = validateAccessPath(path, workspaceRoot(), appPrivateDataDir(), allowEmptyAsWorkspace = true)
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        ShellAccess.listDir(resolvedFile.path).take(8000)
     }
 
     val fsDelete = ToolDef(
@@ -187,19 +234,12 @@ object BuiltinTools {
     ) { args ->
         val path = cn.adgry.maling.util.JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
         val wsRoot = workspaceRoot()
-        val resolved = resolvePath(path, wsRoot)
-        val resolvedFile = File(resolved)
-        val insideWs = isPathInside(resolvedFile, wsRoot)
-        if (!path.trim().startsWith("/") && !insideWs) {
-            return@ToolDef "ERROR: 相对路径禁止越出工作区"
-        }
+        val resolvedFile = validateAccessPath(path, wsRoot, appPrivateDataDir())
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
         if (resolvedFile.canonicalFile == wsRoot.canonicalFile) {
             return@ToolDef "ERROR: 禁止删除工作区目录本身"
         }
-        if (!insideWs && isPathInside(resolvedFile, appContext.filesDir)) {
-            return@ToolDef "ERROR: 禁止删除应用内部私有目录文件"
-        }
-        ShellAccess.delete(resolved)
+        ShellAccess.delete(resolvedFile.path)
     }
 
     // ============ 应用打开 / 导航 ============
@@ -372,13 +412,7 @@ object BuiltinTools {
     ) { args ->
         val rawKey = cn.adgry.maling.util.JsonArg.string(args, "key")
         val value = cn.adgry.maling.util.JsonArg.string(args, "value") ?: ""
-        val dir = File(appContext.filesDir, "memory").apply { mkdirs() }
-        val safeKey = validateMemoryKey(rawKey).getOrElse { return@ToolDef "ERROR: ${it.message}" }
-        val file = resolveMemoryFile(dir, safeKey).getOrElse { return@ToolDef "ERROR: ${it.message}" }
-        runCatching {
-            file.writeText(value)
-            "已保存到记忆: $safeKey"
-        }.getOrElse { "ERROR: 保存记忆失败: ${it.message}" }
+        saveMemoryViaRepo(memoryRepo(), rawKey, value)
     }
 
     val memoryRead = ToolDef(
@@ -391,18 +425,8 @@ object BuiltinTools {
             })
         },
     ) { args ->
-        val dir = File(appContext.filesDir, "memory")
         val key = cn.adgry.maling.util.JsonArg.string(args, "key")
-        if (key.isNullOrBlank()) {
-            dir.listFiles { f -> f.isFile && f.extension.equals("md", ignoreCase = true) }
-                ?.sortedBy { it.name }
-                ?.joinToString("\n") { it.nameWithoutExtension }
-                ?.ifBlank { "(记忆为空)" }
-                ?: "(记忆为空)"
-        } else {
-            val file = resolveMemoryFile(dir, key).getOrElse { return@ToolDef "ERROR: ${it.message}" }
-            file.takeIf { it.isFile }?.readText()?.take(8000) ?: "(无此记忆: ${key.trim()})"
-        }
+        readMemoryViaRepo(memoryRepo(), key)
     }
 
     // ============ 设备 ============

@@ -6,11 +6,17 @@ import cn.adgry.maling.data.PluginRepo
 import cn.adgry.maling.data.PluginTool
 import cn.adgry.maling.plugin.PluginExecutor
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,6 +27,8 @@ import org.junit.Test
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class JsonArgAndPluginExecutorTest {
 
@@ -207,5 +215,56 @@ class JsonArgAndPluginExecutorTest {
         postReq.body!!.writeTo(buf)
         assertEquals("""{"note":"x\"y"}""", buf.readUtf8())
         assertTrue(postReq.url.encodedPath.endsWith("/a%2Fb"))
+    }
+
+    @Test
+    fun pluginExecutorBoundsOversizedResponsesAndPropagatesCancellation() = runBlocking {
+        // Direct bounded reader check
+        val bigBody = "Z".repeat(20_000).toResponseBody("text/plain".toMediaType())
+        val (boundedText, truncated) = PluginExecutor.readBoundedBody(bigBody, maxBytes = 2048)
+        assertTrue("Expected oversized response to be flagged truncated", truncated)
+        assertEquals(2048, boundedText.length)
+
+        val releaseSlow = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/huge") { exchange ->
+            val payload = ByteArray(700 * 1024) { 'X'.code.toByte() }
+            exchange.sendResponseHeaders(200, payload.size.toLong())
+            runCatching { exchange.responseBody.use { it.write(payload) } }
+        }
+        server.createContext("/slow") { exchange ->
+            releaseSlow.await(5, TimeUnit.SECONDS)
+            runCatching {
+                val out = "ok".toByteArray()
+                exchange.sendResponseHeaders(200, out.size.toLong())
+                exchange.responseBody.use { it.write(out) }
+            }
+        }
+        server.start()
+        try {
+            val hugeUrl = "http://127.0.0.1:${server.address.port}/huge"
+            val hugeRes = PluginExecutor.executeRaw("""{"url":"$hugeUrl","method":"GET"}""")
+            assertTrue("executeRaw should return bounded content", hugeRes.length == 20000 && hugeRes.all { it == 'X' })
+
+            val slowUrl = "http://127.0.0.1:${server.address.port}/slow"
+            val t0 = System.currentTimeMillis()
+            val deferred = async(Dispatchers.IO) {
+                PluginExecutor.executeRaw("""{"url":"$slowUrl","method":"GET"}""")
+            }
+            delay(120)
+            deferred.cancel()
+            var cancelled = false
+            try {
+                deferred.await()
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            val elapsed = System.currentTimeMillis() - t0
+            assertTrue("executeRaw must rethrow CancellationException instead of returning ERROR", cancelled)
+            assertTrue("executeRaw cancellation should complete promptly (<2500ms), took ${elapsed}ms", elapsed < 2500L)
+        } finally {
+            releaseSlow.countDown()
+            server.stop(0)
+        }
     }
 }

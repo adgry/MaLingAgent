@@ -591,8 +591,12 @@ fun ToolCard(
                         fontFamily = Mono,
                     )
                     if (!expanded && argsJson.isNotBlank() && argsJson != "{}") {
+                        val argsPreview = remember(argsJson) {
+                            val collapsed = argsJson.replace(Regex("\\s+"), " ")
+                            if (collapsed.length > 48) collapsed.take(48) + "…" else collapsed
+                        }
                         Text(
-                            argsJson.replace(Regex("\\s+"), " ").let { if (it.length > 48) it.take(48) + "…" else it },
+                            argsPreview,
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = Mono,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
@@ -630,12 +634,13 @@ fun ToolCard(
                 else Icon(Icons.Filled.ExpandMore, "展开", Modifier.size(14.dp))
             }
             if (!expanded && !result.isNullOrBlank()) {
+                val previewLine = remember(result) {
+                    val head = result.lineSequence().filter { it.isNotBlank() }.take(2).toList()
+                    val first = head.firstOrNull().orEmpty()
+                    if (first.length > 56 || head.size > 1) first.take(56) + "…" else first
+                }
                 Text(
-                    run {
-                        val lines = result.lineSequence().filter { it.isNotBlank() }.toList()
-                        val first = lines.firstOrNull() ?: ""
-                        if (first.length > 56 || lines.size > 1) first.take(56) + "…" else first
-                    },
+                    previewLine,
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = Mono,
                     color = if (status == ToolStatus.ERROR) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -873,7 +878,10 @@ fun InputBar(
     ) {
         Column(Modifier.fillMaxWidth().animateContentSize()) {
             if (ctxUsedPct >= 20) {
-                val outPct = (usageOutTokens * 100 / 4000).coerceIn(0, 30)
+                val totalUsed = ctxUsedPct.coerceIn(1, 100)
+                val outPct = (usageOutTokens * 100 / 4000).coerceIn(0, (totalUsed / 2).coerceAtMost(30))
+                val inPct = (totalUsed - outPct).coerceAtLeast(1)
+                val remainPct = (100 - inPct - outPct).coerceAtLeast(0)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -885,9 +893,12 @@ fun InputBar(
                     Spacer(Modifier.width(6.dp))
                     Box(Modifier.weight(1f).height(5.dp).clip(RoundedCornerShape(3.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
                         Row(Modifier.fillMaxSize()) {
-                            Box(Modifier.weight((ctxUsedPct - outPct).coerceAtLeast(1).toFloat()).fillMaxHeight().background(MaterialTheme.colorScheme.primary))
+                            Box(Modifier.weight(inPct.toFloat()).fillMaxHeight().background(MaterialTheme.colorScheme.primary))
                             if (outPct > 0) {
-                                Box(Modifier.weight(outPct.coerceAtLeast(1).toFloat()).fillMaxHeight().background(MaterialTheme.colorScheme.tertiary))
+                                Box(Modifier.weight(outPct.toFloat()).fillMaxHeight().background(MaterialTheme.colorScheme.tertiary))
+                            }
+                            if (remainPct > 0) {
+                                Spacer(Modifier.weight(remainPct.toFloat()))
                             }
                         }
                     }

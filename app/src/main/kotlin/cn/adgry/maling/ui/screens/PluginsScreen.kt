@@ -38,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -56,6 +57,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -198,6 +200,8 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                 colors = CardDefaults.cardColors(
                                     containerColor = if (installed) MaterialTheme.colorScheme.surfaceContainerLowest
                                     else MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = if (installed) MaterialTheme.colorScheme.onSurface
+                                    else MaterialTheme.colorScheme.onSecondaryContainer,
                                 ),
                                 shape = RoundedCornerShape(16.dp),
                             ) {
@@ -339,6 +343,7 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                     onClick = { detail = p },
                                 ) {
                                     ListItem(
+                                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                         overlineContent = {
                                             Text(
                                                 "v${p.version} · ${p.author.ifBlank { "未知作者" }}",

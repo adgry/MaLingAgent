@@ -3,6 +3,7 @@ package cn.adgry.maling.provider
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.ProviderType
 import cn.adgry.maling.data.ToolCall
+import cn.adgry.maling.util.ModelPricing
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -100,6 +101,43 @@ class LlmProvidersTest {
         assertEquals(2048, (body["max_tokens"] as JsonPrimitive).intOrNull)
     }
 
+    @Test
+    fun openAiEchoesReasoningContentOnAssistantToolCallTurns() {
+        val p = ProviderConfig(
+            id = "ds",
+            type = ProviderType.OPENAI_COMPAT,
+            baseUrl = "https://api.deepseek.com/v1",
+            apiKey = "sk-ds",
+        )
+        val req = OpenAiCompatProvider.chatRequest(
+            p = p,
+            model = "deepseek-reasoner",
+            turns = listOf(
+                ChatTurn("user", "read a.txt"),
+                ChatTurn(
+                    role = "assistant",
+                    content = "",
+                    toolCalls = listOf(ToolCall("c1", "fs_read", """{"path":"a.txt"}""")),
+                    thinking = "Need to inspect a.txt first",
+                ),
+                ChatTurn("tool", "hello", toolCallId = "c1", name = "fs_read"),
+                ChatTurn(
+                    role = "assistant",
+                    content = "",
+                    toolCalls = listOf(ToolCall("c2", "fs_list", """{}""")),
+                    thinking = null,
+                ),
+            ),
+            tools = emptyList(),
+            stream = true,
+        )
+        val messages = readBodyJson(req)["messages"]!!.jsonArray
+        val asstWithThink = messages[1].jsonObject
+        assertEquals("Need to inspect a.txt first", (asstWithThink["reasoning_content"] as JsonPrimitive).contentOrNull)
+        val asstWithoutThink = messages[3].jsonObject
+        assertNull(asstWithoutThink["reasoning_content"])
+    }
+
     // ============ AnthropicProvider ============
 
     @Test
@@ -180,6 +218,23 @@ class LlmProvidersTest {
         )
         assertEquals(1, errEvents.size)
         assertTrue((errEvents.first() as StreamEvent.Error).throwable.message!!.contains("overloaded_error"))
+    }
+
+    @Test
+    fun anthropicMessageStartSumsUncachedCacheReadAndCacheCreationTokens() {
+        val events = AnthropicProvider.parseSseLine(
+            """data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":100,"cache_read_input_tokens":8000,"cache_creation_input_tokens":500,"output_tokens":1}}}""",
+        )
+        assertEquals(1, events.size)
+        val u = events.first() as StreamEvent.Usage
+        assertEquals(8600L, u.inputTokens)
+        assertEquals(0L, u.outputTokens)
+        assertEquals(8000L, u.cachedTokens)
+
+        // 与 ModelPricing 契约对齐：inputTokens 包含 cachedTokens，不发生百倍低估
+        val expectedUsd = (600 / 1_000_000.0) * 3.0 + (8000 / 1_000_000.0) * 0.30 + (200 / 1_000_000.0) * 15.0
+        val actualUsd = ModelPricing.estimateCostUsd("claude-4-sonnet", u.inputTokens, u.cachedTokens, 200L)
+        assertEquals(expectedUsd, actualUsd, 1e-9)
     }
 
     // ============ OllamaProvider ============

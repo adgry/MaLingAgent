@@ -3,6 +3,7 @@ package cn.adgry.maling.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -38,12 +39,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -98,6 +102,7 @@ import androidx.compose.material.icons.filled.Toc
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -135,6 +140,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -187,6 +193,7 @@ import cn.adgry.maling.m3l.MarkdownRendererTheme
 import cn.adgry.maling.m3l.MixedMarkdownLatex
 import cn.adgry.maling.preview.DiagramPreviewRenderer
 import cn.adgry.maling.preview.WorkspaceFileDetector
+import cn.adgry.maling.preview.WorkspaceWebInterceptor
 import cn.adgry.maling.provider.ModelKind
 import cn.adgry.maling.provider.ModelMeta
 import cn.adgry.maling.provider.ModelRegistry
@@ -221,6 +228,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -301,6 +309,8 @@ fun ChatScreen(vm: AppViewModel) {
     var attachments by remember { mutableStateOf<List<ChatAttachment>>(emptyList()) }
     var draftLoadedSessionId by remember { mutableStateOf<String?>(null) }
     var draftSessionIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var bridgeOverrideSessionId by remember { mutableStateOf<String?>(null) }
+    var bridgeOverrideSeq by remember { mutableIntStateOf(0) }
 
     var showReasoningBar by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
@@ -326,7 +336,7 @@ fun ChatScreen(vm: AppViewModel) {
     var previewDiagram by remember { mutableStateOf<Pair<String, String>?>(null) }
     var runCodeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var previewFile by remember { mutableStateOf<File?>(null) }
-    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
 
     var drawerQuery by remember { mutableStateOf("") }
     var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
@@ -335,12 +345,17 @@ fun ChatScreen(vm: AppViewModel) {
 
     val wsRoot = remember(settings.workspaceDir) { vm.workspaceRepo.root }
 
-    // 原生 TTS 朗读器（随页面销毁释放）
-    val ttsSpeaker = remember(context) { TtsSpeaker(context) }
+    // 原生 TTS 朗读器（随页面销毁释放，并透传初始化/朗读错误提示）
+    val ttsSpeaker = remember(context) {
+        TtsSpeaker(context) { err -> vm.toast.value = err }
+    }
     val speakingMsgId by ttsSpeaker.speakingMsgId.collectAsState()
     val speechRate by ttsSpeaker.speechRate.collectAsState()
     DisposableEffect(ttsSpeaker) {
         onDispose { ttsSpeaker.shutdown() }
+    }
+    LaunchedEffect(session?.id) {
+        ttsSpeaker.stop()
     }
 
     // W4-8 语义触觉反馈：事件边界触发（审批弹窗 / 轮次成功完成 / 失败错误）
@@ -372,11 +387,20 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // W4-7 每会话草稿自动加载与 400ms 防抖自动持久化
+    // W4-7 每会话草稿自动加载与 400ms 防抖自动持久化（避免覆盖正在入队的分享/发到对话负载）
     LaunchedEffect(session?.id) {
         val sid = session?.id ?: return@LaunchedEffect
+        val startSeq = bridgeOverrideSeq
+        val matchedBridge = ChatDraftBridge.pending.value != null ||
+            bridgeOverrideSessionId == sid ||
+            bridgeOverrideSessionId == "new"
         val loaded = withContext(Dispatchers.IO) { runCatching { vm.draftRepo.load(sid) }.getOrNull() }
-        if (ChatDraftBridge.pending.value == null) {
+        val bridgeIntervened = matchedBridge ||
+            bridgeOverrideSeq != startSeq ||
+            bridgeOverrideSessionId == sid ||
+            bridgeOverrideSessionId == "new" ||
+            ChatDraftBridge.pending.value != null
+        if (!bridgeIntervened) {
             input = loaded?.text.orEmpty()
             val resolvedAtt = if (loaded != null && loaded.attachedRelPaths.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
@@ -396,6 +420,13 @@ fun ChatScreen(vm: AppViewModel) {
                 emptyList()
             }
             attachments = resolvedAtt
+            if (bridgeOverrideSessionId != null) {
+                bridgeOverrideSessionId = null
+            }
+        } else if (ChatDraftBridge.pending.value == null &&
+            (bridgeOverrideSessionId == sid || bridgeOverrideSessionId == "new")
+        ) {
+            bridgeOverrideSessionId = null
         }
         draftLoadedSessionId = sid
     }
@@ -458,8 +489,8 @@ fun ChatScreen(vm: AppViewModel) {
 
     // W4-5 零权限系统相机拍照（TakePicture + FileProvider，无需 CAMERA 权限）
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { captured ->
-        val tmpPhoto = pendingCameraFile
-        pendingCameraFile = null
+        val tmpPhoto = pendingCameraPath?.let { File(it) }
+        pendingCameraPath = null
         if (captured && tmpPhoto != null && tmpPhoto.exists() && tmpPhoto.length() > 0L) {
             scope.launch {
                 val res = withContext(Dispatchers.IO) {
@@ -509,11 +540,11 @@ fun ChatScreen(vm: AppViewModel) {
                 }.getOrNull()
             }
             if (prepared != null) {
-                pendingCameraFile = prepared.first
+                pendingCameraPath = prepared.first.absolutePath
                 runCatching { cameraLauncher.launch(prepared.second) }
                     .onFailure { err ->
                         prepared.first.delete()
-                        pendingCameraFile = null
+                        pendingCameraPath = null
                         vm.toast.value = "无法启动系统相机：${err.message}"
                     }
             } else {
@@ -582,6 +613,7 @@ fun ChatScreen(vm: AppViewModel) {
         vm.send(finalPayload)
         input = ""
         attachments = emptyList()
+        bridgeOverrideSessionId = null
         val sid = session?.id
         if (sid != null) {
             scope.launch {
@@ -600,6 +632,13 @@ fun ChatScreen(vm: AppViewModel) {
     LaunchedEffect(pendingDraft?.id) {
         if (pendingDraft == null) return@LaunchedEffect
         val payload = ChatDraftBridge.consume() ?: return@LaunchedEffect
+        val hasDraftContent = payload.text.isNotBlank() ||
+            payload.fileRelPaths.isNotEmpty() ||
+            payload.externalUris.isNotEmpty()
+        if (hasDraftContent) {
+            bridgeOverrideSessionId = session?.id ?: "new"
+            bridgeOverrideSeq++
+        }
         val imported = mutableListOf<ChatAttachment>()
         var failCount = 0
 
@@ -683,6 +722,12 @@ fun ChatScreen(vm: AppViewModel) {
 
     val messages = session?.messages ?: emptyList()
     val sessionKey = session?.id ?: "new"
+    LaunchedEffect(messages, speakingMsgId) {
+        val spokenId = speakingMsgId ?: return@LaunchedEffect
+        if (messages.none { it.id == spokenId }) {
+            ttsSpeaker.stop()
+        }
+    }
     val toolResults = remember(messages) {
         messages.filter { it.role == "tool" && it.toolCallId != null }.associateBy { it.toolCallId!! }
     }
@@ -708,12 +753,12 @@ fun ChatScreen(vm: AppViewModel) {
         searchMatches.getOrNull(activeMatchIdx.coerceIn(0, searchMatches.lastIndex))
     } else null
 
-    // ============ 统一智能滚动控制器（不抢手动上滑、无多 Effect 竞态） ============
+    // ============ 统一智能滚动控制器（底部锚点判定 + 子组件隔离 IME 动画） ============
     val nearBottom by remember {
         derivedStateOf {
             val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
-            last.index >= info.totalItemsCount - 2
+            if (info.totalItemsCount <= 1 || info.visibleItemsInfo.isEmpty()) return@derivedStateOf true
+            info.visibleItemsInfo.any { it.key == "bottom-anchor" }
         }
     }
     var autoFollow by remember(sessionKey) { mutableStateOf(true) }
@@ -724,7 +769,7 @@ fun ChatScreen(vm: AppViewModel) {
             runCatching { listState.scrollToItem(saved) }
             autoFollow = saved >= (messages.lastIndex - 1).coerceAtLeast(0)
         } else if (messages.isNotEmpty()) {
-            runCatching { listState.scrollToItem(messages.lastIndex) }
+            runCatching { listState.scrollToItem(messages.size) }
             autoFollow = true
         }
     }
@@ -741,28 +786,20 @@ fun ChatScreen(vm: AppViewModel) {
             }
     }
 
-    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
     val tailTextLen = messages.lastOrNull()?.content?.length ?: 0
-    LaunchedEffect(messages.size, tailTextLen, imeBottomPx) {
+    val tailThinkingLen = messages.lastOrNull()?.thinking?.length ?: 0
+    val tailToolsCount = messages.lastOrNull()?.toolCalls?.size ?: 0
+    LaunchedEffect(messages.size, tailTextLen, tailThinkingLen, tailToolsCount) {
         if (messages.isNotEmpty() && autoFollow && !listState.isScrollInProgress) {
-            if (imeBottomPx > 0) delay(60)
-            runCatching { listState.scrollToItem(messages.lastIndex) }
+            runCatching { listState.scrollToItem(messages.size) }
         }
     }
 
-    // 实时 Agent 执行耗时计时器
-    var runningElapsedSec by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(isRunning) {
-        if (!isRunning) {
-            runningElapsedSec = 0L
-        } else {
-            val startAt = System.currentTimeMillis()
-            while (true) {
-                runningElapsedSec = (System.currentTimeMillis() - startAt) / 1000L
-                delay(1000L)
-            }
-        }
-    }
+    ImeScrollFollower(
+        listState = listState,
+        targetIndex = if (messages.isEmpty()) 0 else messages.size,
+        autoFollow = autoFollow,
+    )
 
     val activeProvider = settings.providers.find { it.id == session?.providerId && it.enabled }
         ?: settings.providers.firstOrNull { it.isDefault && it.enabled }
@@ -775,15 +812,17 @@ fun ChatScreen(vm: AppViewModel) {
     val modelLabel = curModelId.ifBlank { null }
     val modelMaxCtx = ModelRegistry.lookup(curModelId).contextLength ?: Int.MAX_VALUE
 
-    // 抽屉会话列表与 activeSession 实时同步
-    val mergedSessions = remember(sessions, session) {
+    // 抽屉会话列表仅在抽屉展开/打开动画期间计算，避免流式输出逐 token 重排全部历史会话
+    val drawerVisible = drawerState.isOpen || drawerState.targetValue == DrawerValue.Open
+    val activeDrawerMeta = session?.let { s ->
+        listOf(s.id, s.title, s.updatedAt, s.pinned, s.messages.size)
+    }
+    val drawerSections = remember(drawerVisible, sessions, activeDrawerMeta, drawerQuery) {
+        if (!drawerVisible) return@remember emptyMap<String, List<ChatSession>>()
         val active = session
-        if (active == null) sessions
+        val mergedSessions = if (active == null) sessions
         else if (sessions.any { it.id == active.id }) sessions.map { if (it.id == active.id) active else it }
         else listOf(active) + sessions
-    }
-
-    val drawerSections = remember(mergedSessions, drawerQuery) {
         val q = drawerQuery.trim()
         val filtered = if (q.isEmpty()) mergedSessions else mergedSessions.filter { s ->
             s.title.contains(q, ignoreCase = true) ||
@@ -1724,16 +1763,16 @@ fun ChatScreen(vm: AppViewModel) {
                                                         }
                                                     }
 
+                                                    val fileDetectText = if (isStreamingAssistant) null else msg.content
                                                     val assistantFiles by produceState<List<File>>(
                                                         initialValue = emptyList(),
                                                         msg.id,
-                                                        msg.content,
-                                                        isStreamingAssistant,
+                                                        fileDetectText,
                                                         wsRoot,
                                                     ) {
-                                                        value = if (!isStreamingAssistant && msg.content.isNotBlank()) {
+                                                        value = if (!fileDetectText.isNullOrBlank()) {
                                                             withContext(Dispatchers.IO) {
-                                                                WorkspaceFileDetector.detectInAssistantText(msg.content, wsRoot)
+                                                                WorkspaceFileDetector.detectInAssistantText(fileDetectText, wsRoot)
                                                             }
                                                         } else {
                                                             emptyList()
@@ -1775,12 +1814,14 @@ fun ChatScreen(vm: AppViewModel) {
                                                             onRewind = { vm.rewindTo(msg.id) },
                                                             onSpeakToggle = {
                                                                 val wasSpeaking = speakingMsgId == msg.id
-                                                                val started = ttsSpeaker.toggle(msg.id, msg.content)
-                                                                if (!wasSpeaking && !started) {
+                                                                if (!wasSpeaking && TtsSpeaker.stripForSpeech(msg.content).isBlank()) {
                                                                     vm.toast.value = "该消息无可朗读正文"
+                                                                } else {
+                                                                    ttsSpeaker.toggle(msg.id, msg.content)
                                                                 }
                                                             },
                                                             onDelete = {
+                                                                if (speakingMsgId == msg.id) ttsSpeaker.stop()
                                                                 Haptics.reject(view)
                                                                 vm.deleteMessage(msg.id)
                                                             },
@@ -1803,6 +1844,10 @@ fun ChatScreen(vm: AppViewModel) {
                                 item(key = "empty-hint") {
                                     EmptyHint(onExample = { input = it })
                                 }
+                            } else {
+                                item(key = "bottom-anchor") {
+                                    Spacer(Modifier.height(1.dp))
+                                }
                             }
                         }
                     }
@@ -1813,7 +1858,7 @@ fun ChatScreen(vm: AppViewModel) {
                             onClick = {
                                 autoFollow = true
                                 scope.launch {
-                                    runCatching { listState.animateScrollToItem(messages.lastIndex) }
+                                    runCatching { listState.animateScrollToItem(messages.size) }
                                 }
                             },
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -1910,6 +1955,13 @@ fun ChatScreen(vm: AppViewModel) {
                                     } else {
                                         OutlinedButton(
                                             onClick = triggerRetry,
+                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                            ),
+                                            border = BorderStroke(
+                                                1.dp,
+                                                MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.5f),
+                                            ),
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                             modifier = Modifier.height(32.dp),
                                         ) {
@@ -1922,6 +1974,13 @@ fun ChatScreen(vm: AppViewModel) {
                                             regenModelTargetMsgId = retryMsgId
                                             showModelPicker = true
                                         },
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                        ),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.5f),
+                                        ),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                         modifier = Modifier.height(32.dp),
                                     ) {
@@ -2033,7 +2092,7 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 实时 Agent 执行状态胶囊
+                // 实时 Agent 执行状态胶囊（独立子 Composable 承载 1s 计时器，隔离根重组）
                 if (isRunning) {
                     val lastAssistant = messages.lastOrNull { it.role == "assistant" }
                     val activeToolName = lastAssistant?.toolCalls?.lastOrNull { tc ->
@@ -2047,63 +2106,21 @@ fun ChatScreen(vm: AppViewModel) {
                         !lastAssistant?.thinking.isNullOrBlank() && lastAssistant?.content.isNullOrBlank() -> "深度思考中"
                         else -> "正在生成回复"
                     }
-                    val elapsedFormatted = String.format(Locale.US, "%d:%02d", runningElapsedSec / 60, runningElapsedSec % 60)
-
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 3.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                        ) {
-                            ClaudeSpark(sparkSize = 14.dp, animate = true)
-                            Text(
-                                statusLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                elapsedFormatted,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = Mono,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.error.copy(alpha = 0.9f),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .clickable {
-                                        Haptics.tick(view)
-                                        vm.stop()
-                                    },
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                ) {
-                                    Icon(Icons.Filled.Stop, null, Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onError)
-                                    Text("停止", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onError)
-                                }
-                            }
-                        }
-                    }
+                    AgentRunningCapsule(
+                        statusLabel = statusLabel,
+                        onStop = {
+                            Haptics.tick(view)
+                            vm.stop()
+                        },
+                    )
                 }
 
-                // 斜杠命令建议浮层
+                // 斜杠命令建议浮层（按小写名去重，防止自定义技能与内置命令同名触发 LazyColumn 重复 key 崩溃）
                 if (input.startsWith("/") && input.length <= 32 && !input.contains(" ") && !input.contains("\n")) {
                     val cmds = remember(installedSkills) {
-                        SlashCommands.definitions.map { Triple(it.name, it.desc, it.takesArg) } +
-                            installedSkills.filter { it.enabled }.map { Triple("/${it.name}", it.description, true) }
+                        (SlashCommands.definitions.map { Triple(it.name, it.desc, it.takesArg) } +
+                            installedSkills.filter { it.enabled }.map { Triple("/${it.name}", it.description, true) })
+                            .distinctBy { it.first.lowercase(Locale.ROOT) }
                     }
                     val matches = remember(cmds, input) {
                         cmds.filter { it.first.startsWith(input, ignoreCase = true) }.take(12)
@@ -2239,98 +2256,22 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 可折叠、可关闭的主界面迷你终端窗
-                var showMiniTerm by remember { mutableStateOf(false) }
-                var miniTermDismissed by remember { mutableStateOf(false) }
-                val feed by TerminalFeed.lines.collectAsState()
-                LaunchedEffect(isRunning, feed.size) {
-                    if (isRunning && feed.isNotEmpty()) miniTermDismissed = false
-                }
-                val showMiniCard = feed.isNotEmpty() && !miniTermDismissed && (isRunning || showMiniTerm)
-                if (showMiniCard) {
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 170.dp)
-                            .background(Color(0xFF0A0E14))
-                            .clickable { showMiniTerm = !showMiniTerm },
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            ClaudeSpark(sparkSize = 12.dp, animate = isRunning)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                if (showMiniTerm) "终端 ▾" else "终端 ▴",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF7EE787),
-                                fontFamily = Mono,
-                            )
-                            Spacer(Modifier.weight(1f))
-                            Text(
-                                "${feed.size} 行",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF8B949E),
-                                fontFamily = Mono,
-                            )
-                            IconButton(
-                                onClick = {
-                                    TerminalFeed.clear()
-                                    showMiniTerm = false
-                                    miniTermDismissed = true
-                                },
-                                modifier = Modifier.size(26.dp),
-                            ) {
-                                Icon(Icons.Filled.Close, "关闭终端条", Modifier.size(14.dp), tint = Color(0xFF8B949E))
-                            }
-                        }
-                        val miniState = rememberLazyListState()
-                        LaunchedEffect(feed.size, showMiniTerm) {
-                            if (showMiniTerm && feed.isNotEmpty() && !miniState.isScrollInProgress) {
-                                runCatching { miniState.scrollToItem((feed.size - 1).coerceAtLeast(0)) }
-                            }
-                        }
-                        if (showMiniTerm) {
-                            LazyColumn(
-                                state = miniState,
-                                modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 10.dp, vertical = 2.dp),
-                            ) {
-                                items(feed.size) { i ->
-                                    val line = feed[i]
-                                    Text(
-                                        line,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono),
-                                        color = when {
-                                            line.contains("] $ ") -> Color(0xFF7EE787)
-                                            line.contains("ERROR") -> Color(0xFFFF7B72)
-                                            else -> Color(0xFFC9D1D9)
-                                        },
-                                        maxLines = 3,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.fillMaxWidth().padding(vertical = 0.5.dp),
-                                    )
-                                }
-                            }
-                        } else {
-                            Text(
-                                feed.last(),
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono),
-                                color = Color(0xFF8B949E),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
-                            )
-                        }
-                    }
-                }
+                // 可折叠、可关闭的主界面迷你终端窗（独立子 Composable 订阅 TerminalFeed，隔离主树重组）
+                MiniTerminalStrip(isRunning = isRunning)
 
-                // 输入栏（含 W4-5 长粘贴转附件 chip）
-                val ctxUsedPct = remember(messages, session?.contextOverride, curModelId) {
+                // 输入栏（含 W4-5 长粘贴转附件 chip；上下文占比严格尊重 contextBoundaryMsgId）
+                val ctxUsedPct = remember(messages, session?.contextBoundaryMsgId, session?.contextOverride, curModelId) {
                     val ctxMax = (session?.contextOverride ?: 0).takeIf { it > 0 }
                         ?: ModelRegistry.lookup(curModelId).contextLength
                         ?: 128_000
-                    val est = (messages.sumOf { (it.content.length / 2.5).toLong() + it.toolCalls.size * 50 }) * 100 / ctxMax
+                    val boundaryId = session?.contextBoundaryMsgId
+                    val activeMessages = if (!boundaryId.isNullOrBlank()) {
+                        val bIdx = messages.indexOfFirst { it.id == boundaryId }
+                        if (bIdx >= 0) messages.subList(bIdx + 1, messages.size) else messages
+                    } else {
+                        messages
+                    }
+                    val est = (activeMessages.sumOf { (it.content.length / 2.5).toLong() + it.toolCalls.size * 50 }) * 100 / ctxMax
                     est.toInt().coerceIn(0, 100)
                 }
                 val isLongPaste = input.length > 2000
@@ -2819,17 +2760,18 @@ fun ChatScreen(vm: AppViewModel) {
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
+                                                val isDarkSheet = MaterialTheme.colorScheme.surface.luminance() < 0.5f
                                                 val badges = buildList {
                                                     when (ModelRegistry.kindOf(m)) {
-                                                        ModelKind.IMAGE -> add("生图" to 0xFFD93025)
-                                                        ModelKind.VIDEO -> add("视频" to 0xFFD93025)
+                                                        ModelKind.IMAGE -> add("生图" to if (isDarkSheet) 0xFFFCA5A5 else 0xFFC5221F)
+                                                        ModelKind.VIDEO -> add("视频" to if (isDarkSheet) 0xFFFCA5A5 else 0xFFC5221F)
                                                         else -> {}
                                                     }
-                                                    meta.tools?.let { if (it) add("工具调用" to 0xFF1A73E8) }
-                                                    if (meta.vision) add("视觉" to 0xFF8E24AA)
-                                                    if (meta.reasoning) add("深度思考" to 0xFFE8710A)
-                                                    meta.contextLength?.let { add("ctx ${it / 1000}k" to 0xFF5F6368) }
-                                                    if (meta === ModelMeta.UNKNOWN) add("自定义" to 0xFF5F6368)
+                                                    meta.tools?.let { if (it) add("工具调用" to if (isDarkSheet) 0xFF93C5FD else 0xFF1557B0) }
+                                                    if (meta.vision) add("视觉" to if (isDarkSheet) 0xFFD8B4FE else 0xFF7B1FA2)
+                                                    if (meta.reasoning) add("深度思考" to if (isDarkSheet) 0xFFFDBA74 else 0xFFC2410C)
+                                                    meta.contextLength?.let { add("ctx ${it / 1000}k" to if (isDarkSheet) 0xFFCBD5E1 else 0xFF475569) }
+                                                    if (meta === ModelMeta.UNKNOWN) add("自定义" to if (isDarkSheet) 0xFFCBD5E1 else 0xFF475569)
                                                 }
                                                 if (badges.isNotEmpty()) {
                                                     FlowRow(
@@ -2840,7 +2782,10 @@ fun ChatScreen(vm: AppViewModel) {
                                                         badges.forEach { (t, c) ->
                                                             Box(
                                                                 Modifier
-                                                                    .background(Color(c).copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                                                                    .background(
+                                                                        Color(c).copy(alpha = if (isDarkSheet) 0.18f else 0.12f),
+                                                                        RoundedCornerShape(4.dp),
+                                                                    )
                                                                     .padding(horizontal = 5.dp, vertical = 1.dp),
                                                             ) {
                                                                 Text(
@@ -2899,7 +2844,6 @@ fun ChatScreen(vm: AppViewModel) {
                                                             )
                                                         },
                                                         enabled = support,
-                                                        modifier = Modifier.height(26.dp),
                                                     )
                                                 }
                                             }
@@ -2918,7 +2862,14 @@ fun ChatScreen(vm: AppViewModel) {
     selectedMsg?.let { sm ->
         val hasText = sm.content.isNotBlank()
         ModalBottomSheet(onDismissRequest = { selectedMsg = null }) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+            ) {
                 Text(
                     if (sm.role == "user") "你的消息" else "AI 消息",
                     style = MaterialTheme.typography.titleMedium,
@@ -2975,8 +2926,11 @@ fun ChatScreen(vm: AppViewModel) {
                             label = if (speakingMsgId == sm.id) "停止朗读" else "语音朗读",
                         ) {
                             val wasSpeaking = speakingMsgId == sm.id
-                            val started = ttsSpeaker.toggle(sm.id, sm.content)
-                            if (!wasSpeaking && !started) vm.toast.value = "该消息无可朗读正文"
+                            if (!wasSpeaking && TtsSpeaker.stripForSpeech(sm.content).isBlank()) {
+                                vm.toast.value = "该消息无可朗读正文"
+                            } else {
+                                ttsSpeaker.toggle(sm.id, sm.content)
+                            }
                             selectedMsg = null
                         }
                     }
@@ -2995,6 +2949,7 @@ fun ChatScreen(vm: AppViewModel) {
                     enabled = !isRunning,
                     tint = MaterialTheme.colorScheme.error,
                 ) {
+                    if (speakingMsgId == sm.id) ttsSpeaker.stop()
                     Haptics.reject(view)
                     vm.deleteMessage(sm.id)
                     selectedMsg = null
@@ -3435,7 +3390,13 @@ private fun PromptTemplatesSheet(
             onDismissRequest = { editingTemplate = null },
             title = { Text(if (isCreating) "新建提示词模板" else "编辑提示词模板") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .imePadding(),
+                ) {
                     OutlinedTextField(
                         value = tTitle,
                         onValueChange = { tTitle = it },
@@ -3507,6 +3468,7 @@ private fun SessionSettingsSheet(
             Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -3682,7 +3644,7 @@ private fun CharacterSheet(
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
                 ) {
-                    items(chars, key = { "${it.name}_${it.avatar}" }) { c ->
+                    itemsIndexed(chars, key = { idx, c -> "${idx}_${c.name}" }) { _, c ->
                         val avFile by produceState<File?>(initialValue = null, c.avatar, refreshTick) {
                             value = withContext(Dispatchers.IO) { CharacterRepo.avatarFile(c) }
                         }
@@ -3839,10 +3801,30 @@ private fun HtmlPreviewDialog(
                 factory = { ctx ->
                     WebView(ctx).apply {
                         settings.javaScriptEnabled = true
+                        settings.blockNetworkLoads = true
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): WebResourceResponse? {
+                                val url = request?.url?.toString().orEmpty()
+                                return if (WorkspaceWebInterceptor.decideForOfflineOfficePreview(url) is WorkspaceWebInterceptor.InterceptDecision.PassThrough) {
+                                    null
+                                } else {
+                                    WebResourceResponse(
+                                        "text/plain",
+                                        "UTF-8",
+                                        403,
+                                        "Forbidden",
+                                        emptyMap(),
+                                        ByteArrayInputStream(ByteArray(0)),
+                                    )
+                                }
+                            }
                         }
                         tag = html
                         loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
@@ -4286,6 +4268,171 @@ private fun codeExtOf(lang: String): String = when (lang) {
 }
 
 private fun String.takeOrNull(n: Int): String? = if (isEmpty()) null else take(n)
+
+@Composable
+private fun ImeScrollFollower(
+    listState: LazyListState,
+    targetIndex: Int,
+    autoFollow: Boolean,
+) {
+    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(imeBottomPx) {
+        if (imeBottomPx > 0 && targetIndex > 0 && autoFollow && !listState.isScrollInProgress) {
+            delay(60L)
+            runCatching { listState.scrollToItem(targetIndex) }
+        }
+    }
+}
+
+@Composable
+private fun AgentRunningCapsule(
+    statusLabel: String,
+    onStop: () -> Unit,
+) {
+    var runningElapsedSec by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(Unit) {
+        val startAt = System.currentTimeMillis()
+        while (true) {
+            runningElapsedSec = (System.currentTimeMillis() - startAt) / 1000L
+            delay(1000L)
+        }
+    }
+    val elapsedFormatted = String.format(Locale.US, "%d:%02d", runningElapsedSec / 60, runningElapsedSec % 60)
+
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 3.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            ClaudeSpark(sparkSize = 14.dp, animate = true)
+            Text(
+                statusLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                elapsedFormatted,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = Mono,
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+            )
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.error.copy(alpha = 0.9f),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onStop),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Icon(Icons.Filled.Stop, null, Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onError)
+                    Text("停止", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onError)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniTerminalStrip(isRunning: Boolean) {
+    var showMiniTerm by remember { mutableStateOf(false) }
+    var miniTermDismissed by remember { mutableStateOf(false) }
+    val feed by TerminalFeed.lines.collectAsState()
+    LaunchedEffect(isRunning, feed.size) {
+        if (isRunning && feed.isNotEmpty()) miniTermDismissed = false
+    }
+    val showMiniCard = feed.isNotEmpty() && !miniTermDismissed && (isRunning || showMiniTerm)
+    if (!showMiniCard) return
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(max = 170.dp)
+            .background(Color(0xFF0A0E14))
+            .clickable { showMiniTerm = !showMiniTerm },
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ClaudeSpark(sparkSize = 12.dp, animate = isRunning)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (showMiniTerm) "终端 ▾" else "终端 ▴",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF7EE787),
+                fontFamily = Mono,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                "${feed.size} 行",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF8B949E),
+                fontFamily = Mono,
+            )
+            IconButton(
+                onClick = {
+                    TerminalFeed.clear()
+                    showMiniTerm = false
+                    miniTermDismissed = true
+                },
+                modifier = Modifier.size(26.dp),
+            ) {
+                Icon(Icons.Filled.Close, "关闭终端条", Modifier.size(14.dp), tint = Color(0xFF8B949E))
+            }
+        }
+        val miniState = rememberLazyListState()
+        LaunchedEffect(feed.size, showMiniTerm) {
+            if (showMiniTerm && feed.isNotEmpty() && !miniState.isScrollInProgress) {
+                runCatching { miniState.scrollToItem((feed.size - 1).coerceAtLeast(0)) }
+            }
+        }
+        if (showMiniTerm) {
+            LazyColumn(
+                state = miniState,
+                modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 10.dp, vertical = 2.dp),
+            ) {
+                items(feed.size) { i ->
+                    val line = feed[i]
+                    Text(
+                        line,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono),
+                        color = when {
+                            line.contains("] $ ") -> Color(0xFF7EE787)
+                            line.contains("ERROR") -> Color(0xFFFF7B72)
+                            else -> Color(0xFFC9D1D9)
+                        },
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 0.5.dp),
+                    )
+                }
+            }
+        } else {
+            Text(
+                feed.last(),
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono),
+                color = Color(0xFF8B949E),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+    }
+}
 
 @Composable
 private fun CharAvatarFallback(c: CharacterCard) {

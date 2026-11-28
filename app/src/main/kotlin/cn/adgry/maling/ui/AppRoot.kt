@@ -1,12 +1,13 @@
 package cn.adgry.maling.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -15,7 +16,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Chat
@@ -53,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -63,6 +67,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.m3l.LocalMarkdownLinkHandler
 import cn.adgry.maling.ui.components.ImageAnnotateUtils
 import cn.adgry.maling.ui.screens.ChatScreen
 import cn.adgry.maling.ui.screens.ExtensionsScreen
@@ -72,6 +77,7 @@ import cn.adgry.maling.ui.screens.SettingsScreen
 import cn.adgry.maling.ui.screens.TerminalScreen
 import cn.adgry.maling.ui.screens.WorkspaceScreen
 import cn.adgry.maling.util.DebugLog
+import kotlinx.coroutines.flow.collectLatest
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector)
 
@@ -123,7 +129,7 @@ fun AppRoot(vm: AppViewModel) {
     }
 
     LaunchedEffect(Unit) {
-        vm.toast.collect { msg ->
+        vm.toast.collectLatest { msg ->
             if (msg != null) {
                 vm.toast.value = null
                 snackbar.currentSnackbarData?.dismiss()
@@ -174,9 +180,31 @@ fun AppRoot(vm: AppViewModel) {
         null
     }
 
+    val context = LocalContext.current
+    val markdownLinkHandler: (String) -> Unit = remember(context) {
+        { rawLink: String ->
+            val trimmed = rawLink.trim()
+            val scheme = runCatching { Uri.parse(trimmed).scheme?.lowercase() }.getOrNull()
+            if (scheme == "http" || scheme == "https" || scheme == "mailto") {
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse(trimmed))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }.onFailure {
+                    vm.toast.value = "未找到可打开此链接的应用"
+                }
+            } else {
+                vm.toast.value = "已拦截不支持的链接协议"
+            }
+            Unit
+        }
+    }
+
     val density = LocalDensity.current
     CompositionLocalProvider(
         LocalDensity provides Density(density.density, density.fontScale * uiScale),
+        LocalMarkdownLinkHandler provides markdownLinkHandler,
     ) {
         Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
             // Single hoisted NavHost inside one adaptive layout shell: switching nav mode / theme /
@@ -186,40 +214,46 @@ fun AppRoot(vm: AppViewModel) {
                     NavigationRail(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     ) {
-                        tabs.forEachIndexed { i, t ->
-                            NavigationRailItem(
-                                selected = currentTabIdx == i,
-                                onClick = { navigateToRoute(t.route) },
-                                icon = { Icon(t.icon, contentDescription = t.label) },
-                                label = {
-                                    Text(
-                                        t.label,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                            )
-                        }
-                        if (showSplitToggle) {
-                            Spacer(Modifier.weight(1f))
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                            )
-                            NavigationRailItem(
-                                selected = splitWorkspaceEnabled,
-                                onClick = { splitWorkspaceEnabled = !splitWorkspaceEnabled },
-                                icon = { Icon(Icons.Filled.ViewSidebar, contentDescription = "分屏工作区") },
-                                label = {
-                                    Text(
-                                        "分屏工作区",
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                            )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            tabs.forEachIndexed { i, t ->
+                                NavigationRailItem(
+                                    selected = currentTabIdx == i,
+                                    onClick = { navigateToRoute(t.route) },
+                                    icon = { Icon(t.icon, contentDescription = t.label) },
+                                    label = {
+                                        Text(
+                                            t.label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                )
+                            }
+                            if (showSplitToggle) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                )
+                                NavigationRailItem(
+                                    selected = splitWorkspaceEnabled,
+                                    onClick = { splitWorkspaceEnabled = !splitWorkspaceEnabled },
+                                    icon = { Icon(Icons.Filled.ViewSidebar, contentDescription = "分屏工作区") },
+                                    label = {
+                                        Text(
+                                            "分屏工作区",
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -228,14 +262,15 @@ fun AppRoot(vm: AppViewModel) {
                         modifier = Modifier.fillMaxSize(),
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
                         snackbarHost = {
-                            // P2-E: Anchor Snackbar at the bottom on non-chat routes so Workspace's
-                            // top search bar is never covered by rollback/action snackbars.
+                            // P2-E + #72 P2-2: Anchor Snackbar at the bottom on non-chat routes, with extra
+                            // clearance on Workspace so it never overlaps the bottom-right upload FAB.
                             if (currentRoute != "chat") {
+                                val bottomPad = if (currentRoute == "workspace") 72.dp else 8.dp
                                 SnackbarHost(
                                     hostState = snackbar,
                                     modifier = Modifier
                                         .then(if (showBottomBar) Modifier else Modifier.navigationBarsPadding())
-                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                        .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomPad),
                                 )
                             }
                         },
@@ -301,31 +336,33 @@ fun AppRoot(vm: AppViewModel) {
                         }
                     }
 
-                    // W4-6: In immersive wide/landscape mode (when NavigationRail is hidden), expose a
-                    // subtle right-edge split-pane toggle so users can still open/close 分屏工作区 in 1 tap.
+                    // W4-6 + #70 P2 #19: In immersive wide/landscape mode (when NavigationRail is hidden),
+                    // tuck a subtle split-pane pill at top-right below TopAppBar so it never covers user bubbles.
                     if (showSplitToggle && !showRail) {
-                        val edgeShape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp)
+                        val pillShape = RoundedCornerShape(50)
                         Surface(
-                            shape = edgeShape,
+                            shape = pillShape,
                             color = if (splitWorkspaceEnabled) {
                                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f)
                             } else {
-                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f)
+                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.90f)
                             },
                             border = BorderStroke(
                                 1.dp,
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
                             ),
-                            tonalElevation = 3.dp,
+                            tonalElevation = 2.dp,
                             modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .clip(edgeShape)
+                                .align(Alignment.TopEnd)
+                                .statusBarsPadding()
+                                .padding(top = 58.dp, end = 10.dp)
+                                .clip(pillShape)
                                 .clickable { splitWorkspaceEnabled = !splitWorkspaceEnabled },
                         ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.ViewSidebar,
@@ -335,10 +372,10 @@ fun AppRoot(vm: AppViewModel) {
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     },
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(15.dp),
                                 )
                                 Text(
-                                    text = if (splitWorkspaceEnabled) "收起" else "分屏",
+                                    text = if (splitWorkspaceEnabled) "收起分屏" else "分屏工作区",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (splitWorkspaceEnabled) {
                                         MaterialTheme.colorScheme.onPrimaryContainer

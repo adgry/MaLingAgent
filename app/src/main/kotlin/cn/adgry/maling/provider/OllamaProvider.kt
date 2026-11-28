@@ -4,6 +4,7 @@ import cn.adgry.maling.data.KeyRotator
 import cn.adgry.maling.data.ModelTestResult
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.util.describe
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -153,7 +154,7 @@ object OllamaProvider {
     }
 
     /** 连接测试：使用 Ollama 真实 /api/tags 端点 */
-    suspend fun testConnection(p: ProviderConfig, globalProxyUrl: String = ""): Result<String> = runCatching {
+    suspend fun testConnection(p: ProviderConfig, globalProxyUrl: String = ""): Result<String> = try {
         val key = KeyRotator.acquire(p)
         val req = Request.Builder()
             .url("${p.endpoint()}/api/tags")
@@ -166,8 +167,12 @@ object OllamaProvider {
             val count = runCatching {
                 ((LlmJson.parseToJsonElement(body) as? JsonObject)?.get("models") as? JsonArray)?.size
             }.getOrNull()
-            if (count != null) "HTTP ${resp.code}（$count 个本地模型）" else "HTTP ${resp.code}"
+            Result.success(if (count != null) "HTTP ${resp.code}（$count 个本地模型）" else "HTTP ${resp.code}")
         }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
     }
 
     suspend fun testModel(p: ProviderConfig, model: String, globalProxyUrl: String = ""): ModelTestResult {
@@ -207,6 +212,8 @@ object OllamaProvider {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // 部分本地模型不支持 tools，不覆盖已成功的连接延迟
         }

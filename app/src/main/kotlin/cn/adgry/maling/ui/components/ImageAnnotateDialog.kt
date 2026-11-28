@@ -429,8 +429,12 @@ fun ImageAnnotateDialog(
     fun handleSave() {
         val baseBitmap = loadedBitmap ?: return
         if (isSaving) return
-        isSaving = true
         val snapshotStrokes = strokes
+        if (snapshotStrokes.isEmpty()) {
+            onSaveAnnotated(sourceFile)
+            return
+        }
+        isSaving = true
         scope.launch {
             val exportResult = withContext(Dispatchers.IO) {
                 try {
@@ -586,6 +590,20 @@ fun ImageAnnotateDialog(
                                     imageHeight = bmp.height,
                                 )
                             }
+                            val cachedCompletedStrokes = remember(strokes, imageRect) {
+                                if (!imageRect.isValid) {
+                                    emptyList()
+                                } else {
+                                    strokes.map { stroke ->
+                                        val penPath = if (stroke.tool == AnnotateTool.PEN && stroke.points.size >= 2) {
+                                            buildComposePenPath(stroke.points, imageRect)
+                                        } else {
+                                            null
+                                        }
+                                        CachedComposeStroke(stroke = stroke, penPath = penPath)
+                                    }
+                                }
+                            }
                             val edgeMarginPx = with(density) { 24.dp.toPx() }
                             val latestTool by rememberUpdatedState(selectedTool)
                             val latestColor by rememberUpdatedState(selectedColorArgb)
@@ -665,8 +683,12 @@ fun ImageAnnotateDialog(
                                         right = imageRect.right,
                                         bottom = imageRect.bottom,
                                     ) {
-                                        strokes.forEach { stroke ->
-                                            drawStrokeOnComposeCanvas(stroke, imageRect)
+                                        cachedCompletedStrokes.forEach { cached ->
+                                            drawStrokeOnComposeCanvas(
+                                                stroke = cached.stroke,
+                                                rect = imageRect,
+                                                cachedPenPath = cached.penPath,
+                                            )
                                         }
                                         activeStroke?.let { current ->
                                             drawStrokeOnComposeCanvas(current, imageRect)
@@ -899,9 +921,39 @@ private fun ToolPillButton(
     }
 }
 
+private data class CachedComposeStroke(
+    val stroke: AnnotateStroke,
+    val penPath: Path?,
+)
+
+private fun buildComposePenPath(
+    pts: List<NormPoint>,
+    rect: ImageDisplayRect,
+): Path = Path().apply {
+    val firstX = rect.left + pts[0].x * rect.width
+    val firstY = rect.top + pts[0].y * rect.height
+    moveTo(firstX, firstY)
+    if (pts.size == 2) {
+        lineTo(rect.left + pts[1].x * rect.width, rect.top + pts[1].y * rect.height)
+    } else {
+        for (i in 1 until pts.size) {
+            val prevX = rect.left + pts[i - 1].x * rect.width
+            val prevY = rect.top + pts[i - 1].y * rect.height
+            val curX = rect.left + pts[i].x * rect.width
+            val curY = rect.top + pts[i].y * rect.height
+            val midX = (prevX + curX) / 2f
+            val midY = (prevY + curY) / 2f
+            quadraticTo(prevX, prevY, midX, midY)
+        }
+        val last = pts.last()
+        lineTo(rect.left + last.x * rect.width, rect.top + last.y * rect.height)
+    }
+}
+
 private fun DrawScope.drawStrokeOnComposeCanvas(
     stroke: AnnotateStroke,
     rect: ImageDisplayRect,
+    cachedPenPath: Path? = null,
 ) {
     if (stroke.points.isEmpty() || !rect.isValid) return
     val strokeWidth = ImageAnnotateUtils.computeStrokeWidthPx(
@@ -923,26 +975,7 @@ private fun DrawScope.drawStrokeOnComposeCanvas(
                 )
                 return
             }
-            val path = Path().apply {
-                val firstX = rect.left + pts[0].x * rect.width
-                val firstY = rect.top + pts[0].y * rect.height
-                moveTo(firstX, firstY)
-                if (pts.size == 2) {
-                    lineTo(rect.left + pts[1].x * rect.width, rect.top + pts[1].y * rect.height)
-                } else {
-                    for (i in 1 until pts.size) {
-                        val prevX = rect.left + pts[i - 1].x * rect.width
-                        val prevY = rect.top + pts[i - 1].y * rect.height
-                        val curX = rect.left + pts[i].x * rect.width
-                        val curY = rect.top + pts[i].y * rect.height
-                        val midX = (prevX + curX) / 2f
-                        val midY = (prevY + curY) / 2f
-                        quadraticTo(prevX, prevY, midX, midY)
-                    }
-                    val last = pts.last()
-                    lineTo(rect.left + last.x * rect.width, rect.top + last.y * rect.height)
-                }
-            }
+            val path = cachedPenPath ?: buildComposePenPath(pts, rect)
             drawPath(
                 path = path,
                 color = color,

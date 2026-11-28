@@ -7,10 +7,13 @@ import android.graphics.Typeface
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.text.style.ReplacementSpan
 import android.text.util.Linkify
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.widget.TextView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
@@ -45,6 +48,7 @@ import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.html.HtmlPlugin
 import io.noties.markwon.linkify.LinkifyPlugin
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private const val LatexTextSizeSp = 18f
@@ -127,7 +131,7 @@ internal fun LatexBlockImage(
 }
 
 @Composable
-@SuppressLint("ProduceStateDoesNotAssignValue")
+@SuppressLint("ProduceStateDoesNotAssignValue", "ClickableViewAccessibility")
 internal fun LatexInlineLine(
     line: String,
     textColor: Color,
@@ -194,7 +198,7 @@ internal fun LatexInlineLine(
     }
     val minInlineVerticalPaddingPx = with(density) { 2.dp.roundToPx() }
     val spanned = remember(tokenized, results, colorArgb, minInlineVerticalPaddingPx, markwon) {
-        val normalizedProse = normalizeEscapedEmphasis(normalizeHtmlToMarkdown(tokenized.first))
+        val normalizedProse = normalizeInlineLatexProse(tokenized.first)
         val builder = SpannableStringBuilder(markwon.toMarkdown(normalizedProse))
         tokenized.second.forEachIndexed { index, formula ->
             val result = results.getOrNull(index)
@@ -218,6 +222,9 @@ internal fun LatexInlineLine(
 
     AndroidView(
         factory = { viewContext ->
+            val touchSlop = ViewConfiguration.get(viewContext).scaledTouchSlop.toFloat()
+            var downX = 0f
+            var downY = 0f
             TextView(viewContext).apply {
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 setTextColor(colorArgb)
@@ -228,6 +235,35 @@ internal fun LatexInlineLine(
                 setTextIsSelectable(selectable)
                 if (!selectable) movementMethod = LinkMovementMethod.getInstance()
                 includeFontPadding = false
+                // Dispatch ClickableSpan taps cleanly while setTextIsSelectable(true) is enabled (#70 P1 #4).
+                setOnTouchListener { v, event ->
+                    val tv = v as? TextView ?: return@setOnTouchListener false
+                    if (!tv.isTextSelectable) return@setOnTouchListener false
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = event.x
+                            downY = event.y
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            if (hypot(event.x - downX, event.y - downY) <= touchSlop &&
+                                !tv.hasSelection()
+                            ) {
+                                val text = tv.text as? Spanned ?: return@setOnTouchListener false
+                                val layout = tv.layout ?: return@setOnTouchListener false
+                                val x = (event.x - tv.totalPaddingLeft + tv.scrollX).toInt()
+                                val y = (event.y - tv.totalPaddingTop + tv.scrollY).toInt()
+                                val lineIdx = layout.getLineForVertical(y)
+                                val offset = layout.getOffsetForHorizontal(lineIdx, x.toFloat())
+                                val links = text.getSpans(offset, offset, ClickableSpan::class.java)
+                                if (links.isNotEmpty()) {
+                                    links[0].onClick(tv)
+                                    return@setOnTouchListener true
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
             }
         },
         update = { textView ->
@@ -239,6 +275,8 @@ internal fun LatexInlineLine(
             if (textView.isTextSelectable != selectable) {
                 textView.setTextIsSelectable(selectable)
                 if (!selectable) textView.movementMethod = LinkMovementMethod.getInstance()
+            } else if (!selectable && textView.movementMethod !is LinkMovementMethod) {
+                textView.movementMethod = LinkMovementMethod.getInstance()
             }
             val key = Triple(spanned, inlineCodeBg, linkColorArgb)
             if (textView.tag != key) {
@@ -250,6 +288,13 @@ internal fun LatexInlineLine(
         modifier = modifier.fillMaxWidth()
     )
 }
+
+/**
+ * Normalizes prose surrounding inline LaTeX tokens before Markwon (`HtmlPlugin`) runs,
+ * ensuring generics like `List<String>` are never stripped when mixed with `$O(n)$` math (#70 P1 #13).
+ */
+internal fun normalizeInlineLatexProse(rawProse: String): String =
+    escapeNonHtmlAngleBrackets(normalizeEscapedEmphasis(normalizeHtmlToMarkdown(rawProse)))
 
 /**
  * Reuses [parseInlineMath] so inline LaTeX tokenization obeys the exact same Pandoc currency

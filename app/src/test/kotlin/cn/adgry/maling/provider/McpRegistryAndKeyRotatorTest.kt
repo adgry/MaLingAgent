@@ -3,6 +3,7 @@ package cn.adgry.maling.provider
 import cn.adgry.maling.data.KeyEntry
 import cn.adgry.maling.data.KeyRotator
 import cn.adgry.maling.data.ProviderConfig
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -76,6 +77,42 @@ class McpRegistryAndKeyRotatorTest {
             })
         }
         assertEquals("all good", McpClient.formatToolResult(okResp))
+    }
+
+    @Test
+    fun mcpIsMatchingJsonRpcResponseSkipsServerNotificationsWhenExpectedIdPresent() {
+        val notification = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("method", "notifications/progress")
+            put("params", buildJsonObject { put("progress", 50) })
+        }
+        val nullIdObj = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", JsonNull)
+            put("result", buildJsonObject {})
+        }
+        val otherIdObj = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", 6)
+            put("result", buildJsonObject {})
+        }
+        val matchingNumId = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", 7)
+            put("result", buildJsonObject {})
+        }
+        val matchingStrId = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", "7")
+            put("result", buildJsonObject {})
+        }
+
+        assertFalse("Server notification without id must be skipped", McpClient.isMatchingJsonRpcResponse("7", notification))
+        assertFalse("Null id must be skipped when expectedId is present", McpClient.isMatchingJsonRpcResponse("7", nullIdObj))
+        assertFalse("Mismatched id must be skipped", McpClient.isMatchingJsonRpcResponse("7", otherIdObj))
+        assertTrue(McpClient.isMatchingJsonRpcResponse("7", matchingNumId))
+        assertTrue(McpClient.isMatchingJsonRpcResponse("7", matchingStrId))
+        assertTrue(McpClient.isMatchingJsonRpcResponse(null, notification))
     }
 
     // ============ ModelRegistry ============

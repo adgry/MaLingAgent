@@ -168,6 +168,7 @@ fun CodeRunResultSheet(
     var softWrap by remember { mutableStateOf(true) }
     var expandCode by remember { mutableStateOf(false) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
+    var activeTimerJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(Unit) {
         sandboxLabel = withContext(Dispatchers.IO) {
@@ -181,7 +182,10 @@ fun CodeRunResultSheet(
     }
 
     LaunchedEffect(language, code, runEpoch) {
+        activeTimerJob?.cancel()
+        activeTimerJob = null
         activeJob?.cancel()
+        activeJob = null
         val cmd = DiagramPreviewRenderer.buildSandboxRunCommand(language, code)
         if (cmd == null) {
             phase = CodeRunPhase.ERROR
@@ -205,6 +209,7 @@ fun CodeRunResultSheet(
                 delay(100L)
             }
         }
+        activeTimerJob = timerJob
 
         val job = launch(Dispatchers.IO) {
             val result = try {
@@ -227,6 +232,8 @@ fun CodeRunResultSheet(
             job.join()
         } finally {
             timerJob.cancel()
+            if (activeTimerJob === timerJob) activeTimerJob = null
+            if (activeJob === job) activeJob = null
             if (phase == CodeRunPhase.RUNNING) {
                 elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             }
@@ -235,6 +242,8 @@ fun CodeRunResultSheet(
 
     DisposableEffect(Unit) {
         onDispose {
+            activeTimerJob?.cancel()
+            activeTimerJob = null
             activeJob?.cancel()
             activeJob = null
         }
@@ -248,6 +257,7 @@ fun CodeRunResultSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp),
         ) {
@@ -454,6 +464,8 @@ fun CodeRunResultSheet(
                 if (phase == CodeRunPhase.RUNNING) {
                     Button(
                         onClick = {
+                            activeTimerJob?.cancel()
+                            activeTimerJob = null
                             activeJob?.cancel()
                             activeJob = null
                             phase = CodeRunPhase.CANCELLED

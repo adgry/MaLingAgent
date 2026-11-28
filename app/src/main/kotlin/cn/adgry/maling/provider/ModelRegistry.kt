@@ -31,8 +31,9 @@ data class ModelMeta(
 enum class ModelKind { CHAT, IMAGE, VIDEO, OTHER }
 
 private data class ModelRule(
-    val keywords: List<String>,       // 命中任一关键词（lowercase contains）
+    val keywords: List<String> = emptyList(), // 命中任一关键词（lowercase contains）
     val excludes: List<String> = emptyList(),
+    val regex: Regex? = null,                 // 可选词边界正则（避免 o1/o3/o4 误匹配 turbo4/pro3 等）
     val meta: ModelMeta,
 )
 
@@ -61,7 +62,10 @@ object ModelRegistry {
         ModelRule(keywords = listOf("gpt-6"), meta = ModelMeta(T, vision = T, reasoning = T, contextLength = 1_048_576)),
         ModelRule(keywords = listOf("gpt-5"), meta = ModelMeta(T, vision = T, reasoning = T)),
         ModelRule(keywords = listOf("gpt-4o", "gpt-4.1", "gpt-4-turbo"), meta = ModelMeta(T, vision = T)),
-        ModelRule(keywords = listOf("o1", "o3", "o4"), meta = ModelMeta(T, vision = T, reasoning = T)),
+        ModelRule(
+            regex = Regex("(^|[^a-z0-9])o[134]($|[^a-z0-9])"),
+            meta = ModelMeta(T, vision = T, reasoning = T),
+        ),
         ModelRule(keywords = listOf("gpt-oss"), meta = ModelMeta(T, reasoning = T)),
         ModelRule(keywords = listOf("gpt-3.5"), meta = ModelMeta(T)),
 
@@ -144,7 +148,9 @@ object ModelRegistry {
         val id = modelId.trim().lowercase()
         if (id.isEmpty()) return ModelMeta.UNKNOWN
         return rules.firstOrNull { r ->
-            r.keywords.any { id.contains(it) } && r.excludes.none { id.contains(it) }
+            val matched = (r.keywords.isNotEmpty() && r.keywords.any { id.contains(it) }) ||
+                (r.regex != null && r.regex.containsMatchIn(id))
+            matched && r.excludes.none { id.contains(it) }
         }?.meta ?: ModelMeta.UNKNOWN
     }
 

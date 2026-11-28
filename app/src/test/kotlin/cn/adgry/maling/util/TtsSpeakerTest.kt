@@ -1,6 +1,7 @@
 package cn.adgry.maling.util
 
 import cn.adgry.maling.ui.components.stripMarkdownSnippet
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -166,5 +167,198 @@ class TtsSpeakerTest {
         assertEquals("", stripMarkdownSnippet("#"))
         assertEquals("", stripMarkdownSnippet("###"))
         assertEquals("标题", stripMarkdownSnippet("#\n## 标题"))
+    }
+
+    private class FakeTtsEngine(
+        private val speakHandler: (text: String, queueMode: Int, utteranceId: String) -> Int = { _, _, _ -> TtsSpeaker.TTS_SUCCESS },
+    ) : TtsEngine {
+        val spoken = mutableListOf<Triple<String, Int, String>>()
+        var stopCount = 0
+        var shutdownCount = 0
+        var onDoneCb: ((String?) -> Unit)? = null
+        var onErrorCb: ((String?) -> Unit)? = null
+        var onStopCb: ((String?, Boolean) -> Unit)? = null
+
+        override fun setLanguage(locale: Locale): Int = TtsSpeaker.TTS_SUCCESS
+
+        override fun setSpeechRate(rate: Float): Int = TtsSpeaker.TTS_SUCCESS
+
+        override fun speak(text: String, queueMode: Int, utteranceId: String): Int {
+            spoken += Triple(text, queueMode, utteranceId)
+            return speakHandler(text, queueMode, utteranceId)
+        }
+
+        override fun stop(): Int {
+            stopCount++
+            return TtsSpeaker.TTS_SUCCESS
+        }
+
+        override fun shutdown() {
+            shutdownCount++
+        }
+
+        override fun setListener(
+            onDone: (String?) -> Unit,
+            onError: (String?) -> Unit,
+            onStop: (String?, Boolean) -> Unit,
+        ) {
+            onDoneCb = onDone
+            onErrorCb = onError
+            onStopCb = onStop
+        }
+    }
+
+    @Test
+    fun ttsSpeaker_speakErrorResetsStateAndReportsError() {
+        val engine = FakeTtsEngine { _, _, _ -> TtsSpeaker.TTS_ERROR }
+        val errors = mutableListOf<String>()
+        val speaker = TtsSpeaker(
+            engineFactory = { onInit ->
+                onInit(TtsSpeaker.TTS_SUCCESS)
+                engine
+            },
+            onError = { errors += it },
+        )
+
+        val started = speaker.speak("m1", "你好，这是语音朗读测试。")
+        assertFalse(started)
+        assertNull(speaker.speakingMsgId.value)
+        assertEquals(listOf(TtsSpeaker.ERR_SPEAK_FAILED), errors)
+        assertEquals(1, engine.stopCount)
+
+        // Subsequent speak when already initialized also catches ERROR synchronously
+        val startedAgain = speaker.speak("m2", "第二次朗读测试。")
+        assertFalse(startedAgain)
+        assertNull(speaker.speakingMsgId.value)
+        assertEquals(2, errors.size)
+    }
+
+    @Test
+    fun ttsSpeaker_secondChunkErrorStopsPlaybackAndClearsState() {
+        var callIdx = 0
+        val engine = FakeTtsEngine { _, _, _ ->
+            callIdx++
+            if (callIdx == 1) TtsSpeaker.TTS_SUCCESS else TtsSpeaker.TTS_ERROR
+        }
+        val errors = mutableListOf<String>()
+        val speaker = TtsSpeaker(
+            engineFactory = { onInit ->
+                onInit(TtsSpeaker.TTS_SUCCESS)
+                engine
+            },
+            onError = { errors += it },
+        )
+
+        val longText = "这是一句用于验证多段分片朗读中途失败自动重置状态的测试文本。".repeat(250)
+        val started = speaker.speak("long1", longText)
+        assertFalse(started)
+        assertNull(speaker.speakingMsgId.value)
+        assertEquals(2, engine.spoken.size)
+        assertEquals(1, engine.stopCount)
+        assertEquals(listOf(TtsSpeaker.ERR_SPEAK_FAILED), errors)
+    }
+
+    @Test
+    fun ttsSpeaker_initFailureShutsDownEngineAndAllowsRetry() {
+        val engines = mutableListOf<FakeTtsEngine>()
+        val errors = mutableListOf<String>()
+        var attempt = 0
+        val speaker = TtsSpeaker(
+            engineFactory = { onInit ->
+                attempt++
+                val eng = FakeTtsEngine()
+                engines += eng
+                onInit(if (attempt == 1) TtsSpeaker.TTS_ERROR else TtsSpeaker.TTS_SUCCESS)
+                eng
+            },
+            onError = { errors += it },
+        )
+
+        // First attempt fails init -> failed engine must be shut down and state cleared
+        assertFalse(speaker.speak("m1", "你好"))
+        assertNull(speaker.speakingMsgId.value)
+        assertEquals(1, engines[0].shutdownCount)
+        assertEquals(listOf(TtsSpeaker.ERR_INIT_FAILED), errors)
+
+        // Retry creates a fresh engine and succeeds
+        assertTrue(speaker.speak("m2", "你好"))
+        assertEquals("m2", speaker.speakingMsgId.value)
+        assertEquals(2, engines.size)
+        assertEquals(0, engines[1].shutdownCount)
+        assertEquals(1, engines[1].spoken.size)
+    }
+
+    @Test
+    fun ttsSpeaker_asyncInitFailureShutsDownAndClearsState() {
+        var initCallback: ((Int) -> Unit)? = null
+        val engine = FakeTtsEngine()
+        val errors = mutableListOf<String>()
+        val speaker = TtsSpeaker(
+            engineFactory = { onInit ->
+                initCallback = onInit
+                engine
+            },
+            onError = { errors += it },
+        )
+
+        assertTrue(speaker.speak("m1", "异步初始化测试"))
+        assertEquals("m1", speaker.speakingMsgId.value)
+
+        initCallback!!.invoke(TtsSpeaker.TTS_ERROR)
+        assertNull(speaker.speakingMsgId.value)
+        assertEquals(1, engine.shutdownCount)
+        assertEquals(listOf(TtsSpeaker.ERR_INIT_FAILED), errors)
+    }
+
+    @Test
+    fun ttsSpeaker_stopAndDoneLifecycleClearsSpeakingState() {
+        val engine = FakeTtsEngine()
+        val errors = mutableListOf<String>()
+        val speaker = TtsSpeaker(
+            engineFactory = { onInit ->
+                onInit(TtsSpeaker.TTS_SUCCESS)
+                engine
+            },
+            onError = { errors += it },
+        )
+
+        assertTrue(speaker.speak("m1", "测试正常朗读与停止"))
+        assertEquals("m1", speaker.speakingMsgId.value)
+
+        speaker.stop()
+        assertNull(speaker.speakingMsgId.value)
+        assertEquals(1, engine.stopCount)
+
+        // Final utterance onDone clears speakingMsgId
+        assertTrue(speaker.speak("m2", "第二条朗读内容"))
+        assertEquals("m2", speaker.speakingMsgId.value)
+        engine.onDoneCb?.invoke("m2_0")
+        assertNull(speaker.speakingMsgId.value)
+        assertTrue(errors.isEmpty())
+    }
+
+    @Test
+    fun ttsSpeaker_shutdownBeforeAsyncInitShutsDownLateEngine() {
+        var initCallback: ((Int) -> Unit)? = null
+        val engine = FakeTtsEngine()
+        val errors = mutableListOf<String>()
+        val speaker = TtsSpeaker(
+            engineFactory = { onInit ->
+                initCallback = onInit
+                engine
+            },
+            onError = { errors += it },
+        )
+
+        assertTrue(speaker.speak("m1", "页面关闭前开始初始化"))
+        speaker.shutdown()
+        assertNull(speaker.speakingMsgId.value)
+
+        // Late onInit arriving after shutdown must not start speaking or leak
+        initCallback!!.invoke(TtsSpeaker.TTS_SUCCESS)
+        assertNull(speaker.speakingMsgId.value)
+        assertTrue(engine.spoken.isEmpty())
+        assertTrue(engine.shutdownCount >= 1)
+        assertTrue(errors.isEmpty())
     }
 }

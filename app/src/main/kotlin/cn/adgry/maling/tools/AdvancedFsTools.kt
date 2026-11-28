@@ -45,7 +45,7 @@ object AdvancedFsTools {
     private fun obj(block: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) = buildJsonObject(block)
     private fun req(vararg names: String) = buildJsonArray { names.forEach { add(JsonPrimitive(it)) } }
 
-    private fun appFilesDir(): File? = runCatching { BuiltinTools.appContext().filesDir }.getOrNull()
+    private fun appPrivateDataDir(): File? = BuiltinTools.appPrivateDataDir()
 
     /** 解析并验证路径：相对路径严禁越出工作区，写操作严禁触碰应用内部私有配置目录 */
     internal fun resolveValidated(
@@ -528,7 +528,7 @@ object AdvancedFsTools {
     ) { args ->
         val src = JsonArg.string(args, "src") ?: return@ToolDef "ERROR: 缺少 src"
         val dst = JsonArg.string(args, "dst") ?: return@ToolDef "ERROR: 缺少 dst"
-        copyPath(src, dst, BuiltinTools.workspaceRoot(), appFilesDir())
+        copyPath(src, dst, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsMove = ToolDef(
@@ -545,7 +545,7 @@ object AdvancedFsTools {
     ) { args ->
         val src = JsonArg.string(args, "src") ?: return@ToolDef "ERROR: 缺少 src"
         val dst = JsonArg.string(args, "dst") ?: return@ToolDef "ERROR: 缺少 dst"
-        movePath(src, dst, BuiltinTools.workspaceRoot(), appFilesDir())
+        movePath(src, dst, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsMkdir = ToolDef(
@@ -558,7 +558,7 @@ object AdvancedFsTools {
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val path = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
-        mkdirPath(path, BuiltinTools.workspaceRoot(), appFilesDir())
+        mkdirPath(path, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsRename = ToolDef(
@@ -573,7 +573,7 @@ object AdvancedFsTools {
     ) { args ->
         val path = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
         val name = JsonArg.string(args, "newName") ?: return@ToolDef "ERROR: 缺少 newName"
-        renamePath(path, name, BuiltinTools.workspaceRoot(), appFilesDir())
+        renamePath(path, name, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsGrep = ToolDef(
@@ -590,7 +590,7 @@ object AdvancedFsTools {
     ) { args ->
         val pattern = JsonArg.string(args, "pattern") ?: return@ToolDef "ERROR: 缺少 pattern"
         val path = JsonArg.string(args, "path")
-        grepPath(pattern, path, BuiltinTools.workspaceRoot(), appFilesDir())
+        grepPath(pattern, path, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsFind = ToolDef(
@@ -607,7 +607,7 @@ object AdvancedFsTools {
     ) { args ->
         val name = JsonArg.string(args, "name") ?: return@ToolDef "ERROR: 缺少 name"
         val path = JsonArg.string(args, "path")
-        findPath(name, path, BuiltinTools.workspaceRoot(), appFilesDir())
+        findPath(name, path, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsChmod = ToolDef(
@@ -624,7 +624,7 @@ object AdvancedFsTools {
     ) { args ->
         val path = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
         val mode = JsonArg.string(args, "mode") ?: "644"
-        chmodPath(path, mode, BuiltinTools.workspaceRoot(), appFilesDir())
+        chmodPath(path, mode, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsTail = ToolDef(
@@ -640,7 +640,7 @@ object AdvancedFsTools {
     ) { args ->
         val path = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
         val n = JsonArg.int(args, "lines") ?: 50
-        tailPath(path, n, BuiltinTools.workspaceRoot(), appFilesDir())
+        tailPath(path, n, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsHead = ToolDef(
@@ -656,7 +656,7 @@ object AdvancedFsTools {
     ) { args ->
         val path = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
         val n = JsonArg.int(args, "lines") ?: 50
-        headPath(path, n, BuiltinTools.workspaceRoot(), appFilesDir())
+        headPath(path, n, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsStat = ToolDef(
@@ -668,7 +668,7 @@ object AdvancedFsTools {
         },
     ) { args ->
         val path = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
-        statPath(path, BuiltinTools.workspaceRoot(), appFilesDir())
+        statPath(path, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val fsWc = ToolDef(
@@ -680,7 +680,7 @@ object AdvancedFsTools {
         },
     ) { args ->
         val path = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
-        wcPath(path, BuiltinTools.workspaceRoot(), appFilesDir())
+        wcPath(path, BuiltinTools.workspaceRoot(), appPrivateDataDir())
     }
 
     val all = listOf(fsCopy, fsMove, fsMkdir, fsRename, fsGrep, fsFind, fsChmod, fsTail, fsHead, fsStat, fsWc)

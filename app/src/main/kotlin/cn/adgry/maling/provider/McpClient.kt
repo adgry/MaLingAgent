@@ -3,10 +3,12 @@ package cn.adgry.maling.provider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -129,6 +131,16 @@ object McpClient {
         existing?.close()
     }
 
+    private const val SSE_ENDPOINT_TIMEOUT_MS = 10_000L
+    private const val SSE_RESPONSE_TIMEOUT_MS = 30_000L
+
+    /** 严格匹配 JSON-RPC 响应 id：当请求携带 expectedId 时跳过所有无 id 的服务端通知 */
+    internal fun isMatchingJsonRpcResponse(expectedId: String?, obj: JsonObject): Boolean {
+        if (expectedId == null) return true
+        val respId = (obj["id"] as? JsonPrimitive)?.contentOrNull ?: return false
+        return respId == expectedId
+    }
+
     /** 建立或复用 SSE 会话（调用方须已持有 serverLock(cfg.id)） */
     private suspend fun ensureSseLocked(cfg: McpServerConfig, proxyUrl: String): SseSession {
         val existing = stateMutex.withLock { sseSessions[cfg.id] }
@@ -155,56 +167,56 @@ object McpClient {
             throw IOException("SSE 无响应体")
         }
         val reader = body.byteStream().bufferedReader()
-        val cancelHandle = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                runCatching { call.cancel() }
-                runCatching { resp.close() }
-            }
-        }
         try {
-            val t0 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - t0 < 10_000L) {
-                kotlin.coroutines.coroutineContext.ensureActive()
-                val line = try {
-                    reader.readLine()
-                } catch (e: IOException) {
-                    kotlin.coroutines.coroutineContext.ensureActive()
-                    throw e
-                } ?: throw IOException("SSE 流关闭（未收到端点）")
-                val l = line.trim()
-                if (l.startsWith("data:")) {
-                    val rawEndpoint = l.removePrefix("data:").trim()
-                    if (rawEndpoint.isNotEmpty()) {
-                        val absEndpoint = resolveEndpointUrl(cfg.url, rawEndpoint)
-                        val session = SseSession(call, resp, reader, absEndpoint, proxyUrl)
-                        stateMutex.withLock { sseSessions[cfg.id] = session }
-                        return session
+            val session = withTimeoutOrNull(SSE_ENDPOINT_TIMEOUT_MS) {
+                val cancelHandle = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        runCatching { call.cancel() }
+                        runCatching { reader.close() }
+                        runCatching { resp.close() }
                     }
                 }
-            }
-            throw IOException("SSE 等待端点超时")
+                try {
+                    var established: SseSession? = null
+                    while (established == null) {
+                        kotlin.coroutines.coroutineContext.ensureActive()
+                        val line = try {
+                            reader.readLine()
+                        } catch (e: IOException) {
+                            kotlin.coroutines.coroutineContext.ensureActive()
+                            throw e
+                        } ?: throw IOException("SSE 流关闭（未收到端点）")
+                        val l = line.trim()
+                        if (l.startsWith("data:")) {
+                            val rawEndpoint = l.removePrefix("data:").trim()
+                            if (rawEndpoint.isNotEmpty()) {
+                                val absEndpoint = resolveEndpointUrl(cfg.url, rawEndpoint)
+                                established = SseSession(call, resp, reader, absEndpoint, proxyUrl)
+                            }
+                        }
+                    }
+                    established
+                } finally {
+                    cancelHandle?.dispose()
+                }
+            } ?: throw IOException("SSE 等待端点超时")
+            stateMutex.withLock { sseSessions[cfg.id] = session }
+            return session
         } catch (e: Throwable) {
             runCatching { call.cancel() }
             runCatching { reader.close() }
             runCatching { resp.close() }
             throw e
-        } finally {
-            cancelHandle?.dispose()
         }
     }
 
-    /** SSE POST 后从事件流读含匹配 id 的 JSON 响应（调用方须已持有 serverLock(cfg.id)） */
+    /** SSE POST 后从事件流读含精确匹配 id 的 JSON 响应（有界超时 + 取消必关 socket，调用方须已持有 serverLock(cfg.id)） */
     private suspend fun sseRoundTripLocked(
         cfg: McpServerConfig,
         body: JsonObject,
         proxyUrl: String,
     ): JsonObject {
         val session = ensureSseLocked(cfg, proxyUrl)
-        val cancelHandle = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                session.close()
-            }
-        }
         try {
             val req = Request.Builder()
                 .url(session.endpointUrl)
@@ -218,33 +230,44 @@ object McpClient {
                 }
             }
             val expectedId = (body["id"] as? JsonPrimitive)?.contentOrNull
-            val t0 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - t0 < 30_000L) {
-                kotlin.coroutines.coroutineContext.ensureActive()
-                val line = try {
-                    session.reader.readLine()
-                } catch (e: IOException) {
-                    kotlin.coroutines.coroutineContext.ensureActive()
-                    throw e
-                } ?: throw IOException("SSE 流关闭（等待响应）")
-                val l = line.trim()
-                if (l.startsWith("data:")) {
-                    val payload = l.removePrefix("data:").trim()
-                    if (payload.startsWith("{")) {
-                        val obj = runCatching { json.parseToJsonElement(payload) as? JsonObject }.getOrNull()
-                        if (obj != null) {
-                            val respId = (obj["id"] as? JsonPrimitive)?.contentOrNull
-                            if (expectedId == null || respId == null || respId == expectedId) return obj
-                        }
+            val matched = withTimeoutOrNull(SSE_RESPONSE_TIMEOUT_MS) {
+                val cancelHandle = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        session.close()
                     }
                 }
+                try {
+                    var found: JsonObject? = null
+                    while (found == null) {
+                        kotlin.coroutines.coroutineContext.ensureActive()
+                        val line = try {
+                            session.reader.readLine()
+                        } catch (e: IOException) {
+                            kotlin.coroutines.coroutineContext.ensureActive()
+                            throw e
+                        } ?: throw IOException("SSE 流关闭（等待响应）")
+                        val l = line.trim()
+                        if (l.startsWith("data:")) {
+                            val payload = l.removePrefix("data:").trim()
+                            if (payload.startsWith("{")) {
+                                val obj = runCatching { json.parseToJsonElement(payload) as? JsonObject }.getOrNull()
+                                if (obj != null && isMatchingJsonRpcResponse(expectedId, obj)) {
+                                    found = obj
+                                }
+                            }
+                        }
+                    }
+                    found
+                } finally {
+                    cancelHandle?.dispose()
+                }
             }
-            throw IOException("SSE 响应超时")
+            return matched ?: throw IOException("SSE 响应超时")
         } catch (e: Throwable) {
-            closeSseLocked(cfg.id)
+            withContext(NonCancellable) {
+                closeSseLocked(cfg.id)
+            }
             throw e
-        } finally {
-            cancelHandle?.dispose()
         }
     }
 

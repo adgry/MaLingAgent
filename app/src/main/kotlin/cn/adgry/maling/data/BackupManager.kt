@@ -5,9 +5,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
+import java.io.InputStream
+import java.nio.file.Files
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
@@ -20,6 +21,8 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
+import javax.crypto.CipherInputStream
+import javax.crypto.CipherOutputStream
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
@@ -84,6 +87,9 @@ data class RestoreResult(
  * 加密容器格式（二进制头 `MLBK1`）：
  * `[5B "MLBK1"][16B random salt][12B random IV][AES-256-GCM ciphertext + 16B tag]`
  * 密钥派生：PBKDF2WithHmacSHA256，120,000 次迭代，256-bit 密钥；头 33 字节绑定为 GCM AAD。
+ *
+ * 内存安全：流式 `ZipOutputStream -> CipherOutputStream -> File` 与 `File -> CipherInputStream -> tempZip -> ZipInputStream`，
+ * 避免大备份在堆上同时保留多份 100MB 字节数组导致 OOM。
  */
 object BackupManager {
 
@@ -94,6 +100,7 @@ object BackupManager {
     private const val GCM_TAG_BITS = 128
     private const val PBKDF2_ITERATIONS = 120_000
     private const val AES_KEY_BITS = 256
+    private const val IO_BUFFER_SIZE = 16 * 1024
 
     const val MAX_ENTRY_COUNT = 2000
     const val MAX_UNCOMPRESSED_BYTES = 100L * 1024L * 1024L // 100 MB
@@ -132,6 +139,12 @@ object BackupManager {
         return true
     }
 
+    /** 仅读文件头 5 字节判断是否为 MLBK1 加密备份（零堆峰值） */
+    fun isEncryptedFile(file: File): Boolean {
+        val head = readFileHeader(file, MAGIC.size) ?: return false
+        return isEncrypted(head)
+    }
+
     /** 识别是否为标准明文 ZIP 容器（PK\x03\x04 / PK\x05\x06 / PK\x07\x08） */
     fun isPlainZip(bytes: ByteArray): Boolean {
         if (bytes.size < 4) return false
@@ -139,6 +152,28 @@ object BackupManager {
         val b2 = bytes[2].toInt() and 0xFF
         val b3 = bytes[3].toInt() and 0xFF
         return (b2 == 0x03 && b3 == 0x04) || (b2 == 0x05 && b3 == 0x06) || (b2 == 0x07 && b3 == 0x08)
+    }
+
+    /** 仅读文件头 4 字节判断是否为标准明文 ZIP（零堆峰值） */
+    fun isPlainZipFile(file: File): Boolean {
+        val head = readFileHeader(file, 4) ?: return false
+        return isPlainZip(head)
+    }
+
+    private fun readFileHeader(file: File, maxBytes: Int): ByteArray? {
+        if (!file.isFile || file.length() < maxBytes) return null
+        return runCatching {
+            val buf = ByteArray(maxBytes)
+            file.inputStream().use { ins ->
+                var offset = 0
+                while (offset < maxBytes) {
+                    val n = ins.read(buf, offset, maxBytes - offset)
+                    if (n < 0) return@use null
+                    offset += n
+                }
+                buf
+            }
+        }.getOrNull()
     }
 
     /** 生成默认备份文件名（加密用 .mlbak，明文用 .zip） */
@@ -169,15 +204,12 @@ object BackupManager {
             SENSITIVE_HEADER_TOKENS.none { token -> lower.contains(token) }
         }
 
-    /** AES-256-GCM + PBKDF2WithHmacSHA256 加密 */
+    /** AES-256-GCM + PBKDF2WithHmacSHA256 内存加密（保留供小数据与单元测试兼容） */
     fun encrypt(plainBytes: ByteArray, password: String): ByteArray {
         require(password.isNotEmpty()) { "加密密码不能为空" }
         val salt = ByteArray(SALT_LEN).also { secureRandom.nextBytes(it) }
         val iv = ByteArray(IV_LEN).also { secureRandom.nextBytes(it) }
-        val header = ByteArray(HEADER_LEN)
-        System.arraycopy(MAGIC, 0, header, 0, MAGIC.size)
-        System.arraycopy(salt, 0, header, MAGIC.size, SALT_LEN)
-        System.arraycopy(iv, 0, header, MAGIC.size + SALT_LEN, IV_LEN)
+        val header = buildHeader(salt, iv)
 
         val keyBytes = deriveKey(password, salt)
         return try {
@@ -194,7 +226,7 @@ object BackupManager {
         }
     }
 
-    /** AES-256-GCM + PBKDF2WithHmacSHA256 解密 */
+    /** AES-256-GCM + PBKDF2WithHmacSHA256 内存解密（保留供小数据与单元测试兼容） */
     fun decrypt(encryptedBytes: ByteArray, password: String): Result<ByteArray> {
         if (!isEncrypted(encryptedBytes)) {
             return Result.failure(IllegalArgumentException("不是有效的加密备份文件（缺少 MLBK1 文件头）"))
@@ -215,14 +247,108 @@ object BackupManager {
             cipher.updateAAD(header)
             val plain = cipher.doFinal(encryptedBytes, HEADER_LEN, encryptedBytes.size - HEADER_LEN)
             Result.success(plain)
-        } catch (_: AEADBadTagException) {
-            Result.failure(IllegalArgumentException("解密失败：密码错误或备份文件已被篡改"))
-        } catch (_: GeneralSecurityException) {
-            Result.failure(IllegalArgumentException("解密失败：密码错误或备份文件已损坏"))
-        } catch (e: Exception) {
-            Result.failure(IllegalArgumentException("解密失败：${e.message ?: "未知错误"}"))
+        } catch (e: Throwable) {
+            mapDecryptFailure(e)
         } finally {
             Arrays.fill(keyBytes, 0.toByte())
+        }
+    }
+
+    /** 流式文件解密：从加密文件经 CipherInputStream 写入临时明文 ZIP（全量验签通过后才交付解包） */
+    internal fun decryptFile(encryptedFile: File, destZipFile: File, password: String): Result<Unit> {
+        if (!encryptedFile.isFile) {
+            return Result.failure(IllegalArgumentException("备份文件不存在"))
+        }
+        if (!isEncryptedFile(encryptedFile)) {
+            return Result.failure(IllegalArgumentException("不是有效的加密备份文件（缺少 MLBK1 文件头）"))
+        }
+        if (password.isEmpty()) {
+            return Result.failure(IllegalArgumentException("该备份已加密，请输入解密密码"))
+        }
+        val fileLen = encryptedFile.length()
+        if (fileLen < HEADER_LEN + (GCM_TAG_BITS / 8)) {
+            return Result.failure(IllegalArgumentException("加密备份文件不完整或已损坏"))
+        }
+        if (fileLen > MAX_ENCRYPTED_BYTES) {
+            return Result.failure(
+                SecurityException("备份文件体积超出安全限制（最大 ${MAX_ENCRYPTED_BYTES / (1024 * 1024)}MB）"),
+            )
+        }
+        val header = ByteArray(HEADER_LEN)
+        return try {
+            encryptedFile.inputStream().buffered(IO_BUFFER_SIZE).use { rawIn ->
+                readFullyExact(rawIn, header)
+                val salt = header.copyOfRange(MAGIC.size, MAGIC.size + SALT_LEN)
+                val iv = header.copyOfRange(MAGIC.size + SALT_LEN, HEADER_LEN)
+                val keyBytes = deriveKey(password, salt)
+                try {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(
+                        Cipher.DECRYPT_MODE,
+                        SecretKeySpec(keyBytes, "AES"),
+                        GCMParameterSpec(GCM_TAG_BITS, iv),
+                    )
+                    cipher.updateAAD(header)
+                    destZipFile.parentFile?.mkdirs()
+                    CipherInputStream(rawIn, cipher).use { cis ->
+                        destZipFile.outputStream().buffered(IO_BUFFER_SIZE).use { out ->
+                            val buf = ByteArray(IO_BUFFER_SIZE)
+                            var written = 0L
+                            while (true) {
+                                val n = cis.read(buf)
+                                if (n < 0) break
+                                written += n
+                                if (written > MAX_ENCRYPTED_BYTES) {
+                                    throw SecurityException("解密后的备份体积超过安全限制")
+                                }
+                                out.write(buf, 0, n)
+                            }
+                            out.flush()
+                        }
+                    }
+                } finally {
+                    Arrays.fill(keyBytes, 0.toByte())
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            runCatching { destZipFile.delete() }
+            throw e
+        } catch (e: SecurityException) {
+            runCatching { destZipFile.delete() }
+            Result.failure(e)
+        } catch (e: Throwable) {
+            runCatching { destZipFile.delete() }
+            mapDecryptFailure(e)
+        }
+    }
+
+    private fun <T> mapDecryptFailure(e: Throwable): Result<T> {
+        var cur: Throwable? = e
+        while (cur != null) {
+            if (cur is AEADBadTagException) {
+                return Result.failure(IllegalArgumentException("解密失败：密码错误或备份文件已被篡改"))
+            }
+            if (cur is GeneralSecurityException) {
+                return Result.failure(IllegalArgumentException("解密失败：密码错误或备份文件已损坏"))
+            }
+            cur = cur.cause
+        }
+        return Result.failure(IllegalArgumentException("解密失败：${e.message ?: "未知错误"}"))
+    }
+
+    private fun buildHeader(salt: ByteArray, iv: ByteArray): ByteArray = ByteArray(HEADER_LEN).apply {
+        System.arraycopy(MAGIC, 0, this, 0, MAGIC.size)
+        System.arraycopy(salt, 0, this, MAGIC.size, SALT_LEN)
+        System.arraycopy(iv, 0, this, MAGIC.size + SALT_LEN, IV_LEN)
+    }
+
+    private fun readFullyExact(ins: InputStream, target: ByteArray) {
+        var offset = 0
+        while (offset < target.size) {
+            val n = ins.read(target, offset, target.size - offset)
+            if (n < 0) throw EOFException("加密备份文件头不完整")
+            offset += n
         }
     }
 
@@ -235,6 +361,52 @@ object BackupManager {
         }
     }
 
+    private suspend fun readSettingsOrDefault(settingsRepo: SettingsRepo): AppSettings =
+        try {
+            settingsRepo.settings.first()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            AppSettings()
+        }
+
+    // ============ Android 应用层流式文件接口（推荐，零 OOM 堆峰值） ============
+
+    /** Android 应用层流式打包到目标文件（从 SettingsRepo 读取设置，显式重抛 CancellationException） */
+    suspend fun createBackupToFileFromApp(
+        context: Context,
+        settingsRepo: SettingsRepo,
+        destFile: File,
+        password: String? = null,
+        includeSecrets: Boolean = true,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Result<BackupSummary> {
+        val settings = readSettingsOrDefault(settingsRepo)
+        return createBackupToFile(
+            filesDir = context.filesDir,
+            settings = settings,
+            destFile = destFile,
+            password = password,
+            includeSecrets = includeSecrets,
+            nowMs = nowMs,
+        )
+    }
+
+    /** Android 应用层流式恢复：直接从本地临时文件流式解包还原并写回 SettingsRepo */
+    suspend fun restoreBackupFromFileToApp(
+        context: Context,
+        settingsRepo: SettingsRepo,
+        archiveFile: File,
+        password: String? = null,
+    ): Result<RestoreResult> = restoreBackupFromFile(
+        filesDir = context.filesDir,
+        archiveFile = archiveFile,
+        password = password,
+        onRestoreSettings = { restored -> settingsRepo.update { restored } },
+    )
+
+    // ============ Android 应用层字节数组兼容接口 ============
+
     /** Android 应用层便捷打包：从 SettingsRepo 读取最新设置并打包 filesDir 下全部业务数据 */
     suspend fun createBackupFromApp(
         context: Context,
@@ -243,7 +415,7 @@ object BackupManager {
         includeSecrets: Boolean = true,
         nowMs: Long = System.currentTimeMillis(),
     ): Result<BackupArchive> {
-        val settings = runCatching { settingsRepo.settings.first() }.getOrElse { AppSettings() }
+        val settings = readSettingsOrDefault(settingsRepo)
         return createBackup(
             filesDir = context.filesDir,
             settings = settings,
@@ -266,17 +438,20 @@ object BackupManager {
         onRestoreSettings = { restored -> settingsRepo.update { restored } },
     )
 
+    // ============ 纯 JVM 流式打包 / 恢复核心引擎 ============
+
     /**
-     * 纯 JVM 打包接口（无 Android Context 依赖，便于单元测试与 CLI 复用）。
-     * @param password 传入非空字符串即启用 AES-256-GCM 加密；null 或空串生成明文 ZIP。
+     * 纯 JVM 流式打包到文件：`ZipOutputStream -> (CipherOutputStream) -> destFile`，全程恒定 16KB 缓冲。
+     * @param password 传入非空字符串即启用 MLBK1 AES-256-GCM 流式加密；null 或空串生成明文 ZIP。
      */
-    fun createBackup(
+    fun createBackupToFile(
         filesDir: File,
         settings: AppSettings?,
+        destFile: File,
         password: String? = null,
         includeSecrets: Boolean = true,
         nowMs: Long = System.currentTimeMillis(),
-    ): Result<BackupArchive> = runCatching {
+    ): Result<BackupSummary> = try {
         val baseCanon = filesDir.canonicalFile
         val entriesToPack = mutableListOf<Pair<String, File>>()
         val includedDirs = mutableListOf<String>()
@@ -309,62 +484,128 @@ object BackupManager {
             includedDirs = includedDirs,
         )
 
-        val bos = ByteArrayOutputStream()
-        var totalRawBytes = 0L
-        val buf = ByteArray(16 * 1024)
-        ZipOutputStream(bos).use { zos ->
-            // 1. manifest.json
-            val manifestBytes = json.encodeToString(BackupManifest.serializer(), manifest).toByteArray(Charsets.UTF_8)
-            zos.putNextEntry(ZipEntry(MANIFEST_FILE))
-            zos.write(manifestBytes)
-            zos.closeEntry()
-
-            // 2. settings.json
-            if (settings != null) {
-                val effectiveSettings = if (includeSecrets) settings else stripSecrets(settings)
-                val settingsBytes = json.encodeToString(AppSettings.serializer(), effectiveSettings)
-                    .toByteArray(Charsets.UTF_8)
-                totalRawBytes += settingsBytes.size
-                zos.putNextEntry(ZipEntry(SETTINGS_FILE))
-                zos.write(settingsBytes)
-                zos.closeEntry()
-            }
-
-            // 3. 业务目录文件
-            for ((relPath, file) in entriesToPack) {
-                zos.putNextEntry(ZipEntry(relPath).apply { time = file.lastModified() })
-                file.inputStream().buffered().use { ins ->
-                    while (true) {
-                        val n = ins.read(buf)
-                        if (n < 0) break
-                        totalRawBytes += n
-                        zos.write(buf, 0, n)
+        destFile.parentFile?.mkdirs()
+        val encrypted = !password.isNullOrEmpty()
+        if (!password.isNullOrEmpty()) {
+            val salt = ByteArray(SALT_LEN).also { secureRandom.nextBytes(it) }
+            val iv = ByteArray(IV_LEN).also { secureRandom.nextBytes(it) }
+            val header = buildHeader(salt, iv)
+            val keyBytes = deriveKey(password, salt)
+            try {
+                destFile.outputStream().buffered(IO_BUFFER_SIZE).use { rawOut ->
+                    rawOut.write(header)
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(
+                        Cipher.ENCRYPT_MODE,
+                        SecretKeySpec(keyBytes, "AES"),
+                        GCMParameterSpec(GCM_TAG_BITS, iv),
+                    )
+                    cipher.updateAAD(header)
+                    CipherOutputStream(rawOut, cipher).use { cipherOut ->
+                        ZipOutputStream(cipherOut).use { zos ->
+                            writeZipContents(zos, manifest, settings, includeSecrets, entriesToPack)
+                        }
                     }
                 }
-                zos.closeEntry()
+            } finally {
+                Arrays.fill(keyBytes, 0.toByte())
+            }
+        } else {
+            destFile.outputStream().buffered(IO_BUFFER_SIZE).use { rawOut ->
+                ZipOutputStream(rawOut).use { zos ->
+                    writeZipContents(zos, manifest, settings, includeSecrets, entriesToPack)
+                }
             }
         }
 
-        val zipBytes = bos.toByteArray()
-        val encrypted = !password.isNullOrEmpty()
-        val finalBytes = if (!password.isNullOrEmpty()) encrypt(zipBytes, password) else zipBytes
-        BackupArchive(
-            bytes = finalBytes,
-            summary = BackupSummary(
+        Result.success(
+            BackupSummary(
                 filesCount = packedFilesCount,
-                totalBytes = finalBytes.size.toLong(),
+                totalBytes = destFile.length(),
                 encrypted = encrypted,
                 createdAt = nowMs,
                 includeSecrets = includeSecrets,
             ),
         )
+    } catch (e: CancellationException) {
+        runCatching { destFile.delete() }
+        throw e
+    } catch (e: Throwable) {
+        runCatching { destFile.delete() }
+        Result.failure(e)
+    }
+
+    private fun writeZipContents(
+        zos: ZipOutputStream,
+        manifest: BackupManifest,
+        settings: AppSettings?,
+        includeSecrets: Boolean,
+        entriesToPack: List<Pair<String, File>>,
+    ) {
+        val buf = ByteArray(IO_BUFFER_SIZE)
+
+        // 1. manifest.json
+        val manifestBytes = json.encodeToString(BackupManifest.serializer(), manifest).toByteArray(Charsets.UTF_8)
+        zos.putNextEntry(ZipEntry(MANIFEST_FILE))
+        zos.write(manifestBytes)
+        zos.closeEntry()
+
+        // 2. settings.json
+        if (settings != null) {
+            val effectiveSettings = if (includeSecrets) settings else stripSecrets(settings)
+            val settingsBytes = json.encodeToString(AppSettings.serializer(), effectiveSettings)
+                .toByteArray(Charsets.UTF_8)
+            zos.putNextEntry(ZipEntry(SETTINGS_FILE))
+            zos.write(settingsBytes)
+            zos.closeEntry()
+        }
+
+        // 3. 业务目录文件
+        for ((relPath, file) in entriesToPack) {
+            zos.putNextEntry(ZipEntry(relPath).apply { time = file.lastModified() })
+            file.inputStream().buffered(IO_BUFFER_SIZE).use { ins ->
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    zos.write(buf, 0, n)
+                }
+            }
+            zos.closeEntry()
+        }
     }
 
     /**
-     * 纯 JVM 原子恢复接口：
-     * 1) 自动检测 MLBK1 加密容器或明文 ZIP；
-     * 2) 严格校验 Zip-Slip 规范路径 Containment、条目数上限(2000)与解压总大小上限(100MB)；
-     * 3) 全量先解压至隔离暂存目录并预校验 settings.json，再原子切换正式目录（失败自动回滚）。
+     * 纯 JVM 打包接口（保留字节数组返回以兼容现有调用与测试，底层复用流式文件引擎）。
+     */
+    fun createBackup(
+        filesDir: File,
+        settings: AppSettings?,
+        password: String? = null,
+        includeSecrets: Boolean = true,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Result<BackupArchive> {
+        val tmpFile = Files.createTempFile("maling_backup_", ".tmp").toFile()
+        return try {
+            val summary = createBackupToFile(
+                filesDir = filesDir,
+                settings = settings,
+                destFile = tmpFile,
+                password = password,
+                includeSecrets = includeSecrets,
+                nowMs = nowMs,
+            ).getOrElse { return Result.failure(it) }
+            Result.success(BackupArchive(bytes = tmpFile.readBytes(), summary = summary))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        } finally {
+            runCatching { tmpFile.delete() }
+        }
+    }
+
+    /**
+     * 纯 JVM 原子恢复（字节数组兼容接口，委托至流式文件恢复引擎）。
      */
     suspend fun restoreBackup(
         filesDir: File,
@@ -378,39 +619,84 @@ object BackupManager {
             return Result.failure(IllegalArgumentException("备份文件内容为空"))
         }
         if (archiveBytes.size.toLong() > MAX_ENCRYPTED_BYTES) {
-            return Result.failure(SecurityException("备份文件体积超出安全限制（最大 ${MAX_ENCRYPTED_BYTES / (1024 * 1024)}MB）"))
+            return Result.failure(
+                SecurityException("备份文件体积超出安全限制（最大 ${MAX_ENCRYPTED_BYTES / (1024 * 1024)}MB）"),
+            )
+        }
+        val tmpArchive = Files.createTempFile("maling_restore_in_", ".tmp").toFile()
+        return try {
+            tmpArchive.writeBytes(archiveBytes)
+            restoreBackupFromFile(
+                filesDir = filesDir,
+                archiveFile = tmpArchive,
+                password = password,
+                onRestoreSettings = onRestoreSettings,
+                maxEntries = maxEntries,
+                maxUncompressedBytes = maxUncompressedBytes,
+            )
+        } finally {
+            runCatching { tmpArchive.delete() }
+        }
+    }
+
+    /**
+     * 纯 JVM 流式原子恢复接口（零大字节数组堆分配）：
+     * 1) 仅读文件头自动检测 MLBK1 加密容器或明文 ZIP；
+     * 2) 加密容器通过 CipherInputStream 流式解密至临时 ZIP 并完成 GCM 鉴权；
+     * 3) 严格校验 Zip-Slip 规范路径 Containment、条目数上限(2000)与解压总大小上限(100MB)；
+     * 4) 全量先解压至隔离暂存目录并预校验 settings.json；
+     * 5) 替换前先完成旧目录完整备份并记录 swappedDirs，任一步骤失败均完整回滚。
+     */
+    suspend fun restoreBackupFromFile(
+        filesDir: File,
+        archiveFile: File,
+        password: String? = null,
+        onRestoreSettings: (suspend (AppSettings) -> Unit)? = null,
+        maxEntries: Int = MAX_ENTRY_COUNT,
+        maxUncompressedBytes: Long = MAX_UNCOMPRESSED_BYTES,
+    ): Result<RestoreResult> {
+        if (!archiveFile.isFile || archiveFile.length() == 0L) {
+            return Result.failure(IllegalArgumentException("备份文件内容为空"))
+        }
+        if (archiveFile.length() > MAX_ENCRYPTED_BYTES) {
+            return Result.failure(
+                SecurityException("备份文件体积超出安全限制（最大 ${MAX_ENCRYPTED_BYTES / (1024 * 1024)}MB）"),
+            )
         }
 
-        val encrypted = isEncrypted(archiveBytes)
-        val zipBytes = if (encrypted) {
-            if (password.isNullOrEmpty()) {
-                return Result.failure(IllegalArgumentException("该备份已加密，请输入解密密码"))
-            }
-            decrypt(archiveBytes, password).getOrElse { return Result.failure(it) }
-        } else {
-            archiveBytes
-        }
-
-        if (!isPlainZip(zipBytes)) {
-            return Result.failure(IllegalArgumentException("无效的备份文件格式（仅支持 .mlbak 或 .zip 备份）"))
-        }
-
+        val encrypted = isEncryptedFile(archiveFile)
         filesDir.mkdirs()
         val baseCanon = filesDir.canonicalFile
         val suffix = UUID.randomUUID().toString().take(12)
+        val decryptedZipFile = if (encrypted) File(baseCanon, ".backup_dec_$suffix.zip") else null
         val stagingDir = File(baseCanon, ".backup_stage_$suffix")
         val rollbackDir = File(baseCanon, ".backup_rollback_$suffix")
-        stagingDir.mkdirs()
-        val stagingCanon = stagingDir.canonicalFile
         val swappedDirs = mutableListOf<String>()
 
         return try {
+            val zipFile = if (encrypted) {
+                if (password.isNullOrEmpty()) {
+                    return Result.failure(IllegalArgumentException("该备份已加密，请输入解密密码"))
+                }
+                val dec = decryptedZipFile!!
+                decryptFile(archiveFile, dec, password).getOrElse { return Result.failure(it) }
+                dec
+            } else {
+                archiveFile
+            }
+
+            if (!isPlainZipFile(zipFile)) {
+                return Result.failure(IllegalArgumentException("无效的备份文件格式（仅支持 .mlbak 或 .zip 备份）"))
+            }
+
+            stagingDir.mkdirs()
+            val stagingCanon = stagingDir.canonicalFile
             var entryCount = 0
             var totalExtracted = 0L
             var restoredFileCount = 0
-            val buf = ByteArray(16 * 1024)
+            val buf = ByteArray(IO_BUFFER_SIZE)
 
-            ZipInputStream(ByteArrayInputStream(zipBytes)).use { zin ->
+            ZipInputStream(zipFile.inputStream().buffered(IO_BUFFER_SIZE)).use { zin ->
                 while (true) {
                     val entry = zin.nextEntry ?: break
                     try {
@@ -433,7 +719,9 @@ object BackupManager {
                                 if (n < 0) break
                                 totalExtracted += n
                                 if (totalExtracted > maxUncompressedBytes) {
-                                    throw SecurityException("备份包解压总大小超过安全限制（最大 ${maxUncompressedBytes / (1024 * 1024)}MB）")
+                                    throw SecurityException(
+                                        "备份包解压总大小超过安全限制（最大 ${maxUncompressedBytes / (1024 * 1024)}MB）",
+                                    )
                                 }
                             }
                             continue
@@ -445,13 +733,15 @@ object BackupManager {
                             throw SecurityException("检测到非法备份路径（Zip-Slip）：${entry.name}")
                         }
                         outFile.parentFile?.mkdirs()
-                        outFile.outputStream().buffered().use { os ->
+                        outFile.outputStream().buffered(IO_BUFFER_SIZE).use { os ->
                             while (true) {
                                 val n = zin.read(buf)
                                 if (n < 0) break
                                 totalExtracted += n
                                 if (totalExtracted > maxUncompressedBytes) {
-                                    throw SecurityException("备份包解压总大小超过安全限制（最大 ${maxUncompressedBytes / (1024 * 1024)}MB）")
+                                    throw SecurityException(
+                                        "备份包解压总大小超过安全限制（最大 ${maxUncompressedBytes / (1024 * 1024)}MB）",
+                                    )
                                 }
                                 os.write(buf, 0, n)
                             }
@@ -509,16 +799,30 @@ object BackupManager {
                 .listFiles { f -> f.isDirectory && !f.name.startsWith(".") && File(f, "SKILL.md").isFile }
                 ?.size ?: 0
 
-            // 原子替换正式目录（先备份旧目录至 rollbackDir，任一步骤出错立即完整回滚）
+            // 原子替换正式目录：
+            // 1) 若 liveDir 存在，优先原子 rename 至 rollbackDir；rename 不可用时先完整复制至 rollbackDir（期间 liveDir 零改动）
+            // 2) 在修改/删除 liveDir 之前先记录 swappedDirs.add(dirName)，保证任何中途异常都能 100% 回滚
             rollbackDir.mkdirs()
             for (dirName in stagedDirs) {
                 val liveDir = File(baseCanon, dirName)
                 val stagedDir = File(stagingCanon, dirName)
                 val rbDir = File(rollbackDir, dirName)
                 if (liveDir.exists()) {
-                    moveDirOrCopy(liveDir, rbDir)
+                    if (rbDir.exists()) rbDir.deleteRecursively()
+                    val renamedToRollback = liveDir.renameTo(rbDir)
+                    if (renamedToRollback) {
+                        swappedDirs.add(dirName)
+                    } else {
+                        // 复制完成前不触碰 liveDir；仅在完整副本落盘后才标记 swappedDirs 并删除 liveDir
+                        liveDir.copyRecursively(rbDir, overwrite = true)
+                        swappedDirs.add(dirName)
+                        if (!liveDir.deleteRecursively()) {
+                            throw IllegalStateException("无法清理旧目录：$dirName")
+                        }
+                    }
+                } else {
+                    swappedDirs.add(dirName)
                 }
-                swappedDirs.add(dirName)
                 if (stagedDir.isDirectory) {
                     moveDirOrCopy(stagedDir, liveDir)
                 } else {
@@ -560,6 +864,7 @@ object BackupManager {
             if (e is CancellationException) throw e
             Result.failure(e)
         } finally {
+            runCatching { decryptedZipFile?.delete() }
             runCatching { stagingDir.deleteRecursively() }
             runCatching { rollbackDir.deleteRecursively() }
         }

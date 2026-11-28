@@ -1249,23 +1249,33 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
             }
         }
         var wsMsg by remember { mutableStateOf<String?>(null) }
+        var wsChecking by remember { mutableStateOf(false) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = {
-                val dir = wsInput.trim()
-                val ok = if (dir.isBlank()) true else {
-                    val f = java.io.File(dir)
-                    (f.exists() && f.isDirectory && f.canWrite()) || (f.mkdirs() && f.canWrite())
-                }
-                wsMsg = when {
-                    dir.isBlank() -> "已恢复应用私有工作区"
-                    ok -> "目录可写，已应用"
-                    else -> "目录不可写（需存储权限或改用应用私有/已授权目录）"
-                }
-                if (ok) {
-                    vm.saveSettings { it.copy(workspaceDir = dir) }
-                    cn.adgry.maling.data.WorkspaceConfig.dir = dir
-                }
-            }) { Text("应用") }
+            OutlinedButton(
+                enabled = !wsChecking,
+                onClick = {
+                    val dir = wsInput.trim()
+                    wsChecking = true
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            if (dir.isBlank()) true else runCatching {
+                                val f = java.io.File(dir)
+                                (f.exists() && f.isDirectory && f.canWrite()) || (f.mkdirs() && f.canWrite())
+                            }.getOrDefault(false)
+                        }
+                        wsChecking = false
+                        wsMsg = when {
+                            dir.isBlank() -> "已恢复应用私有工作区"
+                            ok -> "目录可写，已应用"
+                            else -> "目录不可写（需存储权限或改用应用私有/已授权目录）"
+                        }
+                        if (ok) {
+                            vm.saveSettings { it.copy(workspaceDir = dir) }
+                            cn.adgry.maling.data.WorkspaceConfig.dir = dir
+                        }
+                    }
+                },
+            ) { Text(if (wsChecking) "检查中…" else "应用") }
             wsMsg?.let {
                 Text(
                     it,
@@ -2036,15 +2046,28 @@ fun AboutPage(
                     ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val logoBmp = androidx.compose.runtime.remember {
-                        runCatching {
-                            context.assets.open("maling-logo.png").use { android.graphics.BitmapFactory.decodeStream(it) }
-                        }.getOrNull() ?: runCatching {
-                            context.packageManager.getApplicationIcon(context.packageName).let { d -> val s = 256; val b = android.graphics.Bitmap.createBitmap(s, s, android.graphics.Bitmap.Config.ARGB_8888); val c = android.graphics.Canvas(b); d.setBounds(0, 0, s, s); d.draw(c); b }
-                        }.getOrNull()
+                    val logoBmp by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(
+                        initialValue = null,
+                        context,
+                    ) {
+                        value = withContext(Dispatchers.IO) {
+                            runCatching {
+                                context.assets.open("maling-logo.png").use { android.graphics.BitmapFactory.decodeStream(it) }
+                            }.getOrNull() ?: runCatching {
+                                context.packageManager.getApplicationIcon(context.packageName).let { d ->
+                                    val s = 256
+                                    val b = android.graphics.Bitmap.createBitmap(s, s, android.graphics.Bitmap.Config.ARGB_8888)
+                                    val c = android.graphics.Canvas(b)
+                                    d.setBounds(0, 0, s, s)
+                                    d.draw(c)
+                                    b
+                                }
+                            }.getOrNull()
+                        }
                     }
-                    if (logoBmp != null) Image(
-                        bitmap = logoBmp.asImageBitmap(),
+                    val bmp = logoBmp
+                    if (bmp != null) Image(
+                        bitmap = bmp.asImageBitmap(),
                         contentDescription = AppConfig.APP_NAME,
                         modifier = Modifier.size(120.dp).clip(MaterialTheme.shapes.extraLarge),
                     ) else Icon(Icons.Filled.Build, null, Modifier.size(64.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)

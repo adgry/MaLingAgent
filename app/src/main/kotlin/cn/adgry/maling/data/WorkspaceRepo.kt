@@ -4,9 +4,16 @@ import android.content.Context
 import android.net.Uri
 import java.io.File
 import java.io.FilterInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.nio.file.FileVisitOption
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -267,19 +274,66 @@ class WorkspaceRepo private constructor(
         toEntry(dest, rootCanon)
     }
 
-    /** 递归搜索工作区文件（按名称或相对路径模糊匹配） */
+    /** 递归搜索工作区文件（按名称或相对路径模糊匹配；不跟随符号链接，防工作区逃逸与目录环） */
     fun search(query: String, maxResults: Int = 200): List<Entry> {
         val q = query.trim()
         if (q.isEmpty()) return list()
         val rootCanon = root.canonicalFile
-        return rootCanon.walkTopDown()
-            .maxDepth(8)
-            .filter { it != rootCanon }
-            .map { toEntry(it, rootCanon) }
-            .filter { it.name.contains(q, ignoreCase = true) || it.relativePath.contains(q, ignoreCase = true) }
+        val rootPath = rootCanon.toPath()
+        val cap = maxResults.coerceAtLeast(1)
+        val visitedDirs = HashSet<String>()
+        val matches = ArrayList<Entry>()
+        runCatching {
+            Files.walkFileTree(
+                rootPath,
+                emptySet<FileVisitOption>(),
+                8,
+                object : SimpleFileVisitor<Path>() {
+                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (attrs.isSymbolicLink || Files.isSymbolicLink(dir)) {
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        val dirFile = dir.toFile()
+                        if (!isInsideRoot(dirFile, rootCanon)) {
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        val dirCanon = runCatching { dirFile.canonicalPath }.getOrNull()
+                            ?: return FileVisitResult.SKIP_SUBTREE
+                        if (!visitedDirs.add(dirCanon)) {
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        if (dir != rootPath) {
+                            val entry = toEntry(dirFile, rootCanon)
+                            if (entry.name.contains(q, ignoreCase = true) || entry.relativePath.contains(q, ignoreCase = true)) {
+                                matches.add(entry)
+                            }
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (attrs.isSymbolicLink || Files.isSymbolicLink(file)) {
+                            return FileVisitResult.CONTINUE
+                        }
+                        val f = file.toFile()
+                        if (!isInsideRoot(f, rootCanon)) {
+                            return FileVisitResult.CONTINUE
+                        }
+                        val entry = toEntry(f, rootCanon)
+                        if (entry.name.contains(q, ignoreCase = true) || entry.relativePath.contains(q, ignoreCase = true)) {
+                            matches.add(entry)
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult =
+                        FileVisitResult.CONTINUE
+                },
+            )
+        }
+        return matches
             .sortedWith(compareByDescending<Entry> { it.isDir }.thenBy { it.relativePath.lowercase() })
-            .take(maxResults.coerceAtLeast(1))
-            .toList()
+            .take(cap)
     }
 
     fun isTextFile(entry: Entry): Boolean {

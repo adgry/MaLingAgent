@@ -9,6 +9,7 @@ import cn.adgry.maling.shell.ShellAccess
 import cn.adgry.maling.shell.SshClient
 import cn.adgry.maling.tools.BuiltinTools
 import cn.adgry.maling.util.CrashHandler
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,7 +19,10 @@ import java.io.File
 
 class MaLingApp : Application() {
 
-    companion object { lateinit var instance: MaLingApp }
+    companion object {
+        lateinit var instance: MaLingApp
+        val seedReady = CompletableDeferred<Unit>()
+    }
 
     lateinit var settingsRepo: SettingsRepo
     lateinit var sessionRepo: SessionRepo
@@ -51,9 +55,13 @@ class MaLingApp : Application() {
 
         // 后台 IO 线程执行：启动计数（每次冷启动 +1）+ 内置插件/技能预置（不阻塞主线程冷启动）
         appScope.launch {
-            incrementLaunchCount()
-            seedPlugins()
-            seedSkills()
+            try {
+                incrementLaunchCount()
+                seedPlugins()
+                seedSkills()
+            } finally {
+                seedReady.complete(Unit)
+            }
         }
 
         appScope.launch {
