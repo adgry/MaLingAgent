@@ -91,21 +91,27 @@ class SessionRepo private constructor(
     fun save(session: ChatSession, syncToDisk: Boolean = true) {
         val target = safeFileForId(session.id)
         var working = session
-        var payload = json.encodeToString(ChatSession.serializer(), working)
+        var payloadBytes = json.encodeToString(ChatSession.serializer(), working).toByteArray(Charsets.UTF_8)
         val pruneThreshold = minOf(BRANCH_PRUNE_THRESHOLD_BYTES, (maxSessionBytes * 3L) / 4L)
         var prunedCount = 0
-        while (payload.toByteArray(Charsets.UTF_8).size.toLong() > pruneThreshold && prunedCount < MAX_BRANCH_PRUNE_STEPS) {
+        while (payloadBytes.size.toLong() > pruneThreshold && prunedCount < MAX_BRANCH_PRUNE_STEPS) {
             val (prunedMessages, didPrune) = ConversationBranchHelper.pruneOldestInactiveBranch(working.messages)
             if (!didPrune) break
             working = working.copy(messages = prunedMessages)
-            payload = json.encodeToString(ChatSession.serializer(), working)
+            payloadBytes = json.encodeToString(ChatSession.serializer(), working).toByteArray(Charsets.UTF_8)
             prunedCount++
         }
         if (prunedCount > 0) {
             DebugLog.w("SessionRepo", "会话 ${session.id} 体积接近上限，已自动裁剪 $prunedCount 条较早历史分支")
         }
+        if (payloadBytes.size.toLong() > maxSessionBytes) {
+            DebugLog.w(
+                "SessionRepo",
+                "会话 ${session.id} 落盘体积 (${payloadBytes.size}B) 超过单会话上限 ${maxSessionBytes}B（无更多历史分支可裁剪），建议压缩或拆分会话",
+            )
+        }
         lockFor(session.id).withLock {
-            atomicWrite(target, payload, syncToDisk = syncToDisk)
+            atomicWrite(target, payloadBytes, syncToDisk = syncToDisk)
         }
     }
 
@@ -122,12 +128,12 @@ class SessionRepo private constructor(
         return s
     }
 
-    private fun atomicWrite(target: File, payload: String, syncToDisk: Boolean = true) {
+    private fun atomicWrite(target: File, payloadBytes: ByteArray, syncToDisk: Boolean = true) {
         val parent = target.parentFile?.apply { mkdirs() } ?: dir
         val tmp = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
         try {
             tmp.outputStream().use { fos ->
-                fos.write(payload.toByteArray(Charsets.UTF_8))
+                fos.write(payloadBytes)
                 fos.flush()
                 if (syncToDisk) {
                     runCatching { fos.fd.sync() }
@@ -142,13 +148,13 @@ class SessionRepo private constructor(
                             bak.delete()
                         } else {
                             bak.renameTo(target)
-                            target.writeText(payload, Charsets.UTF_8)
+                            target.writeBytes(payloadBytes)
                         }
                     } else {
-                        target.writeText(payload, Charsets.UTF_8)
+                        target.writeBytes(payloadBytes)
                     }
                 } else {
-                    target.writeText(payload, Charsets.UTF_8)
+                    target.writeBytes(payloadBytes)
                 }
             }
         } finally {

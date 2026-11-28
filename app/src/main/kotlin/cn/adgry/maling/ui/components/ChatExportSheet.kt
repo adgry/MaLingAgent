@@ -45,7 +45,6 @@ import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,6 +65,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -78,6 +78,9 @@ import cn.adgry.maling.data.Message
 import cn.adgry.maling.preview.ChatExportOptions
 import cn.adgry.maling.preview.ChatExportRenderer
 import cn.adgry.maling.preview.ExportHtmlTheme
+import cn.adgry.maling.preview.ShareCardTheme
+import cn.adgry.maling.theme.LocalEditorialFontFamily
+import cn.adgry.maling.theme.resolveNativeFontTypeface
 import cn.adgry.maling.util.AppConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -125,12 +128,22 @@ fun ChatExportSheet(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val isAmoledTheme = MaterialTheme.colorScheme.background == Color.Black
     val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
     var includeThinking by remember { mutableStateOf(false) }
     var includeToolSummary by remember { mutableStateOf(true) }
     var htmlTheme by remember(isDarkTheme) {
         mutableStateOf(if (isDarkTheme) ExportHtmlTheme.DARK else ExportHtmlTheme.PAPER)
+    }
+    var shareCardTheme by remember(isDarkTheme, isAmoledTheme) {
+        mutableStateOf(
+            when {
+                isAmoledTheme -> ShareCardTheme.AMOLED
+                isDarkTheme -> ShareCardTheme.CHARCOAL
+                else -> ShareCardTheme.PARCHMENT
+            }
+        )
     }
     var busyFormat by remember { mutableStateOf<String?>(null) }
     var inlineError by remember { mutableStateOf<String?>(null) }
@@ -356,7 +369,8 @@ fun ChatExportSheet(
         busyFormat = "png"
         inlineError = null
         val opts = currentOptions()
-        val cardDark = htmlTheme == ExportHtmlTheme.DARK
+        val chosenCardTheme = shareCardTheme
+        val cardDark = chosenCardTheme != ShareCardTheme.PARCHMENT
         scope.launch {
             try {
                 val outFile = withContext(Dispatchers.IO) {
@@ -377,12 +391,17 @@ fun ChatExportSheet(
                     } else {
                         ChatExportRenderer.buildSessionCardDigest(session, opts)
                     }
+                    val editorialTf = resolveNativeFontTypeface(context, "anthropic")
+                    val monoTf = resolveNativeFontTypeface(context, "mono")
                     ChatExportRenderer.saveShareCardPng(
                         context = context,
                         title = displayTitle,
                         model = cardModel,
                         content = cardContent,
                         darkTheme = cardDark,
+                        cardTheme = chosenCardTheme,
+                        editorialTypeface = editorialTf,
+                        monoTypeface = monoTf,
                     )
                 }
                 shareFileViaProvider(
@@ -445,6 +464,8 @@ fun ChatExportSheet(
     ModalBottomSheet(
         onDismissRequest = { if (busyFormat == null) onDismiss() },
         sheetState = sheetState,
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
     ) {
         Column(
             modifier = Modifier
@@ -458,6 +479,7 @@ fun ChatExportSheet(
                 Text(
                     text = if (singleMessage != null) "导出与分享卡片" else "导出与打印对话",
                     style = MaterialTheme.typography.titleLarge,
+                    fontFamily = LocalEditorialFontFamily.current,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
@@ -570,7 +592,7 @@ fun ChatExportSheet(
 
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "排版配色",
+                            text = "长图卡片风格",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -578,23 +600,50 @@ fun ChatExportSheet(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            FilterChip(
+                            ClaudeFilterChip(
+                                selected = shareCardTheme == ShareCardTheme.PARCHMENT,
+                                onClick = { if (busyFormat == null) shareCardTheme = ShareCardTheme.PARCHMENT },
+                                label = "暖纸",
+                            )
+                            ClaudeFilterChip(
+                                selected = shareCardTheme == ShareCardTheme.CHARCOAL,
+                                onClick = { if (busyFormat == null) shareCardTheme = ShareCardTheme.CHARCOAL },
+                                label = "暖炭",
+                            )
+                            ClaudeFilterChip(
+                                selected = shareCardTheme == ShareCardTheme.AMOLED,
+                                onClick = { if (busyFormat == null) shareCardTheme = ShareCardTheme.AMOLED },
+                                label = "纯黑",
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "网页与打印配色",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            ClaudeFilterChip(
                                 selected = htmlTheme == ExportHtmlTheme.PAPER,
-                                onClick = { htmlTheme = ExportHtmlTheme.PAPER },
-                                enabled = busyFormat == null,
-                                label = { Text("浅色纸感") },
+                                onClick = { if (busyFormat == null) htmlTheme = ExportHtmlTheme.PAPER },
+                                label = "浅色纸感",
                             )
-                            FilterChip(
+                            ClaudeFilterChip(
                                 selected = htmlTheme == ExportHtmlTheme.LIGHT,
-                                onClick = { htmlTheme = ExportHtmlTheme.LIGHT },
-                                enabled = busyFormat == null,
-                                label = { Text("纯净白底") },
+                                onClick = { if (busyFormat == null) htmlTheme = ExportHtmlTheme.LIGHT },
+                                label = "纯净白底",
                             )
-                            FilterChip(
+                            ClaudeFilterChip(
                                 selected = htmlTheme == ExportHtmlTheme.DARK,
-                                onClick = { htmlTheme = ExportHtmlTheme.DARK },
-                                enabled = busyFormat == null,
-                                label = { Text("深色暗夜") },
+                                onClick = { if (busyFormat == null) htmlTheme = ExportHtmlTheme.DARK },
+                                label = "深色暖炭",
                             )
                         }
                     }

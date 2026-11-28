@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -41,7 +40,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,7 +53,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -81,7 +78,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -98,6 +94,7 @@ import cn.adgry.maling.m3l.LocalCodeTheme
 import cn.adgry.maling.m3l.codeBlockPalette
 import cn.adgry.maling.m3l.highlightCodeLinesForLanguage
 import cn.adgry.maling.m3l.normalizeCodeLanguage
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.util.Haptics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -133,10 +130,9 @@ private data class CodeSearchState(
  * - 复用 TextMate 离线语法高亮引擎（超长代码自动保护跳过分词以防主锁阻塞），支持 `A-`/`A+` 字号缩放（`10sp..18sp`）、
  *   自动换行/单层整体横向滚动切换、行内关键词搜索高亮与纵向/横向联动跳转、可选「成品画布」一键直达、
  *   自定义命名异步保存到工作区 `snippets/` 及一键复制；
- * - 单层外置 `SelectionContainer` 支持跨行框选复制，动态宽度行号栏使用 `DisableSelection` 防止误选，
+ * - 逐行内嵌 `SelectionContainer` 避免外包 `LazyColumn` 的 Compose 崩溃风险，行号栏置于选区外防止误选，
  *   横向测量按 8 格展开 `\t` 避免长缩进代码右侧截断。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CodeFullscreenDialog(
     code: String,
@@ -154,6 +150,7 @@ fun CodeFullscreenDialog(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val codeFont = LocalCodeFontFamily.current
     val codeTheme = LocalCodeTheme.current
     val palette = codeBlockPalette(dark = darkTheme, primaryTint = MaterialTheme.colorScheme.primary)
 
@@ -185,13 +182,13 @@ fun CodeFullscreenDialog(
 
     val codeLineHeightSp = (fontSizeSp * 1.55f).sp
     val gutterStyle = TextStyle(
-        fontFamily = FontFamily.Monospace,
+        fontFamily = codeFont,
         fontSize = (fontSizeSp - 1.5f).coerceAtLeast(9f).sp,
         lineHeight = codeLineHeightSp,
         color = palette.muted,
     )
     val codeStyle = TextStyle(
-        fontFamily = FontFamily.Monospace,
+        fontFamily = codeFont,
         fontSize = fontSizeSp.sp,
         lineHeight = codeLineHeightSp,
         color = palette.text,
@@ -408,49 +405,12 @@ fun CodeFullscreenDialog(
                 containerColor = Color.Transparent,
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 topBar = {
-                    TopAppBar(
+                    ClaudeTopBar(
+                        title = "$displayLang · ${lines.size} 行",
+                        subtitle = "${code.length} 字符 · ${if (softWrap) "已自动换行" else "横向滚动"}",
                         navigationIcon = {
                             IconButton(onClick = onDismiss, enabled = !savingFile) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                            }
-                        },
-                        title = {
-                            Column {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        shape = RoundedCornerShape(6.dp),
-                                    ) {
-                                        Text(
-                                            text = displayLang,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                        )
-                                    }
-                                    Text(
-                                        text = "${lines.size} 行",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Text(
-                                    text = "${code.length} 字符 · ${if (softWrap) "已自动换行" else "横向滚动"}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
                             }
                         },
                         actions = {
@@ -485,9 +445,13 @@ fun CodeFullscreenDialog(
                     )
                 },
                 bottomBar = {
+                    val bottomBarBg = if (MaterialTheme.colorScheme.background == Color.Black) {
+                        Color(0xFF0E0E0D)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    }
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = 2.dp,
+                        color = bottomBarBg,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
@@ -495,7 +459,10 @@ fun CodeFullscreenDialog(
                                 .fillMaxWidth()
                                 .navigationBarsPadding(),
                         ) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                            )
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -609,7 +576,7 @@ fun CodeFullscreenDialog(
                                     Text(
                                         text = "${fontSizeSp.toInt()}sp",
                                         style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = codeFont,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         softWrap = false,
@@ -685,7 +652,7 @@ fun CodeFullscreenDialog(
                                     },
                                     singleLine = true,
                                     textStyle = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = codeFont,
                                     ),
                                     trailingIcon = {
                                         if (searchQuery.isNotEmpty()) {
@@ -712,7 +679,7 @@ fun CodeFullscreenDialog(
                                     Text(
                                         text = countLabel,
                                         style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = codeFont,
                                         color = when {
                                             !isSearchFresh -> MaterialTheme.colorScheme.onSurfaceVariant
                                             searchMatches.isEmpty() -> MaterialTheme.colorScheme.error
@@ -751,7 +718,7 @@ fun CodeFullscreenDialog(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                    // 主代码区：单层 SelectionContainer + DisableSelection 动态行号栏 + 单层外置 horizontalScroll
+                    // 主代码区：逐行内嵌 SelectionContainer + 动态行号栏 + 单层外置 horizontalScroll
                     BoxWithConstraints(
                         modifier = Modifier
                             .weight(1f)
@@ -766,65 +733,65 @@ fun CodeFullscreenDialog(
                                 .fillMaxSize()
                                 .then(if (softWrap) Modifier else Modifier.horizontalScroll(hScroll)),
                         ) {
-                            SelectionContainer {
-                                LazyColumn(
-                                    state = listState,
-                                    modifier = if (softWrap) {
-                                        Modifier.fillMaxSize()
+                            LazyColumn(
+                                state = listState,
+                                modifier = if (softWrap) {
+                                    Modifier.fillMaxSize()
+                                } else {
+                                    Modifier
+                                        .width(unifiedRowWidth)
+                                        .fillMaxHeight()
+                                },
+                                contentPadding = PaddingValues(vertical = 10.dp),
+                            ) {
+                                itemsIndexed(
+                                    items = highlightedLines,
+                                    key = { idx, _ -> idx },
+                                ) { idx, baseLine ->
+                                    val lineMatches = matchesByLine[idx]
+                                    val isActiveLine = activeMatch?.lineIndex == idx
+                                    val renderedLine = if (lineMatches.isNullOrEmpty()) {
+                                        if (baseLine.isEmpty()) AnnotatedString(" ") else baseLine
                                     } else {
-                                        Modifier
-                                            .width(unifiedRowWidth)
-                                            .fillMaxHeight()
-                                    },
-                                    contentPadding = PaddingValues(vertical = 10.dp),
-                                ) {
-                                    itemsIndexed(
-                                        items = highlightedLines,
-                                        key = { idx, _ -> idx },
-                                    ) { idx, baseLine ->
-                                        val lineMatches = matchesByLine[idx]
-                                        val isActiveLine = activeMatch?.lineIndex == idx
-                                        val renderedLine = if (lineMatches.isNullOrEmpty()) {
-                                            if (baseLine.isEmpty()) AnnotatedString(" ") else baseLine
-                                        } else {
-                                            overlaySearchHighlights(
-                                                base = baseLine,
-                                                lineMatches = lineMatches,
-                                                activeMatch = if (isActiveLine) activeMatch else null,
-                                                matchBg = matchHighlightBg,
-                                                matchFg = matchHighlightFg,
-                                                activeBg = activeHighlightBg,
-                                                activeFg = activeHighlightFg,
-                                            )
-                                        }
+                                        overlaySearchHighlights(
+                                            base = baseLine,
+                                            lineMatches = lineMatches,
+                                            activeMatch = if (isActiveLine) activeMatch else null,
+                                            matchBg = matchHighlightBg,
+                                            matchFg = matchHighlightFg,
+                                            activeBg = activeHighlightBg,
+                                            activeFg = activeHighlightFg,
+                                        )
+                                    }
 
-                                        Row(
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(
+                                                if (isActiveLine) Modifier.background(activeRowTint) else Modifier,
+                                            )
+                                            .padding(horizontal = 8.dp, vertical = 1.dp),
+                                        verticalAlignment = Alignment.Top,
+                                    ) {
+                                        Text(
+                                            text = (idx + 1).toString(),
+                                            style = gutterStyle,
+                                            textAlign = TextAlign.End,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier
-                                                .fillMaxWidth()
-                                                .then(
-                                                    if (isActiveLine) Modifier.background(activeRowTint) else Modifier,
-                                                )
-                                                .padding(horizontal = 8.dp, vertical = 1.dp),
-                                            verticalAlignment = Alignment.Top,
-                                        ) {
-                                            DisableSelection {
+                                                .width(gutterWidth)
+                                                .padding(end = 10.dp),
+                                        )
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            SelectionContainer {
                                                 Text(
-                                                    text = (idx + 1).toString(),
-                                                    style = gutterStyle,
-                                                    textAlign = TextAlign.End,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    modifier = Modifier
-                                                        .width(gutterWidth)
-                                                        .padding(end = 10.dp),
+                                                    text = renderedLine,
+                                                    style = codeStyle,
+                                                    softWrap = softWrap,
+                                                    modifier = Modifier.fillMaxWidth(),
                                                 )
                                             }
-                                            Text(
-                                                text = renderedLine,
-                                                style = codeStyle,
-                                                softWrap = softWrap,
-                                                modifier = Modifier.weight(1f),
-                                            )
                                         }
                                     }
                                 }
@@ -935,7 +902,7 @@ private fun SaveCodeToWorkspaceDialog(
                             sanitized != inputName.trim() -> Text("将保存为：$sanitized")
                         }
                     },
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = LocalCodeFontFamily.current),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

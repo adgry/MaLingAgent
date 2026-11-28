@@ -217,8 +217,11 @@ import cn.adgry.maling.ui.components.CheckpointDiffDialog
 import cn.adgry.maling.ui.components.CheckpointHistorySheet
 import cn.adgry.maling.ui.components.ClaudeArtifactCard
 import cn.adgry.maling.ui.components.ClaudeAssistantActionBar
+import cn.adgry.maling.ui.components.ClaudeFollowUpChipsRow
+import cn.adgry.maling.ui.components.ClaudeSearchPill
 import cn.adgry.maling.ui.components.ClaudeStarburstMark
 import cn.adgry.maling.ui.components.ClaudeThoughtTimeline
+import cn.adgry.maling.ui.components.ClaudeTurnFileDigestBar
 import cn.adgry.maling.ui.components.ClaudeUserBranchBar
 import cn.adgry.maling.ui.components.ClaudeWebSourcesStrip
 import cn.adgry.maling.ui.components.ClaudeWorkspaceFileChips
@@ -229,6 +232,7 @@ import cn.adgry.maling.ui.components.ContextInspectorSheet
 import cn.adgry.maling.ui.components.CostBudgetAlertBanner
 import cn.adgry.maling.ui.components.DiagramPreviewDialog
 import cn.adgry.maling.ui.components.FilePreviewDialog
+import cn.adgry.maling.ui.components.FollowUpSuggestionEngine
 import cn.adgry.maling.ui.components.ImageAnnotateDialog
 import cn.adgry.maling.ui.components.InputBar
 import cn.adgry.maling.ui.components.KnowledgeBaseSheet
@@ -250,6 +254,8 @@ import cn.adgry.maling.ui.components.ToolsetProfilePicker
 import cn.adgry.maling.ui.components.UserBubble
 import cn.adgry.maling.ui.components.WorkflowMacrosSheet
 import cn.adgry.maling.ui.components.WorkflowRunHudBanner
+import cn.adgry.maling.ui.components.buildTurnFileDigest
+import cn.adgry.maling.ui.components.claudeSheetContainerColor
 import cn.adgry.maling.ui.components.extractTurnWebSources
 import cn.adgry.maling.ui.components.groupMessagesForDisplay
 import cn.adgry.maling.ui.components.stripMarkdownSnippet
@@ -1171,6 +1177,66 @@ fun ChatScreen(vm: AppViewModel) {
     }
     var autoFollow by remember(sessionKey) { mutableStateOf(true) }
 
+    // W24：离主线程加载当前会话文件快照，驱动本轮文件改动摘要条与批量回滚
+    var checkpointDigestTick by remember(sessionKey) { mutableIntStateOf(0) }
+    val completedToolStepsCount = remember(renderItems) {
+        renderItems.sumOf { (it as? ChatRenderItem.AssistantTurn)?.completedToolCount ?: 0 }
+    }
+    val sessionCheckpoints by produceState<List<FileCheckpoint>>(
+        initialValue = emptyList(),
+        session?.id,
+        renderItems.size,
+        completedToolStepsCount,
+        checkpointDigestTick,
+    ) {
+        val activeSid = session?.id.orEmpty()
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val all = vm.checkpointRepo.list()
+                if (activeSid.isBlank()) all else all.filter { it.sessionId == activeSid || it.sessionId.isBlank() }
+            }.getOrDefault(emptyList())
+        }
+    }
+    var dismissedFollowUpLeadId by remember(sessionKey) { mutableStateOf<String?>(null) }
+
+    fun openCheckpointDiffForPath(relPath: String) {
+        Haptics.tick(view)
+        scope.launch {
+            val norm = relPath.trim().replace('\\', '/').trimStart('/')
+            val activeSid = session?.id.orEmpty()
+            val found = withContext(Dispatchers.IO) {
+                val allCps = vm.checkpointRepo.list()
+                val matched =
+                    allCps.firstOrNull { cp ->
+                        cp.sessionId == activeSid && cp.relPath.equals(norm, ignoreCase = true)
+                    } ?: allCps.firstOrNull { cp ->
+                        cp.relPath.equals(norm, ignoreCase = true)
+                    } ?: allCps.firstOrNull { cp ->
+                        cp.sessionId == activeSid && cp.relPath.endsWith("/$norm", ignoreCase = true)
+                    } ?: allCps.firstOrNull { cp ->
+                        cp.relPath.endsWith("/$norm", ignoreCase = true)
+                    }
+                matched?.let { cp ->
+                    val before = vm.checkpointRepo.readBeforeContent(cp.id).orEmpty()
+                    val curFile = vm.workspaceRepo.resolve(cp.relPath)
+                    val after = if (curFile.isFile && curFile.length() <= 2_000_000L) {
+                        runCatching { curFile.readText() }.getOrDefault("")
+                    } else {
+                        ""
+                    }
+                    Triple(cp, before, after)
+                }
+            }
+            if (found != null) {
+                inspectingCheckpoint = found
+            } else {
+                vm.refreshCheckpoints()
+                showCheckpointSheet = true
+                vm.toast.value = "未找到该文件快照，已打开回滚历史"
+            }
+        }
+    }
+
     LaunchedEffect(sessionKey) {
         if (vm.pendingScrollTarget.value != null) return@LaunchedEffect
         val saved = vm.chatScrollMap[sessionKey] ?: -1
@@ -1789,14 +1855,22 @@ fun ChatScreen(vm: AppViewModel) {
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(10.dp))
-                                            .clickable(enabled = session != null) {
-                                                session?.let { cur ->
+                                            .combinedClickable(
+                                                enabled = session != null,
+                                                onClick = {
+                                                    session?.let { cur ->
+                                                        Haptics.tick(view)
+                                                        keyboardController?.hide()
+                                                        focusManager.clearFocus()
+                                                        renamingSession = cur
+                                                    }
+                                                },
+                                                onDoubleClick = {
                                                     Haptics.tick(view)
-                                                    keyboardController?.hide()
-                                                    focusManager.clearFocus()
-                                                    renamingSession = cur
-                                                }
-                                            }
+                                                    autoFollow = false
+                                                    scope.launch { runCatching { listState.animateScrollToItem(0) } }
+                                                },
+                                            )
                                             .padding(horizontal = 8.dp, vertical = if (activeProject != null) 2.dp else 6.dp),
                                     ) {
                                         Text(
@@ -2340,43 +2414,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                                         }
                                                                     }
                                                                 },
-                                                                onOpenCheckpointDiff = { relPath ->
-                                                                    Haptics.tick(view)
-                                                                    scope.launch {
-                                                                        val norm = relPath.trim().replace('\\', '/').trimStart('/')
-                                                                        val activeSid = session?.id.orEmpty()
-                                                                        val found = withContext(Dispatchers.IO) {
-                                                                            val allCps = vm.checkpointRepo.list()
-                                                                            val matched =
-                                                                                allCps.firstOrNull { cp ->
-                                                                                    cp.sessionId == activeSid && cp.relPath.equals(norm, ignoreCase = true)
-                                                                                } ?: allCps.firstOrNull { cp ->
-                                                                                    cp.relPath.equals(norm, ignoreCase = true)
-                                                                                } ?: allCps.firstOrNull { cp ->
-                                                                                    cp.sessionId == activeSid && cp.relPath.endsWith("/$norm", ignoreCase = true)
-                                                                                } ?: allCps.firstOrNull { cp ->
-                                                                                    cp.relPath.endsWith("/$norm", ignoreCase = true)
-                                                                                }
-                                                                            matched?.let { cp ->
-                                                                                val before = vm.checkpointRepo.readBeforeContent(cp.id).orEmpty()
-                                                                                val curFile = vm.workspaceRepo.resolve(cp.relPath)
-                                                                                val after = if (curFile.isFile && curFile.length() <= 2_000_000L) {
-                                                                                    runCatching { curFile.readText() }.getOrDefault("")
-                                                                                } else {
-                                                                                    ""
-                                                                                }
-                                                                                Triple(cp, before, after)
-                                                                            }
-                                                                        }
-                                                                        if (found != null) {
-                                                                            inspectingCheckpoint = found
-                                                                        } else {
-                                                                            vm.refreshCheckpoints()
-                                                                            showCheckpointSheet = true
-                                                                            vm.toast.value = "未找到该文件快照，已打开回滚历史"
-                                                                        }
-                                                                    }
-                                                                },
+                                                                onOpenCheckpointDiff = { relPath -> openCheckpointDiffForPath(relPath) },
                                                             )
                                                         } else if (isTurnActive && anchorMsg.content.isBlank()) {
                                                             Row(
@@ -2518,6 +2556,31 @@ fun ChatScreen(vm: AppViewModel) {
                                                         )
                                                     }
 
+                                                    // 4.6 本轮文件改动摘要条（W24：展示本轮全部文件变更 +/- 行数，点击看 Diff，一键批量回滚）
+                                                    val turnDigest = remember(
+                                                        item.leadMessageId,
+                                                        isTurnActive,
+                                                        item.completedToolCount,
+                                                        item.totalToolCount,
+                                                        sessionCheckpoints,
+                                                    ) {
+                                                        if (!isTurnActive) buildTurnFileDigest(item, sessionCheckpoints) else null
+                                                    }
+                                                    if (turnDigest != null && turnDigest.files.isNotEmpty()) {
+                                                        ClaudeTurnFileDigestBar(
+                                                            digest = turnDigest,
+                                                            onOpenDiff = { relPath -> openCheckpointDiffForPath(relPath) },
+                                                            onBatchRollback = { ids ->
+                                                                val res = vm.rollbackTurnCheckpoints(ids)
+                                                                if (res.isSuccess) {
+                                                                    checkpointDigestTick++
+                                                                }
+                                                                res
+                                                            },
+                                                            modifier = Modifier.padding(top = 8.dp),
+                                                        )
+                                                    }
+
                                                     // 5. 极简单色图标操作栏 + 内联版本切换 + 11sp 聚合静默统计行
                                                     if (!isTurnActive && (anchorMsg.content.isNotBlank() || item.totalToolCount > 0)) {
                                                         val statsCaption = remember(
@@ -2601,6 +2664,52 @@ fun ChatScreen(vm: AppViewModel) {
                                                             versionBar = versionBarSlot,
                                                             modifier = Modifier.padding(top = 6.dp),
                                                         )
+
+                                                        // 5.5 零令牌本地后续问题建议（仅最新一轮已完成且空闲的助手回复下方显示，点击直发，长按回填，× 可关）
+                                                        val isLatestIdleAssistantTurn = renderIdx == renderItems.lastIndex &&
+                                                            !isRunning &&
+                                                            !isBusy &&
+                                                            pendingApproval == null &&
+                                                            anchorMsg.content.isNotBlank() &&
+                                                            dismissedFollowUpLeadId != item.leadMessageId
+                                                        if (isLatestIdleAssistantTurn) {
+                                                            val followUps = remember(
+                                                                item.leadMessageId,
+                                                                anchorMsg.content.length,
+                                                                turnDigest?.files?.size ?: 0,
+                                                                turnWebSources.size,
+                                                            ) {
+                                                                FollowUpSuggestionEngine.suggest(
+                                                                    turn = item,
+                                                                    hasFileChanges = turnDigest?.files?.isNotEmpty() == true,
+                                                                    hasWebSources = turnWebSources.isNotEmpty(),
+                                                                )
+                                                            }
+                                                            if (followUps.isNotEmpty()) {
+                                                                ClaudeFollowUpChipsRow(
+                                                                    suggestions = followUps,
+                                                                    onSend = { suggestion ->
+                                                                        Haptics.tick(view)
+                                                                        dismissedFollowUpLeadId = item.leadMessageId
+                                                                        autoFollow = true
+                                                                        submitCurrentDraft(
+                                                                            overrideText = suggestion,
+                                                                            overrideAttachments = emptyList(),
+                                                                            clearComposer = false,
+                                                                        )
+                                                                    },
+                                                                    onPrefill = { suggestion ->
+                                                                        Haptics.tick(view)
+                                                                        input = suggestion
+                                                                    },
+                                                                    onDismiss = {
+                                                                        Haptics.tick(view)
+                                                                        dismissedFollowUpLeadId = item.leadMessageId
+                                                                    },
+                                                                    modifier = Modifier.padding(top = 8.dp),
+                                                                )
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3388,6 +3497,12 @@ fun ChatScreen(vm: AppViewModel) {
                     onPickGallery = { imageAttachPicker.launch("image/*") },
                     onTakePhoto = { launchCameraCapture() },
                     onPickWorkspaceFile = { fileAttachPicker.launch("*/*") },
+                    onSendHighReasoning = {
+                        Haptics.confirm(view)
+                        vm.setSessionReasoningEffort("high")
+                        autoFollow = true
+                        submitCurrentDraft()
+                    },
                 )
             }
         }
@@ -3772,6 +3887,8 @@ fun ChatScreen(vm: AppViewModel) {
             sessions = mergedDrawerSessions,
             memories = searchMemories,
             workspaceRoot = wsRoot,
+            projects = settings.projects,
+            bookmarkedMsgIds = bookmarkedMsgIds,
             onJumpMessage = { sid, mid ->
                 showUniversalSearch = false
                 if (mid != null) {
@@ -4113,21 +4230,24 @@ fun ChatScreen(vm: AppViewModel) {
                 showModelPicker = false
                 regenModelTargetMsgId = null
             },
-            containerColor = MaterialTheme.colorScheme.surface,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = claudeSheetContainerColor(),
+            tonalElevation = 0.dp,
         ) {
             Column(Modifier.fillMaxWidth()) {
                 Text(
                     if (regenTarget != null) "换模型重新生成" else "选择模型",
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontFamily = LocalEditorialFontFamily.current,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Normal,
+                    ),
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
                 )
-                OutlinedTextField(
+                ClaudeSearchPill(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("搜索模型…") },
-                    singleLine = true,
-                    shape = MaterialTheme.shapes.medium,
-                    leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
+                    placeholder = "搜索模型…",
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 )
                 val activeProviders = settings.providers.filter { p ->
@@ -4347,7 +4467,8 @@ fun ChatScreen(vm: AppViewModel) {
         ModalBottomSheet(
             onDismissRequest = { closeMsgSheet() },
             sheetState = msgActionSheetState,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = claudeSheetContainerColor(),
+            tonalElevation = 0.dp,
         ) {
             Column(
                 Modifier
@@ -4359,7 +4480,11 @@ fun ChatScreen(vm: AppViewModel) {
             ) {
                 Text(
                     if (sm.role == "user") "你的消息" else "AI 消息",
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFamily = LocalEditorialFontFamily.current,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Normal,
+                    ),
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
@@ -4435,7 +4560,7 @@ fun ChatScreen(vm: AppViewModel) {
                                 closeMsgSheet()
                             }
                         }
-                        SheetActionItem(Icons.Filled.Share, "分享卡片 / 导出") {
+                        SheetActionItem(Icons.Filled.Share, "分享精美卡片") {
                             dismissMsgSheetThen {
                                 exportSingleMsg = sm
                                 showExportSheet = true
@@ -4798,10 +4923,23 @@ private fun PromptTemplatesSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
+    ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("提示词模板", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text(
+                    "提示词模板",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFamily = LocalEditorialFontFamily.current,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Normal,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
                 OutlinedButton(
                     onClick = {
                         isCreating = true
@@ -4814,13 +4952,10 @@ private fun PromptTemplatesSheet(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
+            ClaudeSearchPill(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("搜索模板…") },
-                singleLine = true,
-                leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-                shape = MaterialTheme.shapes.medium,
+                placeholder = "搜索模板…",
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(8.dp))
@@ -4999,7 +5134,12 @@ private fun SessionSettingsSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
+    ) {
         Column(
             Modifier
                 .fillMaxWidth()
@@ -5009,7 +5149,14 @@ private fun SessionSettingsSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("会话设置", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "会话设置",
+                style = MaterialTheme.typography.titleLarge.copy(
+                    fontFamily = LocalEditorialFontFamily.current,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Normal,
+                ),
+            )
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("会话系统提示词", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
@@ -5225,10 +5372,23 @@ private fun CharacterSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
+    ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("角色卡", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text(
+                    "角色卡",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFamily = LocalEditorialFontFamily.current,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Normal,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
                 OutlinedButton(onClick = { charPicker.launch("*/*") }) {
                     Icon(Icons.Filled.Add, null, Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
@@ -6035,7 +6195,12 @@ private fun ArenaModelPickerSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -6057,8 +6222,11 @@ private fun ArenaModelPickerSheet(
                 )
                 Text(
                     text = "双模型同屏对比",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFamily = LocalEditorialFontFamily.current,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Normal,
+                    ),
                     modifier = Modifier.weight(1f),
                 )
             }

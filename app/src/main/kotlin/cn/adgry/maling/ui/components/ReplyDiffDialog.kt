@@ -25,10 +25,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
@@ -39,8 +37,6 @@ import androidx.compose.material.icons.filled.WrapText
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,7 +49,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -74,7 +69,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -86,6 +80,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.util.DiffLine
 import cn.adgry.maling.util.DiffLineKind
 import cn.adgry.maling.util.Haptics
@@ -104,7 +99,6 @@ import kotlinx.coroutines.withContext
  * - 差异计算在 `Dispatchers.Default` 异步执行，内置弹窗级 `SnackbarHost`，支持「仅看变更 / 全部对比」、
  *   「自动换行 / 整体横向滚动」、一键复制标准统一 Diff，并完整适配 Light / Dark / AMOLED 高对比主题。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReplyDiffDialog(
     title: String,
@@ -209,20 +203,9 @@ fun ReplyDiffDialog(
                 containerColor = Color.Transparent,
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 topBar = {
-                    TopAppBar(
-                        navigationIcon = {
-                            IconButton(onClick = onDismiss) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                            }
-                        },
-                        title = {
-                            Text(
-                                text = title.ifBlank { "回复差异对比" },
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
+                    ClaudeTopBar(
+                        title = title.ifBlank { "回复差异对比" },
+                        onBack = onDismiss,
                         actions = {
                             TextButton(
                                 enabled = diffResult != null,
@@ -382,41 +365,27 @@ fun ReplyDiffDialog(
                                     )
                                 }
 
-                                FilterChip(
+                                ClaudeFilterChip(
                                     selected = onlyChanges,
                                     onClick = {
                                         Haptics.tick(hostView)
                                         onlyChanges = !onlyChanges
                                     },
+                                    label = if (onlyChanges) "仅看变更" else "全部对比",
                                     leadingIcon = {
                                         Icon(Icons.Filled.FilterList, contentDescription = null, modifier = Modifier.size(15.dp))
                                     },
-                                    label = {
-                                        Text(
-                                            text = if (onlyChanges) "仅看变更" else "全部对比",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                    },
                                 )
 
-                                FilterChip(
+                                ClaudeFilterChip(
                                     selected = softWrap,
                                     onClick = {
                                         Haptics.tick(hostView)
                                         softWrap = !softWrap
                                     },
+                                    label = "自动换行",
                                     leadingIcon = {
                                         Icon(Icons.Filled.WrapText, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    },
-                                    label = {
-                                        Text(
-                                            text = "自动换行",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
                                     },
                                 )
                             }
@@ -622,7 +591,7 @@ private fun DiffSideBadge(
             Text(
                 text = sign,
                 style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = LocalCodeFontFamily.current,
                 fontWeight = FontWeight.Bold,
                 color = fg,
             )
@@ -651,7 +620,7 @@ private fun StatPill(
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
+            fontFamily = LocalCodeFontFamily.current,
             fontWeight = FontWeight.SemiBold,
             color = fg,
             maxLines = 1,
@@ -673,8 +642,9 @@ private fun ReplyDiffLinesPane(
     sepFg: Color,
     modifier: Modifier = Modifier,
 ) {
+    val codeFont = LocalCodeFontFamily.current
     val codeStyle = TextStyle(
-        fontFamily = FontFamily.Monospace,
+        fontFamily = codeFont,
         fontSize = 12.5.sp,
         lineHeight = 19.sp,
     )
@@ -702,28 +672,26 @@ private fun ReplyDiffLinesPane(
     val gutterWidth: Dp = lineNoColWidth * 2 + 4.dp + signColWidth
 
     if (softWrap) {
-        SelectionContainer(modifier = modifier) {
-            LazyColumn(
-                contentPadding = PaddingValues(vertical = 8.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                itemsIndexed(lines, key = { idx, item -> "$idx:${item.kind.ordinal}:${item.leftLineNo}:${item.rightLineNo}" }) { _, line ->
-                    ReplyDiffRow(
-                        line = line,
-                        softWrap = true,
-                        codeStyle = codeStyle,
-                        lineNoColWidth = lineNoColWidth,
-                        signColWidth = signColWidth,
-                        gutterWidth = gutterWidth,
-                        addBg = addBg,
-                        addFg = addFg,
-                        delBg = delBg,
-                        delFg = delFg,
-                        sepBg = sepBg,
-                        sepFg = sepFg,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+        LazyColumn(
+            contentPadding = PaddingValues(vertical = 8.dp),
+            modifier = modifier.fillMaxSize(),
+        ) {
+            itemsIndexed(lines, key = { idx, item -> "$idx:${item.kind.ordinal}:${item.leftLineNo}:${item.rightLineNo}" }) { _, line ->
+                ReplyDiffRow(
+                    line = line,
+                    softWrap = true,
+                    codeStyle = codeStyle,
+                    lineNoColWidth = lineNoColWidth,
+                    signColWidth = signColWidth,
+                    gutterWidth = gutterWidth,
+                    addBg = addBg,
+                    addFg = addFg,
+                    delBg = delBg,
+                    delFg = delFg,
+                    sepBg = sepBg,
+                    sepFg = sepFg,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
     } else {
@@ -774,30 +742,28 @@ private fun ReplyDiffLinesPane(
                     .fillMaxSize()
                     .horizontalScroll(hScroll),
             ) {
-                SelectionContainer {
-                    LazyColumn(
-                        contentPadding = PaddingValues(vertical = 8.dp),
-                        modifier = Modifier
-                            .width(rowWidth)
-                            .fillMaxHeight(),
-                    ) {
-                        itemsIndexed(lines, key = { idx, item -> "$idx:${item.kind.ordinal}:${item.leftLineNo}:${item.rightLineNo}" }) { _, line ->
-                            ReplyDiffRow(
-                                line = line,
-                                softWrap = false,
-                                codeStyle = codeStyle,
-                                lineNoColWidth = lineNoColWidth,
-                                signColWidth = signColWidth,
-                                gutterWidth = gutterWidth,
-                                addBg = addBg,
-                                addFg = addFg,
-                                delBg = delBg,
-                                delFg = delFg,
-                                sepBg = sepBg,
-                                sepFg = sepFg,
-                                modifier = Modifier.width(rowWidth),
-                            )
-                        }
+                LazyColumn(
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                    modifier = Modifier
+                        .width(rowWidth)
+                        .fillMaxHeight(),
+                ) {
+                    itemsIndexed(lines, key = { idx, item -> "$idx:${item.kind.ordinal}:${item.leftLineNo}:${item.rightLineNo}" }) { _, line ->
+                        ReplyDiffRow(
+                            line = line,
+                            softWrap = false,
+                            codeStyle = codeStyle,
+                            lineNoColWidth = lineNoColWidth,
+                            signColWidth = signColWidth,
+                            gutterWidth = gutterWidth,
+                            addBg = addBg,
+                            addFg = addFg,
+                            delBg = delBg,
+                            delFg = delFg,
+                            sepBg = sepBg,
+                            sepFg = sepFg,
+                            modifier = Modifier.width(rowWidth),
+                        )
                     }
                 }
             }
@@ -822,19 +788,17 @@ private fun ReplyDiffRow(
     modifier: Modifier = Modifier,
 ) {
     if (TextDiffEngine.isSeparatorLine(line)) {
-        DisableSelection {
-            Box(
-                modifier = modifier
-                    .background(sepBg)
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-            ) {
-                Text(
-                    text = line.text,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = sepFg,
-                )
-            }
+        Box(
+            modifier = modifier
+                .background(sepBg)
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            Text(
+                text = line.text,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = LocalCodeFontFamily.current,
+                color = sepFg,
+            )
         }
         return
     }
@@ -861,47 +825,49 @@ private fun ReplyDiffRow(
             .background(rowBg)
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
-        DisableSelection {
-            Row(
-                verticalAlignment = Alignment.Top,
-                modifier = Modifier.width(gutterWidth),
-            ) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            modifier = Modifier.width(gutterWidth),
+        ) {
+            Text(
+                text = line.leftLineNo?.toString().orEmpty(),
+                style = codeStyle,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.width(lineNoColWidth),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = line.rightLineNo?.toString().orEmpty(),
+                style = codeStyle,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.width(lineNoColWidth),
+            )
+            Text(
+                text = sign,
+                style = codeStyle.copy(fontWeight = FontWeight.Bold),
+                color = textColor,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.width(signColWidth),
+            )
+        }
+        Box(modifier = Modifier.weight(1f)) {
+            SelectionContainer {
                 Text(
-                    text = line.leftLineNo?.toString().orEmpty(),
+                    text = line.text.ifEmpty { " " },
                     style = codeStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    textAlign = TextAlign.End,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.width(lineNoColWidth),
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = line.rightLineNo?.toString().orEmpty(),
-                    style = codeStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    textAlign = TextAlign.End,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.width(lineNoColWidth),
-                )
-                Text(
-                    text = sign,
-                    style = codeStyle.copy(fontWeight = FontWeight.Bold),
                     color = textColor,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.width(signColWidth),
+                    softWrap = softWrap,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
-        Text(
-            text = line.text.ifEmpty { " " },
-            style = codeStyle,
-            color = textColor,
-            softWrap = softWrap,
-            modifier = Modifier.weight(1f),
-        )
     }
 }

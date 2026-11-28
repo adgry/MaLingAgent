@@ -27,25 +27,19 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,7 +57,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,6 +65,7 @@ import cn.adgry.maling.preview.ArchiveEntryInfo
 import cn.adgry.maling.preview.ArchiveInspector
 import cn.adgry.maling.preview.ArchiveListing
 import cn.adgry.maling.preview.ArchivePeekResult
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -111,6 +105,7 @@ fun ArchivePreviewContent(
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
+    val codeFont = LocalCodeFontFamily.current
 
     var query by remember(file.absolutePath) { mutableStateOf("") }
     var extracting by remember(file.absolutePath) { mutableStateOf(false) }
@@ -241,10 +236,8 @@ fun ArchivePreviewContent(
                     .padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Card(
+                ClaudeCardSurface(
                     shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -282,10 +275,8 @@ fun ArchivePreviewContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 // 摘要与一键解压头部卡片
-                Card(
+                ClaudeCardSurface(
                     shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -335,7 +326,7 @@ fun ArchivePreviewContent(
                                 Text(
                                     text = "压缩包 ${formatArchiveBytes(listing.archiveFileBytes)} · 原始约 ${formatArchiveBytes(listing.totalUncompressedBytes)}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = codeFont,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -392,28 +383,11 @@ fun ArchivePreviewContent(
                 }
 
                 // 搜索栏
-                OutlinedTextField(
+                ClaudeSearchPill(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = {
-                        Text(
-                            text = "搜索压缩包内文件…",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) {
-                            IconButton(onClick = { query = "" }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Filled.Close, "清空搜索", Modifier.size(16.dp))
-                            }
-                        }
-                    },
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = "搜索压缩包内文件…",
+                    onClear = { query = "" },
                 )
 
                 // 条目列表
@@ -471,7 +445,7 @@ fun ArchivePreviewContent(
                                         Text(
                                             text = entry.name.trimEnd('/'),
                                             style = MaterialTheme.typography.bodySmall,
-                                            fontFamily = FontFamily.Monospace,
+                                            fontFamily = codeFont,
                                             color = MaterialTheme.colorScheme.onSurface,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
@@ -592,7 +566,7 @@ fun ArchivePreviewContent(
                                             Text(
                                                 text = res.text.ifEmpty { "（空文件）" },
                                                 style = MaterialTheme.typography.bodySmall.copy(
-                                                    fontFamily = FontFamily.Monospace,
+                                                    fontFamily = codeFont,
                                                     fontSize = 12.sp,
                                                     lineHeight = 18.sp,
                                                 ),

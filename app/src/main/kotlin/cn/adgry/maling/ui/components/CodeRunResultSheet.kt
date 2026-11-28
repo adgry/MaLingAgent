@@ -32,7 +32,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
@@ -57,7 +56,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -80,7 +79,6 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -93,6 +91,8 @@ import androidx.core.view.WindowCompat
 import cn.adgry.maling.preview.DiagramPreviewRenderer
 import cn.adgry.maling.preview.WorkspaceWebInterceptor
 import cn.adgry.maling.shell.ShellAccess
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -249,11 +249,24 @@ fun CodeRunResultSheet(
         }
     }
 
-    val terminalBg = if (darkTheme) Color(0xFF0D1117) else Color(0xFFF6F8FA)
-    val terminalFg = if (darkTheme) Color(0xFFE6EDF3) else Color(0xFF1F2328)
+    val isAmoled = MaterialTheme.colorScheme.background == Color.Black
+    val terminalBg = when {
+        isAmoled -> Color.Black
+        darkTheme -> Color(0xFF141413)
+        else -> Color(0xFFF4F2EC)
+    }
+    val terminalFg = if (darkTheme) Color(0xFFEAE8E1) else Color(0xFF1C1B19)
+    val codeFont = LocalCodeFontFamily.current
+    val editorialFont = LocalEditorialFontFamily.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val langBadge = language.trim().uppercase(Locale.ROOT).ifBlank { "CODE" }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -275,8 +288,9 @@ fun CodeRunResultSheet(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = "沙箱运行",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = editorialFont,
+                    fontSize = 18.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
                 Spacer(Modifier.width(8.dp))
                 Surface(
@@ -286,7 +300,7 @@ fun CodeRunResultSheet(
                     Text(
                         text = langBadge,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = codeFont,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -304,7 +318,7 @@ fun CodeRunResultSheet(
                 Text(
                     text = String.format(Locale.US, "%.1fs", elapsedMs / 1000.0),
                     style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = codeFont,
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
@@ -343,7 +357,7 @@ fun CodeRunResultSheet(
                         Text(
                             text = code,
                             style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = codeFont,
                                 fontSize = 11.5.sp,
                                 lineHeight = 17.sp,
                             ),
@@ -411,7 +425,7 @@ fun CodeRunResultSheet(
                         Text(
                             text = displayText,
                             style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = codeFont,
                                 fontSize = 12.5.sp,
                                 lineHeight = 19.sp,
                             ),
@@ -574,28 +588,10 @@ fun DiagramPreviewDialog(
             Scaffold(
                 containerColor = Color.Transparent,
                 topBar = {
-                    TopAppBar(
-                        navigationIcon = {
-                            IconButton(onClick = onDismiss) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                            }
-                        },
-                        title = {
-                            Column {
-                                Text(
-                                    text = if (resolvedKind == "svg") "SVG 矢量预览" else "Mermaid 图表预览",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "离线沙箱渲染 · 无外部网络请求",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
-                            }
-                        },
+                    ClaudeTopBar(
+                        title = if (resolvedKind == "svg") "SVG 矢量预览" else "Mermaid 图表预览",
+                        subtitle = "离线沙箱渲染 · 无外部网络请求",
+                        onBack = onDismiss,
                         actions = {
                             TextButton(
                                 onClick = { showSource = !showSource },
@@ -667,7 +663,7 @@ fun DiagramPreviewDialog(
                                     Text(
                                         text = source.ifEmpty { " " },
                                         style = MaterialTheme.typography.bodySmall.copy(
-                                            fontFamily = FontFamily.Monospace,
+                                            fontFamily = LocalCodeFontFamily.current,
                                             fontSize = 12.5.sp,
                                             lineHeight = 19.sp,
                                         ),

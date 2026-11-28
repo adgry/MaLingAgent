@@ -18,6 +18,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -29,9 +30,86 @@ import java.util.concurrent.atomic.AtomicInteger
 object MediaTools {
     private const val VIDEO_TIMEOUT_MS = 10 * 60 * 1000L
     private const val POLL_WINDOW_MS = 120_000L
+    internal const val MAX_TRACKED_VIDEO_TASKS = 64
+    internal const val VIDEO_TASK_TTL_MS = 60L * 60L * 1000L
+    internal const val MAX_REF_IMAGE_BYTES = 10L * 1024L * 1024L
+
+    private data class FinishedVideoEntry(val paths: List<String>, val finishedAtMs: Long)
+
     private val submitted = ConcurrentHashMap<String, Long>()
-    private val finished = ConcurrentHashMap<String, List<String>>()
+    private val finished = ConcurrentHashMap<String, FinishedVideoEntry>()
     private val videoSeq = AtomicInteger(0)
+
+    internal fun pruneTaskCaches(nowMs: Long = System.currentTimeMillis()) {
+        val cutoff = nowMs - VIDEO_TASK_TTL_MS
+        submitted.entries.removeIf { it.value < cutoff }
+        finished.entries.removeIf { it.value.finishedAtMs < cutoff }
+
+        val excessSubmitted = submitted.size - MAX_TRACKED_VIDEO_TASKS
+        if (excessSubmitted > 0) {
+            submitted.entries
+                .sortedBy { it.value }
+                .take(excessSubmitted)
+                .forEach { submitted.remove(it.key, it.value) }
+        }
+        val excessFinished = finished.size - MAX_TRACKED_VIDEO_TASKS
+        if (excessFinished > 0) {
+            finished.entries
+                .sortedBy { it.value.finishedAtMs }
+                .take(excessFinished)
+                .forEach { finished.remove(it.key, it.value) }
+        }
+    }
+
+    internal fun recordSubmittedTask(id: String, nowMs: Long = System.currentTimeMillis()) {
+        submitted[id] = nowMs
+        pruneTaskCaches(nowMs)
+    }
+
+    internal fun recordFinishedTask(id: String, paths: List<String>, nowMs: Long = System.currentTimeMillis()) {
+        finished[id] = FinishedVideoEntry(paths, nowMs)
+        pruneTaskCaches(nowMs)
+    }
+
+    internal fun trackedCacheSizes(): Pair<Int, Int> = submitted.size to finished.size
+
+    internal fun clearTaskCachesForTest() {
+        submitted.clear()
+        finished.clear()
+    }
+
+    /** 校验并有界读取图生视频参考图片（防路径穿越、防私有目录访问、防大文件 TOCTOU OOM） */
+    internal fun readReferenceImageBase64(
+        rawPath: String,
+        wsRoot: File,
+        appDataDir: File?,
+        maxBytes: Long = MAX_REF_IMAGE_BYTES,
+    ): Result<String> = runCatching {
+        val resolved = BuiltinTools.validateAccessPath(rawPath, wsRoot, appDataDir, allowEmptyAsWorkspace = false)
+            .getOrElse { throw IllegalArgumentException(it.message ?: "image_path 无效") }
+        if (!BuiltinTools.isPathInside(resolved, wsRoot) || !resolved.isFile) {
+            throw IllegalArgumentException("image_path 必须是工作区内的图片文件")
+        }
+        val limitLabel = if (maxBytes >= 1024L * 1024L) "${maxBytes / (1024L * 1024L)}MB" else "${maxBytes}B"
+        if (resolved.length() > maxBytes) {
+            throw IllegalArgumentException("参考图片超过 $limitLabel")
+        }
+        val out = ByteArrayOutputStream(minOf(resolved.length().coerceAtLeast(256L), 65_536L).toInt())
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        resolved.inputStream().use { ins ->
+            while (true) {
+                val n = ins.read(buf)
+                if (n < 0) break
+                total += n.toLong()
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("参考图片超过 $limitLabel")
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        java.util.Base64.getEncoder().encodeToString(out.toByteArray())
+    }
 
     private fun prop(type: String, desc: String): JsonObject = buildJsonObject { put("type", type); put("description", desc) }
 
@@ -149,15 +227,13 @@ object MediaTools {
         val imgPath = JsonArg.string(args, "image_path")?.takeIf { it.isNotBlank() }
         try {
             val imgB64 = if (imgPath != null) {
-                val wsRoot = BuiltinTools.workspaceRoot().canonicalFile
-                val f = File(wsRoot, imgPath.removePrefix("./")).canonicalFile
-                if (!BuiltinTools.isPathInside(f, wsRoot) || !f.isFile) return@ToolDef "ERROR: image_path 必须是工作区内的图片文件"
-                if (f.length() > 10L * 1024 * 1024) return@ToolDef "ERROR: 参考图片超过 10MB"
-                withContext(Dispatchers.IO) { java.util.Base64.getEncoder().encodeToString(f.readBytes()) }
+                withContext(Dispatchers.IO) {
+                    readReferenceImageBase64(imgPath, BuiltinTools.workspaceRoot(), BuiltinTools.appPrivateDataDir())
+                }.getOrElse { return@ToolDef "ERROR: ${it.message}" }
             } else null
             MediaClient.submitVideo(p, prompt, imgB64, JsonArg.int(args, "duration"), globalProxyUrl = globalProxy).fold(
                 onSuccess = { id ->
-                    submitted[id] = System.currentTimeMillis()
+                    recordSubmittedTask(id)
                     "视频任务已提交，task_id=$id。请调用 video_status 查询进度，成功后会自动保存视频"
                 },
                 onFailure = {
@@ -179,10 +255,12 @@ object MediaTools {
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val id = JsonArg.string(args, "task_id")?.takeIf { it.isNotBlank() } ?: return@ToolDef "ERROR: 缺少 task_id"
-        finished[id]?.let { return@ToolDef "视频已保存（task_id=$id）：\n" + fileLines(it) }
+        pruneTaskCaches()
+        finished[id]?.let { return@ToolDef "视频已保存（task_id=$id）：\n" + fileLines(it.paths) }
         val (p, globalProxy) = pickProviderAndProxy(true)
         if (p == null) return@ToolDef "ERROR: 当前提供商未配置视频模型，请到提供商设置中填写"
         val start = submitted.getOrPut(id) { System.currentTimeMillis() }
+        pruneTaskCaches()
         try {
             val deadline = System.currentTimeMillis() + POLL_WINDOW_MS
             var last = VideoStatus.PENDING
@@ -204,7 +282,7 @@ object MediaTools {
                             return@ToolDef formatVideoDownloadFailure(p, videoUrl, it)
                         }
                         val path = MediaStore.rel(saved)
-                        finished[id] = listOf(path)
+                        recordFinishedTask(id, listOf(path))
                         return@ToolDef "视频已保存：\n" + fileLines(listOf(path))
                     }
                     VideoStatus.FAILED -> return@ToolDef "ERROR: 视频任务失败（task_id=$id）：${t.error ?: "未知原因"}"

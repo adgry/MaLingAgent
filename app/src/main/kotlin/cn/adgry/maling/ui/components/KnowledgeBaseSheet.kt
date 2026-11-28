@@ -51,13 +51,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.adgry.maling.data.RagHit
 import cn.adgry.maling.data.RagIndexStats
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -160,7 +161,8 @@ fun KnowledgeBaseSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
     ) {
         Column(
             modifier = Modifier
@@ -185,8 +187,8 @@ fun KnowledgeBaseSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "工作区知识库",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontFamily = LocalEditorialFontFamily.current,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
@@ -550,7 +552,7 @@ private fun RagHitCard(
                 Text(
                     text = "${hit.path}#L${hit.startLine}-L${hit.endLine}",
                     style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = LocalCodeFontFamily.current,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
@@ -564,7 +566,7 @@ private fun RagHitCard(
                     Text(
                         text = String.format(Locale.US, "%.2f", hit.score),
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = LocalCodeFontFamily.current,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     )

@@ -48,7 +48,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -484,35 +483,20 @@ fun ImageAnnotateDialog(
             Scaffold(
                 containerColor = Color.Transparent,
                 topBar = {
-                    TopAppBar(
+                    val subtitle = when {
+                        loadedBitmap == null -> sourceFile.name
+                        strokes.isEmpty() -> "${loadedBitmap.width}×${loadedBitmap.height} · 拖动画面圈画重点"
+                        else -> "${loadedBitmap.width}×${loadedBitmap.height} · 已标注 ${strokes.size} 处"
+                    }
+                    ClaudeTopBar(
+                        title = "图片标注",
+                        subtitle = subtitle,
                         navigationIcon = {
                             IconButton(
                                 onClick = onDismiss,
                                 enabled = !isSaving,
                             ) {
                                 Icon(Icons.Filled.Close, contentDescription = "取消")
-                            }
-                        },
-                        title = {
-                            Column {
-                                Text(
-                                    text = "图片标注",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val subtitle = when {
-                                    loadedBitmap == null -> sourceFile.name
-                                    strokes.isEmpty() -> "${loadedBitmap.width}×${loadedBitmap.height} · 拖动画面圈画重点"
-                                    else -> "${loadedBitmap.width}×${loadedBitmap.height} · 已标注 ${strokes.size} 处"
-                                }
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
                             }
                         },
                     )

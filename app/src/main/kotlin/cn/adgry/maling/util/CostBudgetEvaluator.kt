@@ -1,6 +1,7 @@
 package cn.adgry.maling.util
 
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.Message
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
@@ -31,6 +32,7 @@ object CostBudgetEvaluator {
 
     const val WARNING_THRESHOLD_RATIO = 0.80f
     const val MAX_BUDGET_USD = 100_000.0
+    private const val MAX_BRANCH_RECURSION_DEPTH = 16
 
     fun evaluate(
         sessions: List<ChatSession>,
@@ -59,9 +61,16 @@ object CostBudgetEvaluator {
 
         var dailySpent = 0.0
         var monthlySpent = 0.0
-        for (session in sessions) {
-            val fallbackModel = session.modelId?.takeIf { it.isNotBlank() }
-            for (msg in session.messages) {
+
+        // Wave 24 (#364 P1 #1)：递归统计全部非激活分支 tailMessages 中已计费的 API 消耗（当前激活分支 tailMessages 为空，零重复计费）
+        fun visitMessages(
+            list: List<Message>,
+            depth: Int,
+            fallbackModel: String?,
+            sessionCreatedAt: Long,
+        ) {
+            if (depth > MAX_BRANCH_RECURSION_DEPTH) return
+            for (msg in list) {
                 if (msg.versions.isNotEmpty()) {
                     for (ver in msg.versions) {
                         val vIn = ver.inputTokens.toLong().coerceAtLeast(0L)
@@ -71,7 +80,7 @@ object CostBudgetEvaluator {
                         val ts = when {
                             ver.timestamp > 0L -> ver.timestamp
                             msg.timestamp > 0L -> msg.timestamp
-                            else -> session.createdAt
+                            else -> sessionCreatedAt
                         }
                         if (ts < monthStartMs) continue
                         val model = ver.model.takeIf { it.isNotBlank() }
@@ -89,24 +98,37 @@ object CostBudgetEvaluator {
                             dailySpent += cost
                         }
                     }
-                } else {
-                    if (msg.inputTokens <= 0L && msg.outputTokens <= 0L) continue
-                    val ts = if (msg.timestamp > 0L) msg.timestamp else session.createdAt
-                    if (ts < monthStartMs) continue
-                    val model = msg.model?.takeIf { it.isNotBlank() } ?: fallbackModel
-                    val cost = ModelPricing.estimateCostUsd(
-                        model = model,
-                        inputTokens = msg.inputTokens,
-                        cachedTokens = msg.cachedTokens,
-                        outputTokens = msg.outputTokens,
-                    )
-                    if (!cost.isFinite() || cost <= 0.0) continue
-                    monthlySpent += cost
-                    if (ts >= todayStartMs) {
-                        dailySpent += cost
+                } else if (msg.inputTokens > 0L || msg.outputTokens > 0L) {
+                    val ts = if (msg.timestamp > 0L) msg.timestamp else sessionCreatedAt
+                    if (ts >= monthStartMs) {
+                        val model = msg.model?.takeIf { it.isNotBlank() } ?: fallbackModel
+                        val cost = ModelPricing.estimateCostUsd(
+                            model = model,
+                            inputTokens = msg.inputTokens,
+                            cachedTokens = msg.cachedTokens,
+                            outputTokens = msg.outputTokens,
+                        )
+                        if (cost.isFinite() && cost > 0.0) {
+                            monthlySpent += cost
+                            if (ts >= todayStartMs) {
+                                dailySpent += cost
+                            }
+                        }
+                    }
+                }
+                if (msg.branches.isNotEmpty() && depth < MAX_BRANCH_RECURSION_DEPTH) {
+                    for (branch in msg.branches) {
+                        if (branch.tailMessages.isNotEmpty()) {
+                            visitMessages(branch.tailMessages, depth + 1, fallbackModel, sessionCreatedAt)
+                        }
                     }
                 }
             }
+        }
+
+        for (session in sessions) {
+            val fallbackModel = session.modelId?.takeIf { it.isNotBlank() }
+            visitMessages(session.messages, depth = 0, fallbackModel = fallbackModel, sessionCreatedAt = session.createdAt)
         }
 
         val dailyRatio = computeRatio(dailySpent, safeDaily)

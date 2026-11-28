@@ -1,13 +1,18 @@
 package cn.adgry.maling.data
 
 import android.content.Context
+import cn.adgry.maling.provider.await
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.ProxySupport
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -15,6 +20,7 @@ import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.coroutineContext
 
 /**
  * 技能库：agentskills.io 标准（SKILL.md = frontmatter(name/description) + markdown 正文）
@@ -72,12 +78,13 @@ class SkillRepo private constructor(
         parse(trimmed, dir) ?: throw IllegalStateException("解析失败")
     }
 
-    /**
-     * 从 GitHub 仓库导入：支持 /owner/repo、/owner/repo/tree/branch/subdir。
-     * 下载仓库 zip（codeload）→ 找根目录或指定子目录的 SKILL.md + 附属文件。
-     * 建议调用方显式传入 `proxyUrl = settings.globalProxyUrl` 以避免 `runBlocking` 读取设置。
-     */
-    fun installFromGithub(url: String, proxyUrl: String? = null): Result<Skill> = runCatching {
+    private data class GithubZipTarget(
+        val zipUrl: String,
+        val stripPrefix: String,
+        val cleanSubPath: String,
+    )
+
+    private fun parseGithubTarget(url: String): GithubZipTarget {
         val clean = url.trim().removePrefix("https://").removePrefix("http://")
             .removePrefix("github.com/").removeSuffix("/")
         val parts = clean.split("/").filter { it.isNotEmpty() }
@@ -99,15 +106,67 @@ class SkillRepo private constructor(
                 "仓库子路径非法"
             }
         }
-        val zipUrl = "https://codeload.github.com/$owner/$repo/zip/refs/heads/$branch"
-        val effectiveProxy = proxyUrl?.trim() ?: resolveGlobalProxyUrl()
-        val client = if (effectiveProxy.isNotEmpty() && ProxySupport.parseProxy(effectiveProxy) != null) {
+        return GithubZipTarget(
+            zipUrl = "https://codeload.github.com/$owner/$repo/zip/refs/heads/$branch",
+            stripPrefix = "$repo-$branch/",
+            cleanSubPath = cleanSubPath,
+        )
+    }
+
+    private fun buildGithubClient(proxyUrl: String?): OkHttpClient {
+        val effectiveProxy = proxyUrl?.trim().orEmpty()
+        return if (effectiveProxy.isNotEmpty() && ProxySupport.parseProxy(effectiveProxy) != null) {
             ProxySupport.applyProxy(githubBaseClient.newBuilder(), effectiveProxy).build()
         } else {
             githubBaseClient
         }
+    }
+
+    private fun streamResponseToZip(
+        call: Call,
+        resp: Response,
+        tmpZip: File,
+        checkActive: () -> Unit = {},
+    ) {
+        if (!resp.isSuccessful) {
+            throw IOException("下载 GitHub 技能包失败（HTTP ${resp.code}）")
+        }
+        val body = resp.body ?: throw IOException("GitHub 技能包响应为空")
+        body.byteStream().use { input ->
+            tmpZip.outputStream().buffered().use { output ->
+                val buf = ByteArray(16 * 1024)
+                var downloaded = 0L
+                while (true) {
+                    checkActive()
+                    if (Thread.currentThread().isInterrupted) {
+                        runCatching { call.cancel() }
+                        runCatching { resp.close() }
+                        throw InterruptedException("GitHub 技能包下载已取消")
+                    }
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    checkActive()
+                    downloaded += n
+                    if (downloaded > MAX_ZIP_BYTES) {
+                        runCatching { call.cancel() }
+                        runCatching { resp.close() }
+                        throw SecurityException("仓库压缩包体积超过限制（最大 ${MAX_ZIP_BYTES / (1024 * 1024)}MB）")
+                    }
+                    output.write(buf, 0, n)
+                }
+            }
+        }
+    }
+
+    /**
+     * 从 GitHub 仓库导入（同步兼容入口）：支持 /owner/repo、/owner/repo/tree/branch/subdir。
+     * 调用方应显式传入 `proxyUrl = settings.globalProxyUrl`（内部不再调用 `runBlocking`）。
+     */
+    fun installFromGithub(url: String, proxyUrl: String? = null): Result<Skill> = runCatching {
+        val target = parseGithubTarget(url)
+        val client = buildGithubClient(proxyUrl)
         val req = Request.Builder()
-            .url(zipUrl)
+            .url(target.zipUrl)
             .header("User-Agent", AppConfig.USER_AGENT_PREFIX)
             .get()
             .build()
@@ -118,44 +177,72 @@ class SkillRepo private constructor(
                 throw InterruptedException("GitHub 技能包下载已取消")
             }
             call.execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IOException("下载 GitHub 技能包失败（HTTP ${resp.code}）")
-                }
-                val body = resp.body ?: throw IOException("GitHub 技能包响应为空")
-                body.byteStream().use { input ->
-                    tmpZip.outputStream().buffered().use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        var downloaded = 0L
-                        while (true) {
-                            if (Thread.currentThread().isInterrupted) {
-                                runCatching { call.cancel() }
-                                throw InterruptedException("GitHub 技能包下载已取消")
-                            }
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            downloaded += n
-                            if (downloaded > MAX_ZIP_BYTES) {
-                                runCatching { call.cancel() }
-                                throw SecurityException("仓库压缩包体积超过限制（最大 ${MAX_ZIP_BYTES / (1024 * 1024)}MB）")
-                            }
-                            output.write(buf, 0, n)
-                        }
-                    }
-                }
+                streamResponseToZip(call, resp, tmpZip)
             }
-            val prefix = "$repo-$branch/"
             tmpZip.inputStream().buffered().use { stream ->
                 installFromZipStream(
                     input = stream,
-                    stripPrefix = prefix,
-                    subPath = cleanSubPath,
+                    stripPrefix = target.stripPrefix,
+                    subPath = target.cleanSubPath,
                     allowDotFiles = false,
                 ).getOrThrow()
             }
         } finally {
+            runCatching { if (!call.isCanceled()) call.cancel() }
             tmpZip.delete()
         }
     }
+
+    /**
+     * 从 GitHub 仓库导入（可取消挂起入口）：协程取消时立即取消 OkHttp Call 并关闭响应体，无 `runBlocking`。
+     */
+    suspend fun installFromGithubCancellable(url: String, proxyUrl: String? = null): Result<Skill> =
+        withContext(Dispatchers.IO) {
+            coroutineContext.ensureActive()
+            val tmpZip = File(root, ".gh_dl_${UUID.randomUUID().toString().take(12)}.zip")
+            try {
+                val target = parseGithubTarget(url)
+                val client = buildGithubClient(proxyUrl)
+                val req = Request.Builder()
+                    .url(target.zipUrl)
+                    .header("User-Agent", AppConfig.USER_AGENT_PREFIX)
+                    .get()
+                    .build()
+                val call = client.newCall(req)
+                call.await().use { resp ->
+                    val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                        if (cause != null) {
+                            runCatching { call.cancel() }
+                            runCatching { resp.close() }
+                        }
+                    }
+                    try {
+                        streamResponseToZip(call, resp, tmpZip) { coroutineContext.ensureActive() }
+                    } catch (e: Exception) {
+                        coroutineContext.ensureActive()
+                        throw e
+                    } finally {
+                        cancelHandle?.dispose()
+                    }
+                }
+                coroutineContext.ensureActive()
+                val installed = tmpZip.inputStream().buffered().use { stream ->
+                    installFromZipStream(
+                        input = stream,
+                        stripPrefix = target.stripPrefix,
+                        subPath = target.cleanSubPath,
+                        allowDotFiles = false,
+                    ).getOrThrow()
+                }
+                Result.success(installed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
+            } finally {
+                tmpZip.delete()
+            }
+        }
 
     /** 从 .skill 压缩包导入（zip：根含 SKILL.md + 附属文件） */
     fun installFromZipFile(zipFile: File): Result<Skill> = runCatching {
@@ -384,14 +471,6 @@ class SkillRepo private constructor(
     fun delete(name: String) {
         list().find { it.name == name }?.dir?.deleteRecursively()
     }
-
-    private fun resolveGlobalProxyUrl(): String = runCatching {
-        runBlocking {
-            withTimeoutOrNull(1_000L) {
-                cn.adgry.maling.MaLingApp.instance.settingsRepo.settings.first().globalProxyUrl
-            }
-        }
-    }.getOrNull().orEmpty()
 
     companion object {
         internal const val MAX_ZIP_ENTRIES = 500

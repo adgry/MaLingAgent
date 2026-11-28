@@ -1037,6 +1037,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Wave 24 (#362 #1)：批量回滚单轮 AI 回复修改的多个工作区文件检查点（同文件按最早变更前检查点恢复，
+     * 在 `Dispatchers.IO` 串行执行并刷新检查点列表，返回简洁摘要）。
+     */
+    suspend fun rollbackTurnCheckpoints(checkpointIds: List<String>): Result<String> {
+        val uniqueIds = checkpointIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (uniqueIds.isEmpty()) {
+            return Result.failure(IllegalArgumentException("没有可回滚的文件检查点"))
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                val wsRoot = workspaceRepo.root
+                val resolved = uniqueIds.mapNotNull { id -> checkpointRepo.get(id) }
+                val orderedPerFile = resolved
+                    .groupBy { it.relPath.lowercase(Locale.ROOT) }
+                    .values
+                    .map { group -> group.minBy { it.timestamp } }
+                    .sortedBy { it.timestamp }
+                val targets = if (orderedPerFile.isNotEmpty()) {
+                    orderedPerFile.map { it.id to it.relPath }
+                } else {
+                    uniqueIds.map { it to it }
+                }
+                var restoredCount = 0
+                val failures = mutableListOf<String>()
+                for ((cpId, label) in targets) {
+                    currentCoroutineContext().ensureActive()
+                    val res = checkpointRepo.rollback(wsRoot, cpId)
+                    if (res.isSuccess) {
+                        restoredCount++
+                    } else {
+                        failures += "$label: ${res.exceptionOrNull()?.message ?: "回滚失败"}"
+                    }
+                }
+                _checkpoints.value = runCatching { checkpointRepo.list() }.getOrDefault(_checkpoints.value)
+                when {
+                    failures.isEmpty() -> Result.success("已恢复 $restoredCount 个文件")
+                    restoredCount > 0 -> Result.success("已恢复 $restoredCount 个文件，${failures.size} 个失败：${failures.first()}")
+                    else -> Result.failure(IllegalStateException(failures.joinToString("；")))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
+            }
+        }
+    }
+
     /** A5：清空全部文件变更检查点 */
     fun clearCheckpoints() {
         viewModelScope.launch(Dispatchers.IO) {

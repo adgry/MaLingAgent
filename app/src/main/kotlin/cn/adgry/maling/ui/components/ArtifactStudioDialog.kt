@@ -39,7 +39,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Code
@@ -55,7 +54,6 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,7 +65,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -89,8 +86,6 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -104,6 +99,7 @@ import cn.adgry.maling.preview.ArtifactExtractor
 import cn.adgry.maling.preview.ArtifactKind
 import cn.adgry.maling.preview.ChatArtifact
 import cn.adgry.maling.preview.WorkspaceWebInterceptor
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.util.Haptics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -215,13 +211,9 @@ fun ArtifactStudioDialog(
                 Scaffold(
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     topBar = {
-                        TopAppBar(
-                            navigationIcon = {
-                                IconButton(onClick = { requestDismiss() }) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                                }
-                            },
-                            title = { Text("Artifact 预览工坊") },
+                        ClaudeTopBar(
+                            title = "Artifact 预览工坊",
+                            onBack = { requestDismiss() },
                         )
                     },
                 ) { innerPadding ->
@@ -270,38 +262,20 @@ fun ArtifactStudioDialog(
                     containerColor = Color.Transparent,
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     topBar = {
-                        TopAppBar(
-                            navigationIcon = {
-                                IconButton(onClick = { requestDismiss() }) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                                }
-                            },
-                            title = {
-                                Column {
-                                    Text(
-                                        text = activeArtifact.title,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = buildString {
-                                            append(activeArtifact.kind.displayLabel)
-                                            if (activeArtifact.totalVersions > 1) {
-                                                append(" · v")
-                                                append(activeArtifact.versionNumber)
-                                                append("/")
-                                                append(activeArtifact.totalVersions)
-                                            }
-                                            append(" · 离线安全沙箱")
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            },
+                        val studioSubtitle = buildString {
+                            append(activeArtifact.kind.displayLabel)
+                            if (activeArtifact.totalVersions > 1) {
+                                append(" · v")
+                                append(activeArtifact.versionNumber)
+                                append("/")
+                                append(activeArtifact.totalVersions)
+                            }
+                            append(" · 离线安全沙箱")
+                        }
+                        ClaudeTopBar(
+                            title = activeArtifact.title,
+                            subtitle = studioSubtitle,
+                            onBack = { requestDismiss() },
                             actions = {
                                 IconButton(
                                     onClick = {
@@ -458,30 +432,26 @@ fun ArtifactStudioDialog(
                             ) {
                                 for (groupRep in uniqueGroups) {
                                     val selected = groupRep.groupKey == activeArtifact.groupKey
-                                    FilterChip(
+                                    val groupLabel = if (groupRep.totalVersions > 1) {
+                                        "${groupRep.title} (v${groupRep.totalVersions})"
+                                    } else {
+                                        groupRep.title
+                                    }
+                                    ClaudeFilterChip(
                                         selected = selected,
-                                        enabled = !capturingShot,
                                         onClick = {
-                                            Haptics.tick(hostView)
-                                            selectedId = groupRep.id
+                                            if (!capturingShot) {
+                                                Haptics.tick(hostView)
+                                                selectedId = groupRep.id
+                                            }
                                         },
+                                        label = groupLabel,
+                                        modifier = Modifier.widthIn(max = 204.dp),
                                         leadingIcon = {
                                             Icon(
                                                 imageVector = iconForArtifactKind(groupRep.kind),
                                                 contentDescription = null,
                                                 modifier = Modifier.size(15.dp),
-                                            )
-                                        },
-                                        label = {
-                                            Text(
-                                                text = if (groupRep.totalVersions > 1) {
-                                                    "${groupRep.title} (v${groupRep.totalVersions})"
-                                                } else {
-                                                    groupRep.title
-                                                },
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.widthIn(max = 168.dp),
                                             )
                                         },
                                     )
@@ -504,13 +474,15 @@ fun ArtifactStudioDialog(
                                 listOf(StudioViewMode.PREVIEW, StudioViewMode.SOURCE, StudioViewMode.MOBILE_390)
                             }
                             for (mode in availableModes) {
-                                FilterChip(
+                                ClaudeFilterChip(
                                     selected = viewMode == mode,
-                                    enabled = !capturingShot,
                                     onClick = {
-                                        Haptics.tick(hostView)
-                                        viewMode = mode
+                                        if (!capturingShot) {
+                                            Haptics.tick(hostView)
+                                            viewMode = mode
+                                        }
                                     },
+                                    label = mode.label,
                                     leadingIcon = {
                                         Icon(
                                             imageVector = when (mode) {
@@ -523,28 +495,21 @@ fun ArtifactStudioDialog(
                                             modifier = Modifier.size(15.dp),
                                         )
                                     },
-                                    label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
                                 )
                             }
 
                             if (activeVersions.size > 1) {
                                 Spacer(Modifier.width(6.dp))
                                 for (ver in activeVersions) {
-                                    FilterChip(
+                                    ClaudeFilterChip(
                                         selected = ver.id == activeArtifact.id,
-                                        enabled = !capturingShot,
                                         onClick = {
-                                            Haptics.tick(hostView)
-                                            selectedId = ver.id
+                                            if (!capturingShot) {
+                                                Haptics.tick(hostView)
+                                                selectedId = ver.id
+                                            }
                                         },
-                                        label = {
-                                            Text(
-                                                text = "v${ver.versionNumber}",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        },
+                                        label = "v${ver.versionNumber}",
                                     )
                                 }
                             }
@@ -694,7 +659,7 @@ private fun ArtifactSourcePane(
                 Text(
                     text = source.ifEmpty { " " },
                     style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = LocalCodeFontFamily.current,
                         fontSize = 12.5.sp,
                         lineHeight = 19.sp,
                     ),

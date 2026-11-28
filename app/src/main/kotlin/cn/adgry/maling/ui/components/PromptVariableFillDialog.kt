@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -282,9 +281,10 @@ private fun VariableFieldItem(
             ) {
                 spec.options.forEach { option ->
                     val isSelected = currentValue == option
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = isSelected,
                         onClick = { onValueChange(option) },
+                        label = option,
                         leadingIcon = if (isSelected) {
                             {
                                 Icon(
@@ -296,7 +296,6 @@ private fun VariableFieldItem(
                         } else {
                             null
                         },
-                        label = { Text(option) },
                     )
                 }
             }

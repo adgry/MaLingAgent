@@ -293,8 +293,9 @@ object WebDavClient {
             })
         }
         val cancelHandle = coroutineContext.job.invokeOnCompletion { cause ->
-            if (cause is CancellationException) {
+            if (cause != null) {
                 runCatching { call.cancel() }
+                runCatching { response.close() }
             }
         }
         return try {

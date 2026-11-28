@@ -51,6 +51,15 @@ import androidx.compose.ui.unit.sp
 import cn.adgry.maling.theme.LocalEditorialFontFamily
 
 /**
+ * Shared Claude Mobile bottom sheet container color (`#121210` on pure-black AMOLED,
+ * warm `surfaceContainerLow` on Light Parchment & Dark Charcoal).
+ */
+@Composable
+fun claudeSheetContainerColor(): Color =
+    if (MaterialTheme.colorScheme.background == Color.Black) Color(0xFF121210)
+    else MaterialTheme.colorScheme.surfaceContainerLow
+
+/**
  * Shared Claude Mobile-aligned secondary screen top bar: flat canvas-matched surface,
  * calm [LocalEditorialFontFamily] title, optional muted subtitle, and crisp `0.5dp` hairline.
  */

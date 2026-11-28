@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -22,7 +21,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -30,8 +28,7 @@ import cn.adgry.maling.agent.ContextBudgetAnalyzer
 import cn.adgry.maling.agent.ToolsetProfile
 import cn.adgry.maling.agent.ToolsetProfileId
 import cn.adgry.maling.agent.ToolsetProfiles
-
-private val ProfileMono = FontFamily.Monospace
+import cn.adgry.maling.theme.LocalCodeFontFamily
 
 /**
  * W8-1 可复用工具配置方案选择器（高对比 Light / Dark / AMOLED / 墨岩主题安全）：
@@ -62,16 +59,10 @@ fun ToolsetProfilePicker(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (allowInheritOption && onSelectInherit != null) {
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = activeId == null,
                         onClick = onSelectInherit,
-                        label = {
-                            Text(
-                                text = "跟随全局",
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                            )
-                        },
+                        label = "跟随全局",
                     )
                 }
                 ToolsetProfiles.all.forEach { profile ->
@@ -90,9 +81,10 @@ fun ToolsetProfilePicker(
                             append(" (").append(savedTag).append(')')
                         }
                     }
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = isSelected,
                         onClick = { onSelectProfile(profile.id) },
+                        label = chipText,
                         leadingIcon = if (isSelected) {
                             {
                                 Icon(
@@ -103,14 +95,6 @@ fun ToolsetProfilePicker(
                             }
                         } else {
                             null
-                        },
-                        label = {
-                            Text(
-                                text = chipText,
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         },
                     )
                 }
@@ -187,6 +171,7 @@ private fun DetailedToolsetProfileCard(
         MaterialTheme.colorScheme.surfaceContainerHighest
     }
 
+    val codeFont = LocalCodeFontFamily.current
     val savedTok = if (!selected) ToolsetProfiles.estimateSavedTokens(currentToolCount, profile.id) else 0L
     val savedBadge = ToolsetProfiles.formatSavedBadge(savedTok)
     val schemaStr = ContextBudgetAnalyzer.formatTokenCount(profile.estimatedSchemaTokens)
@@ -229,7 +214,7 @@ private fun DetailedToolsetProfileCard(
                         Text(
                             text = "${profile.toolCount} 工具 · ~$schemaStr tok",
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = ProfileMono,
+                            fontFamily = codeFont,
                             color = titleColor,
                             maxLines = 1,
                             softWrap = false,
@@ -261,7 +246,7 @@ private fun DetailedToolsetProfileCard(
                     Text(
                         text = savedBadge,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = ProfileMono,
+                        fontFamily = codeFont,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),

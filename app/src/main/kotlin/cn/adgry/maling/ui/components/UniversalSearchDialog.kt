@@ -20,10 +20,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
@@ -31,20 +31,17 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -52,8 +49,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -61,11 +56,10 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -74,10 +68,13 @@ import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.MemoryEntry
 import cn.adgry.maling.data.MemorySearchHit
 import cn.adgry.maling.data.MessageSearchHit
+import cn.adgry.maling.data.ProjectSpace
 import cn.adgry.maling.data.SearchScope
 import cn.adgry.maling.data.UniversalSearchEngine
 import cn.adgry.maling.data.UniversalSearchResult
 import cn.adgry.maling.data.WorkspaceSearchHit
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -87,12 +84,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val SearchMono = FontFamily.Monospace
-
 /**
  * W6-2 全屏 Material 3 Spotlight 全局搜索模态框（高对比 Light / Dark / AMOLED + 系统栏图标自适应）：
- * - 自动聚焦输入框并拉起输入法，支持 180ms 防抖与 IME 搜索键即时触发（全部 I/O 在 `Dispatchers.IO`）；
- * - 提供 `全部 / 对话 / 记忆 / 工作区` 范围 FilterChip 与 `remember` 缓存的粗体关键词高亮片段；
+ * - 支持 180ms 防抖异步跨源检索（全部 I/O 在 `Dispatchers.IO`）；
+ * - 提供 `全部 / 对话 / 记忆 / 工作区` 范围胶囊、项目空间与「仅收藏」过滤，以及 `remember` 缓存的粗体关键词高亮片段；
  * - 单击任意命中项直接瞬跳至对应消息、记忆条目或工作区文件/目录。
  */
 @Composable
@@ -106,19 +101,20 @@ fun UniversalSearchDialog(
     onDismiss: () -> Unit,
     initialQuery: String = "",
     initialScope: SearchScope = SearchScope.ALL,
+    projects: List<ProjectSpace> = emptyList(),
+    bookmarkedMsgIds: Set<String> = emptySet(),
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val editorialFont = LocalEditorialFontFamily.current
     // 打开弹窗时快照会话列表，避免后台流式生成逐 token 取消并重启工作区全盘检索
     val snapshotSessions = remember { sessions }
     var query by remember { mutableStateOf(initialQuery) }
     var scope by remember { mutableStateOf(initialScope) }
+    var selectedProjectFolder by remember { mutableStateOf<String?>(null) }
+    var onlyBookmarked by remember { mutableStateOf(false) }
     var isSearching by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf(UniversalSearchResult(query = "")) }
-    var immediateTrigger by remember { mutableIntStateOf(0) }
-    var lastProcessedTrigger by remember { mutableIntStateOf(0) }
     var lastSearchedQuery by remember { mutableStateOf(initialQuery.trim()) }
-
-    val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
     val hasWorkspace by produceState(initialValue = false, workspaceRoot) {
@@ -127,19 +123,19 @@ fun UniversalSearchDialog(
         }
     }
 
-    LaunchedEffect(Unit) {
-        delay(80L)
-        runCatching {
-            focusRequester.requestFocus()
-            keyboardController?.show()
-        }
-    }
-
     // 防抖异步全局检索：全部跨源扫描（含工作区磁盘遍历）在 Dispatchers.IO 执行，输入变化时自动取消上一轮
-    LaunchedEffect(query, scope, snapshotSessions, memories, workspaceRoot, immediateTrigger) {
+    LaunchedEffect(
+        query,
+        scope,
+        selectedProjectFolder,
+        onlyBookmarked,
+        bookmarkedMsgIds,
+        snapshotSessions,
+        memories,
+        workspaceRoot,
+    ) {
         val q = query.trim()
-        val isImmediate = immediateTrigger != lastProcessedTrigger || q == lastSearchedQuery
-        lastProcessedTrigger = immediateTrigger
+        val isImmediate = q == lastSearchedQuery
         lastSearchedQuery = q
         if (q.isEmpty()) {
             isSearching = false
@@ -159,6 +155,8 @@ fun UniversalSearchDialog(
                     workspaceRoot = workspaceRoot,
                     scope = scope,
                     includeFileContent = true,
+                    projectFolder = selectedProjectFolder,
+                    bookmarkedMsgIds = if (onlyBookmarked) bookmarkedMsgIds else null,
                 )
             }
             result = searched
@@ -201,55 +199,21 @@ fun UniversalSearchDialog(
                     .navigationBarsPadding()
                     .imePadding(),
             ) {
-                // 顶部搜索输入条
+                // 顶部编辑体标题栏
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 4.dp),
                 ) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        placeholder = {
-                            Text(
-                                text = "搜索对话消息、长期记忆、工作区文件…",
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        singleLine = true,
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.Search,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        },
-                        trailingIcon = {
-                            if (query.isNotEmpty()) {
-                                IconButton(onClick = { query = "" }) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Close,
-                                        contentDescription = "清空关键词",
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
-                        },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(
-                            onSearch = {
-                                immediateTrigger++
-                                keyboardController?.hide()
-                            },
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .focusRequester(focusRequester),
+                    Text(
+                        text = "全局搜索",
+                        fontFamily = editorialFont,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Normal,
+                        letterSpacing = (-0.2).sp,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.weight(1f),
                     )
                     IconButton(onClick = onDismiss) {
                         Icon(
@@ -259,14 +223,23 @@ fun UniversalSearchDialog(
                     }
                 }
 
-                // 范围 FilterChip 行
+                // Claude 温润无边框搜索胶囊
+                ClaudeSearchPill(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = "搜索对话消息、长期记忆、工作区文件…",
+                    onClear = { query = "" },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+
+                // 范围胶囊行
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 12.dp)
-                        .padding(bottom = 8.dp),
+                        .padding(bottom = if (projects.isNotEmpty() || bookmarkedMsgIds.isNotEmpty()) 4.dp else 8.dp),
                 ) {
                     val hasQuery = query.isNotBlank() && result.query.isNotBlank()
                     SearchScopeChip(
@@ -301,6 +274,57 @@ fun UniversalSearchDialog(
                         selected = scope == SearchScope.WORKSPACE,
                         onClick = { scope = SearchScope.WORKSPACE },
                     )
+                }
+
+                // 项目空间 + 仅收藏 过滤胶囊行
+                if (projects.isNotEmpty() || bookmarkedMsgIds.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp)
+                            .padding(bottom = 8.dp),
+                    ) {
+                        if (bookmarkedMsgIds.isNotEmpty()) {
+                            ClaudeFilterChip(
+                                selected = onlyBookmarked,
+                                onClick = { onlyBookmarked = !onlyBookmarked },
+                                label = "仅收藏 (${bookmarkedMsgIds.size})",
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (onlyBookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                },
+                            )
+                        }
+                        if (projects.isNotEmpty()) {
+                            ClaudeFilterChip(
+                                selected = selectedProjectFolder == null,
+                                onClick = { selectedProjectFolder = null },
+                                label = "全部项目",
+                            )
+                            projects.forEach { proj ->
+                                val isProjSelected = selectedProjectFolder.equals(proj.name, ignoreCase = true)
+                                ClaudeFilterChip(
+                                    selected = isProjSelected,
+                                    onClick = {
+                                        selectedProjectFolder = if (isProjSelected) null else proj.name
+                                    },
+                                    label = proj.name,
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.Folder,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (isSearching) {
@@ -436,10 +460,10 @@ private fun SearchScopeChip(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    FilterChip(
+    ClaudeFilterChip(
         selected = selected,
         onClick = onClick,
-        label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+        label = label,
     )
 }
 
@@ -461,7 +485,7 @@ private fun SearchSectionHeader(title: String, count: Int) {
         Text(
             text = "$count 条命中",
             style = MaterialTheme.typography.labelSmall,
-            fontFamily = SearchMono,
+            fontFamily = LocalCodeFontFamily.current,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -540,7 +564,7 @@ private fun MessageHitCard(
                     Text(
                         text = formatSearchTime(hit.timestamp),
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = SearchMono,
+                        fontFamily = LocalCodeFontFamily.current,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -606,7 +630,7 @@ private fun MemoryHitCard(
                 Text(
                     text = formatSearchBytes(hit.sizeBytes),
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = SearchMono,
+                    fontFamily = LocalCodeFontFamily.current,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -683,7 +707,7 @@ private fun WorkspaceHitCard(
                     Text(
                         text = formatSearchBytes(hit.sizeBytes),
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = SearchMono,
+                        fontFamily = LocalCodeFontFamily.current,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -699,7 +723,7 @@ private fun WorkspaceHitCard(
                 Text(
                     text = hit.relativePath,
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = SearchMono,
+                    fontFamily = LocalCodeFontFamily.current,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

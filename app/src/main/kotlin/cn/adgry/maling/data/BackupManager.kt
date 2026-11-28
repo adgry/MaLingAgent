@@ -417,11 +417,14 @@ object BackupManager {
     ).also { if (it.isSuccess) CustomFonts.clearCache() }
 
     /**
-     * 恢复备份时标记 `claudeUiMigrated = true`：旧版（Wave 18 之前）备份缺少该字段会反序列化为 false，
-     * 若不标记，下次冷启动的 Claude UI 迁移会覆盖用户刚恢复的主题与字体。
+     * 恢复备份时标记 `claudeUiMigrated = true`（保护刚恢复的旧版主题与字体），
+     * 同时执行非破坏性启动迁移（#364 P1 #3：使恢复的 Wave 23 之前备份立刻解锁 `fs_edit` 与媒体工具，无需重启）。
      */
     internal fun prepareRestoredSettings(restored: AppSettings): AppSettings =
-        restored.copy(claudeUiMigrated = true)
+        SettingsRepo.applyStartupMigrations(
+            current = restored.copy(claudeUiMigrated = true),
+            hasExistingStoredSettings = false,
+        ).settings
 
     // ============ Android 应用层字节数组兼容接口 ============
 

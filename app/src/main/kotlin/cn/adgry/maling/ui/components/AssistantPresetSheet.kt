@@ -27,7 +27,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -37,14 +36,12 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notes
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,7 +62,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,9 +69,10 @@ import cn.adgry.maling.agent.ToolsetProfileId
 import cn.adgry.maling.agent.ToolsetProfiles
 import cn.adgry.maling.data.AssistantPreset
 import cn.adgry.maling.data.AssistantPresetRepo
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import java.util.Locale
 
-private val PresetMono = FontFamily.Monospace
 private val TEMP_OPTIONS: List<Pair<Float?, String>> = listOf(
     null to "默认",
     0.2f to "0.2",
@@ -124,6 +121,8 @@ fun AssistantPresetSheet(
         ModalBottomSheet(
             onDismissRequest = onDismiss,
             sheetState = sheetState,
+            containerColor = claudeSheetContainerColor(),
+            tonalElevation = 0.dp,
         ) {
             // 外层不套 verticalScroll，避免与内部 LazyColumn 产生手势竞争
             Column(
@@ -143,6 +142,7 @@ fun AssistantPresetSheet(
                         Text(
                             text = "智能体预设",
                             style = MaterialTheme.typography.titleLarge,
+                            fontFamily = LocalEditorialFontFamily.current,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
@@ -175,28 +175,10 @@ fun AssistantPresetSheet(
                 }
 
                 if (presets.size >= 6) {
-                    OutlinedTextField(
+                    ClaudeSearchPill(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = {
-                            Text(
-                                text = "搜索预设名称或简介…",
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        singleLine = true,
-                        leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(28.dp)) {
-                                    Icon(Icons.Filled.Close, "清空", Modifier.size(16.dp))
-                                }
-                            }
-                        },
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = "搜索预设名称或简介…",
                     )
                 }
 
@@ -409,7 +391,7 @@ private fun AssistantPresetCard(
                             Text(
                                 text = badge,
                                 style = MaterialTheme.typography.labelSmall,
-                                fontFamily = PresetMono,
+                                fontFamily = LocalCodeFontFamily.current,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )
@@ -535,7 +517,7 @@ private fun AssistantPresetEditorDialog(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     AssistantPresetRepo.ICON_KEYS.forEach { (key, label) ->
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = iconKey == key,
                             onClick = { iconKey = key },
                             leadingIcon = {
@@ -545,7 +527,7 @@ private fun AssistantPresetEditorDialog(
                                     modifier = Modifier.size(15.dp),
                                 )
                             },
-                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                            label = label,
                         )
                     }
                 }
@@ -591,10 +573,10 @@ private fun AssistantPresetEditorDialog(
                         } else {
                             temperature != null && kotlin.math.abs(temperature!! - tempVal) < 0.01f
                         }
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = isSelected,
                             onClick = { temperature = tempVal },
-                            label = { Text(label, style = MaterialTheme.typography.labelSmall, fontFamily = PresetMono) },
+                            label = label,
                         )
                     }
                 }

@@ -22,7 +22,6 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -32,10 +31,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,11 +46,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.adgry.maling.data.FileCheckpointRepo
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -269,7 +269,13 @@ fun PinnedFilesPickerSheet(
         pinnedRelPaths.filter { it !in existing }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -292,8 +298,8 @@ fun PinnedFilesPickerSheet(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = "固定工作区文件",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontFamily = LocalEditorialFontFamily.current,
                     modifier = Modifier.weight(1f),
                 )
                 Surface(
@@ -333,7 +339,7 @@ fun PinnedFilesPickerSheet(
                         Text(
                             text = "已固定 ${formatPinnedBytes(budget.usedBytes)} / 64 KB",
                             style = MaterialTheme.typography.labelLarge,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = LocalCodeFontFamily.current,
                             fontWeight = FontWeight.SemiBold,
                             color = when {
                                 budget.isOverLimit -> MaterialTheme.colorScheme.error
@@ -409,21 +415,10 @@ fun PinnedFilesPickerSheet(
             }
 
             // 搜索框
-            OutlinedTextField(
+            ClaudeSearchPill(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("搜索工作区文件…", style = MaterialTheme.typography.bodySmall) },
-                singleLine = true,
-                leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Filled.Close, "清空", Modifier.size(16.dp))
-                        }
-                    }
-                },
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth(),
+                placeholder = "搜索工作区文件…",
             )
 
             // 文件候选列表
@@ -506,7 +501,7 @@ fun PinnedFilesPickerSheet(
                                                 Text(
                                                     text = rel,
                                                     style = MaterialTheme.typography.bodySmall,
-                                                    fontFamily = FontFamily.Monospace,
+                                                    fontFamily = LocalCodeFontFamily.current,
                                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
@@ -590,7 +585,7 @@ fun PinnedFilesPickerSheet(
                                                     append(formatPinnedBytes(item.sizeBytes))
                                                 },
                                                 style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = FontFamily.Monospace,
+                                                fontFamily = LocalCodeFontFamily.current,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,

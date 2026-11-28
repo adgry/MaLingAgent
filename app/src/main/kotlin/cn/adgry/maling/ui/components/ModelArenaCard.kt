@@ -56,7 +56,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,10 +66,10 @@ import cn.adgry.maling.m3l.LocalCodeBlockDark
 import cn.adgry.maling.m3l.LocalMarkdownRendererTheme
 import cn.adgry.maling.m3l.MarkdownRendererTheme
 import cn.adgry.maling.m3l.MixedMarkdownLatex
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.util.ModelPricing
 import java.util.Locale
 
-private val ArenaMono = FontFamily.Monospace
 private val ARENA_WIDE_BREAKPOINT = 840.dp
 private val ARENA_HEADER_WS_RX = Regex("\\s+")
 private const val ARENA_AUTO_FOLLOW_THRESHOLD_PX = 96
@@ -376,7 +375,7 @@ private fun ArenaTabChip(
                         if (timingStr.isNotEmpty()) append(" · ").append(timingStr)
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = ArenaMono,
+                    fontFamily = LocalCodeFontFamily.current,
                     color = fg.copy(alpha = 0.8f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -483,7 +482,7 @@ private fun ArenaSlotPane(
                             Text(
                                 text = badge,
                                 style = MaterialTheme.typography.labelSmall,
-                                fontFamily = ArenaMono,
+                                fontFamily = LocalCodeFontFamily.current,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )

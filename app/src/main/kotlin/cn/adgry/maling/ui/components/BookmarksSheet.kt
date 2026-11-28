@@ -33,13 +33,11 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Label
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -63,12 +61,13 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.adgry.maling.data.BookmarkRepo
 import cn.adgry.maling.data.MessageBookmark
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.util.Haptics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -78,8 +77,6 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-private val BookmarkMono = FontFamily.Monospace
 
 /**
  * W15 跨会话消息收藏夹抽屉（非嵌套滚动 Material 3 `ModalBottomSheet`，高对比 Light / Dark / AMOLED）：
@@ -181,6 +178,8 @@ fun BookmarksSheet(
         ModalBottomSheet(
             onDismissRequest = { if (!exporting) onDismiss() },
             sheetState = sheetState,
+            containerColor = claudeSheetContainerColor(),
+            tonalElevation = 0.dp,
         ) {
         Column(
             modifier = Modifier
@@ -206,6 +205,7 @@ fun BookmarksSheet(
                     Text(
                         text = "消息收藏夹",
                         style = MaterialTheme.typography.titleLarge,
+                        fontFamily = LocalEditorialFontFamily.current,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -288,28 +288,10 @@ fun BookmarksSheet(
 
             // 搜索框
             if (bookmarks.isNotEmpty()) {
-                OutlinedTextField(
+                ClaudeSearchPill(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = {
-                        Text(
-                            text = "搜索收藏正文、备注、会话标题或标签…",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Filled.Close, contentDescription = "清空", modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    },
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = "搜索收藏正文、备注、会话标题或标签…",
                 )
             }
 
@@ -322,13 +304,13 @@ fun BookmarksSheet(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = selectedTag == null,
                         onClick = { selectedTag = null },
-                        label = { Text("全部 (${bookmarks.size})", maxLines = 1, softWrap = false) },
+                        label = "全部 (${bookmarks.size})",
                     )
                     allTags.forEach { tag ->
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = selectedTag.equals(tag, ignoreCase = true),
                             onClick = {
                                 selectedTag = if (selectedTag.equals(tag, ignoreCase = true)) null else tag
@@ -336,7 +318,7 @@ fun BookmarksSheet(
                             leadingIcon = {
                                 Icon(Icons.Filled.Label, contentDescription = null, modifier = Modifier.size(14.dp))
                             },
-                            label = { Text(tag, maxLines = 1, softWrap = false) },
+                            label = tag,
                         )
                     }
                 }
@@ -522,7 +504,7 @@ private fun BookmarkItemCard(
                     Text(
                         text = timeLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = BookmarkMono,
+                        fontFamily = LocalCodeFontFamily.current,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         softWrap = false,
@@ -545,7 +527,7 @@ private fun BookmarkItemCard(
                     Text(
                         text = badgeText,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = BookmarkMono,
+                        fontFamily = LocalCodeFontFamily.current,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -723,13 +705,13 @@ private fun BookmarkMetaEditorDialog(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         quickSuggestions.forEach { tag ->
-                            FilterChip(
+                            ClaudeFilterChip(
                                 selected = false,
                                 onClick = {
                                     val next = BookmarkRepo.normalizeTags(parsedTags + tag)
                                     tagsText = next.joinToString(", ")
                                 },
-                                label = { Text("+ $tag", style = MaterialTheme.typography.labelSmall) },
+                                label = "+ $tag",
                             )
                         }
                     }

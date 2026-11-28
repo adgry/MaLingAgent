@@ -84,6 +84,7 @@ import cn.adgry.maling.ui.components.ClaudeCardSurface
 import cn.adgry.maling.ui.components.ClaudeFilterChip
 import cn.adgry.maling.ui.components.ClaudeSearchPill
 import cn.adgry.maling.ui.components.ClaudeTopBar
+import cn.adgry.maling.ui.components.claudeSheetContainerColor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -111,6 +112,7 @@ import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ThemePrefsData
 import cn.adgry.maling.shell.ShellAccess
 import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.theme.PresetThemes
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.AppUpdate
@@ -573,6 +575,8 @@ private fun ChatImportSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
     ) {
         Column(
             modifier = Modifier
@@ -585,7 +589,7 @@ private fun ChatImportSheet(
             Text(
                 text = "导入历史对话",
                 style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
+                fontFamily = LocalEditorialFontFamily.current,
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Text(

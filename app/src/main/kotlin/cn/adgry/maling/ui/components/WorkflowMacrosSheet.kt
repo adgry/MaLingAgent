@@ -29,7 +29,6 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -49,7 +48,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -76,7 +74,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -87,9 +84,9 @@ import cn.adgry.maling.agent.WorkflowRunState
 import cn.adgry.maling.data.WorkflowMacro
 import cn.adgry.maling.data.WorkflowMacroRepo
 import cn.adgry.maling.data.WorkflowStep
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.util.Haptics
-
-private val WorkflowMono = FontFamily.Monospace
 
 /**
  * W12-1 多步智能体工作流抽屉（非嵌套滚动 Material 3 `ModalBottomSheet`，高对比 Light / Dark / AMOLED）：
@@ -137,6 +134,8 @@ fun WorkflowMacrosSheet(
         ModalBottomSheet(
             onDismissRequest = onDismiss,
             sheetState = sheetState,
+            containerColor = claudeSheetContainerColor(),
+            tonalElevation = 0.dp,
         ) {
         Column(
             modifier = Modifier
@@ -155,6 +154,7 @@ fun WorkflowMacrosSheet(
                     Text(
                         text = "多步工作流",
                         style = MaterialTheme.typography.titleLarge,
+                        fontFamily = LocalEditorialFontFamily.current,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -218,28 +218,10 @@ fun WorkflowMacrosSheet(
             }
 
             if (macros.size >= 4) {
-                OutlinedTextField(
+                ClaudeSearchPill(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = {
-                        Text(
-                            text = "搜索工作流名称、说明或步骤…",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Filled.Close, contentDescription = "清空", modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    },
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = "搜索工作流名称、说明或步骤…",
                 )
             }
 
@@ -613,7 +595,7 @@ private fun WorkflowMacroCard(
                         Text(
                             text = "${macro.steps.size} 步",
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = WorkflowMono,
+                            fontFamily = LocalCodeFontFamily.current,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onTertiaryContainer,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -631,7 +613,7 @@ private fun WorkflowMacroCard(
                         Text(
                             text = profileText,
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = WorkflowMono,
+                            fontFamily = LocalCodeFontFamily.current,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
@@ -900,13 +882,13 @@ private fun WorkflowMacroEditorDialog(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         WorkflowMacroRepo.ICON_KEYS.forEach { (key, label) ->
-                            FilterChip(
+                            ClaudeFilterChip(
                                 selected = iconKey == key,
                                 onClick = { iconKey = key },
                                 leadingIcon = {
                                     Icon(workflowIconFor(key), contentDescription = null, modifier = Modifier.size(16.dp))
                                 },
-                                label = { Text(label) },
+                                label = label,
                             )
                         }
                     }
@@ -920,16 +902,16 @@ private fun WorkflowMacroEditorDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = toolProfile.isEmpty(),
                             onClick = { toolProfile = "" },
-                            label = { Text("跟随全局") },
+                            label = "跟随全局",
                         )
                         ToolsetProfileId.entries.forEach { pid ->
-                            FilterChip(
+                            ClaudeFilterChip(
                                 selected = toolProfile == pid.id,
                                 onClick = { toolProfile = pid.id },
-                                label = { Text(pid.label) },
+                                label = pid.label,
                             )
                         }
                     }
@@ -993,7 +975,7 @@ private fun WorkflowMacroEditorDialog(
                                             Text(
                                                 text = "#${idx + 1}",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = WorkflowMono,
+                                                fontFamily = LocalCodeFontFamily.current,
                                                 fontWeight = FontWeight.Bold,
                                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -1065,7 +1047,7 @@ private fun WorkflowMacroEditorDialog(
                                     )
 
                                     if (idx > 0 && !step.promptTemplate.contains("{{prev_output}}")) {
-                                        FilterChip(
+                                        ClaudeFilterChip(
                                             selected = false,
                                             onClick = {
                                                 steps = steps.map { cur ->
@@ -1077,7 +1059,7 @@ private fun WorkflowMacroEditorDialog(
                                                 }
                                                 validationError = null
                                             },
-                                            label = { Text("+ 插入 {{prev_output}}", style = MaterialTheme.typography.labelSmall) },
+                                            label = "+ 插入 {{prev_output}}",
                                         )
                                     }
                                 }

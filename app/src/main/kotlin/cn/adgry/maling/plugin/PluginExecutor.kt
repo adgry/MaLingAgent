@@ -8,8 +8,11 @@ import cn.adgry.maling.util.JsonArg
 import cn.adgry.maling.util.ProxySupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -41,8 +44,12 @@ object PluginExecutor {
     @Volatile
     private var cachedProxyClient: Pair<String, OkHttpClient>? = null
 
-    /** 有界读取 HTTP 响应体（默认 512KB 上限），避免超大或二进制响应 OOM */
-    internal fun readBoundedBody(body: ResponseBody?, maxBytes: Int = MAX_RESPONSE_BYTES): Pair<String, Boolean> {
+    /** 有界读取 HTTP 响应体（默认 512KB 上限），支持协程取消回调，避免超大/慢速响应挂起或 OOM */
+    internal fun readBoundedBody(
+        body: ResponseBody?,
+        maxBytes: Int = MAX_RESPONSE_BYTES,
+        checkActive: () -> Unit = {},
+    ): Pair<String, Boolean> {
         if (body == null) return "" to false
         val limit = maxBytes.coerceAtLeast(1024)
         val baos = ByteArrayOutputStream()
@@ -51,10 +58,12 @@ object PluginExecutor {
         var truncated = false
         body.byteStream().use { input ->
             while (true) {
+                checkActive()
                 if (Thread.currentThread().isInterrupted) throw InterruptedIOException("cancelled")
                 val toRead = minOf(buf.size, (limit - total) + 1)
                 val n = input.read(buf, 0, toRead)
                 if (n < 0) break
+                checkActive()
                 if (total + n > limit) {
                     val remain = limit - total
                     if (remain > 0) baos.write(buf, 0, remain)
@@ -108,11 +117,25 @@ object PluginExecutor {
         try {
             val req = buildRequest(t, argsJson)
             val client = clientForProxy(resolveGlobalProxyUrl())
-            client.newCall(req).await().use { resp ->
-                val (body, _) = readBoundedBody(resp.body)
-                if (!resp.isSuccessful) return@withContext "HTTP ${resp.code}: ${body.take(500)}"
-                val resolvedPath = t.endpoint.resultPath?.let { substitutePlain(it, parseArgsObj(argsJson)) }
-                extractResult(resolvedPath, body)
+            val call = client.newCall(req)
+            call.await().use { resp ->
+                val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        runCatching { call.cancel() }
+                        runCatching { resp.close() }
+                    }
+                }
+                try {
+                    val (body, _) = readBoundedBody(resp.body) { coroutineContext.ensureActive() }
+                    if (!resp.isSuccessful) return@withContext "HTTP ${resp.code}: ${body.take(500)}"
+                    val resolvedPath = t.endpoint.resultPath?.let { substitutePlain(it, parseArgsObj(argsJson)) }
+                    extractResult(resolvedPath, body)
+                } catch (e: Exception) {
+                    coroutineContext.ensureActive()
+                    throw e
+                } finally {
+                    cancelHandle?.dispose()
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -303,13 +326,27 @@ object PluginExecutor {
                 builder.method(method, (body ?: "").toRequestBody(contentType.toMediaType()))
             }
             val client = clientForProxy(resolveGlobalProxyUrl())
-            client.newCall(builder.build()).await().use { resp ->
-                val (respBody, truncated) = readBoundedBody(resp.body)
-                if (!resp.isSuccessful) {
-                    "HTTP ${resp.code}: ${respBody.take(500)}"
-                } else {
-                    val out = respBody.take(20000)
-                    if (truncated && respBody.length <= 20000) "$out\n…（响应体超过 ${MAX_RESPONSE_BYTES / 1024} KB，已截断）" else out
+            val call = client.newCall(builder.build())
+            call.await().use { resp ->
+                val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        runCatching { call.cancel() }
+                        runCatching { resp.close() }
+                    }
+                }
+                try {
+                    val (respBody, truncated) = readBoundedBody(resp.body) { coroutineContext.ensureActive() }
+                    if (!resp.isSuccessful) {
+                        "HTTP ${resp.code}: ${respBody.take(500)}"
+                    } else {
+                        val out = respBody.take(20000)
+                        if (truncated && respBody.length <= 20000) "$out\n…（响应体超过 ${MAX_RESPONSE_BYTES / 1024} KB，已截断）" else out
+                    }
+                } catch (e: Exception) {
+                    coroutineContext.ensureActive()
+                    throw e
+                } finally {
+                    cancelHandle?.dispose()
                 }
             }
         } catch (e: CancellationException) {

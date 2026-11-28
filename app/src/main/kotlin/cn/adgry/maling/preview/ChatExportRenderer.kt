@@ -22,10 +22,16 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.sin
 
 /** Offline export theme styles for standalone HTML & print-ready PDF output. */
 enum class ExportHtmlTheme { LIGHT, DARK, PAPER }
+
+/** Claude Mobile editorial palette presets for native PNG share cards. */
+enum class ShareCardTheme { PARCHMENT, CHARCOAL, AMOLED }
 
 /** Options controlling what sections and visual style appear in exported artifacts. */
 data class ChatExportOptions(
@@ -555,6 +561,9 @@ object ChatExportRenderer {
         darkTheme: Boolean,
         widthPx: Int = DEFAULT_SHARE_CARD_WIDTH_PX,
         maxHeightPx: Int = DEFAULT_SHARE_CARD_MAX_HEIGHT_PX,
+        cardTheme: ShareCardTheme = if (darkTheme) ShareCardTheme.CHARCOAL else ShareCardTheme.PARCHMENT,
+        editorialTypeface: Typeface? = null,
+        monoTypeface: Typeface? = null,
     ): Bitmap {
         val safeW = widthPx.coerceIn(480, 1440)
         val safeMaxH = maxHeightPx.coerceIn(640, DEFAULT_SHARE_CARD_MAX_HEIGHT_PX)
@@ -564,39 +573,82 @@ object ChatExportRenderer {
         val cardPad = (48f * scale).roundToIntCompat()
         val innerWidth = (safeW - outerPad * 2 - cardPad * 2).coerceAtLeast(200)
 
-        val outerBg = if (darkTheme) Color.parseColor("#0B0F19") else Color.parseColor("#EFECE4")
-        val cardBg = if (darkTheme) Color.parseColor("#161D2E") else Color.parseColor("#FFFDF9")
-        val cardStroke = if (darkTheme) Color.parseColor("#2A354D") else Color.parseColor("#E3DDD0")
-        val accentColor = if (darkTheme) Color.parseColor("#60A5FA") else Color.parseColor("#C2410C")
-        val titleColor = if (darkTheme) Color.parseColor("#F8FAFC") else Color.parseColor("#1C1917")
-        val bodyColor = if (darkTheme) Color.parseColor("#E2E8F0") else Color.parseColor("#292524")
-        val mutedColor = if (darkTheme) Color.parseColor("#94A3B8") else Color.parseColor("#78716C")
-        val dividerColor = if (darkTheme) Color.parseColor("#273248") else Color.parseColor("#E7E2D6")
-        val overflowBg = if (darkTheme) Color.parseColor("#3B2B14") else Color.parseColor("#FEF3C7")
-        val overflowFg = if (darkTheme) Color.parseColor("#FCD34D") else Color.parseColor("#92400E")
+        val outerBg: Int
+        val cardBg: Int
+        val cardStroke: Int
+        val accentColor: Int
+        val titleColor: Int
+        val bodyColor: Int
+        val mutedColor: Int
+        val dividerColor: Int
+        val overflowBg: Int
+        val overflowFg: Int
+        when (cardTheme) {
+            ShareCardTheme.PARCHMENT -> {
+                outerBg = Color.parseColor("#FAF9F5")
+                cardBg = Color.parseColor("#FFFFFF")
+                cardStroke = Color.parseColor("#E5E1D6")
+                accentColor = Color.parseColor("#B85635")
+                titleColor = Color.parseColor("#141413")
+                bodyColor = Color.parseColor("#262624")
+                mutedColor = Color.parseColor("#6E6A63")
+                dividerColor = Color.parseColor("#E5E1D6")
+                overflowBg = Color.parseColor("#F6EDE7")
+                overflowFg = Color.parseColor("#9A4224")
+            }
+            ShareCardTheme.CHARCOAL -> {
+                outerBg = Color.parseColor("#1F1E1D")
+                cardBg = Color.parseColor("#262624")
+                cardStroke = Color.parseColor("#3E3D3A")
+                accentColor = Color.parseColor("#D97757")
+                titleColor = Color.parseColor("#ECEBE6")
+                bodyColor = Color.parseColor("#DEDCD5")
+                mutedColor = Color.parseColor("#9E9C96")
+                dividerColor = Color.parseColor("#383733")
+                overflowBg = Color.parseColor("#362720")
+                overflowFg = Color.parseColor("#E9A288")
+            }
+            ShareCardTheme.AMOLED -> {
+                outerBg = Color.parseColor("#000000")
+                cardBg = Color.parseColor("#121210")
+                cardStroke = Color.parseColor("#292826")
+                accentColor = Color.parseColor("#D97757")
+                titleColor = Color.parseColor("#F2F1EC")
+                bodyColor = Color.parseColor("#E0DED7")
+                mutedColor = Color.parseColor("#96948E")
+                dividerColor = Color.parseColor("#262522")
+                overflowBg = Color.parseColor("#2C1E18")
+                overflowFg = Color.parseColor("#E9A288")
+            }
+        }
+
+        val resolvedEditorial = editorialTypeface ?: Typeface.SERIF
+        val resolvedMono = monoTypeface ?: Typeface.MONOSPACE
 
         val brandPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = accentColor
             textSize = 28f * scale
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            typeface = Typeface.create(resolvedEditorial, Typeface.BOLD)
         }
         val metaPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = mutedColor
-            textSize = 24f * scale
+            textSize = 22f * scale
+            typeface = resolvedMono
         }
         val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = titleColor
             textSize = 40f * scale
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            typeface = Typeface.create(resolvedEditorial, Typeface.BOLD)
         }
         val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = bodyColor
             textSize = 31f * scale
+            typeface = resolvedEditorial
         }
         val overflowPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = overflowFg
-            textSize = 25f * scale
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textSize = 24f * scale
+            typeface = Typeface.create(resolvedEditorial, Typeface.BOLD)
         }
 
         val displayTitle = title.ifBlank { AppConfig.APP_NAME }
@@ -702,14 +754,21 @@ object ChatExportRenderer {
         val contentLeft = (outerPad + cardPad).toFloat()
         var cursorY = outerPad + accentBarH + cardPad
 
-        // Brand row
+        // Brand row with crisp vector 12-ray Terracotta Starburst
+        val starRadius = 15f * scale
+        val starCx = contentLeft + starRadius
+        val starCy = cursorY + brandRowH * 0.52f
+        drawClaudeStarburst(canvas, starCx, starCy, starRadius, accentColor)
+        val brandTextLeft = contentLeft + starRadius * 2f + 12f * scale
+        val brandAvailW = (innerWidth - (brandTextLeft - contentLeft)).coerceAtLeast(80f)
         val ellipsizedBrand = TextUtils.ellipsize(
             AppConfig.APP_NAME,
             brandPaint,
-            innerWidth.toFloat(),
+            brandAvailW,
             TextUtils.TruncateAt.END,
         ).toString()
-        canvas.drawText(ellipsizedBrand, contentLeft, cursorY + brandPaint.textSize, brandPaint)
+        val brandBaseline = starCy - (brandPaint.descent() + brandPaint.ascent()) / 2f
+        canvas.drawText(ellipsizedBrand, brandTextLeft, brandBaseline, brandPaint)
         cursorY += brandRowH + gapSm
 
         // Title
@@ -795,6 +854,9 @@ object ChatExportRenderer {
         darkTheme: Boolean,
         widthPx: Int = DEFAULT_SHARE_CARD_WIDTH_PX,
         maxHeightPx: Int = DEFAULT_SHARE_CARD_MAX_HEIGHT_PX,
+        cardTheme: ShareCardTheme = if (darkTheme) ShareCardTheme.CHARCOAL else ShareCardTheme.PARCHMENT,
+        editorialTypeface: Typeface? = null,
+        monoTypeface: Typeface? = null,
     ): File {
         val shareDir = File(context.cacheDir, SHARE_DIR_NAME).apply { mkdirs() }
         val suffix = "${System.currentTimeMillis() % 1_000_000L}_${System.nanoTime() % 10_000L}"
@@ -812,6 +874,9 @@ object ChatExportRenderer {
                 darkTheme = darkTheme,
                 widthPx = widthPx,
                 maxHeightPx = maxHeightPx,
+                cardTheme = cardTheme,
+                editorialTypeface = editorialTypeface,
+                monoTypeface = monoTypeface,
             )
             FileOutputStream(tmpFile).use { fos ->
                 if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
@@ -837,6 +902,40 @@ object ChatExportRenderer {
                 if (outFile.exists()) runCatching { outFile.delete() }
             }
         }
+    }
+
+    private fun drawClaudeStarburst(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        outerRadius: Float,
+        color: Int,
+    ) {
+        val rayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeWidth = (outerRadius * 0.17f).coerceAtLeast(1.6f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        val innerStart = outerRadius * 0.28f
+        for (i in 0 until 12) {
+            val angle = i * (2.0 * PI / 12.0) - PI / 2.0
+            val rayLen = if (i % 2 == 0) outerRadius else outerRadius * 0.78f
+            val cosA = cos(angle).toFloat()
+            val sinA = sin(angle).toFloat()
+            canvas.drawLine(
+                cx + cosA * innerStart,
+                cy + sinA * innerStart,
+                cx + cosA * rayLen,
+                cy + sinA * rayLen,
+                rayPaint,
+            )
+        }
+        val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, outerRadius * 0.25f, corePaint)
     }
 
     // ============ Internal HTML Helpers ============
@@ -966,12 +1065,12 @@ object ChatExportRenderer {
                 muted = "#64748B", border = "#E2E8F0", accent = "#2563EB", codeBg = "#F1F5F9", quoteBg = "#F8FAFC",
             )
             ExportHtmlTheme.DARK -> ThemeVars(
-                bg = "#0B1120", card = "#111827", userCard = "#172554", text = "#F1F5F9",
-                muted = "#94A3B8", border = "#1F2937", accent = "#60A5FA", codeBg = "#0F172A", quoteBg = "#1E293B",
+                bg = "#1F1E1D", card = "#262624", userCard = "#2F2E2B", text = "#ECEBE6",
+                muted = "#9E9C96", border = "#3E3D3A", accent = "#D97757", codeBg = "#181716", quoteBg = "#2B2A27",
             )
             ExportHtmlTheme.PAPER -> ThemeVars(
-                bg = "#F5F1E8", card = "#FFFDF9", userCard = "#F3ECE0", text = "#1C1917",
-                muted = "#78716C", border = "#E5DDD0", accent = "#B45309", codeBg = "#F5F0E6", quoteBg = "#FAF6EE",
+                bg = "#FAF9F5", card = "#FFFFFF", userCard = "#F3F1E8", text = "#141413",
+                muted = "#6E6A63", border = "#E5E1D6", accent = "#B85635", codeBg = "#F2EFE7", quoteBg = "#F7F5EE",
             )
         }
         return """

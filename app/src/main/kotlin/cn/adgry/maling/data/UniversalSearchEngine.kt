@@ -207,6 +207,8 @@ object UniversalSearchEngine {
         maxMessageHits: Int = DEFAULT_MAX_MESSAGE_HITS,
         maxMemoryHits: Int = DEFAULT_MAX_MEMORY_HITS,
         maxFileHits: Int = DEFAULT_MAX_FILE_HITS,
+        projectFolder: String? = null,
+        bookmarkedMsgIds: Set<String>? = null,
     ): UniversalSearchResult {
         val q = query.trim()
         val terms = tokenizeQuery(q)
@@ -218,14 +220,22 @@ object UniversalSearchEngine {
         ctx.ensureActive()
 
         val msgHits = if (scope == SearchScope.ALL || scope == SearchScope.MESSAGES) {
-            searchMessages(q, terms, sessions, maxMessageHits.coerceAtLeast(1))
+            searchMessages(
+                query = q,
+                terms = terms,
+                sessions = sessions,
+                cap = maxMessageHits.coerceAtLeast(1),
+                projectFolder = projectFolder,
+                bookmarkedMsgIds = bookmarkedMsgIds,
+            )
         } else {
             emptyList()
         }
 
         ctx.ensureActive()
 
-        val memHits = if (scope == SearchScope.ALL || scope == SearchScope.MEMORIES) {
+        // 当显式启用“仅收藏”过滤时，仅返回已收藏消息，避免混入未收藏的记忆或工作区文件
+        val memHits = if (bookmarkedMsgIds == null && (scope == SearchScope.ALL || scope == SearchScope.MEMORIES)) {
             searchMemories(q, terms, memories, maxMemoryHits.coerceAtLeast(1))
         } else {
             emptyList()
@@ -233,7 +243,7 @@ object UniversalSearchEngine {
 
         ctx.ensureActive()
 
-        val fileHits = if ((scope == SearchScope.ALL || scope == SearchScope.WORKSPACE) && workspaceRoot != null) {
+        val fileHits = if (bookmarkedMsgIds == null && (scope == SearchScope.ALL || scope == SearchScope.WORKSPACE) && workspaceRoot != null) {
             withContext(Dispatchers.IO) {
                 searchWorkspace(q, terms, workspaceRoot, includeFileContent, maxFileHits.coerceAtLeast(1))
             }
@@ -254,12 +264,18 @@ object UniversalSearchEngine {
         terms: List<String>,
         sessions: List<ChatSession>,
         cap: Int,
+        projectFolder: String? = null,
+        bookmarkedMsgIds: Set<String>? = null,
     ): List<MessageSearchHit> {
         val ctx = currentCoroutineContext()
         val hits = ArrayList<MessageSearchHit>()
+        val folderFilter = projectFolder?.trim().orEmpty()
 
         for (session in sessions) {
             ctx.ensureActive()
+            if (folderFilter.isNotEmpty() && !session.folder.trim().equals(folderFilter, ignoreCase = true)) {
+                continue
+            }
             val title = session.title.ifBlank { "未命名会话" }
             val titleScore = scoreField(title, query, terms, exactBonus = 135, phraseBonus = 100, termsBonus = 65)
             var matchedAnyMsgInSession = false
@@ -280,6 +296,7 @@ object UniversalSearchEngine {
                 // ChatScreen 不渲染 system 消息，跳过以防出现无法定位的幽灵命中项
                 if (msg.role == "system") continue
                 if (msg.role == "assistant") lastAssistantId = msg.id
+                if (bookmarkedMsgIds != null && msg.id !in bookmarkedMsgIds) continue
 
                 val contentScore = scoreField(msg.content, query, terms, exactBonus = 95, phraseBonus = 75, termsBonus = 45)
                 val thinkingScore = if (!msg.thinking.isNullOrBlank()) {
@@ -326,7 +343,7 @@ object UniversalSearchEngine {
                 }
             }
 
-            if (titleScore > 0 && !matchedAnyMsgInSession) {
+            if (bookmarkedMsgIds == null && titleScore > 0 && !matchedAnyMsgInSession) {
                 val lastVisible = session.messages.lastOrNull { it.role != "system" && it.role != "tool" }
                 val fallbackPreview = session.messages
                     .lastOrNull { it.role != "system" && it.role != "tool" && it.content.isNotBlank() }

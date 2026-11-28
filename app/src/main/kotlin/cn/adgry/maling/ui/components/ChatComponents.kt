@@ -8,9 +8,11 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -84,6 +86,8 @@ import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -125,6 +129,7 @@ import cn.adgry.maling.data.ToolStatus
 import cn.adgry.maling.preview.ArtifactKind
 import cn.adgry.maling.preview.WorkspaceFileDetector
 import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.util.Haptics
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
@@ -1281,7 +1286,7 @@ fun ClaudeAssistantActionBar(
 }
 
 // ============ W18 Claude Mobile 统一悬浮输入卡片（无边框 BasicTextField + 单行底栏 + 「+」工具与附件抽屉） ============
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun InputBar(
     value: String,
@@ -1327,8 +1332,11 @@ fun InputBar(
     onPickGallery: (() -> Unit)? = null,
     onTakePhoto: (() -> Unit)? = null,
     onPickWorkspaceFile: (() -> Unit)? = null,
+    onSendHighReasoning: (() -> Unit)? = null,
 ) {
     var showToolsSheet by remember { mutableStateOf(false) }
+    var showSendMenu by remember { mutableStateOf(false) }
+    val sendView = LocalView.current
     val toolsSheetScope = rememberCoroutineScope()
     val codeFont = LocalCodeFontFamily.current
     val accentColor = MaterialTheme.colorScheme.primary
@@ -1836,24 +1844,76 @@ fun InputBar(
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
                     }
-                    Surface(
-                        shape = CircleShape,
-                        color = sendBg,
-                        tonalElevation = 0.dp,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = canSend) {
-                                if (running) onStop() else onSend()
-                            },
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                            Icon(
-                                imageVector = if (running) Icons.Filled.Stop else Icons.Filled.ArrowUpward,
-                                contentDescription = if (running) "停止生成" else "发送消息",
-                                tint = sendFg,
-                                modifier = Modifier.size(18.dp),
-                            )
+                    val canLongPressSend = !running && value.isNotBlank() &&
+                        (onSendHighReasoning != null || onStartArena != null)
+                    Box {
+                        Surface(
+                            shape = CircleShape,
+                            color = sendBg,
+                            tonalElevation = 0.dp,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .combinedClickable(
+                                    enabled = canSend,
+                                    onClick = { if (running) onStop() else onSend() },
+                                    onLongClick = if (canLongPressSend) {
+                                        {
+                                            Haptics.longPress(sendView)
+                                            showSendMenu = true
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                ),
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                Icon(
+                                    imageVector = if (running) Icons.Filled.Stop else Icons.Filled.ArrowUpward,
+                                    contentDescription = if (running) "停止生成" else "发送消息",
+                                    tint = sendFg,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showSendMenu,
+                            onDismissRequest = { showSendMenu = false },
+                        ) {
+                            if (onSendHighReasoning != null) {
+                                DropdownMenuItem(
+                                    text = { Text("高推理深度发送") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = accentColor,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
+                                    onClick = {
+                                        showSendMenu = false
+                                        onSendHighReasoning()
+                                    },
+                                )
+                            }
+                            if (onStartArena != null) {
+                                DropdownMenuItem(
+                                    text = { Text("双模型盲测对比 (Arena)") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.CompareArrows,
+                                            contentDescription = null,
+                                            tint = accentColor,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
+                                    onClick = {
+                                        showSendMenu = false
+                                        onStartArena()
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -1877,7 +1937,8 @@ fun InputBar(
         ModalBottomSheet(
             onDismissRequest = { showToolsSheet = false },
             sheetState = toolsSheetState,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = claudeSheetContainerColor(),
+            tonalElevation = 0.dp,
         ) {
             Column(
                 modifier = Modifier
@@ -1890,8 +1951,11 @@ fun InputBar(
             ) {
                 Text(
                     text = "工具与附件",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFamily = LocalEditorialFontFamily.current,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Normal,
+                    ),
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(horizontal = 2.dp),
                 )

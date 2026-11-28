@@ -59,11 +59,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
@@ -90,12 +88,9 @@ import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -106,7 +101,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -146,7 +140,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -178,6 +171,7 @@ import cn.adgry.maling.preview.PptxToHtmlConverter
 import cn.adgry.maling.preview.SpreadsheetToHtmlConverter
 import cn.adgry.maling.preview.StructuredDataPreviewRenderer
 import cn.adgry.maling.preview.WorkspaceWebInterceptor
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -430,7 +424,6 @@ internal suspend fun openWithExternalAppSuspend(context: Context, file: File) {
  * 全屏多格式文件预览弹窗：支持 HTML 沙箱、离线 Office、Markdown、PDF 分页、可缩放图片、
  * 源码/Diff 视图以及内置文本/代码编辑器模式。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FilePreviewDialog(
     file: File,
@@ -623,29 +616,10 @@ fun FilePreviewDialog(
             Scaffold(
                 containerColor = Color.Transparent,
                 topBar = {
-                    TopAppBar(
-                        navigationIcon = {
-                            IconButton(onClick = { handleDismissOrClose() }) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                            }
-                        },
-                        title = {
-                            Column {
-                                Text(
-                                    text = file.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = subtitleText,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        },
+                    ClaudeTopBar(
+                        title = file.name,
+                        subtitle = subtitleText,
+                        onBack = { handleDismissOrClose() },
                         actions = {
                             if (isEditing) {
                                 TextButton(
@@ -775,6 +749,7 @@ fun FilePreviewDialog(
                             val palette = remember(codeTheme, darkTheme) {
                                 if (darkTheme) darkPaletteForTheme(codeTheme) else lightPaletteForTheme(codeTheme)
                             }
+                            val codeFont = LocalCodeFontFamily.current
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -785,7 +760,7 @@ fun FilePreviewDialog(
                                     value = editorText,
                                     onValueChange = { editorText = it },
                                     textStyle = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = codeFont,
                                         fontSize = 13.sp,
                                         lineHeight = 20.sp,
                                         color = palette.text,
@@ -802,7 +777,7 @@ fun FilePreviewDialog(
                                                 Text(
                                                     "在此输入文件内容…",
                                                     style = MaterialTheme.typography.bodySmall.copy(
-                                                        fontFamily = FontFamily.Monospace,
+                                                        fontFamily = codeFont,
                                                         fontSize = 13.sp,
                                                     ),
                                                     color = palette.muted,
@@ -1505,7 +1480,7 @@ private fun MarkdownPreviewContent(
                         Text(
                             text = block.language.ifBlank { "code" },
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = LocalCodeFontFamily.current,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.weight(1f),
                         )
@@ -1854,10 +1829,11 @@ private fun PdfPagesViewer(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
+                val pdfCodeFont = LocalCodeFontFamily.current
                 Text(
                     text = "$currentPage / ${holder.pageCount}",
                     style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = pdfCodeFont,
                     modifier = Modifier.padding(horizontal = 6.dp),
                 )
                 HorizontalDivider(
@@ -1880,7 +1856,7 @@ private fun PdfPagesViewer(
                 Text(
                     text = "${(zoomScale * 100).roundToInt()}%",
                     style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = pdfCodeFont,
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .clickable {
@@ -2118,7 +2094,7 @@ private fun EmptyFilePlaceholder(
                 text = fileName,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = LocalCodeFontFamily.current,
             )
             if (onEdit != null) {
                 Spacer(Modifier.height(16.dp))
@@ -2188,11 +2164,12 @@ private fun TextAndCodePreviewContent(
                                     .background(palette.background.copy(alpha = 0.92f))
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
                             ) {
+                                val headerCodeFont = LocalCodeFontFamily.current
                                 Text(
                                     text = langLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = palette.keyword,
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = headerCodeFont,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2200,7 +2177,7 @@ private fun TextAndCodePreviewContent(
                                         text = "${state.totalLinesRead} 行 · ${formatPreviewFileSize(state.fileSizeBytes)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.muted,
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = headerCodeFont,
                                     )
                                     Spacer(Modifier.width(10.dp))
                                     Text(
@@ -2305,6 +2282,7 @@ private fun DiffLinesViewer(
     val metaFg = MaterialTheme.colorScheme.onSurfaceVariant
     val normalFg = MaterialTheme.colorScheme.onSurface
     val hScroll = rememberScrollState()
+    val codeFont = LocalCodeFontFamily.current
     val (gutterWidth, maxCodeWidth) = rememberCodeLineMetrics(lines)
 
     // Single outer horizontalScroll container wrapping one width-stable LazyColumn so
@@ -2316,54 +2294,54 @@ private fun DiffLinesViewer(
                 .fillMaxSize()
                 .horizontalScroll(hScroll),
         ) {
-            SelectionContainer {
-                LazyColumn(
-                    modifier = Modifier
-                        .width(totalWidth)
-                        .fillMaxHeight(),
-                    contentPadding = PaddingValues(vertical = 6.dp),
-                ) {
-                    itemsIndexed(lines) { index, line ->
-                        val (bg, fg) = when {
-                            line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") ->
-                                Color.Transparent to metaFg
-                            line.startsWith("+") -> addBg to addFg
-                            line.startsWith("-") -> delBg to delFg
-                            line.startsWith("@@") -> hunkBg to hunkFg
-                            else -> Color.Transparent to normalFg
-                        }
-                        Row(
+            LazyColumn(
+                modifier = Modifier
+                    .width(totalWidth)
+                    .fillMaxHeight(),
+                contentPadding = PaddingValues(vertical = 6.dp),
+            ) {
+                itemsIndexed(lines) { index, line ->
+                    val (bg, fg) = when {
+                        line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") ->
+                            Color.Transparent to metaFg
+                        line.startsWith("+") -> addBg to addFg
+                        line.startsWith("-") -> delBg to delFg
+                        line.startsWith("@@") -> hunkBg to hunkFg
+                        else -> Color.Transparent to normalFg
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(bg)
+                            .padding(horizontal = 8.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = "${index + 1}",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = codeFont,
+                                fontSize = 11.sp,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .background(bg)
-                                .padding(horizontal = 8.dp, vertical = 1.dp),
-                        ) {
-                            DisableSelection {
+                                .width(gutterWidth)
+                                .padding(end = 8.dp),
+                        )
+                        Box(modifier = Modifier.weight(1f)) {
+                            SelectionContainer {
                                 Text(
-                                    text = "${index + 1}",
+                                    text = line.ifEmpty { " " },
                                     style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.sp,
+                                        fontFamily = codeFont,
+                                        fontSize = 12.sp,
                                     ),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                    textAlign = TextAlign.End,
-                                    maxLines = 1,
+                                    color = fg,
                                     softWrap = false,
-                                    modifier = Modifier
-                                        .width(gutterWidth)
-                                        .padding(end = 8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                             }
-                            Text(
-                                text = line.ifEmpty { " " },
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                ),
-                                color = fg,
-                                softWrap = false,
-                                modifier = Modifier.weight(1f),
-                            )
                         }
                     }
                 }
@@ -2384,6 +2362,7 @@ private fun CodeLinesViewer(
 ) {
     val context = LocalContext.current
     val hScroll = rememberScrollState()
+    val codeFont = LocalCodeFontFamily.current
     val (gutterWidth, maxCodeWidth) = rememberCodeLineMetrics(lines)
     val gutterBg = remember(palette.background) {
         if (palette.background.luminance() < 0.5f) {
@@ -2407,44 +2386,44 @@ private fun CodeLinesViewer(
     }
 
     if (softWrap) {
-        SelectionContainer {
-            LazyColumn(
-                modifier = modifier.background(palette.background),
-                contentPadding = PaddingValues(vertical = 6.dp),
-            ) {
-                itemsIndexed(lines) { index, line ->
-                    val highlighted = tmHighlighted?.getOrNull(index)
-                        ?: remember(line, palette) { highlightCodeLine(line, palette) }
-                    Row(Modifier.fillMaxWidth()) {
-                        DisableSelection {
+        LazyColumn(
+            modifier = modifier.background(palette.background),
+            contentPadding = PaddingValues(vertical = 6.dp),
+        ) {
+            itemsIndexed(lines) { index, line ->
+                val highlighted = tmHighlighted?.getOrNull(index)
+                    ?: remember(line, palette) { highlightCodeLine(line, palette) }
+                Row(Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "${index + 1}",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = codeFont,
+                            fontSize = 11.sp,
+                        ),
+                        color = palette.muted,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .width(gutterWidth)
+                            .background(gutterBg)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                    Box(modifier = Modifier.weight(1f)) {
+                        SelectionContainer {
                             Text(
-                                text = "${index + 1}",
+                                text = highlighted.ifEmpty { AnnotatedString(" ") },
                                 style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
+                                    fontFamily = codeFont,
+                                    fontSize = 12.sp,
+                                    color = palette.text,
                                 ),
-                                color = palette.muted,
-                                textAlign = TextAlign.End,
-                                maxLines = 1,
-                                softWrap = false,
+                                softWrap = true,
                                 modifier = Modifier
-                                    .width(gutterWidth)
-                                    .background(gutterBg)
-                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                                    .fillMaxWidth()
+                                    .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
                             )
                         }
-                        Text(
-                            text = highlighted.ifEmpty { AnnotatedString(" ") },
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                color = palette.text,
-                            ),
-                            softWrap = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
-                        )
                     }
                 }
             }
@@ -2459,46 +2438,46 @@ private fun CodeLinesViewer(
                     .fillMaxSize()
                     .horizontalScroll(hScroll),
             ) {
-                SelectionContainer {
-                    LazyColumn(
-                        modifier = Modifier
-                            .width(totalWidth)
-                            .fillMaxHeight(),
-                        contentPadding = PaddingValues(vertical = 6.dp),
-                    ) {
-                        itemsIndexed(lines) { index, line ->
-                            val highlighted = tmHighlighted?.getOrNull(index)
-                                ?: remember(line, palette) { highlightCodeLine(line, palette) }
-                            Row(Modifier.fillMaxWidth()) {
-                                DisableSelection {
+                LazyColumn(
+                    modifier = Modifier
+                        .width(totalWidth)
+                        .fillMaxHeight(),
+                    contentPadding = PaddingValues(vertical = 6.dp),
+                ) {
+                    itemsIndexed(lines) { index, line ->
+                        val highlighted = tmHighlighted?.getOrNull(index)
+                            ?: remember(line, palette) { highlightCodeLine(line, palette) }
+                        Row(Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "${index + 1}",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = codeFont,
+                                    fontSize = 11.sp,
+                                ),
+                                color = palette.muted,
+                                textAlign = TextAlign.End,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .width(gutterWidth)
+                                    .background(gutterBg)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                            )
+                            Box(modifier = Modifier.weight(1f)) {
+                                SelectionContainer {
                                     Text(
-                                        text = "${index + 1}",
+                                        text = highlighted.ifEmpty { AnnotatedString(" ") },
                                         style = MaterialTheme.typography.bodySmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
+                                            fontFamily = codeFont,
+                                            fontSize = 12.sp,
+                                            color = palette.text,
                                         ),
-                                        color = palette.muted,
-                                        textAlign = TextAlign.End,
-                                        maxLines = 1,
                                         softWrap = false,
                                         modifier = Modifier
-                                            .width(gutterWidth)
-                                            .background(gutterBg)
-                                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                                            .fillMaxWidth()
+                                            .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
                                     )
                                 }
-                                Text(
-                                    text = highlighted.ifEmpty { AnnotatedString(" ") },
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.sp,
-                                        color = palette.text,
-                                    ),
-                                    softWrap = false,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
-                                )
                             }
                         }
                     }
@@ -2514,6 +2493,7 @@ private fun PlainTextViewer(
     modifier: Modifier = Modifier,
 ) {
     val chunks = remember(lines) { lines.chunked(50).map { it.joinToString("\n") } }
+    val codeFont = LocalCodeFontFamily.current
     LazyColumn(
         modifier = modifier.padding(horizontal = 16.dp),
         contentPadding = PaddingValues(vertical = 12.dp),
@@ -2524,7 +2504,7 @@ private fun PlainTextViewer(
                 Text(
                     text = block.ifEmpty { " " },
                     style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = codeFont,
                         lineHeight = 18.sp,
                     ),
                     color = MaterialTheme.colorScheme.onBackground,
@@ -2616,8 +2596,7 @@ private fun PreviewFallbackCard(
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        ClaudeCardSurface(
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.widthIn(max = 420.dp),
         ) {
@@ -2668,8 +2647,7 @@ private fun UnsupportedFileCard(
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        ClaudeCardSurface(
             shape = RoundedCornerShape(20.dp),
             modifier = Modifier.widthIn(max = 440.dp),
         ) {
@@ -2712,7 +2690,7 @@ private fun UnsupportedFileCard(
                     Text(
                         text = relativePath,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = LocalCodeFontFamily.current,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                     )

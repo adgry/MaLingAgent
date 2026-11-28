@@ -233,6 +233,30 @@ object ExtraTools {
         return Result.success(valid)
     }
 
+    /**
+     * 校验 WebView 子资源/重定向目标 URL 是否应当拦截（防 DNS 重绑定 SSRF）：
+     * - 先做 `validatePublicHttpUrl` 协议与字面量私网主机校验；
+     * - 未配置全局代理时，对 host 解析出的地址执行 `isBlockedResolvedAddressForHost` 校验，并按 host 缓存判定结果。
+     * 返回 `true` 表示应当拦截（HTTP 403），`false` 表示允许放行。
+     */
+    internal fun shouldBlockBrowserSubresource(
+        rawUrl: String?,
+        globalProxyUrl: String,
+        dnsDecisionCache: ConcurrentHashMap<String, Boolean>,
+        dnsResolver: (String) -> Array<InetAddress> = { host -> InetAddress.getAllByName(host) },
+    ): Boolean {
+        val validUrl = validatePublicHttpUrl(rawUrl).getOrElse { return true }
+        if (globalProxyUrl.isNotBlank()) return false
+        val host = validUrl.toHttpUrlOrNull()?.host?.trim()?.lowercase().orEmpty()
+        if (host.isEmpty()) return true
+        dnsDecisionCache[host]?.let { return it }
+        val blocked = runCatching {
+            dnsResolver(host).any { addr -> isBlockedResolvedAddressForHost(host, addr) }
+        }.getOrDefault(false)
+        dnsDecisionCache[host] = blocked
+        return blocked
+    }
+
     /** 校验构建工具辅助路径（keystore / kernel_dir）：禁止控制字符、应用私有目录及 /proc / /sys */
     internal fun validateBuildAuxPath(
         rawPath: String?,
@@ -569,14 +593,12 @@ object ExtraTools {
         val timeoutMs = (JsonArg.int(args, "timeout_sec") ?: 12).coerceIn(2, 60) * 1000L
         val wantShot = JsonArg.bool(args, "screenshot") == true
 
-        // 预检 DNS 解析结果，防止域名重绑定到回环或内网地址（配置全局代理时跳过本地 DNS 预检）
+        // 预检 DNS 解析结果，防止域名重绑定到回环或内网地址（配置全局代理时跳过本地 DNS 预检）；同一渲染周期按 host 缓存
         val globalProxy = runCatching { MaLingApp.instance.settingsRepo.settings.first().globalProxyUrl }.getOrDefault("")
+        val dnsDecisionCache = ConcurrentHashMap<String, Boolean>()
         if (globalProxy.isBlank()) {
-            val host = safeUrl.toHttpUrlOrNull()?.host.orEmpty()
             val dnsBlocked = withContext(Dispatchers.IO) {
-                runCatching {
-                    InetAddress.getAllByName(host).any { isBlockedResolvedAddressForHost(host, it) }
-                }.getOrDefault(false)
+                shouldBlockBrowserSubresource(safeUrl, globalProxy, dnsDecisionCache)
             }
             if (dnsBlocked) {
                 return@ToolDef "ERROR: 目标域名解析到了本机或内网保留地址，已拒绝渲染"
@@ -643,7 +665,7 @@ object ExtraTools {
                                     request: WebResourceRequest?,
                                 ): WebResourceResponse? {
                                     val reqUrl = request?.url?.toString() ?: return null
-                                    if (validatePublicHttpUrl(reqUrl).isFailure) {
+                                    if (shouldBlockBrowserSubresource(reqUrl, globalProxy, dnsDecisionCache)) {
                                         return WebResourceResponse(
                                             "text/plain",
                                             "utf-8",

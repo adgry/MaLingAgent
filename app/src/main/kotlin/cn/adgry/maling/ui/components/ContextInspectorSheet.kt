@@ -50,7 +50,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,10 +57,10 @@ import cn.adgry.maling.agent.ContextBudgetAnalyzer
 import cn.adgry.maling.agent.ContextBudgetReport
 import cn.adgry.maling.agent.ContextSlice
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import java.util.Locale
 import kotlin.math.roundToInt
-
-private val InspectorMono = FontFamily.Monospace
 
 private const val RATIO_WARN_THRESHOLD = 0.70f
 private const val RATIO_CRITICAL_THRESHOLD = 0.88f
@@ -100,7 +99,12 @@ fun ContextInspectorSheet(
     val hasConversationMessages = session.messages.any { it.role != "system" }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = claudeSheetContainerColor(),
+        tonalElevation = 0.dp,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -119,6 +123,7 @@ fun ContextInspectorSheet(
                 Text(
                     text = "上下文占用",
                     style = MaterialTheme.typography.titleLarge,
+                    fontFamily = LocalEditorialFontFamily.current,
                     modifier = Modifier.weight(1f),
                 )
                 Surface(
@@ -166,7 +171,7 @@ fun ContextInspectorSheet(
                         Text(
                             text = "$usedStr / $capStr ($pctStr)",
                             style = MaterialTheme.typography.titleMedium,
-                            fontFamily = InspectorMono,
+                            fontFamily = LocalCodeFontFamily.current,
                             fontWeight = FontWeight.Bold,
                             color = statusPalette.accent,
                             maxLines = 1,
@@ -372,7 +377,7 @@ fun ContextInspectorSheet(
                                             Text(
                                                 text = rel,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = InspectorMono,
+                                                fontFamily = LocalCodeFontFamily.current,
                                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
@@ -437,7 +442,7 @@ fun ContextInspectorSheet(
                             Text(
                                 text = "${report.enabledToolCount} 个工具",
                                 style = MaterialTheme.typography.labelSmall,
-                                fontFamily = InspectorMono,
+                                fontFamily = LocalCodeFontFamily.current,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
@@ -746,7 +751,7 @@ private fun SliceLegendRow(
         Text(
             text = ContextBudgetAnalyzer.formatTokenCount(slice.tokens),
             style = MaterialTheme.typography.labelLarge,
-            fontFamily = InspectorMono,
+            fontFamily = LocalCodeFontFamily.current,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface,
         )
@@ -758,7 +763,7 @@ private fun SliceLegendRow(
             Text(
                 text = pctLabel,
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = InspectorMono,
+                fontFamily = LocalCodeFontFamily.current,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             )
