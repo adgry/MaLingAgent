@@ -58,7 +58,6 @@ import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.util.Haptics
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 
 private const val MAX_VISIBLE_STRIP_PILLS = 3
 
@@ -154,10 +153,7 @@ fun ClaudeWebSourcesStrip(
         WebSourcesSheet(
             sources = sources,
             isDark = isDark,
-            onOpenUrl = { url ->
-                showSheet = false
-                onOpenUrl(url)
-            },
+            onOpenUrl = onOpenUrl,
             onDismiss = { showSheet = false },
         )
     }
@@ -177,7 +173,20 @@ private fun WebSourcesSheet(
     val scope = rememberCoroutineScope()
     val codeFont = LocalCodeFontFamily.current
     val editorialFont = LocalEditorialFontFamily.current
+    val isAmoled = MaterialTheme.colorScheme.background == Color.Black
+    val sheetContainerColor = if (isAmoled) Color(0xFF121210) else MaterialTheme.colorScheme.surfaceContainerLow
     var copiedNotice by remember { mutableStateOf<String?>(null) }
+
+    fun dismissThenOpen(url: String) {
+        scope.launch {
+            try {
+                sheetState.hide()
+            } finally {
+                onDismiss()
+            }
+            onOpenUrl(url)
+        }
+    }
 
     LaunchedEffect(copiedNotice) {
         if (copiedNotice != null) {
@@ -189,6 +198,7 @@ private fun WebSourcesSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        containerColor = sheetContainerColor,
     ) {
         Column(
             modifier = Modifier
@@ -251,7 +261,7 @@ private fun WebSourcesSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
-                            .clickable { onOpenUrl(src.url) },
+                            .clickable { dismissThenOpen(src.url) },
                     ) {
                         Column(
                             verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -303,7 +313,7 @@ private fun WebSourcesSheet(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { onOpenUrl(src.url) },
+                                    onClick = { dismissThenOpen(src.url) },
                                     modifier = Modifier.size(34.dp),
                                 ) {
                                     Icon(
@@ -388,6 +398,6 @@ private val WARM_MONOGRAM_DARK = listOf(
 
 private fun warmHostMonogramColors(host: String, isDark: Boolean): Pair<Color, Color> {
     val palette = if (isDark) WARM_MONOGRAM_DARK else WARM_MONOGRAM_LIGHT
-    val idx = abs(host.hashCode()) % palette.size
+    val idx = (host.hashCode() and Int.MAX_VALUE) % palette.size
     return palette[idx]
 }

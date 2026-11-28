@@ -122,6 +122,14 @@ internal fun CodeBlockView(
             value = diffLines
             return@produceState
         }
+        if (!isStreaming &&
+            cachedHighlighted.size == codeLines.size &&
+            cachedHighlighted.indices.all { cachedHighlighted[it].text == codeLines[it] }
+        ) {
+            // Skip redundant final TextMate pass when the last debounced streaming pass already matches (#313 P2 #7).
+            value = cachedHighlighted
+            return@produceState
+        }
         if (isStreaming) {
             // Keep already-highlighted unchanged prefix lines styled while debouncing TextMate (#297 P1 #6).
             value = if (cachedHighlighted.isNotEmpty()) {

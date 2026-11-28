@@ -970,7 +970,7 @@ fun ClaudeArtifactCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onCopySource),
                 ) {

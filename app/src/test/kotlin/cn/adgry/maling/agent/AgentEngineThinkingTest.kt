@@ -3,6 +3,7 @@ package cn.adgry.maling.agent
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.ProjectSpace
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.ProviderType
 import cn.adgry.maling.data.ToolCall
@@ -355,5 +356,67 @@ class AgentEngineThinkingTest {
         assertEquals("想1想2", settled.thinking)
         assertEquals(25L, settled.thinkingMs)
         assertEquals("你好，世界！完结。", settled.content)
+    }
+
+    @Test
+    fun projectSpaceResolutionPinnedMergeAndInstructionsInjectionWorkCleanly() {
+        val androidProj = ProjectSpace(
+            id = "proj-1",
+            name = "Android Core",
+            description = "移动端核心架构",
+            instructions = "遵循 Kotlin 惯用法与零主线程 IO。",
+            pinnedWorkspaceFiles = listOf("README.md", " docs/arch.md ", ""),
+        )
+        val blankInstrProj = ProjectSpace(
+            id = "proj-2",
+            name = "Scratch",
+            instructions = "   ",
+        )
+        val settings = AppSettings(projects = listOf(androidProj, blankInstrProj))
+
+        // 1. 大小写不敏感匹配与空白 folder 安全返回 null
+        assertNull(AgentEngine.resolveProjectSpace(settings, ""))
+        assertNull(AgentEngine.resolveProjectSpace(settings, "   "))
+        assertNull(AgentEngine.resolveProjectSpace(settings, "Unknown"))
+        assertEquals(
+            "proj-1",
+            AgentEngine.resolveProjectSpace(settings, "  android core ")?.id,
+        )
+
+        // 2. 固定知识文件合并：保持“先项目后会话”顺序、去重、跳过空白
+        val merged = AgentEngine.mergeProjectPinnedFiles(
+            project = androidProj,
+            sessionPinned = listOf("docs/arch.md", "src/Main.kt", "  ", "README.md"),
+        )
+        assertEquals(listOf("README.md", "docs/arch.md", "src/Main.kt"), merged)
+        assertEquals(listOf("only.md"), AgentEngine.mergeProjectPinnedFiles(null, listOf(" only.md ", "only.md")))
+
+        // 3. 项目指令格式化与全局/会话提示词组合
+        assertEquals("", AgentEngine.buildProjectInstructionsSection(null))
+        assertEquals("", AgentEngine.buildProjectInstructionsSection(blankInstrProj))
+        val formatted = AgentEngine.buildProjectInstructionsSection(androidProj)
+        assertTrue(formatted.contains("[项目空间指令 · Android Core]"))
+        assertTrue(formatted.contains("遵循 Kotlin 惯用法与零主线程 IO。"))
+
+        // 注入在全局系统提示词与会话级覆盖之间
+        val combined = AgentEngine.composeBasePromptWithProject(
+            globalPrompt = "GLOBAL_BASE",
+            project = androidProj,
+            sessionSystemPrompt = "SESSION_OVERRIDE",
+        )
+        val idxGlobal = combined.indexOf("GLOBAL_BASE")
+        val idxProject = combined.indexOf("[项目空间指令 · Android Core]")
+        val idxSession = combined.indexOf("SESSION_OVERRIDE")
+        assertTrue(idxGlobal >= 0 && idxProject > idxGlobal && idxSession > idxProject)
+
+        // 无项目指令时保持既有优先级（会话覆盖 > 全局）
+        assertEquals(
+            "SESSION_OVERRIDE",
+            AgentEngine.composeBasePromptWithProject("GLOBAL_BASE", blankInstrProj, "SESSION_OVERRIDE"),
+        )
+        assertEquals(
+            "GLOBAL_BASE",
+            AgentEngine.composeBasePromptWithProject("GLOBAL_BASE", null, ""),
+        )
     }
 }

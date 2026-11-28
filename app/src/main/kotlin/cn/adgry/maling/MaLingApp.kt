@@ -9,6 +9,7 @@ import cn.adgry.maling.shell.ShellAccess
 import cn.adgry.maling.shell.SshClient
 import cn.adgry.maling.tools.BuiltinTools
 import cn.adgry.maling.util.CrashHandler
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +22,7 @@ class MaLingApp : Application() {
     companion object {
         lateinit var instance: MaLingApp
         val seedReady = CompletableDeferred<Unit>()
+        val initialSettingsReady = CompletableDeferred<Unit>()
     }
 
     lateinit var settingsRepo: SettingsRepo
@@ -55,10 +57,20 @@ class MaLingApp : Application() {
         }
 
         appScope.launch {
-            settingsRepo.settings.collect { s ->
-                cn.adgry.maling.data.WorkspaceConfig.dir = s.workspaceDir
-                ShellAccess.axsUrl = s.axsUrl
-                SshClient.config = if (s.sshHost.isNotBlank()) SshClient.SshConfig(s.sshHost, s.sshPort, s.sshUser, s.sshPassword, s.sshKeyPath) else null
+            try {
+                settingsRepo.settings.collect { s ->
+                    cn.adgry.maling.data.WorkspaceConfig.dir = s.workspaceDir
+                    ShellAccess.axsUrl = s.axsUrl
+                    SshClient.config = if (s.sshHost.isNotBlank()) SshClient.SshConfig(s.sshHost, s.sshPort, s.sshUser, s.sshPassword, s.sshKeyPath) else null
+                    initialSettingsReady.complete(Unit)
+                }
+            } catch (e: CancellationException) {
+                initialSettingsReady.complete(Unit)
+                throw e
+            } catch (_: Throwable) {
+                initialSettingsReady.complete(Unit)
+            } finally {
+                initialSettingsReady.complete(Unit)
             }
         }
     }

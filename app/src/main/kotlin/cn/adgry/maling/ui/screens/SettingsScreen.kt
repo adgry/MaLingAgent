@@ -3192,13 +3192,13 @@ private fun UpdateNetworkSettingsDialog(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         sourceOptions.forEach { option ->
-                            FilterChip(
+                            ClaudeFilterChip(
                                 selected = effectiveSourceMode == option.modeKey,
                                 onClick = {
                                     selectedCustomMirror = currentCustomNorm != null && option.modeKey == currentCustomNorm
                                     sourceModeInput = option.modeKey
                                 },
-                                label = { Text(option.label, style = MaterialTheme.typography.labelSmall) },
+                                label = option.label,
                             )
                         }
                     }

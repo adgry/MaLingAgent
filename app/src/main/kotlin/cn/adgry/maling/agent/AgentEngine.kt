@@ -6,6 +6,7 @@ import cn.adgry.maling.data.FallbackRoute
 import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.data.KeyRotator
 import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.ProjectSpace
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
@@ -316,9 +317,13 @@ class AgentEngine(
                 return
             }
 
-        // W8-1：按会话工具方案（session.toolProfile）解析生效内置工具集，chat_only 同步禁用外部 MCP/插件/自定义工具实现 0 Schema 纯对话
-        val effectiveTools = ToolsetProfiles.resolveEnabledTools(session.toolProfile, s.enabledTools)
-        val allowExternalTools = ToolsetProfiles.allowsExternalTools(session.toolProfile)
+        // Wave 21 (#299 #4)：解析当前会话所属的项目空间（支持继承指令、固定知识文件、工具方案、推理档位与工作区 RAG）
+        val activeProject = resolveProjectSpace(s, session.folder)
+        val effectiveToolProfile = session.toolProfile.ifBlank { activeProject?.defaultToolProfile.orEmpty() }
+
+        // W8-1：按会话工具方案（或所属项目默认方案）解析生效内置工具集，chat_only 同步禁用外部 MCP/插件/自定义工具实现 0 Schema 纯对话
+        val effectiveTools = ToolsetProfiles.resolveEnabledTools(effectiveToolProfile, s.enabledTools)
+        val allowExternalTools = ToolsetProfiles.allowsExternalTools(effectiveToolProfile)
 
         // MCP 工具拉取（仅在允许外部工具时连接启用中的服务器，单服务器 8s 超时保护，透传全局代理）
         val mcpTools = if (allowExternalTools) {
@@ -373,9 +378,14 @@ class AgentEngine(
                 put("parameters", t.parameters)
             }
         }
-        // 提示词优先级：会话角色卡/会话自定义设定 > 全局自定义（设置页导入/编辑）> 内置默认
+        // 提示词优先级：全局自定义（或内置默认）→ 项目空间专属指令（若命中）→ 会话角色卡/会话自定义设定
         val builtinPrompt = builtinSystemPrompt(s.jianshangMode)
-        val basePrompt = session.systemPrompt?.takeIf { it.isNotBlank() } ?: s.customSystemPrompt.ifBlank { builtinPrompt }
+        val globalPrompt = s.customSystemPrompt.ifBlank { builtinPrompt }
+        val basePrompt = composeBasePromptWithProject(
+            globalPrompt = globalPrompt,
+            project = activeProject,
+            sessionSystemPrompt = session.systemPrompt,
+        )
         // Wave 9 (#131 P1 #4) & Wave 11 (#161 P2 #12)：若工具集含 skill_read 则预加载技能目录，按当前生效路由的模型能力动态门控
         val rawSkillSection = if ("skill_read" in effectiveTools) {
             withContext(Dispatchers.IO) {
@@ -402,10 +412,11 @@ class AgentEngine(
                 }
             }
         } else ""
-        val pinnedFilesSection = if (session.pinnedWorkspaceFiles.isNotEmpty()) {
+        val mergedPinnedFiles = mergeProjectPinnedFiles(activeProject, session.pinnedWorkspaceFiles)
+        val pinnedFilesSection = if (mergedPinnedFiles.isNotEmpty()) {
             withContext(Dispatchers.IO) {
                 try {
-                    loadPinnedWorkspaceFiles(BuiltinTools.workspaceRoot(), session.pinnedWorkspaceFiles)
+                    loadPinnedWorkspaceFiles(BuiltinTools.workspaceRoot(), mergedPinnedFiles)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Throwable) {
@@ -413,8 +424,9 @@ class AgentEngine(
                 }
             }
         } else ""
-        // Wave 10 / Wave 11 (#161 P1 #5)：会话启用 @知识库 时，增量刷新并基于最新用户消息检索带引用标注的片段
-        val workspaceRagSection = if (session.workspaceRagEnabled) {
+        // Wave 10 / Wave 11 / Wave 21：会话或所属项目空间启用 @知识库 时，增量刷新并基于最新用户消息检索带引用标注的片段
+        val effectiveWorkspaceRag = session.workspaceRagEnabled || (activeProject?.workspaceRagEnabled == true)
+        val workspaceRagSection = if (effectiveWorkspaceRag) {
             val ragQuery = extractLatestUserQuery(session.messages, session.contextBoundaryMsgId)
             if (ragQuery.isNotBlank()) {
                 withContext(Dispatchers.IO) {
@@ -456,7 +468,7 @@ class AgentEngine(
         var activeSystemPrompt = buildSystemPromptForModel(activeModel)
 
         val baseEffort = resolveEffectiveReasoningEffort(
-            sessionEffortOverride = session.reasoningEffortOverride,
+            sessionEffortOverride = session.reasoningEffortOverride ?: activeProject?.defaultReasoningEffort,
             sessionDeepThink = session.deepThink,
             globalEffort = s.reasoningEffort,
         )
@@ -1691,6 +1703,66 @@ class AgentEngine(
             effectiveTools: Set<String>,
             supportsTools: Boolean = true,
         ): Boolean = webSearchEnabled && supportsTools && ("web_search" in effectiveTools)
+
+        /**
+         * Wave 21 (#299 #4)：按会话所属 [folder] 大小写不敏感解析对应的 Claude 项目空间；空白 folder 返回 null。
+         */
+        internal fun resolveProjectSpace(settings: AppSettings, folder: String): ProjectSpace? {
+            val norm = folder.trim()
+            if (norm.isEmpty()) return null
+            return settings.projects.firstOrNull { it.name.trim().equals(norm, ignoreCase = true) }
+        }
+
+        /**
+         * Wave 21 (#299 #4)：合并项目知识库固定文件与会话固定文件（保持先项目后会话顺序，按 trim 去重并忽略空白项）。
+         */
+        internal fun mergeProjectPinnedFiles(project: ProjectSpace?, sessionPinned: List<String>): List<String> {
+            val seen = LinkedHashSet<String>()
+            project?.pinnedWorkspaceFiles?.forEach { p ->
+                val clean = p.trim()
+                if (clean.isNotEmpty()) seen.add(clean)
+            }
+            sessionPinned.forEach { p ->
+                val clean = p.trim()
+                if (clean.isNotEmpty()) seen.add(clean)
+            }
+            return seen.toList()
+        }
+
+        /**
+         * Wave 21 (#299 #4)：将项目空间专属指令格式化为清晰分隔的 `[项目空间指令 · <项目名>]` 段落。
+         */
+        internal fun buildProjectInstructionsSection(project: ProjectSpace?): String {
+            val p = project ?: return ""
+            val body = p.instructions.trim()
+            if (body.isEmpty()) return ""
+            val title = p.name.trim().ifEmpty { "未命名项目" }
+            return "\n\n[项目空间指令 · $title]\n$body"
+        }
+
+        /**
+         * Wave 21 (#299 #4)：将项目空间指令注入全局系统提示词与会话级自定义提示词之间：
+         * - 无项目指令时保持既有优先级（会话自定义 > 全局）；
+         * - 有项目指令时输出 `globalPrompt + [项目空间指令 · <name>]`（若有会话级提示词覆盖则接续其后）。
+         */
+        internal fun composeBasePromptWithProject(
+            globalPrompt: String,
+            project: ProjectSpace?,
+            sessionSystemPrompt: String?,
+        ): String {
+            val projectSection = buildProjectInstructionsSection(project)
+            val cleanSessionPrompt = sessionSystemPrompt?.trim().orEmpty()
+            if (projectSection.isEmpty()) {
+                return cleanSessionPrompt.ifEmpty { globalPrompt }
+            }
+            return buildString {
+                append(globalPrompt)
+                append(projectSection)
+                if (cleanSessionPrompt.isNotEmpty()) {
+                    append("\n\n").append(cleanSessionPrompt)
+                }
+            }
+        }
 
         /** 组装完整系统提示词（包含基础提示词、技能、记忆、固定工作区文件、工作区知识库、角色卡/会话 system、前文摘要、联网指引、安全边界） */
         internal fun buildEffectiveSystemPrompt(

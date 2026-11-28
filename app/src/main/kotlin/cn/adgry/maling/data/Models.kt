@@ -209,6 +209,8 @@ data class AppSettings(
     val monthlyBudgetUsd: Double = 0.0,
     // 一次性迁移：升级到 Claude Mobile 视觉体系（Claude 暖纸配色 + Google Sans Flex 界面 + Anthropic Serif 回复）
     val claudeUiMigrated: Boolean = false,
+    // W21 Claude Projects（项目空间列表；旧版 JSON 缺省安全回退空列表）
+    val projects: List<ProjectSpace> = emptyList(),
 ) {
     companion object {
         fun defaultTools(): Set<String> = setOf(
@@ -255,6 +257,20 @@ data class PromptTemplate(
     val title: String,
     val content: String,
     val category: String = "通用",
+)
+
+// ============ W21 Claude Projects（项目空间） ============
+@Serializable
+data class ProjectSpace(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val name: String,
+    val description: String = "",
+    val instructions: String = "",
+    val pinnedWorkspaceFiles: List<String> = emptyList(),
+    val defaultToolProfile: String = "",
+    val defaultReasoningEffort: String? = null,
+    val workspaceRagEnabled: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis(),
 )
 
 // ============ 自定义工具 ============

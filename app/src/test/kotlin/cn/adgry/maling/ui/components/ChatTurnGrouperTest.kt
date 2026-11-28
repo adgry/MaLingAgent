@@ -271,6 +271,12 @@ class ChatTurnGrouperTest {
         assertEquals("已编写", stepFromHuge.second)
         assertTrue(stepFromHuge.third.endsWith("App.kt"))
 
+        // Wave 21 #314 P1 #3: top-level key takes precedence over nested key & malformed \u escape does not eat closing quote
+        val nestedFirst = """{"edits":[{"path":"inner.kt","body":"${"a".repeat(5000)}"}],"path":"real.kt"}"""
+        assertEquals("real.kt", scanJsonFieldsLenient(nestedFirst)["path"])
+        val badUnicode = """{"note":"bad \u1","path":"safe.kt"}"""
+        assertEquals("safe.kt", scanJsonFieldsLenient(badUnicode)["path"])
+
         // Bounded cache cap check (never exceeds 512 entries)
         repeat(600) { i ->
             formatClaudeToolStep(ToolCall("cache_$i", "fs_read", """{"path":"f_$i.kt"}"""))

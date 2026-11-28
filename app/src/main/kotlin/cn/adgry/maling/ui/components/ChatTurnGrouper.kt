@@ -100,6 +100,7 @@ private val CONTAINER_WS_PREFIX_REGEX = Regex("""^/(?:root|home/user)/workspace/
 private val WHITESPACE_RUN_REGEX = Regex("""\s+""")
 
 private const val FULL_JSON_PARSE_MAX_CHARS = 4096
+private const val LIVE_STREAM_SCAN_MAX_CHARS = 8_192
 private const val LENIENT_SCAN_MAX_CHARS = 512_000
 private const val LENIENT_VALUE_CAPTURE_MAX_CHARS = 512
 private const val PRETTY_ARGS_MAX_PARSE_CHARS = 200_000
@@ -611,7 +612,8 @@ private fun buildToolSummaryPart(turn: ChatRenderItem.AssistantTurn): String {
 internal fun parseClaudeToolArgs(argsJson: String): Map<String, String> {
     val trimmed = argsJson.trim()
     if (trimmed.isEmpty() || trimmed == "{}") return emptyMap()
-    if (trimmed.length <= FULL_JSON_PARSE_MAX_CHARS && trimmed.endsWith("}")) {
+    val isClosed = trimmed.endsWith("}")
+    if (isClosed && trimmed.length <= FULL_JSON_PARSE_MAX_CHARS) {
         val parsed = runCatching {
             val obj = GROUPER_JSON.parseToJsonElement(trimmed) as? JsonObject ?: return@runCatching null
             val map = LinkedHashMap<String, String>(obj.size)
@@ -628,7 +630,8 @@ internal fun parseClaudeToolArgs(argsJson: String): Map<String, String> {
     return scanJsonFieldsLenient(
         raw = trimmed,
         maxValueCaptureChars = LENIENT_VALUE_CAPTURE_MAX_CHARS,
-        maxScanChars = LENIENT_SCAN_MAX_CHARS,
+        // 流式未闭合参数严格限扫 8 KB 防 80ms 主线程卡顿；闭合后允许扫描至 512 KB 且命中 LRU 缓存
+        maxScanChars = if (isClosed) LENIENT_SCAN_MAX_CHARS else LIVE_STREAM_SCAN_MAX_CHARS,
     )
 }
 
@@ -668,18 +671,29 @@ private fun readJsonStringBounded(
         }
         val esc = s[i + 1]
         if (esc == 'u') {
-            if (i + 6 > limitEnd) {
-                return LenientStringRead(sb?.toString().orEmpty(), limitEnd, closed = false)
-            }
-            if (canAppend) {
-                val code = s.substring(i + 2, i + 6).toIntOrNull(16)
-                if (code != null) {
-                    sb!!.append(code.toChar())
-                } else {
-                    sb!!.append("\\u").append(s, i + 2, i + 6)
+            // 仅当后续 4 位全为合法十六进制数字时推进 i += 6，避免非法 \u1" 越过闭合引号
+            val code = if (i + 6 <= limitEnd) {
+                var acc = 0
+                var validHex = true
+                for (k in 2..5) {
+                    val d = Character.digit(s[i + k], 16)
+                    if (d < 0) {
+                        validHex = false
+                        break
+                    }
+                    acc = (acc shl 4) or d
                 }
+                if (validHex) acc else null
+            } else {
+                null
             }
-            i += 6
+            if (code != null) {
+                if (canAppend) sb!!.append(code.toChar())
+                i += 6
+                continue
+            }
+            if (canAppend) sb!!.append('u')
+            i += 2
             continue
         }
         if (canAppend) {
@@ -703,7 +717,8 @@ private fun readJsonStringBounded(
 /**
  * 宽松 O(N) 扫描（半截或超大）JSON 文本中的 `"key": value` 字段：
  * - 字符串值最多捕获 [maxValueCaptureChars] 字符，超出部分原地跳过至闭合引号，零大缓冲分配；
- * - 未闭合的尾部字符串值以已读取部分返回；嵌套对象/数组中的字段按首次出现补充。
+ * - 追踪大/中括号嵌套深度：顶层键（`depth == 1`）严格优先并覆盖嵌套对象中的同名键；
+ * - 未闭合的尾部字符串值以已读取部分返回。
  */
 internal fun scanJsonFieldsLenient(
     raw: String,
@@ -712,51 +727,72 @@ internal fun scanJsonFieldsLenient(
 ): Map<String, String> {
     val limitEnd = minOf(raw.length, maxScanChars)
     val out = LinkedHashMap<String, String>()
+    val topLevelKeys = HashSet<String>()
+    var depth = 0
     var i = 0
     while (i < limitEnd) {
-        val q = raw.indexOf('"', i)
-        if (q < 0 || q >= limitEnd) break
-        val keyRead = readJsonStringBounded(raw, q + 1, limitEnd, maxCaptureChars = MAX_ARG_KEY_CHARS + 2, capture = true)
-        if (!keyRead.closed) break
-        var j = keyRead.endIndex
-        while (j < limitEnd && raw[j].isWhitespace()) j++
-        if (j >= limitEnd) break
-        if (raw[j] != ':') {
-            i = keyRead.endIndex
-            continue
-        }
-        j++
-        while (j < limitEnd && raw[j].isWhitespace()) j++
-        if (j >= limitEnd) break
-        val key = keyRead.value.trim().lowercase(Locale.ROOT)
-        val keyUsable = key.isNotEmpty() && key.length <= MAX_ARG_KEY_CHARS && key !in out
-        when (raw[j]) {
-            '"' -> {
-                val valueRead = readJsonStringBounded(
-                    s = raw,
-                    start = j + 1,
-                    limitEnd = limitEnd,
-                    maxCaptureChars = maxValueCaptureChars,
-                    capture = keyUsable,
-                )
-                if (keyUsable && valueRead.value.isNotBlank()) {
-                    out[key] = valueRead.value
-                }
-                if (!valueRead.closed) break
-                i = valueRead.endIndex
+        when (raw[i]) {
+            '{', '[' -> {
+                depth++
+                i++
             }
-            '{', '[' -> i = j + 1
-            else -> {
-                var e = j
-                while (e < limitEnd && raw[e] != ',' && raw[e] != '}' && raw[e] != ']' && !raw[e].isWhitespace()) e++
-                if (keyUsable && e > j) {
-                    val literal = raw.substring(j, minOf(e, j + maxValueCaptureChars))
-                    if (literal.isNotEmpty() && literal != "null") {
-                        out[key] = literal
+            '}', ']' -> {
+                if (depth > 0) depth--
+                i++
+            }
+            '"' -> {
+                val keyRead = readJsonStringBounded(raw, i + 1, limitEnd, maxCaptureChars = MAX_ARG_KEY_CHARS + 2, capture = true)
+                if (!keyRead.closed) break
+                var j = keyRead.endIndex
+                while (j < limitEnd && raw[j].isWhitespace()) j++
+                if (j >= limitEnd) break
+                if (raw[j] != ':') {
+                    // 纯字符串元素（如数组项），直接越过
+                    i = keyRead.endIndex
+                    continue
+                }
+                j++
+                while (j < limitEnd && raw[j].isWhitespace()) j++
+                if (j >= limitEnd) break
+                val key = keyRead.value.trim().lowercase(Locale.ROOT)
+                val isTopLevel = depth == 1
+                val keyValid = key.isNotEmpty() && key.length <= MAX_ARG_KEY_CHARS
+                val shouldRecord = keyValid && if (isTopLevel) key !in topLevelKeys else key !in out
+                when (raw[j]) {
+                    '"' -> {
+                        val valueRead = readJsonStringBounded(
+                            s = raw,
+                            start = j + 1,
+                            limitEnd = limitEnd,
+                            maxCaptureChars = maxValueCaptureChars,
+                            capture = shouldRecord,
+                        )
+                        if (shouldRecord && valueRead.value.isNotBlank()) {
+                            out[key] = valueRead.value
+                            if (isTopLevel) topLevelKeys.add(key)
+                        }
+                        if (!valueRead.closed) break
+                        i = valueRead.endIndex
+                    }
+                    '{', '[' -> {
+                        depth++
+                        i = j + 1
+                    }
+                    else -> {
+                        var e = j
+                        while (e < limitEnd && raw[e] != ',' && raw[e] != '}' && raw[e] != ']' && !raw[e].isWhitespace()) e++
+                        if (shouldRecord && e > j) {
+                            val literal = raw.substring(j, minOf(e, j + maxValueCaptureChars))
+                            if (literal.isNotEmpty() && literal != "null") {
+                                out[key] = literal
+                                if (isTopLevel) topLevelKeys.add(key)
+                            }
+                        }
+                        i = if (e > j) e else j + 1
                     }
                 }
-                i = if (e > j) e else j + 1
             }
+            else -> i++
         }
     }
     return out

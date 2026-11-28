@@ -31,6 +31,7 @@ import cn.adgry.maling.data.MessageBookmark
 import cn.adgry.maling.data.MessageVersion
 import cn.adgry.maling.data.MessageVersionHelper
 import cn.adgry.maling.data.PluginManifest
+import cn.adgry.maling.data.ProjectSpace
 import cn.adgry.maling.data.PromptTemplate
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.RagHit
@@ -465,6 +466,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         reloadWorkflowMacros()
         reloadBookmarks()
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { withTimeoutOrNull(1500L) { MaLingApp.initialSettingsReady.await() } }
             _ragStats.value = try {
                 workspaceRagIndex().getStats()
             } catch (e: CancellationException) {
@@ -1985,6 +1987,136 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast.value = if (nowPinned) "已固定到上下文：$displayRel" else "已取消固定：$displayRel"
     }
 
+    /** Wave 21 (#299 #2)：从 `@知识库` 补全一键固定工作区文件到当前会话并开启 @知识库（流式期间不 bumpGen，无损合入） */
+    fun pinWorkspaceFileAndEnableRag(relativePath: String) {
+        val stripped = stripRepeatedDotSlash(relativePath)
+        if (stripped.isEmpty()) return
+        val validated = normalizePinnedWorkspaceRelPath(stripped, workspaceRepo.root)
+        if (validated == null) {
+            toast.value = "无法固定该文件（路径无效、为符号链接或超出工作区）"
+            return
+        }
+        val existing = _activeSession.value
+        val cur = existing ?: ChatSession(
+            id = UUID.randomUUID().toString(),
+            contextOverride = if (pendingContext > 0) pendingContext else 0,
+        ).also {
+            if (pendingContext > 0) pendingContext = 0
+            explicitNewChatRequested = false
+            openSessionSeq.incrementAndGet()
+            deletedSessions.remove(it.id)
+            bumpGen(it.id)
+        }
+        val alreadyPinned = cur.pinnedWorkspaceFiles.any { stripRepeatedDotSlash(it) == validated }
+        val nextPinned = if (alreadyPinned) cur.pinnedWorkspaceFiles else cur.pinnedWorkspaceFiles + validated
+        val updated = cur.copy(
+            pinnedWorkspaceFiles = nextPinned,
+            workspaceRagEnabled = true,
+            updatedAt = System.currentTimeMillis(),
+        )
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        if (!isSessionActivelyOwned(updated.id)) {
+            saveSessionBg(updated, refreshList = existing == null)
+        }
+        if (_ragStats.value.indexedFileCount == 0 && !_ragIndexing.value) {
+            rebuildWorkspaceRagIndex(force = false)
+        }
+        toast.value = if (alreadyPinned) {
+            "「$validated」已在上下文中，已开启 @知识库"
+        } else {
+            "已固定「$validated」并开启 @知识库"
+        }
+    }
+
+    // ============ W21 Claude Projects（项目空间） ============
+
+    fun resolveProjectForSession(session: ChatSession?): ProjectSpace? =
+        resolveProjectForFolder(latestSettings.projects, session?.folder)
+
+    fun saveProject(project: ProjectSpace) {
+        val clean = sanitizeProjectSpace(project)
+        if (clean == null) {
+            toast.value = "项目名称不能为空"
+            return
+        }
+        val existingList = latestSettings.projects
+        val duplicateName = existingList.firstOrNull {
+            it.id != clean.id && it.name.equals(clean.name, ignoreCase = true)
+        }
+        if (duplicateName != null) {
+            toast.value = "已存在同名项目空间「${duplicateName.name}」"
+            return
+        }
+        val isNew = existingList.none { it.id == clean.id }
+        val (nextProjects, oldNameIfRenamed) = upsertProjectInList(existingList, clean)
+        latestSettings = latestSettings.copy(projects = nextProjects)
+        saveSettings { s ->
+            val (persisted, _) = upsertProjectInList(s.projects, clean)
+            s.copy(projects = persisted)
+        }
+        if (oldNameIfRenamed != null && oldNameIfRenamed != clean.name) {
+            val now = System.currentTimeMillis()
+            val updatedSessions = _sessions.value.map { s ->
+                if (s.folder.equals(oldNameIfRenamed, ignoreCase = true)) {
+                    val u = s.copy(folder = clean.name, updatedAt = now)
+                    if (_activeSession.value?.id == u.id) {
+                        _activeSession.value = u
+                    }
+                    if (!isSessionActivelyOwned(u.id)) {
+                        saveSessionBg(u)
+                    }
+                    u
+                } else s
+            }
+            val active = _activeSession.value
+            if (active != null && active.folder.equals(oldNameIfRenamed, ignoreCase = true) && updatedSessions.none { it.id == active.id }) {
+                val u = active.copy(folder = clean.name, updatedAt = now)
+                _activeSession.value = u
+                if (!isSessionActivelyOwned(u.id)) {
+                    saveSessionBg(u)
+                }
+                _sessions.value = sortSessions(updatedSessions + u)
+            } else {
+                _sessions.value = sortSessions(updatedSessions)
+            }
+        }
+        toast.value = if (isNew) "已创建项目空间「${clean.name}」" else "已保存项目空间「${clean.name}」"
+    }
+
+    fun deleteProject(projectId: String) {
+        val (nextProjects, removed) = removeProjectFromList(latestSettings.projects, projectId)
+        if (removed == null) return
+        latestSettings = latestSettings.copy(projects = nextProjects)
+        saveSettings { s -> s.copy(projects = s.projects.filterNot { it.id == projectId }) }
+        toast.value = "已删除项目空间「${removed.name}」（历史对话已保留）"
+    }
+
+    fun createSessionInProject(projectId: String) {
+        val project = latestSettings.projects.firstOrNull { it.id == projectId } ?: return
+        clearArena()
+        _lastRunFailure.value = null
+        val consumedContext = pendingContext.takeIf { it > 0 } ?: 0
+        if (pendingContext > 0) pendingContext = 0
+        val session = buildSessionForProject(
+            project = project,
+            pendingContext = consumedContext,
+            nowMs = System.currentTimeMillis(),
+        )
+        explicitNewChatRequested = false
+        openSessionSeq.incrementAndGet()
+        deletedSessions.remove(session.id)
+        bumpGen(session.id)
+        _activeSession.value = session
+        updateSessionsCache(session)
+        saveSessionBg(session, refreshList = true)
+        if (project.workspaceRagEnabled && _ragStats.value.indexedFileCount == 0 && !_ragIndexing.value) {
+            rebuildWorkspaceRagIndex(force = false)
+        }
+        navRequest.value = "chat"
+        toast.value = "已在「${project.name}」中开启新对话"
+    }
+
     // ============ W6-6 会话分组、标签与批量管理 ============
 
     fun setSessionFolderAndTags(sessionId: String, folder: String, tags: List<String>) {
@@ -3457,6 +3589,92 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
         private const val EMPTY_REPLY_FALLBACK = "（模型未返回正文：可能被截断或接口异常，请重试或换模型）"
         private val LEADING_MENTION_REGEX = Regex("^(?:\\s*@[^\\s]+)+[\\s,，、:：\\-—]*")
+
+        /** Wave 21 (#299 #4)：规范化项目空间字段（空名称返回 null，去重固定文件并校验工具方案/推理强度） */
+        internal fun sanitizeProjectSpace(
+            project: ProjectSpace,
+            nowMs: Long = System.currentTimeMillis(),
+        ): ProjectSpace? {
+            val cleanName = BatchExportHelper.normalizeFolderName(project.name)
+            if (cleanName.isEmpty()) return null
+            val cleanId = project.id.trim().ifEmpty { UUID.randomUUID().toString() }
+            val cleanPinned = project.pinnedWorkspaceFiles
+                .map { stripRepeatedDotSlash(it) }
+                .filter { it.isNotEmpty() && !it.startsWith("/") && !it.contains("..") }
+                .distinct()
+            val cleanProfile = ToolsetProfileId.fromId(project.defaultToolProfile)?.id.orEmpty()
+            val cleanEffort = project.defaultReasoningEffort
+                ?.let { normalizeReasoningEffortLevel(it).ifBlank { null } }
+            return project.copy(
+                id = cleanId,
+                name = cleanName,
+                description = project.description.trim().take(240),
+                instructions = project.instructions.trim().take(12_000),
+                pinnedWorkspaceFiles = cleanPinned,
+                defaultToolProfile = cleanProfile,
+                defaultReasoningEffort = cleanEffort,
+                updatedAt = nowMs,
+            )
+        }
+
+        /** Wave 21 (#299 #4)：纯函数更新/插入项目空间列表，并在重命名时返回旧名称 */
+        internal fun upsertProjectInList(
+            existing: List<ProjectSpace>,
+            cleanProject: ProjectSpace,
+        ): Pair<List<ProjectSpace>, String?> {
+            val prev = existing.firstOrNull { it.id == cleanProject.id }
+            val oldNameIfRenamed = prev?.name?.takeIf { it != cleanProject.name }
+            val updated = (existing.filterNot { it.id == cleanProject.id } + cleanProject)
+                .sortedByDescending { it.updatedAt }
+            return updated to oldNameIfRenamed
+        }
+
+        /** Wave 21 (#299 #4)：纯函数按 ID 移除项目空间 */
+        internal fun removeProjectFromList(
+            existing: List<ProjectSpace>,
+            projectId: String,
+        ): Pair<List<ProjectSpace>, ProjectSpace?> {
+            val target = existing.firstOrNull { it.id == projectId } ?: return existing to null
+            return existing.filterNot { it.id == projectId } to target
+        }
+
+        /** Wave 21 (#299 #4)：按会话 folder 大小写不敏感解析所属项目空间 */
+        internal fun resolveProjectForFolder(
+            projects: List<ProjectSpace>,
+            folder: String?,
+        ): ProjectSpace? {
+            val clean = folder?.trim().orEmpty()
+            if (clean.isEmpty()) return null
+            return projects.firstOrNull { it.name.equals(clean, ignoreCase = true) }
+        }
+
+        /** Wave 21 (#299 #4)：纯 JVM 构造归属指定项目空间的新会话（继承工具方案、RAG、推理强度与知识库文件） */
+        internal fun buildSessionForProject(
+            project: ProjectSpace,
+            pendingContext: Int = 0,
+            nowMs: Long = System.currentTimeMillis(),
+            sessionId: String = UUID.randomUUID().toString(),
+        ): ChatSession {
+            val cleanProfile = ToolsetProfileId.fromId(project.defaultToolProfile)?.id.orEmpty()
+            val cleanEffort = project.defaultReasoningEffort
+                ?.let { normalizeReasoningEffortLevel(it).ifBlank { null } }
+            val cleanPinned = project.pinnedWorkspaceFiles
+                .map { stripRepeatedDotSlash(it) }
+                .filter { it.isNotEmpty() && !it.startsWith("/") && !it.contains("..") }
+                .distinct()
+            return ChatSession(
+                id = sessionId,
+                title = "新会话",
+                createdAt = nowMs,
+                updatedAt = nowMs,
+                contextOverride = if (pendingContext > 0) pendingContext else 0,
+                folder = project.name.trim(),
+                toolProfile = cleanProfile,
+                workspaceRagEnabled = project.workspaceRagEnabled,
+                reasoningEffortOverride = cleanEffort,
+                pinnedWorkspaceFiles = cleanPinned,
+            )
+        }
 
         /** Wave 9 (#131 P2 #12)：纯 JVM 构造预设新会话（消费 pendingContext，规范化温度/工具方案/偏好模型） */
         internal fun buildSessionFromAssistantPreset(

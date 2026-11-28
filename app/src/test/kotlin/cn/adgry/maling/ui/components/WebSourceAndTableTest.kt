@@ -132,4 +132,52 @@ class WebSourceAndTableTest {
         assertTrue(tsv.contains("Model\tNotes\tCost"))
         assertTrue(tsv.contains("Said \"hello\" world"))
     }
+
+    @Test
+    fun sortTableRowsHandlesApproxPrefixUnitsAndParentheticalQualifiers() {
+        val rows = listOf(
+            listOf("Phone A", "$899", "5,000 mAh"),
+            listOf("Phone B", "~$750 (CN)", "6,100 mAh"),
+            listOf("Phone C", "≈¥4,999", "5,500mAh"),
+            listOf("Phone D", ">$1,199 (US)", "4,800 mAh"),
+        )
+
+        val byPriceAsc = sortTableRows(rows, colIndex = 1, direction = TableSortDirection.ASC)
+        assertEquals(listOf("Phone B", "Phone A", "Phone D", "Phone C"), byPriceAsc.map { it[0] })
+
+        val byBatteryDesc = sortTableRows(rows, colIndex = 2, direction = TableSortDirection.DESC)
+        assertEquals(listOf("Phone B", "Phone C", "Phone A", "Phone D"), byBatteryDesc.map { it[0] })
+    }
+
+    @Test
+    fun webSourceExtractorUpgradesBareHostTitlesStripsUnclosedFencesAndRejectsDotlessHosts() {
+        // Dotless host rejected, bracketed IPv6 accepted
+        assertNull(sanitizeHttpUrl("http://localhost/admin"))
+        assertNull(sanitizeHttpUrl("https://intranet/docs"))
+        assertEquals("http://[::1]:8080/api", sanitizeHttpUrl("http://[::1]:8080/api"))
+
+        // Bare-host title from browser_render is upgraded by prose markdown link, and unclosed fence link is stripped
+        val tcBrowse = ToolCall("b1", "browser_render", """{"url":"https://kotlinlang.org/docs/home.html"}""")
+        val resBrowse = Message("t1", "tool", toolCallId = "b1", toolName = "browser_render", toolStatus = ToolStatus.DONE, toolResult = "Kotlin docs home")
+        val prose = """
+            参考 [Kotlin 官方首页](https://kotlinlang.org/docs/home.html)。
+            ```md
+            [Unclosed Fence Should Be Stripped](https://leaked.example.com/hidden)
+        """.trimIndent()
+        val items = groupMessagesForDisplay(
+            messages = listOf(
+                Message("u1", "user", content = "Check"),
+                Message("a1", "assistant", toolCalls = listOf(tcBrowse)),
+                resBrowse,
+                Message("a2", "assistant", content = prose),
+            ),
+            toolResults = mapOf("b1" to resBrowse),
+            contextBoundaryMsgId = null,
+            isSessionRunning = false,
+        )
+        val sources = extractTurnWebSources(items[1] as ChatRenderItem.AssistantTurn)
+        assertEquals(1, sources.size)
+        assertEquals("Kotlin 官方首页", sources[0].title)
+        assertEquals("kotlinlang.org", sources[0].host)
+    }
 }

@@ -14,8 +14,9 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -25,13 +26,20 @@ object DebugLog {
 
     private const val MAX_BYTES = 512L * 1024
     private const val MAX_MSG = 4000
+    private const val MAX_QUEUE_CAPACITY = 256
 
     @Volatile private var dir: File? = null
     @Volatile private var syncWritesForTest: Boolean = false
     private val fileLock = Any()
-    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "DebugLog-IO").apply { isDaemon = true }
-    }
+    private val ioExecutor: ExecutorService = ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue(MAX_QUEUE_CAPACITY),
+        { r -> Thread(r, "DebugLog-IO").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardOldestPolicy(),
+    )
     private val timeFmt = ThreadLocal.withInitial { SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US) }
 
     // 脱敏规则：覆盖 Bearer/Basic、Google(Gemini) API Key、GitHub PAT/Token、OpenAI/Anthropic sk-、常见键值凭据
@@ -62,8 +70,8 @@ object DebugLog {
         dir = logDir?.apply { mkdirs() }
     }
 
-    /** 等待后台单线程日志写入队列排空（供导出/读取/清理与单元测试协调） */
-    internal fun flush(timeoutMs: Long = 2000L) {
+    /** 等待后台单线程日志写入队列排空（供崩溃处理器、导出/读取/清理与单元测试协调） */
+    fun flush(timeoutMs: Long = 1000L) {
         runCatching {
             ioExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
         }

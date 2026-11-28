@@ -44,7 +44,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -93,6 +92,7 @@ import cn.adgry.maling.provider.ProviderHealthResult
 import cn.adgry.maling.provider.ProviderHealthStatus
 import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeFilterChip
 import cn.adgry.maling.ui.components.ClaudeTopBar
 import cn.adgry.maling.ui.components.FallbackRouteSheet
 import cn.adgry.maling.ui.components.ModelLogo
@@ -662,20 +662,20 @@ private fun ProviderEditDialog(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = type == ProviderType.OPENAI_COMPAT,
                             onClick = { type = ProviderType.OPENAI_COMPAT; baseUrl = baseUrl.ifBlank { "https://api.openai.com/v1" } },
-                            label = { Text("OpenAI 兼容") },
+                            label = "OpenAI 兼容",
                         )
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = type == ProviderType.ANTHROPIC,
                             onClick = { type = ProviderType.ANTHROPIC; baseUrl = baseUrl.ifBlank { "https://api.anthropic.com" } },
-                            label = { Text("Anthropic") },
+                            label = "Anthropic",
                         )
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = type == ProviderType.OLLAMA,
                             onClick = { type = ProviderType.OLLAMA; baseUrl = baseUrl.ifBlank { "http://127.0.0.1:11434" } },
-                            label = { Text("Ollama") },
+                            label = "Ollama",
                         )
                     }
 
@@ -1287,10 +1287,10 @@ private fun ModelCapsDialog(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     listOf(null to "自动", true to "开启", false to "关闭").forEach { (v, l) ->
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = toolsSel == v,
                             onClick = { toolsSel = v },
-                            label = { Text(l, maxLines = 1, softWrap = false) },
+                            label = l,
                         )
                     }
                 }
@@ -1301,10 +1301,10 @@ private fun ModelCapsDialog(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     listOf(null to "自动", true to "开启", false to "关闭").forEach { (v, l) ->
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = visionSel == v,
                             onClick = { visionSel = v },
-                            label = { Text(l, maxLines = 1, softWrap = false) },
+                            label = l,
                         )
                     }
                 }
@@ -1315,10 +1315,10 @@ private fun ModelCapsDialog(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     listOf(null to "自动", true to "开启", false to "关闭").forEach { (v, l) ->
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = reasoningSel == v,
                             onClick = { reasoningSel = v },
-                            label = { Text(l, maxLines = 1, softWrap = false) },
+                            label = l,
                         )
                     }
                 }
@@ -1342,10 +1342,10 @@ private fun ModelCapsDialog(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     listOf(128_000 to "128k", 256_000 to "256k", 1_048_576 to "1M").forEach { (presetVal, label) ->
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = ctxText.toIntOrNull() == presetVal,
                             onClick = { ctxText = presetVal.toString() },
-                            label = { Text(label, maxLines = 1, softWrap = false) },
+                            label = label,
                         )
                     }
                 }

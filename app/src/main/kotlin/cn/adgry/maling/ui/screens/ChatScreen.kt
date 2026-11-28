@@ -70,7 +70,6 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FormatQuote
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.ManageSearch
@@ -181,6 +180,7 @@ import cn.adgry.maling.data.MemoryEntry
 import cn.adgry.maling.data.MemoryRepo
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.MessageVersionHelper
+import cn.adgry.maling.data.ProjectSpace
 import cn.adgry.maling.data.PromptTemplate
 import cn.adgry.maling.data.PromptVariableEngine
 import cn.adgry.maling.data.SkillRepo
@@ -223,6 +223,7 @@ import cn.adgry.maling.ui.components.ClaudeWebSourcesStrip
 import cn.adgry.maling.ui.components.ClaudeWorkspaceFileChips
 import cn.adgry.maling.ui.components.CodeFullscreenDialog
 import cn.adgry.maling.ui.components.CodeRunResultSheet
+import cn.adgry.maling.ui.components.ComposerAutocompletePopup
 import cn.adgry.maling.ui.components.ContextInspectorSheet
 import cn.adgry.maling.ui.components.CostBudgetAlertBanner
 import cn.adgry.maling.ui.components.DiagramPreviewDialog
@@ -236,10 +237,12 @@ import cn.adgry.maling.ui.components.ModelArenaCard
 import cn.adgry.maling.ui.components.ModelLogo
 import cn.adgry.maling.ui.components.PinnedFilesPickerSheet
 import cn.adgry.maling.ui.components.ProcessStep
+import cn.adgry.maling.ui.components.ProjectHubSheet
 import cn.adgry.maling.ui.components.PromptVariableFillDialog
 import cn.adgry.maling.ui.components.ReplyDiffDialog
 import cn.adgry.maling.ui.components.SessionDrawerContent
 import cn.adgry.maling.ui.components.SessionOutlineSheet
+import cn.adgry.maling.ui.components.SlashCommandItem
 import cn.adgry.maling.ui.components.TableFullscreenDialog
 import cn.adgry.maling.ui.components.UniversalSearchDialog
 import cn.adgry.maling.ui.components.ToolsetProfilePicker
@@ -365,6 +368,8 @@ fun ChatScreen(vm: AppViewModel) {
     var showCharacters by remember { mutableStateOf(false) }
     var showAssistantPresets by remember { mutableStateOf(false) }
     var showWorkflowSheet by remember { mutableStateOf(false) }
+    var showProjectHub by remember { mutableStateOf(false) }
+    var projectHubTarget by remember { mutableStateOf<ProjectSpace?>(null) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
     var dismissedBudgetDateKey by rememberSaveable { mutableStateOf("") }
     var fullscreenCodeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -423,7 +428,10 @@ fun ChatScreen(vm: AppViewModel) {
     var batchExportBusy by remember { mutableStateOf(false) }
     var userStoppedActiveRun by remember { mutableStateOf(false) }
 
-    val wsRoot = remember(settings.workspaceDir) { vm.workspaceRepo.root }
+    val wsRoot = remember(settings.workspaceDir) {
+        val custom = settings.workspaceDir.trim()
+        if (custom.isNotEmpty()) File(custom) else vm.workspaceRepo.root
+    }
 
     // 原生 TTS 朗读器（随页面销毁释放，并透传初始化/朗读错误提示）
     val ttsSpeaker = remember(context) {
@@ -694,6 +702,19 @@ fun ChatScreen(vm: AppViewModel) {
         }
 
         if (rawText.startsWith("/") && curAttachments.isEmpty()) {
+            val cmdHead = rawText.trim().substringBefore(" ").lowercase(Locale.ROOT)
+            if (cmdHead == "/macro") {
+                Haptics.tick(view)
+                if (clearComposer) input = ""
+                showWorkflowSheet = true
+                return true
+            }
+            if (cmdHead == "/prompt") {
+                Haptics.tick(view)
+                if (clearComposer) input = ""
+                showTemplates = true
+                return true
+            }
             val handled = SlashCommands.execute(
                 vm = vm,
                 raw = rawText,
@@ -1575,6 +1596,14 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                         },
                         onBatchModeChanged = { drawerBatchMode = it },
+                        projects = settings.projects,
+                        onOpenProjectHub = { proj ->
+                            scope.launch {
+                                drawerState.close()
+                                projectHubTarget = proj
+                                showProjectHub = true
+                            }
+                        },
                         modifier = Modifier.weight(1f),
                     )
                     if (!drawerBatchMode) {
@@ -1709,50 +1738,96 @@ fun ChatScreen(vm: AppViewModel) {
                             )
                         }
 
-                        // 中央静谧居中标题槽：空首页留白零重复；活跃会话居中展示标题，点击重命名会话
+                        // 中央静谧居中标题槽：空首页留白零重复（所属项目时仅显轻量项目胶囊）；活跃会话居中展示标题，点击重命名会话
+                        val activeProject = remember(session?.folder, settings.projects) {
+                            vm.resolveProjectForSession(session)
+                        }
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .weight(1f)
                                 .padding(horizontal = 4.dp),
                         ) {
-                            if (renderItems.isNotEmpty()) {
-                                val topBarTitleText = session?.title
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?: "当前会话"
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable(enabled = session != null) {
-                                            session?.let { cur ->
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                if (renderItems.isNotEmpty()) {
+                                    val topBarTitleText = session?.title
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: "当前会话"
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(enabled = session != null) {
+                                                session?.let { cur ->
+                                                    Haptics.tick(view)
+                                                    keyboardController?.hide()
+                                                    focusManager.clearFocus()
+                                                    renamingSession = cur
+                                                }
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = if (activeProject != null) 2.dp else 6.dp),
+                                    ) {
+                                        Text(
+                                            text = topBarTitleText,
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontSize = if (activeProject != null) 14.sp else 15.sp,
+                                                lineHeight = if (activeProject != null) 18.sp else 20.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        if (isBusy) {
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                text = "●",
+                                                color = MaterialTheme.colorScheme.primary,
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (activeProject != null) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        tonalElevation = 0.dp,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable {
                                                 Haptics.tick(view)
                                                 keyboardController?.hide()
                                                 focusManager.clearFocus()
-                                                renamingSession = cur
-                                            }
+                                                projectHubTarget = activeProject
+                                                showProjectHub = true
+                                            },
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Folder,
+                                                contentDescription = "项目空间",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(11.dp),
+                                            )
+                                            Text(
+                                                text = activeProject.name,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.widthIn(max = 140.dp),
+                                            )
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                                ) {
-                                    Text(
-                                        text = topBarTitleText,
-                                        style = MaterialTheme.typography.titleMedium.copy(
-                                            fontSize = 15.sp,
-                                            lineHeight = 20.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    if (isBusy) {
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(
-                                            text = "●",
-                                            color = MaterialTheme.colorScheme.primary,
-                                            style = MaterialTheme.typography.labelSmall,
-                                        )
                                     }
                                 }
                             }
@@ -2764,8 +2839,10 @@ fun ChatScreen(vm: AppViewModel) {
                     } else null
                 }
 
-                // 实时 Agent 执行状态胶囊（独立子 Composable 承载 1s 计时器，点击待审批/后台运行可直达对应轮次）
-                if (isRunning) {
+                val showFallbackApproval = pendingReq != null && (!hasInlineApprovalInActiveList || !nearBottom)
+
+                // 实时 Agent 执行状态胶囊（兜底审批条展示期间自动隐藏，避免双重横幅叠压）
+                if (isRunning && !showFallbackApproval) {
                     val lastAssistant = messages.lastOrNull { it.role == "assistant" }
                     val activeToolName = lastAssistant?.toolCalls?.lastOrNull { tc ->
                         val st = toolResults[tc.id]?.toolStatus
@@ -2813,7 +2890,7 @@ fun ChatScreen(vm: AppViewModel) {
                 }
 
                 // 粘性兜底权限审批条：待审批属于后台会话、未落入可视流、或当前会话已上滑离开底部时立刻展示审批与定位操作
-                if (pendingReq != null && (!hasInlineApprovalInActiveList || !nearBottom)) {
+                if (showFallbackApproval && pendingReq != null) {
                     val jumpToApprovalAction: (() -> Unit)? = when {
                         isApprovalInOtherSession && activeRunningSessionId != null -> {
                             {
@@ -2858,146 +2935,124 @@ fun ChatScreen(vm: AppViewModel) {
                     )
                 }
 
-                // 斜杠命令建议浮层（按小写名去重，防止自定义技能与内置命令同名触发 LazyColumn 重复 key 崩溃）
-                if (input.startsWith("/") && input.length <= 32 && !input.contains(" ") && !input.contains("\n")) {
-                    val cmds = remember(installedSkills) {
-                        (SlashCommands.definitions.map { Triple(it.name, it.desc, it.takesArg) } +
-                            installedSkills.filter { it.enabled }.map { Triple("/${it.name}", it.description, true) })
-                            .distinctBy { it.first.lowercase(Locale.ROOT) }
-                    }
-                    val matches = remember(cmds, input) {
-                        cmds.filter { it.first.startsWith(input, ignoreCase = true) }.take(12)
-                    }
-                    if (matches.isNotEmpty()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = MaterialTheme.shapes.medium,
-                            shadowElevation = 6.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 220.dp)
-                                .padding(horizontal = 12.dp, vertical = 3.dp),
-                        ) {
-                            LazyColumn {
-                                items(matches, key = { it.first }) { (name, desc, takesArg) ->
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                if (takesArg) {
-                                                    input = "$name "
-                                                } else {
-                                                    input = name
-                                                    submitCurrentDraft(name, emptyList(), clearComposer = true)
-                                                }
-                                            }
-                                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                                    ) {
-                                        Text(
-                                            name,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            fontFamily = Mono,
-                                        )
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            desc,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // @File 工作区文件自动补全浮层
+                // W21 统一 `/` 命令面板（命令/模板/工作流/技能）与 `@` 上下文引用浮层（文件/记忆/知识库）
                 val atMatch = remember(input) {
                     Regex("(?:^|\\s)@([^\\s@]*)$").find(input)
                 }
-                val atQuery = atMatch?.groupValues?.get(1)
+                val atActive = atMatch != null && !input.startsWith("/")
                 val workspaceCandidates by produceState<List<WorkspaceRepo.Entry>>(
                     initialValue = emptyList(),
-                    atQuery != null,
-                    wsRoot,
+                    atActive,
+                    settings.workspaceDir,
+                    wsRoot.absolutePath,
                 ) {
-                    value = if (atQuery != null) {
+                    value = if (atActive) {
                         withContext(Dispatchers.IO) { listWorkspaceFilesRecursive(wsRoot, maxDepth = 4, maxFiles = 200) }
                     } else {
                         emptyList()
                     }
                 }
-                if (atQuery != null) {
-                    val fileMatches = remember(workspaceCandidates, atQuery) {
-                        if (atQuery.isBlank()) workspaceCandidates.take(8)
-                        else workspaceCandidates.filter {
-                            it.relativePath.contains(atQuery, ignoreCase = true) || it.name.contains(atQuery, ignoreCase = true)
-                        }.take(8)
-                    }
-                    if (fileMatches.isNotEmpty()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = MaterialTheme.shapes.medium,
-                            shadowElevation = 6.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 220.dp)
-                                .padding(horizontal = 12.dp, vertical = 3.dp),
-                        ) {
-                            LazyColumn {
-                                items(fileMatches, key = { it.relativePath }) { entry ->
-                                    val isImg = entry.file.extension.lowercase() in IMAGE_EXTENSIONS
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                val replaceRange = atMatch.range
-                                                val prefixChar = if (input[replaceRange.first].isWhitespace()) input[replaceRange.first].toString() else ""
-                                                val refToken = "@${entry.relativePath} "
-                                                input = input.substring(0, replaceRange.first) + prefixChar + refToken
-                                                val att = ChatAttachment(
-                                                    label = entry.name,
-                                                    relPath = entry.relativePath,
-                                                    file = entry.file,
-                                                    isImage = isImg,
-                                                )
-                                                attachments = (attachments.filterNot { it.relPath == att.relPath } + att)
-                                                Haptics.tick(view)
-                                            }
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    ) {
-                                        Icon(
-                                            if (isImg) Icons.Filled.Image else Icons.Filled.Description,
-                                            null,
-                                            Modifier.size(16.dp),
-                                            tint = MaterialTheme.colorScheme.primary,
-                                        )
-                                        Text(
-                                            entry.relativePath,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontFamily = Mono,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        Text(
-                                            vm.workspaceRepo.formatSize(entry.size),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = Mono,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                val atMemories by produceState<List<MemoryEntry>>(
+                    initialValue = emptyList(),
+                    atActive,
+                    context,
+                ) {
+                    value = if (atActive) {
+                        withContext(Dispatchers.IO) { runCatching { MemoryRepo(context).list() }.getOrDefault(emptyList()) }
+                    } else {
+                        emptyList()
                     }
                 }
+                val slashPaletteDefs = remember {
+                    SlashCommands.definitions.map { SlashCommandItem(it.name, it.desc, it.takesArg) }
+                }
+                val palettePromptTemplates = remember(settings.promptTemplates) {
+                    settings.promptTemplates + BUILTIN_PROMPT_TEMPLATES
+                }
+                ComposerAutocompletePopup(
+                    input = input,
+                    atMatch = atMatch,
+                    slashCommands = slashPaletteDefs,
+                    promptTemplates = palettePromptTemplates,
+                    starterRecipes = PromptVariableEngine.STARTER_AGENT_RECIPES,
+                    workflowMacros = workflowMacros,
+                    installedSkills = installedSkills,
+                    workspaceFiles = workspaceCandidates,
+                    memories = atMemories,
+                    formatSize = { vm.workspaceRepo.formatSize(it) },
+                    onSelectSlashCommand = { cmd ->
+                        when (cmd.name.lowercase(Locale.ROOT)) {
+                            "/macro" -> {
+                                input = ""
+                                Haptics.tick(view)
+                                showWorkflowSheet = true
+                            }
+                            "/prompt" -> {
+                                input = ""
+                                Haptics.tick(view)
+                                showTemplates = true
+                            }
+                            else -> if (cmd.takesArg) {
+                                input = "${cmd.name} "
+                            } else {
+                                input = cmd.name
+                                submitCurrentDraft(cmd.name, emptyList(), clearComposer = true)
+                            }
+                        }
+                    },
+                    onSelectTemplate = { title, tpl, launchArena ->
+                        input = ""
+                        Haptics.tick(view)
+                        triggerTemplateOrRecipe(title = title, template = tpl, launchArena = launchArena)
+                    },
+                    onSelectWorkflow = { macro ->
+                        input = ""
+                        Haptics.tick(view)
+                        val needsFill = macro.steps.any { PromptVariableEngine.hasInteractiveVariables(it.promptTemplate) }
+                        if (!isBusy && !needsFill) {
+                            vm.runWorkflowMacro(macro, emptyMap())
+                        } else {
+                            showWorkflowSheet = true
+                        }
+                    },
+                    onSelectSkill = { skill ->
+                        Haptics.tick(view)
+                        input = "/${skill.name} "
+                    },
+                    onSelectWorkspaceFile = { entry, replaceRange ->
+                        val isImg = entry.file.extension.lowercase(Locale.ROOT) in IMAGE_EXTENSIONS
+                        val prefixChar = if (replaceRange.first in input.indices && input[replaceRange.first].isWhitespace()) {
+                            input[replaceRange.first].toString()
+                        } else ""
+                        val refToken = "@${entry.relativePath} "
+                        input = input.substring(0, replaceRange.first) + prefixChar + refToken
+                        val att = ChatAttachment(
+                            label = entry.name,
+                            relPath = entry.relativePath,
+                            file = entry.file,
+                            isImage = isImg,
+                        )
+                        attachments = (attachments.filterNot { it.relPath == att.relPath } + att)
+                        Haptics.tick(view)
+                    },
+                    onSelectMemory = { entry, replaceRange ->
+                        val prefixChar = if (replaceRange.first in input.indices && input[replaceRange.first].isWhitespace()) {
+                            input[replaceRange.first].toString()
+                        } else ""
+                        val cleanVal = entry.content.replace('\n', ' ').trim().take(240)
+                        val memToken = "[引用记忆: ${entry.key}] $cleanVal "
+                        input = input.substring(0, replaceRange.first) + prefixChar + memToken
+                        Haptics.tick(view)
+                    },
+                    onPinKnowledgeFile = { entry, replaceRange ->
+                        val prefixChar = if (replaceRange.first in input.indices && input[replaceRange.first].isWhitespace()) {
+                            input[replaceRange.first].toString()
+                        } else ""
+                        input = (input.substring(0, replaceRange.first) + prefixChar).trimEnd()
+                        Haptics.confirm(view)
+                        vm.pinWorkspaceFileAndEnableRag(entry.relativePath)
+                    },
+                )
 
                 // 可折叠、可关闭的主界面迷你终端窗（独立子 Composable 订阅 TerminalFeed，隔离主树重组）
                 MiniTerminalStrip(isRunning = isRunning)
@@ -3694,6 +3749,50 @@ fun ChatScreen(vm: AppViewModel) {
             onDuplicate = { vm.duplicateWorkflowMacro(it) },
             onDeleteCustom = { vm.deleteCustomWorkflowMacro(it) },
             onDismiss = { showWorkflowSheet = false },
+        )
+    }
+
+    // ============ W21 Claude Projects（项目空间中心：指令 / 知识库文件 / 工具方案 / 项目会话） ============
+    if (showProjectHub) {
+        val projectWorkspaceFiles by produceState<List<String>>(
+            initialValue = emptyList(),
+            showProjectHub,
+            settings.workspaceDir,
+            wsRoot.absolutePath,
+        ) {
+            value = withContext(Dispatchers.IO) {
+                listWorkspaceFilesRecursive(wsRoot, maxDepth = 4, maxFiles = 200).map { it.relativePath }
+            }
+        }
+        ProjectHubSheet(
+            initialProject = projectHubTarget,
+            projects = settings.projects,
+            sessions = sessions,
+            workspaceFiles = projectWorkspaceFiles,
+            onDismiss = {
+                showProjectHub = false
+                projectHubTarget = null
+            },
+            onSelectSession = { sid ->
+                showProjectHub = false
+                projectHubTarget = null
+                vm.openSession(sid)
+            },
+            onCreateSessionInProject = { pid ->
+                showProjectHub = false
+                projectHubTarget = null
+                vm.createSessionInProject(pid)
+            },
+            onSaveProject = { proj ->
+                vm.saveProject(proj)
+                projectHubTarget = proj
+            },
+            onDeleteProject = { pid ->
+                vm.deleteProject(pid)
+                if (projectHubTarget?.id == pid) {
+                    projectHubTarget = null
+                }
+            },
         )
     }
 

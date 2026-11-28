@@ -2,7 +2,6 @@ package cn.adgry.maling.ui.components
 
 import android.content.ClipData
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -24,16 +23,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,14 +59,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -168,6 +162,9 @@ fun TableFullscreenDialog(
             val rawDp = with(density) { maxOf(headerPx, samplePx).toDp() }
             rawDp.coerceIn(88.dp, 240.dp)
         }
+    }
+    val totalTableWidth: Dp = remember(columnWidths) {
+        columnWidths.fold(12.dp) { acc, w -> acc + w }
     }
 
     fun showNotice(msg: String) {
@@ -268,7 +265,7 @@ fun TableFullscreenDialog(
                             HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -284,13 +281,13 @@ fun TableFullscreenDialog(
                                             showNotice("已复制 CSV · ${displayedRows.size} 行")
                                         }
                                     },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 9.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(Modifier.width(4.dp))
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(3.dp))
                                     Text(
-                                        text = "复制 CSV",
+                                        text = "复制CSV",
                                         style = MaterialTheme.typography.labelMedium,
                                         maxLines = 1,
                                         softWrap = false,
@@ -308,13 +305,13 @@ fun TableFullscreenDialog(
                                             showNotice("已复制 TSV · ${displayedRows.size} 行")
                                         }
                                     },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 9.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Icon(Icons.Filled.TableChart, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(Modifier.width(4.dp))
+                                    Icon(Icons.Filled.TableChart, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(3.dp))
                                     Text(
-                                        text = "复制 TSV",
+                                        text = "复制TSV",
                                         style = MaterialTheme.typography.labelMedium,
                                         maxLines = 1,
                                         softWrap = false,
@@ -328,11 +325,12 @@ fun TableFullscreenDialog(
                                                 savingCsv = true
                                                 scope.launch {
                                                     val saveRes = try {
-                                                        val csv = withContext(Dispatchers.Default) {
-                                                            tableToCsv(normalizedHeaders, displayedRows)
+                                                        val csvWithBom = withContext(Dispatchers.Default) {
+                                                            // 写入 UTF-8 BOM，确保 WPS / Excel 直接打开中文不乱码
+                                                            "\uFEFF" + tableToCsv(normalizedHeaders, displayedRows)
                                                         }
                                                         val fileName = "table_${System.currentTimeMillis() % 100_000L}.csv"
-                                                        onSaveCsv(fileName, csv)
+                                                        onSaveCsv(fileName, csvWithBom)
                                                     } catch (ce: CancellationException) {
                                                         throw ce
                                                     } catch (err: Throwable) {
@@ -351,16 +349,16 @@ fun TableFullscreenDialog(
                                             }
                                         },
                                         enabled = !savingCsv,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 9.dp),
                                         modifier = Modifier.weight(1f),
                                     ) {
                                         if (savingCsv) {
                                             CircularProgressIndicator(
-                                                modifier = Modifier.size(15.dp),
+                                                modifier = Modifier.size(14.dp),
                                                 strokeWidth = 2.dp,
                                                 color = MaterialTheme.colorScheme.onPrimary,
                                             )
-                                            Spacer(Modifier.width(4.dp))
+                                            Spacer(Modifier.width(3.dp))
                                             Text(
                                                 text = "保存中…",
                                                 style = MaterialTheme.typography.labelMedium,
@@ -368,10 +366,10 @@ fun TableFullscreenDialog(
                                                 softWrap = false,
                                             )
                                         } else {
-                                            Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(15.dp))
-                                            Spacer(Modifier.width(4.dp))
+                                            Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
                                             Text(
-                                                text = "存 .csv",
+                                                text = "存.csv",
                                                 style = MaterialTheme.typography.labelMedium,
                                                 maxLines = 1,
                                                 softWrap = false,
@@ -392,172 +390,123 @@ fun TableFullscreenDialog(
                         .consumeWindowInsets(innerPadding)
                         .imePadding(),
                 ) {
-                    // 暖色圆角搜索筛选胶囊条
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Search,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(17.dp),
-                                )
-                                Box(modifier = Modifier.weight(1f)) {
-                                    if (searchQuery.isEmpty()) {
-                                        Text(
-                                            text = "筛选表格任意列内容…",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    BasicTextField(
-                                        value = searchQuery,
-                                        onValueChange = { searchQuery = it },
-                                        singleLine = true,
-                                        textStyle = TextStyle(
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            fontSize = 13.5.sp,
-                                        ),
-                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-                                if (searchQuery.isNotEmpty()) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Close,
-                                        contentDescription = "清除筛选",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier
-                                            .size(18.dp)
-                                            .clip(RoundedCornerShape(9.dp))
-                                            .clickable { searchQuery = "" },
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    // 复用统一暖色 ClaudeSearchPill（零重复实现、合规清除按钮触控热区）
+                    ClaudeSearchPill(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = "筛选表格任意列内容…",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
 
                     HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
-                    // 可水平滚动的吸顶表头 + 虚拟化数据行
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .horizontalScroll(hScroll),
-                    ) {
-                        // 吸顶可点击排序表头
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            border = BorderStroke(0.dp, Color.Transparent),
+                    if (displayedRows.isEmpty()) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .padding(32.dp),
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 6.dp),
+                            Text(
+                                text = if (searchQuery.isNotBlank()) "未找到匹配「$searchQuery」的数据行" else "表格暂无数据行",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        // 可水平滚动的吸顶表头 + 虚拟化数据行（无外层 SelectionContainer 包裹 LazyColumn，全宽分割线对齐 totalTableWidth）
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .horizontalScroll(hScroll),
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier.width(totalTableWidth),
                             ) {
-                                normalizedHeaders.forEachIndexed { colIdx, title ->
-                                    val isSorted = sortCol == colIdx && sortDir != TableSortDirection.NONE
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        modifier = Modifier
-                                            .width(columnWidths[colIdx])
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                if (sortCol != colIdx) {
-                                                    sortCol = colIdx
-                                                    sortDir = TableSortDirection.ASC
-                                                } else {
-                                                    sortDir = when (sortDir) {
-                                                        TableSortDirection.NONE -> TableSortDirection.ASC
-                                                        TableSortDirection.ASC -> TableSortDirection.DESC
-                                                        TableSortDirection.DESC -> TableSortDirection.NONE
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 6.dp),
+                                ) {
+                                    normalizedHeaders.forEachIndexed { colIdx, title ->
+                                        val isSorted = sortCol == colIdx && sortDir != TableSortDirection.NONE
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier
+                                                .width(columnWidths[colIdx])
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    if (sortCol != colIdx) {
+                                                        sortCol = colIdx
+                                                        sortDir = TableSortDirection.ASC
+                                                    } else {
+                                                        sortDir = when (sortDir) {
+                                                            TableSortDirection.NONE -> TableSortDirection.ASC
+                                                            TableSortDirection.ASC -> TableSortDirection.DESC
+                                                            TableSortDirection.DESC -> TableSortDirection.NONE
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            .padding(horizontal = 10.dp, vertical = 10.dp),
-                                    ) {
-                                        Text(
-                                            text = title,
-                                            style = headerTextStyle,
-                                            color = if (isSorted) {
-                                                MaterialTheme.colorScheme.primary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface
-                                            },
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false),
-                                        )
-                                        if (isSorted) {
-                                            Icon(
-                                                imageVector = if (sortDir == TableSortDirection.ASC) {
-                                                    Icons.Filled.ArrowUpward
+                                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                                        ) {
+                                            Text(
+                                                text = title,
+                                                style = headerTextStyle,
+                                                color = if (isSorted) {
+                                                    MaterialTheme.colorScheme.primary
                                                 } else {
-                                                    Icons.Filled.ArrowDownward
+                                                    MaterialTheme.colorScheme.onSurface
                                                 },
-                                                contentDescription = if (sortDir == TableSortDirection.ASC) "升序" else "降序",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(14.dp),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
                                             )
+                                            if (isSorted) {
+                                                Icon(
+                                                    imageVector = if (sortDir == TableSortDirection.ASC) {
+                                                        Icons.Filled.ArrowUpward
+                                                    } else {
+                                                        Icons.Filled.ArrowDownward
+                                                    },
+                                                    contentDescription = if (sortDir == TableSortDirection.ASC) "升序" else "降序",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                            HorizontalDivider(
+                                modifier = Modifier.width(totalTableWidth),
+                                thickness = 1.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
 
-                        if (displayedRows.isEmpty()) {
-                            Box(
-                                contentAlignment = Alignment.Center,
+                            LazyColumn(
                                 modifier = Modifier
-                                    .fillMaxWidth()
                                     .weight(1f)
-                                    .padding(32.dp),
+                                    .width(totalTableWidth),
+                                contentPadding = PaddingValues(bottom = 12.dp),
                             ) {
-                                Text(
-                                    text = if (searchQuery.isNotBlank()) "未找到匹配「$searchQuery」的数据行" else "表格暂无数据行",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        } else {
-                            SelectionContainer {
-                                LazyColumn(
-                                    modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(bottom = 12.dp),
-                                ) {
-                                    itemsIndexed(
-                                        items = displayedRows,
-                                        key = { idx, _ -> idx },
-                                    ) { rowIdx, row ->
-                                        val rowBg = if (rowIdx % 2 == 1) {
-                                            MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.55f)
-                                        } else {
-                                            Color.Transparent
-                                        }
-                                        Column {
+                                itemsIndexed(
+                                    items = displayedRows,
+                                    key = { idx, _ -> idx },
+                                ) { rowIdx, row ->
+                                    val rowBg = if (rowIdx % 2 == 1) {
+                                        MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.55f)
+                                    } else {
+                                        Color.Transparent
+                                    }
+                                    Column(modifier = Modifier.width(totalTableWidth)) {
+                                        SelectionContainer {
                                             Row(
                                                 verticalAlignment = Alignment.Top,
                                                 modifier = Modifier
+                                                    .width(totalTableWidth)
                                                     .background(rowBg)
                                                     .padding(horizontal = 6.dp),
                                             ) {
@@ -579,11 +528,12 @@ fun TableFullscreenDialog(
                                                     )
                                                 }
                                             }
-                                            HorizontalDivider(
-                                                thickness = 0.5.dp,
-                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                                            )
                                         }
+                                        HorizontalDivider(
+                                            modifier = Modifier.width(totalTableWidth),
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                        )
                                     }
                                 }
                             }
@@ -595,11 +545,16 @@ fun TableFullscreenDialog(
     }
 }
 
+private val LEADING_APPROX_PREFIX_REGEX = Regex("""^(?:[~\u2248\u223C><\u2265\u2264]+|约)\s*""")
 private val CURRENCY_PREFIX_REGEX = Regex("""^(?:USD|CNY|RMB|EUR|GBP|JPY|\$|¥|￥|€|£|₩)\s*""", RegexOption.IGNORE_CASE)
+private val TRAILING_PAREN_QUALIFIER_REGEX = Regex("""\s*\([^()]{1,24}\)\s*$""")
+private val TRAILING_UNIT_SUFFIX_REGEX = Regex("""\s*(?:%|mAh|Wh|GB|MB|KB|TB|GHz|MHz|Hz|ms|MP|px|dp|W|元|s)$""", RegexOption.IGNORE_CASE)
 private val PURE_NUMBER_REGEX = Regex("""^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$""")
 
 /**
- * 解析表格单元格内的可比较数值（支持正负号、会计括号负数 `($12.5)`、货币前缀、千分位逗号与尾部 `%`）。
+ * 解析表格单元格内的可比较数值：
+ * 支持约等前缀（`~`/`≈`/`>`/`<`/`≥`/`≤`）、正负号、会计括号负数 `($12.5)`、货币前缀、千分位逗号、
+ * 尾部括号标注（如 `~$750 (CN)`）及常见度量单位（`%`/`mAh`/`GB`/`ms`/`Hz`/`元` 等）。
  */
 internal fun parseComparableTableNumber(raw: String): Double? {
     var s = raw.trim()
@@ -608,7 +563,10 @@ internal fun parseComparableTableNumber(raw: String): Double? {
     if (s.startsWith("(") && s.endsWith(")") && s.length > 2) {
         negative = true
         s = s.substring(1, s.length - 1).trim()
+    } else {
+        s = TRAILING_PAREN_QUALIFIER_REGEX.replaceFirst(s, "").trim()
     }
+    s = LEADING_APPROX_PREFIX_REGEX.replaceFirst(s, "").trim()
     s = s.replace('\u2212', '-') // Unicode minus
     if (s.startsWith("-")) {
         negative = !negative
@@ -621,9 +579,7 @@ internal fun parseComparableTableNumber(raw: String): Double? {
         negative = !negative
         s = s.substring(1).trim()
     }
-    if (s.endsWith("%")) {
-        s = s.dropLast(1).trim()
-    }
+    s = TRAILING_UNIT_SUFFIX_REGEX.replaceFirst(s, "").trim()
     if (s.contains(',')) {
         // 仅移除合法千分位逗号（如 1,234.56），避免把 "1,2" 当作 12
         val parts = s.split('.')

@@ -16,10 +16,11 @@ data class WebSource(
 )
 
 private const val MAX_WEB_SOURCES_PER_TURN = 24
+private const val MAX_PROSE_SCAN_CHARS = 128_000
 private val SEARCH_BLOCK_HEADER_REGEX = Regex("""^【\d+】\s*(.*)$""")
-private val FENCED_CODE_BLOCK_REGEX = Regex("""(?ms)(`{3,}|~{3,})[^\n]*\n.*?\n\1[ \t]*$""")
 private val MARKDOWN_LINK_REGEX = Regex("""\[([^\]\r\n]{1,140})\]\(([^()\r\n]+(?:\([^()\r\n]*\)[^()\r\n]*)*)\)""")
 private val BARE_HTTP_URL_REGEX = Regex("""https?://[^\s<>"'`]+""", RegexOption.IGNORE_CASE)
+private val WHITESPACE_RUN_REGEX = Regex("""\s+""")
 private val TRAILING_URL_PUNCT = setOf(
     '.', ',', ';', ':', '!', '?', '"', '\'', '>', ']', '}',
     '，', '。', '；', '：', '！', '？', '】', '」', '』', '》', '）', '、',
@@ -27,6 +28,7 @@ private val TRAILING_URL_PUNCT = setOf(
 
 private class MutableWebSource(
     var title: String,
+    var hasExplicitTitle: Boolean,
     val url: String,
     val host: String,
     var snippet: String,
@@ -41,25 +43,32 @@ fun extractTurnWebSources(turn: ChatRenderItem.AssistantTurn): List<WebSource> {
     val dedup = LinkedHashMap<String, MutableWebSource>()
 
     fun addCandidate(title: String, rawUrl: String, snippet: String, toolName: String) {
-        if (dedup.size >= MAX_WEB_SOURCES_PER_TURN) return
         val cleanUrl = sanitizeHttpUrl(rawUrl) ?: return
         val host = extractCleanHost(cleanUrl) ?: return
         val key = canonicalUrlKey(cleanUrl)
         val cleanTitle = cleanInlineText(title, maxChars = 120)
         val cleanSnippet = cleanInlineText(snippet, maxChars = 220)
+        // 先查已有键，确保即使已达上限也能用正文中的显式标题/摘要升级此前仅含裸域名的记录
         val existing = dedup[key]
         if (existing != null) {
-            if (existing.title.isBlank() && cleanTitle.isNotBlank()) existing.title = cleanTitle
-            if (existing.snippet.isBlank() && cleanSnippet.isNotBlank()) existing.snippet = cleanSnippet
-        } else {
-            dedup[key] = MutableWebSource(
-                title = cleanTitle.ifBlank { host },
-                url = cleanUrl,
-                host = host,
-                snippet = cleanSnippet,
-                toolName = toolName,
-            )
+            if (!existing.hasExplicitTitle && cleanTitle.isNotBlank()) {
+                existing.title = cleanTitle
+                existing.hasExplicitTitle = true
+            }
+            if (existing.snippet.isBlank() && cleanSnippet.isNotBlank()) {
+                existing.snippet = cleanSnippet
+            }
+            return
         }
+        if (dedup.size >= MAX_WEB_SOURCES_PER_TURN) return
+        dedup[key] = MutableWebSource(
+            title = cleanTitle.ifBlank { host },
+            hasExplicitTitle = cleanTitle.isNotBlank(),
+            url = cleanUrl,
+            host = host,
+            snippet = cleanSnippet,
+            toolName = toolName,
+        )
     }
 
     // 1. 工具步骤中的网页来源（web_search 【n】 结果块 / browser_render / http_request / open_url）
@@ -85,10 +94,11 @@ fun extractTurnWebSources(turn: ChatRenderItem.AssistantTurn): List<WebSource> {
         }
     }
 
-    // 2. 正文中的 Markdown 链接 [title](https://...)（先剔除代码块防止示例代码误入来源）
+    // 2. 正文中的 Markdown 链接 [title](https://...)（线性 O(N) 剔除含未闭合围栏在内的代码块，并限制扫描上限）
     val prose = turn.anchorMessage.content
     if (prose.isNotBlank() && prose.contains("](")) {
-        val stripped = FENCED_CODE_BLOCK_REGEX.replace(prose, "")
+        val cappedProse = if (prose.length > MAX_PROSE_SCAN_CHARS) prose.substring(0, MAX_PROSE_SCAN_CHARS) else prose
+        val stripped = stripFencedCodeBlocksLinear(cappedProse)
         for (m in MARKDOWN_LINK_REGEX.findAll(stripped)) {
             val label = m.groupValues[1].trim()
             val rawHref = m.groupValues[2].trim().substringBefore(' ')
@@ -205,11 +215,49 @@ internal fun sanitizeHttpUrl(raw: String): String? {
     val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
     if (scheme != "http" && scheme != "https") return null
     val host = uri.host?.trim()
-    if (host.isNullOrEmpty() || !host.contains('.')) {
-        // 允许 localhost 等纯主机的罕见情况？仅允许有效域名或 IPv4/IPv6，拒绝空主机与伪路径
-        if (host.isNullOrEmpty()) return null
-    }
+    if (host.isNullOrEmpty()) return null
+    val isBracketedIpv6 = host.startsWith("[") && host.endsWith("]")
+    if (!isBracketedIpv6 && !host.contains('.')) return null
     return s
+}
+
+/**
+ * 线性 O(N) 按行剔除围栏代码块（含未闭合尾部围栏），避免正则回溯与流式半截代码块中的示例链接泄漏。
+ */
+internal fun stripFencedCodeBlocksLinear(text: String): String {
+    if (!text.contains("```") && !text.contains("~~~")) return text
+    val out = StringBuilder(text.length)
+    var fenceChar: Char? = null
+    var fenceLen = 0
+    for (line in text.lineSequence()) {
+        val leadSpaces = line.indexOfFirst { it != ' ' }.let { if (it < 0) line.length else it }
+        val rest = if (leadSpaces <= 3 && leadSpaces < line.length) line.substring(leadSpaces) else null
+        if (fenceChar == null) {
+            if (rest != null && (rest.startsWith("```") || rest.startsWith("~~~"))) {
+                val ch = rest[0]
+                var count = 0
+                while (count < rest.length && rest[count] == ch) count++
+                // CommonMark: 反引号围栏 info string 中不得包含反引号
+                val info = rest.substring(count)
+                if (count >= 3 && (ch == '~' || !info.contains('`'))) {
+                    fenceChar = ch
+                    fenceLen = count
+                    continue
+                }
+            }
+            out.append(line).append('\n')
+        } else {
+            if (rest != null && rest.isNotEmpty() && rest[0] == fenceChar) {
+                var count = 0
+                while (count < rest.length && rest[count] == fenceChar) count++
+                if (count >= fenceLen && rest.substring(count).isBlank()) {
+                    fenceChar = null
+                    fenceLen = 0
+                }
+            }
+        }
+    }
+    return out.toString()
 }
 
 private fun extractCleanHost(url: String): String? {
@@ -247,7 +295,7 @@ private fun extractPreviewSnippet(resultText: String): String {
 }
 
 private fun cleanInlineText(raw: String, maxChars: Int): String {
-    val single = raw.replace(Regex("""\s+"""), " ").trim()
+    val single = raw.replace(WHITESPACE_RUN_REGEX, " ").trim()
     if (single.length <= maxChars) return single
     var end = (maxChars - 1).coerceAtLeast(0)
     if (end > 0 && Character.isHighSurrogate(single[end - 1])) end--

@@ -26,6 +26,8 @@ object SlashCommands {
         Def("/copy", "复制 AI 最后一条回复"),
         Def("/think", "设置推理等级：/think high", takesArg = true),
         Def("/ctx", "设置上下文档位：/ctx 1m", takesArg = true),
+        Def("/macro", "打开或运行多步工作流宏"),
+        Def("/prompt", "打开提示词模板库"),
         Def("/skills", "列出已安装技能"),
         Def("/help", "显示命令帮助"),
     )
@@ -47,6 +49,8 @@ object SlashCommands {
         context: () -> Context,
         preloadedSkills: List<SkillRepo.Skill>? = null,
         currentSettings: AppSettings? = null,
+        openMacros: (() -> Unit)? = null,
+        openPrompts: (() -> Unit)? = null,
     ): Boolean {
         val trimmed = raw.trim()
         if (!trimmed.startsWith("/")) return false
@@ -111,6 +115,16 @@ object SlashCommands {
                     else -> arg.toIntOrNull() ?: 0
                 }
                 vm.setSessionContext(v)
+                true
+            }
+            "macro" -> {
+                if (openMacros != null) openMacros()
+                else vm.toast.value = "请在输入框输入 /macro 选择并运行工作流宏"
+                true
+            }
+            "prompt" -> {
+                if (openPrompts != null) openPrompts()
+                else vm.toast.value = "请在输入框输入 /prompt 选择提示词模板"
                 true
             }
             "skills" -> {

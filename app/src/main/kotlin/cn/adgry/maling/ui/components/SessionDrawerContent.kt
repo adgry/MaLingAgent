@@ -83,6 +83,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.adgry.maling.data.BatchExportHelper
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.ProjectSpace
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.util.Haptics
 
@@ -127,6 +129,8 @@ fun SessionDrawerContent(
     onBatchDelete: ((sessionIds: Set<String>) -> Unit)? = null,
     onBatchModeChanged: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
+    projects: List<ProjectSpace> = emptyList(),
+    onOpenProjectHub: (ProjectSpace?) -> Unit = {},
 ) {
     val view = LocalView.current
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -499,7 +503,14 @@ fun SessionDrawerContent(
             }
         }
 
-        // 5. 无边框时间分组会话列表（置顶 / 今天 / 昨天 / 最近 7 天 / 更早）
+        // 5. Claude 项目空间分区 + 无边框时间分组会话列表（置顶 / 今天 / 昨天 / 最近 7 天 / 更早）
+        val showProjectsSection = !batchMode && effectiveQuery.isBlank()
+        val projectSessionCounts = remember(sessions, projects) {
+            if (projects.isEmpty()) emptyMap()
+            else projects.associate { proj ->
+                proj.id to sessions.count { it.folder.trim().equals(proj.name.trim(), ignoreCase = true) }
+            }
+        }
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -507,6 +518,123 @@ fun SessionDrawerContent(
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
+            if (showProjectsSection) {
+                if (projects.isEmpty()) {
+                    item(key = "projects-create-cta") {
+                        Surface(
+                            onClick = { onOpenProjectHub(null) },
+                            color = Color.Transparent,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp, vertical = 4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Add,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "新建项目空间",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    item(key = "projects-header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "项目",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 12.sp,
+                                    letterSpacing = 0.2.sp,
+                                ),
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                onClick = { onOpenProjectHub(null) },
+                                color = Color.Transparent,
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Add,
+                                        contentDescription = null,
+                                        tint = accentColor,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = "新建项目",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                                        color = accentColor,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    items(projects, key = { "proj:${it.id}" }) { proj ->
+                        val count = projectSessionCounts[proj.id] ?: 0
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onOpenProjectHub(proj) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Folder,
+                                contentDescription = null,
+                                tint = accentColor.copy(alpha = 0.85f),
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = proj.name,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = count.toString(),
+                                fontFamily = LocalCodeFontFamily.current,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
             if (drawerSections.isEmpty()) {
                 item(key = "drawer-empty") {
                     Text(

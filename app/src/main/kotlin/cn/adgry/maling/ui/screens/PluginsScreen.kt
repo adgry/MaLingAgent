@@ -470,7 +470,7 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                             items(plugins, key = { it.id }) { p ->
                                 ClaudeCardSurface(
                                     shape = RoundedCornerShape(14.dp),
-                                    selected = p.enabled,
+                                    selected = false,
                                     modifier = Modifier.fillMaxWidth(),
                                     onClick = { detail = p },
                                 ) {

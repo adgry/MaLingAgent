@@ -26,6 +26,7 @@ object CrashHandler {
                     deviceInfo = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} Android ${android.os.Build.VERSION.RELEASE}",
                 )
             }
+            runCatching { DebugLog.flush(timeoutMs = 500L) }
             previous?.uncaughtException(thread, throwable)
         }
     }
