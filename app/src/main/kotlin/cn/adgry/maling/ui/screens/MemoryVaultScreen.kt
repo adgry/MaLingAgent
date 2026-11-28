@@ -148,9 +148,66 @@ internal fun computeMemoryInjectStatus(
     return result
 }
 
+internal fun computeMemoryFormattedTotalBytes(entries: List<MemoryEntry>): Long =
+    entries.sumOf { entry ->
+        val trimmed = entry.content.trim()
+        if (trimmed.isEmpty()) {
+            0L
+        } else {
+            "### ${entry.key}\n$trimmed\n\n".toByteArray(Charsets.UTF_8).size.toLong()
+        }
+    }
+
+private data class MarkdownFenceMarker(val ch: Char, val len: Int)
+
+private fun parseMarkdownFenceOpen(line: String): MarkdownFenceMarker? {
+    var i = 0
+    while (i < line.length && i < 4 && line[i] == ' ') i++
+    if (i > 3 || i >= line.length) return null
+    val ch = line[i]
+    if (ch != '`' && ch != '~') return null
+    var len = 0
+    while (i + len < line.length && line[i + len] == ch) len++
+    if (len < 3) return null
+    val info = line.substring(i + len)
+    // Per CommonMark §4.5, info strings for backtick code blocks cannot contain backtick characters.
+    if (ch == '`' && info.contains('`')) return null
+    return MarkdownFenceMarker(ch, len)
+}
+
+private fun isMarkdownFenceClose(line: String, active: MarkdownFenceMarker): Boolean {
+    var i = 0
+    while (i < line.length && i < 4 && line[i] == ' ') i++
+    if (i > 3 || i >= line.length || line[i] != active.ch) return false
+    var len = 0
+    while (i + len < line.length && line[i + len] == active.ch) len++
+    if (len < active.len) return false
+    for (j in (i + len) until line.length) {
+        val c = line[j]
+        if (c != ' ' && c != '\t') return false
+    }
+    return true
+}
+
+private fun allocateUniqueMemoryKey(baseKey: String, existing: Set<String>): String {
+    if (baseKey !in existing) return baseKey
+    var suffix = 2
+    while (true) {
+        val tag = "_$suffix"
+        val maxBase = (MemoryRepo.MAX_KEY_LEN - tag.length).coerceAtLeast(1)
+        val trimmedBase = baseKey.take(maxBase).trimEnd('.', '_', '-')
+        val candidate = (if (trimmedBase.isEmpty()) "mem" else trimmedBase) + tag
+        if (candidate !in existing && MemoryRepo.validateKey(candidate).isSuccess) {
+            return candidate
+        }
+        suffix++
+    }
+}
+
 /**
  * 解析 `maling_memories_*.md` 或常规 Markdown 笔记中的 `# key` / `## key` 章节为 `(key, content)` 列表。
- * 忽略代码块内的 `#` 注释，剥离 UTF-8 BOM、导出元信息引用行（`> 更新于 ...`）与段间分隔线 `---`。
+ * 按 CommonMark 围栏规则忽略代码块内的 `#` 注释，剥离 UTF-8 BOM、导出元信息引用行（`> 更新于 ...`）与段间分隔线 `---`，
+ * 并对清洗后发生碰撞的键名自动追加 `_2`、`_3` 后缀避免静默覆盖。
  */
 internal fun parseMemoriesMarkdown(raw: String): List<Pair<String, String>> {
     val normalized = raw.removePrefix("\uFEFF")
@@ -158,7 +215,6 @@ internal fun parseMemoriesMarkdown(raw: String): List<Pair<String, String>> {
     val lines = normalized.replace("\r\n", "\n").replace('\r', '\n').lines()
     val h2Regex = Regex("^##\\s+(.+?)\\s*$")
     val h1Regex = Regex("^#\\s+(.+?)\\s*$")
-    val fenceRegex = Regex("^\\s*(```|~~~).*$")
     val exportMetaQuoteRegex = Regex("^>\\s*更新于\\s+.*·\\s*\\d+\\s*B\\s*$")
     val hrRegex = Regex("^\\s*-{3,}\\s*$")
 
@@ -167,17 +223,20 @@ internal fun parseMemoriesMarkdown(raw: String): List<Pair<String, String>> {
     // - 含多个 H1 的笔记即使正文内夹带 `## 子标题` 也按 H1 分段。
     var h1Count = 0
     var h2Count = 0
-    var inFenceScan = false
+    var scanFence: MarkdownFenceMarker? = null
     for (line in lines) {
-        if (fenceRegex.matches(line)) {
-            inFenceScan = !inFenceScan
+        if (scanFence != null) {
+            if (isMarkdownFenceClose(line, scanFence)) scanFence = null
             continue
         }
-        if (!inFenceScan) {
-            when {
-                h2Regex.matches(line) -> h2Count++
-                h1Regex.matches(line) -> h1Count++
-            }
+        val opened = parseMarkdownFenceOpen(line)
+        if (opened != null) {
+            scanFence = opened
+            continue
+        }
+        when {
+            h2Regex.matches(line) -> h2Count++
+            h1Regex.matches(line) -> h1Count++
         }
     }
     val headingRegex = if (h2Count > 0 && h1Count <= 1) h2Regex else h1Regex
@@ -185,7 +244,7 @@ internal fun parseMemoriesMarkdown(raw: String): List<Pair<String, String>> {
     val sections = LinkedHashMap<String, String>()
     var currentRawKey: String? = null
     val bodyLines = mutableListOf<String>()
-    var inFence = false
+    var activeFence: MarkdownFenceMarker? = null
 
     fun flushCurrent() {
         val rawHeading = currentRawKey ?: return
@@ -202,24 +261,29 @@ internal fun parseMemoriesMarkdown(raw: String): List<Pair<String, String>> {
         }
         val content = bodyLines.subList(startIdx, endIdx).joinToString("\n").trim()
         if (content.isNotEmpty()) {
-            sections[sanitizedKey] = content
+            val uniqueKey = allocateUniqueMemoryKey(sanitizedKey, sections.keys)
+            sections[uniqueKey] = content
         }
     }
 
     for (line in lines) {
-        if (fenceRegex.matches(line)) {
-            inFence = !inFence
+        if (activeFence != null) {
+            if (isMarkdownFenceClose(line, activeFence)) activeFence = null
             if (currentRawKey != null) bodyLines.add(line)
             continue
         }
-        if (!inFence) {
-            val match = headingRegex.matchEntire(line)
-            if (match != null) {
-                flushCurrent()
-                currentRawKey = match.groupValues[1].trim()
-                bodyLines.clear()
-                continue
-            }
+        val opened = parseMarkdownFenceOpen(line)
+        if (opened != null) {
+            activeFence = opened
+            if (currentRawKey != null) bodyLines.add(line)
+            continue
+        }
+        val match = headingRegex.matchEntire(line)
+        if (match != null) {
+            flushCurrent()
+            currentRawKey = match.groupValues[1].trim()
+            bodyLines.clear()
+            continue
         }
         if (currentRawKey != null) {
             bodyLines.add(line)
@@ -248,8 +312,6 @@ fun MemoryVaultScreen(
     vm: AppViewModel,
     onBack: () -> Unit,
 ) {
-    BackHandler(onBack = onBack)
-
     val ctx = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
@@ -264,6 +326,16 @@ fun MemoryVaultScreen(
     var searchQuery by remember { mutableStateOf("") }
     var sortMode by remember { mutableStateOf(MemorySortMode.RECENT) }
 
+    fun handleBack() {
+        if (busy) {
+            vm.toast.value = "正在处理，请稍候…"
+            return
+        }
+        onBack()
+    }
+
+    BackHandler(onBack = ::handleBack)
+
     var showCreateDialog by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<MemoryEntry?>(null) }
     var renamingEntry by remember { mutableStateOf<MemoryEntry?>(null) }
@@ -272,12 +344,12 @@ fun MemoryVaultScreen(
 
     LaunchedEffect(refreshTick) {
         loading = true
-        val (loaded, bytes) = withContext(Dispatchers.IO) {
+        val (loaded, formattedBytes) = withContext(Dispatchers.IO) {
             val list = repo.list()
-            list to list.sumOf { it.sizeBytes }
+            list to computeMemoryFormattedTotalBytes(list)
         }
         allEntries = loaded
-        totalBytes = bytes
+        totalBytes = formattedBytes
         loading = false
     }
 
@@ -327,12 +399,13 @@ fun MemoryVaultScreen(
         scope.launch {
             try {
                 val res = withContext(Dispatchers.IO) {
-                    runCatching {
+                    try {
                         val rawText = ctx.contentResolver.openInputStream(uri)?.use { input ->
                             val out = ByteArrayOutputStream()
                             val buf = ByteArray(8192)
                             var total = 0
                             while (true) {
+                                if (Thread.currentThread().isInterrupted) throw CancellationException("读取已取消")
                                 val n = input.read(buf)
                                 if (n <= 0) break
                                 if (total + n > MAX_IMPORT_MD_BYTES) {
@@ -357,7 +430,11 @@ fun MemoryVaultScreen(
                         if (savedCount == 0) {
                             throw IllegalArgumentException("未能保存任何有效记忆条目")
                         }
-                        savedCount
+                        Result.success(savedCount)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
                     }
                 }
                 res.fold(
@@ -413,7 +490,7 @@ fun MemoryVaultScreen(
             TopAppBar(
                 title = { Text("长期记忆库", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = ::handleBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
@@ -452,7 +529,7 @@ fun MemoryVaultScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            if (busy) {
+            if (busy || (loading && allEntries.isNotEmpty())) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
 
@@ -593,8 +670,8 @@ fun MemoryVaultScreen(
                     }
                 }
 
-                // 3. 列表状态 / 空态 / 条目卡片
-                if (loading) {
+                // 3. 列表状态 / 空态 / 条目卡片（已有条目刷新时不卸载列表，保留滚动位置）
+                if (loading && allEntries.isEmpty()) {
                     item(key = "loading") {
                         Box(
                             modifier = Modifier
@@ -642,7 +719,10 @@ fun MemoryVaultScreen(
                                 )
                                 if (allEntries.isEmpty()) {
                                     Spacer(Modifier.height(4.dp))
-                                    Button(onClick = { showCreateDialog = true }) {
+                                    Button(
+                                        enabled = !busy,
+                                        onClick = { if (!busy) showCreateDialog = true },
+                                    ) {
                                         Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text("新建记忆")
@@ -661,6 +741,7 @@ fun MemoryVaultScreen(
                         MemoryEntryCard(
                             entry = entry,
                             injectStatus = effectiveInjectStatus,
+                            busy = busy,
                             cardColors = cardColors,
                             cardBorder = cardBorder,
                             onCopy = {
@@ -671,9 +752,9 @@ fun MemoryVaultScreen(
                                     vm.toast.value = "已复制记忆：${entry.key}"
                                 }
                             },
-                            onEdit = { editingEntry = entry },
-                            onRename = { renamingEntry = entry },
-                            onDelete = { deletingEntry = entry },
+                            onEdit = { if (!busy) editingEntry = entry },
+                            onRename = { if (!busy) renamingEntry = entry },
+                            onDelete = { if (!busy) deletingEntry = entry },
                         )
                     }
                 }
@@ -788,6 +869,7 @@ fun MemoryVaultScreen(
                 Button(
                     enabled = !busy && keyValidation.isSuccess && newKeyInput.trim() != target.key,
                     onClick = {
+                        if (busy) return@Button
                         val trimmed = newKeyInput.trim()
                         busy = true
                         scope.launch {
@@ -835,6 +917,7 @@ fun MemoryVaultScreen(
                         contentColor = MaterialTheme.colorScheme.onError,
                     ),
                     onClick = {
+                        if (busy) return@Button
                         busy = true
                         scope.launch {
                             try {
@@ -867,6 +950,7 @@ fun MemoryVaultScreen(
 private fun MemoryEntryCard(
     entry: MemoryEntry,
     injectStatus: MemoryInjectStatus,
+    busy: Boolean,
     cardColors: androidx.compose.material3.CardColors,
     cardBorder: BorderStroke,
     onCopy: () -> Unit,
@@ -895,7 +979,7 @@ private fun MemoryEntryCard(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onEdit),
+            .clickable(enabled = !busy, onClick = onEdit),
         shape = RoundedCornerShape(16.dp),
         colors = cardColors,
         border = cardBorder,
@@ -990,6 +1074,7 @@ private fun MemoryEntryCard(
                         Text("复制", style = MaterialTheme.typography.labelMedium)
                     }
                     TextButton(
+                        enabled = !busy,
                         onClick = onEdit,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     ) {
@@ -998,6 +1083,7 @@ private fun MemoryEntryCard(
                         Text("编辑", style = MaterialTheme.typography.labelMedium)
                     }
                     TextButton(
+                        enabled = !busy,
                         onClick = onRename,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     ) {
@@ -1006,6 +1092,7 @@ private fun MemoryEntryCard(
                         Text("重命名", style = MaterialTheme.typography.labelMedium)
                     }
                     TextButton(
+                        enabled = !busy,
                         onClick = onDelete,
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),

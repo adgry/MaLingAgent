@@ -54,7 +54,9 @@ import cn.adgry.maling.util.DebugLog
 import cn.adgry.maling.util.ProxySupport
 import cn.adgry.maling.util.TtsPreferencesHelper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -195,6 +197,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val priorBoundaryMsgId: String?,
     )
 
+    private data class AgentRunOutcome(
+        val finalSession: ChatSession,
+        val failedReason: String?,
+        val wasCancelled: Boolean,
+        val genClean: Boolean,
+    )
+
+    private data class AgentRunHandle(
+        val job: Job,
+        val outcome: Deferred<AgentRunOutcome>,
+    )
+
     @Volatile var runningJob: Job? = null
     @Volatile private var runningSessionId: String? = null
     private val _activeRunningSessionId = MutableStateFlow<String?>(null)
@@ -210,6 +224,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val sessionGen = ConcurrentHashMap<String, Long>()
     private val deletedSessions = ConcurrentHashMap.newKeySet<String>()
     private val sessionSaveLocks = ConcurrentHashMap<String, Mutex>()
+    private val pendingLocalNotices = ConcurrentHashMap<String, MutableList<Message>>()
     private val sessionsRefreshGen = AtomicLong(0L)
     private val initialSessionsLoaded = AtomicBoolean(false)
     @Volatile private var explicitNewChatRequested: Boolean = false
@@ -218,9 +233,55 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun bumpGen(id: String): Long = sessionGen.merge(id, 1L, Long::plus) ?: 1L
     private fun saveLockFor(id: String): Mutex = sessionSaveLocks.computeIfAbsent(id) { Mutex() }
 
+    private fun isSessionActivelyOwned(sessionId: String): Boolean =
+        runningSessionId == sessionId ||
+            (_workflowRunState.value.isRunning && _workflowRunState.value.sessionId == sessionId)
+
+    private fun enqueuePendingLocalNotice(sessionId: String, msg: Message) {
+        synchronized(pendingLocalNotices) {
+            pendingLocalNotices.getOrPut(sessionId) { mutableListOf() }.add(msg)
+        }
+    }
+
+    private fun drainPendingLocalNotices(sessionId: String): List<Message> =
+        synchronized(pendingLocalNotices) {
+            pendingLocalNotices.remove(sessionId)?.toList().orEmpty()
+        }
+
+    private fun clearPendingLocalNotices(sessionId: String) {
+        synchronized(pendingLocalNotices) {
+            pendingLocalNotices.remove(sessionId)
+        }
+    }
+
     private fun applyDiskSessionsIfFresh(refreshToken: Long, diskList: List<ChatSession>) {
         if (sessionsRefreshGen.get() != refreshToken) return
-        _sessions.value = sortSessions(diskList.filterNot { deletedSessions.contains(it.id) })
+        val protectedIds = buildSet {
+            runningSessionId?.let { add(it) }
+            val wf = _workflowRunState.value
+            if (wf.isRunning && wf.sessionId.isNotBlank()) add(wf.sessionId)
+        }
+        val liveById = if (protectedIds.isEmpty()) {
+            emptyMap()
+        } else {
+            buildMap {
+                _sessions.value.forEach {
+                    if (it.id in protectedIds && !deletedSessions.contains(it.id)) put(it.id, it)
+                }
+                _activeSession.value?.let {
+                    if (it.id in protectedIds && !deletedSessions.contains(it.id)) put(it.id, it)
+                }
+            }
+        }
+        val merged = diskList
+            .filterNot { deletedSessions.contains(it.id) }
+            .map { diskSession -> liveById[diskSession.id] ?: diskSession }
+            .toMutableList()
+        val presentIds = merged.mapTo(HashSet()) { it.id }
+        liveById.forEach { (id, liveSession) ->
+            if (id !in presentIds) merged.add(liveSession)
+        }
+        _sessions.value = sortSessions(merged)
     }
 
     private fun latestSessionMeta(id: String): ChatSession? =
@@ -920,6 +981,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             initialSessionsLoaded.set(true)
             deletedSessions.clear()
+            synchronized(pendingLocalNotices) { pendingLocalNotices.clear() }
             loadedSessions.forEach { bumpGen(it.id) }
             _sessions.value = loadedSessions
             _plugins.value = loadedPlugins
@@ -935,28 +997,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         session: ChatSession,
         expandMentionsForMsgId: String? = null,
         regenerateBackup: RegenerateBackup? = null,
-    ): Job {
+        manageFgs: Boolean = true,
+        notifyCompletion: Boolean = true,
+        fgsStatusPrefix: String? = null,
+        fgsStepOverride: Int? = null,
+        fgsStartMsOverride: Long? = null,
+    ): AgentRunHandle {
         _lastRunFailure.value = null
         val startGen = sessionGen[session.id] ?: 0L
         val baseMessageCount = session.messages.size
+        val outcomeDeferred = CompletableDeferred<AgentRunOutcome>()
         lateinit var myJob: Job
         myJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             var lastSave = 0L
             var finalSession = session
             var wasCancelled = false
             var runFailed = false
-            val fgsStartMs = System.currentTimeMillis()
+            var failedReason: String? = null
+            val fgsStartMs = fgsStartMsOverride ?: System.currentTimeMillis()
             var lastFgsUpdateMs = fgsStartMs
-            var lastFgsStatus = "正在思考…"
-            var lastFgsStep = 1
+            var lastFgsStatus = if (fgsStatusPrefix != null) "$fgsStatusPrefix · 正在思考…" else "正在思考…"
+            var lastFgsStep = fgsStepOverride ?: 1
             try {
-                AgentForegroundService.startOrUpdate(
-                    context = getApplication(),
-                    statusText = lastFgsStatus,
-                    stepCount = lastFgsStep,
-                    elapsedSec = 0,
-                    isNewRun = true,
-                )
+                if (manageFgs) {
+                    AgentForegroundService.startOrUpdate(
+                        context = getApplication(),
+                        statusText = lastFgsStatus,
+                        stepCount = lastFgsStep,
+                        elapsedSec = 0,
+                        isNewRun = true,
+                    )
+                }
                 // 若含 @引用，在 IO 线程展开工作区附件内容，不阻塞主线程
                 if (expandMentionsForMsgId != null) {
                     val target = finalSession.messages.firstOrNull { it.id == expandMentionsForMsgId }
@@ -984,14 +1055,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             if (!status.isNullOrBlank()) {
                                 toast.value = status
                                 val elapsed = ((System.currentTimeMillis() - fgsStartMs) / 1000L).toInt().coerceAtLeast(0)
-                                lastFgsStatus = status
+                                val fgsLabel = if (fgsStatusPrefix != null) "$fgsStatusPrefix · $status" else status
+                                lastFgsStatus = fgsLabel
                                 lastFgsUpdateMs = System.currentTimeMillis()
-                                AgentForegroundService.startOrUpdate(getApplication(), status, lastFgsStep, elapsed)
+                                AgentForegroundService.startOrUpdate(
+                                    context = getApplication(),
+                                    statusText = fgsLabel,
+                                    stepCount = fgsStepOverride ?: lastFgsStep,
+                                    elapsedSec = elapsed,
+                                    isNewRun = false,
+                                )
                             }
                         }
                     },
                     onFailure = { reason, hasPartialOutput, msgId ->
                         runFailed = true
+                        failedReason = reason.ifBlank { "步骤执行失败" }
                         if (!deletedSessions.contains(session.id)) {
                             _lastRunFailure.value = AgentFailureInfo(
                                 sessionId = session.id,
@@ -1018,8 +1097,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val activeTool = merged.messages.lastOrNull {
                             it.role == "tool" && (it.toolStatus == ToolStatus.RUNNING || it.toolStatus == ToolStatus.AWAITING_APPROVAL)
                         }
-                        val stepCount = merged.messages.count { it.role == "assistant" && it.timestamp >= fgsStartMs }.coerceAtLeast(1)
-                        val statusText = when {
+                        val stepCount = fgsStepOverride
+                            ?: merged.messages.count { it.role == "assistant" && it.timestamp >= fgsStartMs }.coerceAtLeast(1)
+                        val baseStatus = when {
                             activeTool != null && activeTool.toolStatus == ToolStatus.AWAITING_APPROVAL ->
                                 "等待审批：${activeTool.toolName ?: "工具"}"
                             activeTool != null ->
@@ -1027,12 +1107,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             else ->
                                 "正在生成回复…"
                         }
+                        val statusText = if (fgsStatusPrefix != null) "$fgsStatusPrefix · $baseStatus" else baseStatus
                         if (statusText != lastFgsStatus || stepCount != lastFgsStep || now - lastFgsUpdateMs >= 2000L) {
                             lastFgsStatus = statusText
                             lastFgsStep = stepCount
                             lastFgsUpdateMs = now
                             val elapsedSec = ((now - fgsStartMs) / 1000L).toInt().coerceAtLeast(0)
-                            AgentForegroundService.startOrUpdate(getApplication(), statusText, stepCount, elapsedSec)
+                            AgentForegroundService.startOrUpdate(
+                                context = getApplication(),
+                                statusText = statusText,
+                                stepCount = stepCount,
+                                elapsedSec = elapsedSec,
+                                isNewRun = false,
+                            )
                         }
                     }
                 }
@@ -1042,6 +1129,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 runFailed = true
                 val errMsg = "请求失败: " + (e.message ?: "未知错误").take(80)
+                failedReason = errMsg
                 toast.value = errMsg
                 if (!deletedSessions.contains(session.id)) {
                     val lastAsst = finalSession.messages.lastOrNull { it.role == "assistant" }
@@ -1063,7 +1151,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     isRunning.value = false
                     _pendingApproval.value = null
                     _retryStatus.value = null
-                    AgentForegroundService.stop(getApplication())
+                    if (manageFgs) {
+                        AgentForegroundService.stop(getApplication())
+                    }
                 }
                 val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                 if (genClean) {
@@ -1114,7 +1204,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         }
                         // W4-2：后台运行完成时推送结果通知
-                        if (!appInForeground.get()) {
+                        if (notifyCompletion && !appInForeground.get()) {
                             val snippet = finalSession.messages
                                 .lastOrNull { it.role == "assistant" && it.content.isNotBlank() }
                                 ?.content
@@ -1154,6 +1244,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             )
                         }
                     }
+                    val deferredNotices = drainPendingLocalNotices(finalSession.id)
+                    if (deferredNotices.isNotEmpty()) {
+                        finalSession = finalSession.copy(
+                            messages = finalSession.messages + deferredNotices,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                    }
                     if (_activeSession.value?.id == finalSession.id) {
                         _activeSession.value = finalSession
                         lastUiEmit = 0L
@@ -1161,13 +1258,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     updateSessionsCache(finalSession)
                     saveSessionBg(finalSession)
                 }
+                outcomeDeferred.complete(
+                    AgentRunOutcome(
+                        finalSession = finalSession,
+                        failedReason = if (runFailed) (failedReason ?: "步骤执行失败") else null,
+                        wasCancelled = wasCancelled,
+                        genClean = genClean,
+                    ),
+                )
+            }
+        }
+        myJob.invokeOnCompletion { cause ->
+            if (!outcomeDeferred.isCompleted) {
+                outcomeDeferred.complete(
+                    AgentRunOutcome(
+                        finalSession = session,
+                        failedReason = if (cause == null || cause is CancellationException) null else (cause.message ?: "运行异常"),
+                        wasCancelled = cause is CancellationException,
+                        genClean = false,
+                    ),
+                )
             }
         }
         runningJob = myJob
         setRunningSessionId(session.id)
         isRunning.value = true
         myJob.start()
-        return myJob
+        return AgentRunHandle(job = myJob, outcome = outcomeDeferred)
     }
 
     fun stop() {
@@ -1396,6 +1513,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun clearActiveSession() {
         val cur = _activeSession.value ?: return
         if (isRunning.value || _workflowRunState.value.isRunning) stop()
+        clearPendingLocalNotices(cur.id)
         val cleared = cur.copy(messages = emptyList(), contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
         bumpGen(cleared.id)
         _activeSession.value = cleared
@@ -1409,6 +1527,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun clearMessages() {
         val cur = _activeSession.value ?: return
         if (isRunning.value || _workflowRunState.value.isRunning) stop()
+        clearPendingLocalNotices(cur.id)
         val cleared = cur.copy(messages = emptyList(), summary = null, contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
         bumpGen(cleared.id)
         _activeSession.value = cleared
@@ -1506,14 +1625,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun appendLocalNotice(text: String) {
         val cur = _activeSession.value ?: return
+        val noticeMsg = Message(
+            id = UUID.randomUUID().toString(),
+            role = "assistant",
+            content = text,
+            model = "local",
+            timestamp = System.currentTimeMillis(),
+        )
+        if (isSessionActivelyOwned(cur.id)) {
+            // #193 P2 #9：运行中不 bumpGen 以免丢弃在途流式回复，延迟至本轮收尾时安全追加
+            enqueuePendingLocalNotice(cur.id, noticeMsg)
+            toast.value = "回复进行中，本地提示将在本轮结束后追加"
+            return
+        }
         val withNotice = cur.copy(
-            messages = cur.messages + Message(
-                id = UUID.randomUUID().toString(),
-                role = "assistant",
-                content = text,
-                model = "local",
-                timestamp = System.currentTimeMillis(),
-            ),
+            messages = cur.messages + noticeMsg,
             updatedAt = System.currentTimeMillis(),
         )
         bumpGen(withNotice.id)
@@ -1580,7 +1706,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(updated)
     }
 
-    /** B2：可逆上下文分割线——插入后仅将分割线之后的消息发给 LLM，历史仍保留在界面与磁盘 */
+    /** B2 / #193 P2 #9：可逆上下文分割线——插入后仅将分割线之后的消息发给 LLM，运行中不 bumpGen 经 mergeMeta 无损合入 */
     fun insertContextBoundary() {
         val cur = _activeSession.value ?: return
         val lastId = cur.messages.lastOrNull { it.role != "system" }?.id
@@ -1589,33 +1715,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val updated = cur.copy(contextBoundaryMsgId = lastId, updatedAt = System.currentTimeMillis())
-        bumpGen(updated.id)
         _activeSession.value = updated
         updateSessionsCache(updated)
-        saveSessionBg(updated)
+        if (!isSessionActivelyOwned(updated.id)) {
+            bumpGen(updated.id)
+            saveSessionBg(updated)
+        }
         toast.value = "已开启新上下文（上方消息不计入后续对话）"
     }
 
-    /** B2：撤销上下文分割线，恢复完整历史上下文 */
+    /** B2 / #193 P2 #9：撤销上下文分割线，恢复完整历史上下文（运行中不 bumpGen 经 mergeMeta 无损合入） */
     fun clearContextBoundary() {
         val cur = _activeSession.value ?: return
         if (cur.contextBoundaryMsgId == null) return
         val updated = cur.copy(contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
-        bumpGen(updated.id)
         _activeSession.value = updated
         updateSessionsCache(updated)
-        saveSessionBg(updated)
+        if (!isSessionActivelyOwned(updated.id)) {
+            bumpGen(updated.id)
+            saveSessionBg(updated)
+        }
         toast.value = "已撤销上下文分割线"
     }
 
-    /** B2：编辑/清空会话压缩摘要 */
+    /** B2 / #193 P2 #9：编辑/清空会话压缩摘要（运行中不 bumpGen 经 mergeMeta 无损合入） */
     fun updateSessionSummary(summary: String?) {
         val cur = _activeSession.value ?: return
         val updated = cur.copy(summary = summary?.trim()?.ifBlank { null }, updatedAt = System.currentTimeMillis())
-        bumpGen(updated.id)
         _activeSession.value = updated
         updateSessionsCache(updated)
-        saveSessionBg(updated)
+        if (!isSessionActivelyOwned(updated.id)) {
+            bumpGen(updated.id)
+            saveSessionBg(updated)
+        }
     }
 
     /** S2：重命名会话 */
@@ -1797,6 +1929,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val delGens = LinkedHashMap<String, Long>(removed.size)
         removed.forEach { s ->
             deletedSessions.add(s.id)
+            clearPendingLocalNotices(s.id)
             delGens[s.id] = bumpGen(s.id)
             if (runningSessionId == s.id) stop()
             if (_workflowRunState.value.sessionId == s.id) {
@@ -2009,6 +2142,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** P0-4 / P0 #2：删除会话前标记已删、递增代数并取消该会话上运行中的任务；锁内复验代数与删除标记防 Undo 竞态误删 */
     fun deleteSession(id: String) {
         deletedSessions.add(id)
+        clearPendingLocalNotices(id)
         val delGen = bumpGen(id)
         val refreshToken = sessionsRefreshGen.incrementAndGet()
         if (runningSessionId == id) {
@@ -2595,8 +2729,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * W12-1：在当前空会话或新建会话中按顺序自动执行多步工作流宏，
-     * 每一步等待智能体轮次完整收尾并将最终非空助手正文传入下一步 `{{prev_output}}`。
+     * W12-1 / Wave 13 (#193 P0 #2, P1 #3, P1 #4, P2 #9)：
+     * 在当前空会话或新建会话中按顺序自动执行多步工作流宏：
+     * - 严格预检提供商非空启用模型与聊天模型能力，失败绝不留孤儿会话；
+     * - 全程维持单个连续前台保活服务（Android 16 后台不中断），仅在全部结束/失败/停止时停服并推单次完成通知；
+     * - 通过 per-run `AgentRunHandle.outcome` 直接获取本步权威 `finalSession` 与失败原因，彻底免疫切会话与异步磁盘刷新竞态。
      */
     fun runWorkflowMacro(macro: WorkflowMacro, userValues: Map<String, String>) {
         if (isRunning.value || arenaState.value?.isRunning == true || _workflowRunState.value.isRunning) {
@@ -2609,20 +2746,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val active = _activeSession.value
         val reusableSession = active?.takeIf { it.messages.isEmpty() }
-        val hasProvider = latestSettings.providers.any {
-            it.enabled && (it.enabledModels.isNotEmpty() || !reusableSession?.modelId.isNullOrBlank())
+        val explicitModelId = reusableSession?.modelId?.takeIf { it.isNotBlank() }
+        if (explicitModelId != null && !ModelRegistry.isChatModel(explicitModelId)) {
+            toast.value = "当前模型（$explicitModelId）为非聊天模型，请切换聊天模型后再运行工作流"
+            return
         }
-        if (!hasProvider) {
+        val sessionProvider = reusableSession?.providerId?.let { pid ->
+            latestSettings.providers.find { it.id == pid && it.enabled }
+        }
+        val targetProvider = sessionProvider
+            ?: latestSettings.providers.firstOrNull { it.enabled && it.enabledModels.isNotEmpty() }
+        if (targetProvider == null || targetProvider.enabledModels.isEmpty()) {
             toast.value = "未配置可用 API 提供商，请先到「提供商」页添加并启用模型"
             return
         }
-        val targetProvider = latestSettings.providers.find { it.id == reusableSession?.providerId && it.enabled }
-            ?: latestSettings.providers.firstOrNull { it.enabled }
-        val targetModelId = reusableSession?.modelId
-            ?: targetProvider?.enabledModels?.firstOrNull { ModelRegistry.isChatModel(it) }
-        val targetKind = targetModelId?.let { ModelRegistry.kindOf(it) } ?: ModelKind.CHAT
-        if (targetProvider != null && targetModelId != null && targetKind != ModelKind.CHAT) {
-            toast.value = "当前模型（$targetModelId）为非聊天模型，请切换聊天模型后再运行工作流"
+        val chatModels = targetProvider.enabledModels.filter { ModelRegistry.isChatModel(it) }
+        if (chatModels.isEmpty()) {
+            toast.value = "当前提供商（${targetProvider.name.ifBlank { targetProvider.id }}）没有可用的聊天模型，请先启用聊天模型后再运行工作流"
             return
         }
 
@@ -2659,9 +2799,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         navRequest.value = "chat"
 
         val sessionId = targetSession.id
+        val totalSteps = macro.steps.size
+        val workflowStartMs = System.currentTimeMillis()
         lateinit var myWorkflowJob: Job
         myWorkflowJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            var currentWorkflowSession = targetSession
+            var workflowStartedFgs = false
             try {
+                val firstTitle = macro.steps.first().title.ifBlank { "步骤 1" }
+                AgentForegroundService.startOrUpdate(
+                    context = getApplication(),
+                    statusText = "工作流 [1/$totalSteps] $firstTitle",
+                    stepCount = 1,
+                    elapsedSec = 0,
+                    isNewRun = true,
+                )
+                workflowStartedFgs = true
+
                 val res = WorkflowMacroRunner.runSequential(
                     sessionId = sessionId,
                     macro = macro,
@@ -2671,26 +2825,84 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             _workflowRunState.value = state
                         }
                     },
-                ) { _, _, renderedPrompt ->
-                    executeWorkflowStep(sessionId, renderedPrompt)
+                ) { stepIdx, step, renderedPrompt ->
+                    val stepTitle = step.title.ifBlank { "步骤 ${stepIdx + 1}" }
+                    val stepPrefix = "工作流 [${stepIdx + 1}/$totalSteps] $stepTitle"
+                    val elapsedSec = ((System.currentTimeMillis() - workflowStartMs) / 1000L).toInt().coerceAtLeast(0)
+                    AgentForegroundService.startOrUpdate(
+                        context = getApplication(),
+                        statusText = stepPrefix,
+                        stepCount = stepIdx + 1,
+                        elapsedSec = elapsedSec,
+                        isNewRun = false,
+                    )
+                    val (postStepSession, stepOutput) = executeWorkflowStep(
+                        currentSession = currentWorkflowSession,
+                        renderedPrompt = renderedPrompt,
+                        fgsStatusPrefix = stepPrefix,
+                        fgsStepNumber = stepIdx + 1,
+                        workflowStartMs = workflowStartMs,
+                    )
+                    currentWorkflowSession = postStepSession
+                    stepOutput
                 }
                 res.fold(
-                    onSuccess = {
+                    onSuccess = { outputs ->
                         if (workflowJob === myWorkflowJob) {
                             _workflowRunState.value = WorkflowRunState()
-                            toast.value = "工作流「$cleanTitle」已完成（${macro.steps.size} 步）"
+                            toast.value = "工作流「$cleanTitle」已完成（$totalSteps 步）"
+                            if (!appInForeground.get()) {
+                                val snippet = outputs.lastOrNull { it.isNotBlank() }
+                                    ?.trim()
+                                    ?.take(160)
+                                    .orEmpty()
+                                AgentForegroundService.notifyCompletion(
+                                    context = getApplication(),
+                                    title = "工作流已完成：$cleanTitle",
+                                    snippet = snippet.ifBlank { "共完成 $totalSteps 个步骤，点击返回查看结果" },
+                                )
+                            }
                         }
                     },
                     onFailure = { e ->
                         if (e is CancellationException) throw e
-                        toast.value = "工作流中断：${e.message ?: "步骤执行失败"}"
+                        if (workflowJob === myWorkflowJob) {
+                            val errText = e.message ?: "步骤执行失败"
+                            toast.value = "工作流中断：$errText"
+                            if (!appInForeground.get()) {
+                                AgentForegroundService.notifyCompletion(
+                                    context = getApplication(),
+                                    title = "工作流已中断：$cleanTitle",
+                                    snippet = errText.take(160),
+                                )
+                            }
+                        }
                     },
                 )
             } catch (e: CancellationException) {
                 throw e
             } finally {
+                if (runningSessionId != sessionId && !deletedSessions.contains(sessionId)) {
+                    val trailingNotices = drainPendingLocalNotices(sessionId)
+                    if (trailingNotices.isNotEmpty()) {
+                        val base = mergeMeta(currentWorkflowSession, latestSessionMeta(sessionId))
+                        val flushed = base.copy(
+                            messages = base.messages + trailingNotices,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                        bumpGen(flushed.id)
+                        if (_activeSession.value?.id == sessionId) {
+                            _activeSession.value = flushed
+                        }
+                        updateSessionsCache(flushed)
+                        saveSessionBg(flushed)
+                    }
+                }
                 if (workflowJob === myWorkflowJob) {
                     workflowJob = null
+                    if (workflowStartedFgs) {
+                        AgentForegroundService.stop(getApplication())
+                    }
                 }
             }
         }
@@ -2700,7 +2912,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             macroId = macro.id,
             macroName = macro.name,
             currentStepIndex = 0,
-            totalSteps = macro.steps.size,
+            totalSteps = totalSteps,
             stepTitle = macro.steps.first().title,
             isRunning = true,
             error = null,
@@ -2708,18 +2920,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         myWorkflowJob.start()
     }
 
-    private suspend fun executeWorkflowStep(sessionId: String, renderedPrompt: String): String {
+    private suspend fun executeWorkflowStep(
+        currentSession: ChatSession,
+        renderedPrompt: String,
+        fgsStatusPrefix: String,
+        fgsStepNumber: Int,
+        workflowStartMs: Long,
+    ): Pair<ChatSession, String> {
+        val sessionId = currentSession.id
         currentCoroutineContext().ensureActive()
         if (deletedSessions.contains(sessionId)) {
             throw CancellationException("会话已删除")
         }
-        val latestSession = _activeSession.value?.takeIf { it.id == sessionId }
-            ?: _sessions.value.firstOrNull { it.id == sessionId }
-            ?: throw IllegalStateException("目标会话已不存在")
         val cleanPrompt = renderedPrompt.trim()
         if (cleanPrompt.isEmpty()) {
             throw IllegalStateException("步骤提示词为空")
         }
+        val latestSession = mergeMeta(currentSession, latestSessionMeta(sessionId))
         val userMsg = Message(
             id = UUID.randomUUID().toString(),
             role = "user",
@@ -2740,42 +2957,51 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         updateSessionsCache(updated)
         saveSessionBg(updated)
 
-        val stepJob = startAgent(
+        val handle = startAgent(
             session = updated,
             expandMentionsForMsgId = if (cleanPrompt.contains('@')) userMsg.id else null,
+            manageFgs = false,
+            notifyCompletion = false,
+            fgsStatusPrefix = fgsStatusPrefix,
+            fgsStepOverride = fgsStepNumber,
+            fgsStartMsOverride = workflowStartMs,
         )
-        try {
-            stepJob.join()
+        val outcome = try {
+            handle.outcome.await()
         } catch (e: CancellationException) {
-            stepJob.cancel()
+            handle.job.cancel()
             throw e
         }
         currentCoroutineContext().ensureActive()
-        if (stepJob.isCancelled || deletedSessions.contains(sessionId)) {
+        if (outcome.wasCancelled || handle.job.isCancelled || deletedSessions.contains(sessionId)) {
             throw CancellationException("工作流已停止")
         }
-        val failure = _lastRunFailure.value?.takeIf { it.sessionId == sessionId }
-        if (failure != null) {
-            throw IllegalStateException(failure.reason.ifBlank { "步骤执行失败" })
+        if (!outcome.genClean) {
+            throw CancellationException("工作流会话已被外部重置")
         }
-        val afterSession = _activeSession.value?.takeIf { it.id == sessionId }
-            ?: _sessions.value.firstOrNull { it.id == sessionId }
-            ?: throw IllegalStateException("目标会话已不存在")
+        if (outcome.failedReason != null) {
+            throw IllegalStateException(outcome.failedReason.ifBlank { "步骤执行失败" })
+        }
+        val afterSession = outcome.finalSession
         val addedMessages = if (afterSession.messages.size > baseMessageCount) {
             afterSession.messages.subList(baseMessageCount, afterSession.messages.size)
         } else {
             emptyList()
         }
-        val lastNonToolAssistant = addedMessages.lastOrNull { it.role == "assistant" && it.toolCalls.isEmpty() }
+        val lastNonToolAssistant = addedMessages.lastOrNull {
+            it.role == "assistant" && it.model != "local" && it.toolCalls.isEmpty()
+        }
         val finalContent = if (lastNonToolAssistant != null) {
             lastNonToolAssistant.content.trim()
         } else {
-            addedMessages.lastOrNull { it.role == "assistant" && it.content.isNotBlank() }?.content?.trim().orEmpty()
+            addedMessages.lastOrNull {
+                it.role == "assistant" && it.model != "local" && it.content.isNotBlank()
+            }?.content?.trim().orEmpty()
         }
         if (finalContent.isEmpty() || finalContent == EMPTY_REPLY_FALLBACK) {
             throw IllegalStateException("模型未返回有效文本输出，已中止后续步骤")
         }
-        return finalContent
+        return afterSession to finalContent
     }
 
     fun stopWorkflowMacro() {
@@ -2784,8 +3010,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         workflowJob = null
         _workflowRunState.value = WorkflowRunState()
         wJob?.cancel()
-        if ((prevState.isRunning || wJob != null) && (runningJob != null || isRunning.value)) {
-            stop()
+        if (prevState.isRunning || wJob != null) {
+            if (runningJob != null || isRunning.value) {
+                stop()
+            } else {
+                AgentForegroundService.stop(getApplication())
+                engine.engineSessionAllows.clear()
+            }
         }
     }
 

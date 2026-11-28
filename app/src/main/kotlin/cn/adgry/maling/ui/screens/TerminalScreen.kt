@@ -114,6 +114,8 @@ private object TerminalSessionCache {
     val history = mutableStateListOf<String>()
     var initialized by mutableStateOf(false)
     var activeMode by mutableStateOf(ShellAccess.Mode.LOCAL_SANDBOX)
+    var fontSizeSp by mutableFloatStateOf(DEFAULT_FONT_SIZE_SP)
+    var fontPrefLoaded by mutableStateOf(false)
 }
 
 /** 将纯文本输出中的裸 LF 规范化为 CRLF，避免无 PTY ONLCR 时终端光标阶梯错位 */
@@ -137,19 +139,39 @@ fun TerminalScreen(vm: AppViewModel) {
     var showSnippetsMenu by remember { mutableStateOf(false) }
 
     val ctx = LocalContext.current
-    val termPrefs = remember(ctx) { ctx.getSharedPreferences(TERMINAL_PREFS_NAME, Context.MODE_PRIVATE) }
-    var fontSizeSp by remember(termPrefs) {
-        mutableFloatStateOf(
-            termPrefs.getFloat(PREF_FONT_SIZE_SP, DEFAULT_FONT_SIZE_SP)
-                .coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP),
-        )
+    val appCtx = remember(ctx) { ctx.applicationContext }
+    val scope = rememberCoroutineScope()
+    var fontSizeSp by remember { mutableFloatStateOf(TerminalSessionCache.fontSizeSp) }
+
+    LaunchedEffect(appCtx) {
+        if (!TerminalSessionCache.fontPrefLoaded) {
+            val saved = withContext(Dispatchers.IO) {
+                appCtx.getSharedPreferences(TERMINAL_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getFloat(PREF_FONT_SIZE_SP, DEFAULT_FONT_SIZE_SP)
+                    .coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
+            }
+            if (!TerminalSessionCache.fontPrefLoaded) {
+                TerminalSessionCache.fontSizeSp = saved
+                TerminalSessionCache.fontPrefLoaded = true
+                fontSizeSp = saved
+            }
+        } else {
+            fontSizeSp = TerminalSessionCache.fontSizeSp
+        }
     }
 
     fun adjustFontSize(delta: Float) {
         val next = (fontSizeSp + delta).coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
         if (next != fontSizeSp) {
             fontSizeSp = next
-            termPrefs.edit().putFloat(PREF_FONT_SIZE_SP, next).apply()
+            TerminalSessionCache.fontSizeSp = next
+            TerminalSessionCache.fontPrefLoaded = true
+            scope.launch(Dispatchers.IO) {
+                appCtx.getSharedPreferences(TERMINAL_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putFloat(PREF_FONT_SIZE_SP, next)
+                    .apply()
+            }
         }
     }
 
@@ -175,7 +197,6 @@ fun TerminalScreen(vm: AppViewModel) {
     var probing by remember { mutableStateOf(!TerminalSessionCache.initialized) }
     var activeMode by remember { mutableStateOf(TerminalSessionCache.activeMode) }
     var histIdx by remember { mutableIntStateOf(-1) }
-    val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
 
     fun modeLabelOf(mode: ShellAccess.Mode): String = when (mode) {
@@ -435,10 +456,10 @@ fun TerminalScreen(vm: AppViewModel) {
             }
 
             if (tab == 0) {
-                // Smart-scroll only when already near bottom so manual upward scrolling is never hijacked (#70 P2 #23).
-                LaunchedEffect(displayedFeed.size, onlyErrors) {
+                // Smart-scroll only when already near bottom so manual upward scrolling is never hijacked (#70 P2 #23, #192 P1 #8).
+                LaunchedEffect(displayedFeed.size, displayedFeed.lastOrNull(), onlyErrors) {
                     if (displayedFeed.isNotEmpty() && agentNearBottom) {
-                        agentListState.animateScrollToItem(displayedFeed.size - 1)
+                        agentListState.animateScrollToItem(displayedFeed.lastIndex)
                     }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth().background(Color(0xFF0A0E14))) {

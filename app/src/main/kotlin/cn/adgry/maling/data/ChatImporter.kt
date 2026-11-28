@@ -13,36 +13,58 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
-import java.io.ByteArrayOutputStream
+import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.InterruptedIOException
+import java.io.PushbackInputStream
+import java.io.Reader
+import java.io.StringReader
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.util.Locale
 import java.util.UUID
+import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
 import kotlin.math.abs
 
 /**
  * 多格式聊天记录导入引擎：
- * 1. ChatGPT 官方导出 `.zip`（嗅探 `conversations.json`）或独立 `conversations.json`（沿 `current_node` 回溯 `mapping` 树）
- * 2. Claude 官方导出 JSON（对象或数组中的 `chat_messages[]`，保留 `thinking` 与 `text` 块）
- * 3. RikkaHub 完整备份 `.zip`（解压 Room `.db` 读取 `ConversationEntity` + `message_node`）
+ * 1. ChatGPT 官方导出 `.zip`（嗅探 `conversations.json` 流式解析）或独立 `conversations.json`（沿 `current_node` 回溯 `mapping` 树）
+ * 2. Claude 官方导出 JSON（对象或数组中的 `chat_messages[]`，保留 `thinking` / `text` / `tool_use` / `tool_result` 块）
+ * 3. RikkaHub 完整备份 `.zip`（解压 Room `.db` 读取 `ConversationEntity` + `message_node`，并清理 `-wal/-shm/-journal`）
  * 4. Chatbox 导出 JSON（`sessions[].messages[]` / `contentParts`）
- * 5. MaLingAgent / 通用 Markdown 对话记录（`.md`，保留多行代码块与 `<details>` 思考过程）
+ * 5. MaLingAgent / 通用 Markdown 对话记录（`.md`，CommonMark 围栏保护、锁定说话人样式、支持 UTF-16/UTF-8/GB18030）
  * 6. 通用 JSON（`{messages:[...]}` 或顶层消息数组）
  */
 object ChatImporter {
 
     private const val MAX_DB_EXTRACT_BYTES = 200L * 1024L * 1024L
+    internal const val MAX_ZIP_ENTRIES = 5_000
+    internal const val MAX_TOTAL_ZIP_SCAN_BYTES = 256L * 1024L * 1024L
     internal const val MAX_JSON_ZIP_ENTRY_BYTES = 32L * 1024L * 1024L
     internal const val MAX_TEXT_IMPORT_BYTES = 32L * 1024L * 1024L
+    internal const val MAX_SINGLE_OBJECT_CHARS = 16 * 1024 * 1024
 
     data class ImportResult(val sessions: Int, val messages: Int, val detail: String)
 
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private class ImportLimitException(message: String) : IOException(message)
 
-    private val FENCE_OPEN_REGEX = Regex("^\\s*(`{3,}|~{3,}).*$")
+    private enum class SpeakerStyle { BOLD, HEADING }
+
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val GB18030_CHARSET: Charset = runCatching { Charset.forName("GB18030") }
+        .getOrDefault(Charsets.UTF_8)
+
+    private val BACKTICK_FENCE_OPEN_REGEX = Regex("^\\s*(`{3,})[^`]*$")
+    private val TILDE_FENCE_OPEN_REGEX = Regex("^\\s*(~{3,}).*$")
     private val H1_TITLE_REGEX = Regex("^\\s*#\\s+(.+?)\\s*$")
     private val HEADING_SPEAKER_REGEX = Regex("^\\s*#{2,3}\\s+(.+?)\\s*$")
     private val BOLD_SPEAKER_REGEX = Regex(
@@ -69,7 +91,7 @@ object ChatImporter {
         "llama", "kimi", "moonshot", "doubao", "minimax", "step-", "mistral", "grok",
     )
 
-    /** 统一入口：按文件头与内容自动嗅探格式 */
+    /** 统一入口：按文件头与内容自动嗅探格式（流式低内存解析大 JSON 数组，自动回退 UTF-16/GB18030） */
     fun import(context: Context, uri: Uri, repo: SessionRepo): ImportResult {
         val bytesHead = runCatching {
             context.contentResolver.openInputStream(uri)?.use { s ->
@@ -82,29 +104,52 @@ object ChatImporter {
                 }
                 buf.copyOf(off)
             }
-        }.getOrNull()
+        }.getOrNull() ?: return ImportResult(0, 0, "无法读取文件")
 
-        // zip 魔数 PK\x03\x04
-        if (bytesHead != null && bytesHead.size >= 4 &&
-            bytesHead[0] == 'P'.code.toByte() && bytesHead[1] == 'K'.code.toByte()
-        ) {
+        if (isZipMagic(bytesHead)) {
             return importZipUri(context, uri, repo)
         }
 
-        val stream = runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
-            ?: return ImportResult(0, 0, "无法读取文件")
-        val rawBytes = stream.use { readBoundedBytes(it, MAX_TEXT_IMPORT_BYTES) }
-            ?: return ImportResult(0, 0, "导入文件超过 32 MB 大小限制")
-        val text = String(rawBytes, Charsets.UTF_8)
+        // 先按 BOM（UTF-16LE/BE/UTF-8）或严格 UTF-8 流式导入；遇到 GBK/GB18030 非法 UTF-8 字节时自动重开流回退 GB18030
+        val bomCharset = detectBomCharset(bytesHead)
+        val firstAttempt = runTextStreamImport(
+            openStream = { context.contentResolver.openInputStream(uri) },
+            charset = bomCharset ?: Charsets.UTF_8,
+            strictDecode = bomCharset == null,
+            bomSkipBytes = bomLength(bytesHead),
+            repo = repo,
+        )
+        if (firstAttempt != null) return firstAttempt
+
+        return runTextStreamImport(
+            openStream = { context.contentResolver.openInputStream(uri) },
+            charset = GB18030_CHARSET,
+            strictDecode = false,
+            bomSkipBytes = 0,
+            repo = repo,
+        ) ?: ImportResult(0, 0, "无法读取文件")
+    }
+
+    /** 纯 JVM 可测试字节入口：支持 ZIP / UTF-16LE / UTF-16BE / UTF-8 / GB18030 自动探测 */
+    internal fun importBytes(bytes: ByteArray, repo: SessionRepo): ImportResult {
+        if (bytes.isEmpty()) return ImportResult(0, 0, "文件内容为空")
+        if (isZipMagic(bytes)) {
+            return importZipStream(ByteArrayInputStream(bytes), repo)
+        }
+        val text = decodeTextBytes(bytes)
         return importText(text, repo)
     }
 
-    /** 统一文本入口（JSON 优先，非 JSON 自动回退 Markdown 对话记录解析） */
+    /** 统一文本入口（JSON 优先，顶层数组逐项流式解析，非 JSON 自动回退 Markdown 对话记录解析） */
     internal fun importText(text: String, repo: SessionRepo): ImportResult {
         val cleaned = stripUtf8Bom(text)
         val trimmed = cleaned.trim()
         if (trimmed.isEmpty()) return ImportResult(0, 0, "文件内容为空")
-        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        if (trimmed.startsWith("[")) {
+            val streamed = tryImportJsonArrayReader(StringReader(trimmed), repo)
+            if (streamed != null) return streamed
+        }
+        if (trimmed.startsWith("{")) {
             val parsed = runCatching { json.parseToJsonElement(trimmed) }.getOrNull()
             if (parsed != null) {
                 return importParsedJson(parsed, repo)
@@ -113,12 +158,76 @@ object ChatImporter {
         return importMarkdownText(cleaned, repo)
     }
 
-    /** 保持既有签名兼容：严格解析 JSON 文本（支持 Chatbox / ChatGPT / Claude / 通用 JSON） */
+    /** 保持既有签名兼容：严格解析 JSON 文本（顶层数组流式解析，支持 Chatbox / ChatGPT / Claude / 通用 JSON） */
     internal fun importJsonText(text: String, repo: SessionRepo): ImportResult {
         val cleaned = stripUtf8Bom(text)
+        val trimmed = cleaned.trim()
+        if (trimmed.startsWith("[")) {
+            return tryImportJsonArrayReader(StringReader(trimmed), repo)
+                ?: ImportResult(0, 0, "JSON 解析失败")
+        }
         val root = runCatching { json.parseToJsonElement(cleaned) }.getOrNull()
             ?: return ImportResult(0, 0, "JSON 解析失败")
         return importParsedJson(root, repo)
+    }
+
+    private fun runTextStreamImport(
+        openStream: () -> InputStream?,
+        charset: Charset,
+        strictDecode: Boolean,
+        bomSkipBytes: Int,
+        repo: SessionRepo,
+    ): ImportResult? {
+        val rawStream = runCatching { openStream() }.getOrNull()
+            ?: return ImportResult(0, 0, "无法读取文件")
+        return try {
+            rawStream.use { stream ->
+                val bounded = CountingBoundedInputStream(
+                    delegate = stream,
+                    maxEntryBytes = MAX_TEXT_IMPORT_BYTES,
+                    maxTotalBytes = MAX_TEXT_IMPORT_BYTES,
+                    totalCounter = LongArray(1),
+                    entryLimitMessage = "导入文件超过 32 MB 大小限制",
+                    totalLimitMessage = "导入文件超过 32 MB 大小限制",
+                    closeDelegate = true,
+                )
+                skipExactBytes(bounded, bomSkipBytes)
+                val decoder = charset.newDecoder().apply {
+                    if (strictDecode) {
+                        onMalformedInput(CodingErrorAction.REPORT)
+                        onUnmappableCharacter(CodingErrorAction.REPORT)
+                    } else {
+                        onMalformedInput(CodingErrorAction.REPLACE)
+                        onUnmappableCharacter(CodingErrorAction.REPLACE)
+                    }
+                }
+                val reader = BufferedReader(InputStreamReader(bounded, decoder), 16 * 1024)
+                importFromReader(reader, repo)
+            }
+        } catch (_: CharacterCodingException) {
+            // 仅在严格 UTF-8 探测阶段返回 null，交由调用方回退 GB18030
+            if (strictDecode) null else ImportResult(0, 0, "文件编码不受支持")
+        } catch (e: ImportLimitException) {
+            ImportResult(0, 0, e.message ?: "导入文件超过大小限制")
+        } catch (_: InterruptedIOException) {
+            ImportResult(0, 0, "导入已取消")
+        } catch (e: IOException) {
+            ImportResult(0, 0, "读取文件失败：${e.message ?: "IO 错误"}")
+        }
+    }
+
+    /** 流式分发：顶层 `[` 数组逐条解析避免 32MB DOM OOM；其他内容读入后按 JSON/Markdown 解析 */
+    private fun importFromReader(reader: BufferedReader, repo: SessionRepo): ImportResult {
+        val firstChar = peekFirstNonWhitespaceChar(reader)
+            ?: return ImportResult(0, 0, "文件内容为空")
+        if (firstChar == '[') {
+            val streamed = tryImportJsonArrayReader(reader, repo)
+            if (streamed != null) return streamed
+            return ImportResult(0, 0, "JSON 解析失败")
+        }
+        val text = readBoundedChars(reader, MAX_SINGLE_OBJECT_CHARS)
+            ?: return ImportResult(0, 0, "单个会话或文本文件超过 16 MB 大小限制")
+        return importText(text, repo)
     }
 
     private fun importParsedJson(root: JsonElement, repo: SessionRepo): ImportResult {
@@ -134,7 +243,7 @@ object ChatImporter {
         return importGenericElement(root, repo)
     }
 
-    // ===== 1. ZIP 嗅探：ChatGPT conversations.json 优先，回退 RikkaHub .db =====
+    // ===== 1. ZIP 嗅探：防炸弹有界扫描 + 流式解析 conversations.json + RikkaHub .db =====
 
     private fun importZipUri(context: Context, uri: Uri, repo: SessionRepo): ImportResult {
         val stream = runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
@@ -154,86 +263,429 @@ object ChatImporter {
         repo: SessionRepo,
         dbExtractDir: File? = null,
         maxJsonEntryBytes: Long = MAX_JSON_ZIP_ENTRY_BYTES,
+        maxZipEntries: Int = MAX_ZIP_ENTRIES,
+        maxTotalScanBytes: Long = MAX_TOTAL_ZIP_SCAN_BYTES,
         readDb: ((File) -> ImportResult)? = null,
     ): ImportResult {
-        val dbFile = dbExtractDir?.let { File(it, "import_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.db") }
-        var foundConversationsJson: String? = null
+        val dbFile = dbExtractDir?.let {
+            File(it, "import_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.db")
+        }
+        val totalScanned = LongArray(1)
+        var entryCount = 0
+        var jsonImportResult: ImportResult? = null
         var foundDb = false
-        var jsonSizeExceeded = false
-        var dbSizeExceeded = false
+        var errorResult: ImportResult? = null
 
-        runCatching {
+        try {
             ZipInputStream(input).use { zis ->
-                var entry = zis.nextEntry
                 val buf = ByteArray(16 * 1024)
-                while (entry != null) {
-                    try {
-                        val rawName = entry.name
-                        if (!entry.isDirectory && isSafeZipEntryPath(rawName)) {
-                            val normalized = rawName.replace('\\', '/').trimStart('/')
-                            val leafName = normalized.substringAfterLast('/')
-                            when {
-                                leafName.equals("conversations.json", ignoreCase = true) && foundConversationsJson == null -> {
-                                    val bytes = readBoundedBytes(zis, maxJsonEntryBytes)
-                                    if (bytes == null) {
-                                        jsonSizeExceeded = true
-                                    } else {
-                                        foundConversationsJson = String(bytes, Charsets.UTF_8)
+                while (true) {
+                    if (Thread.currentThread().isInterrupted) {
+                        errorResult = ImportResult(0, 0, "导入已取消")
+                        break
+                    }
+                    val entry = zis.nextEntry ?: break
+                    entryCount++
+                    if (entryCount > maxZipEntries) {
+                        errorResult = ImportResult(0, 0, "压缩包条目数量超过安全限制（最多 $maxZipEntries 个）")
+                        break
+                    }
+
+                    val rawName = entry.name
+                    if (entry.isDirectory) {
+                        zis.closeEntry()
+                        continue
+                    }
+
+                    val safePath = isSafeZipEntryPath(rawName)
+                    val normalized = rawName.replace('\\', '/').trimStart('/')
+                    val leafName = normalized.substringAfterLast('/')
+
+                    when {
+                        safePath && leafName.equals("conversations.json", ignoreCase = true) && jsonImportResult == null -> {
+                            val bounded = CountingBoundedInputStream(
+                                delegate = zis,
+                                maxEntryBytes = maxJsonEntryBytes,
+                                maxTotalBytes = maxTotalScanBytes,
+                                totalCounter = totalScanned,
+                                entryLimitMessage = "conversations.json 超过大小限制",
+                                totalLimitMessage = "压缩包解压总大小超过安全限制",
+                                closeDelegate = false,
+                            )
+                            jsonImportResult = importJsonEntryStream(bounded, repo)
+                            // 找到并流式解析完 conversations.json 后无需继续解压后续无关条目
+                            break
+                        }
+                        safePath && (normalized.endsWith(".db", true) || normalized.endsWith(".sqlite", true)) &&
+                            !foundDb && dbFile != null -> {
+                            var entryBytes = 0L
+                            var aborted = false
+                            dbFile.outputStream().buffered().use { out ->
+                                while (true) {
+                                    if (Thread.currentThread().isInterrupted) {
+                                        errorResult = ImportResult(0, 0, "导入已取消")
+                                        aborted = true
+                                        break
                                     }
-                                }
-                                (normalized.endsWith(".db", true) || normalized.endsWith(".sqlite", true)) &&
-                                    !foundDb && foundConversationsJson == null && dbFile != null -> {
-                                    var written = 0L
-                                    dbFile.outputStream().buffered().use { out ->
-                                        while (true) {
-                                            val n = zis.read(buf)
-                                            if (n < 0) break
-                                            written += n
-                                            if (written > MAX_DB_EXTRACT_BYTES) {
-                                                dbSizeExceeded = true
-                                                break
-                                            }
-                                            out.write(buf, 0, n)
-                                        }
+                                    val n = zis.read(buf)
+                                    if (n < 0) break
+                                    entryBytes += n.toLong()
+                                    totalScanned[0] += n.toLong()
+                                    if (entryBytes > MAX_DB_EXTRACT_BYTES) {
+                                        errorResult = ImportResult(0, 0, "备份数据库超过大小限制")
+                                        aborted = true
+                                        break
                                     }
-                                    if (dbSizeExceeded) {
-                                        dbFile.delete()
-                                    } else {
-                                        foundDb = true
+                                    if (totalScanned[0] > maxTotalScanBytes) {
+                                        errorResult = ImportResult(0, 0, "压缩包解压总大小超过安全限制")
+                                        aborted = true
+                                        break
                                     }
+                                    out.write(buf, 0, n)
                                 }
                             }
+                            if (aborted) {
+                                deleteTempDbFiles(dbFile)
+                                break
+                            }
+                            foundDb = true
+                            zis.closeEntry()
                         }
-                    } finally {
-                        runCatching { zis.closeEntry() }
+                        else -> {
+                            // 显式排空跳过条目并计入总解压字节数 + 检查线程中断，超限时直接中止而不调用 closeEntry()
+                            var overflowed = false
+                            while (true) {
+                                if (Thread.currentThread().isInterrupted) {
+                                    errorResult = ImportResult(0, 0, "导入已取消")
+                                    overflowed = true
+                                    break
+                                }
+                                val n = zis.read(buf)
+                                if (n < 0) break
+                                totalScanned[0] += n.toLong()
+                                if (totalScanned[0] > maxTotalScanBytes) {
+                                    errorResult = ImportResult(0, 0, "压缩包解压总大小超过安全限制")
+                                    overflowed = true
+                                    break
+                                }
+                            }
+                            if (overflowed) break
+                            zis.closeEntry()
+                        }
                     }
-                    if (foundConversationsJson != null || jsonSizeExceeded || dbSizeExceeded) break
-                    entry = zis.nextEntry
                 }
             }
+        } catch (e: ImportLimitException) {
+            deleteTempDbFiles(dbFile)
+            return ImportResult(0, 0, e.message ?: "压缩包超过安全大小限制")
+        } catch (_: InterruptedIOException) {
+            deleteTempDbFiles(dbFile)
+            return ImportResult(0, 0, "导入已取消")
+        } catch (e: ZipException) {
+            deleteTempDbFiles(dbFile)
+            return ImportResult(0, 0, "压缩包已损坏或格式无效：${e.message ?: "ZipException"}")
+        } catch (e: IOException) {
+            deleteTempDbFiles(dbFile)
+            return ImportResult(0, 0, "读取压缩包失败：${e.message ?: "IO 错误"}")
         }
 
-        if (foundConversationsJson != null) {
-            dbFile?.delete()
-            return importJsonText(foundConversationsJson!!, repo)
+        if (errorResult != null) {
+            deleteTempDbFiles(dbFile)
+            return errorResult!!
         }
-        if (jsonSizeExceeded) {
-            dbFile?.delete()
-            return ImportResult(0, 0, "conversations.json 超过大小限制")
-        }
-        if (dbSizeExceeded) {
-            dbFile?.delete()
-            return ImportResult(0, 0, "备份数据库超过大小限制")
+        if (jsonImportResult != null) {
+            deleteTempDbFiles(dbFile)
+            return jsonImportResult!!
         }
         if (foundDb && dbFile != null && dbFile.exists() && readDb != null) {
             return try {
                 readDb(dbFile)
             } finally {
-                dbFile.delete()
+                deleteTempDbFiles(dbFile)
             }
         }
-        dbFile?.delete()
+        deleteTempDbFiles(dbFile)
         return ImportResult(0, 0, "zip 中未找到可导入的数据（需 RikkaHub .db 或 ChatGPT conversations.json）")
+    }
+
+    /** 流式解析 ZIP 内的 conversations.json（支持 UTF-16/UTF-8 BOM，大数组逐会话解析零整文件 DOM） */
+    private fun importJsonEntryStream(bounded: InputStream, repo: SessionRepo): ImportResult {
+        val pb = PushbackInputStream(bounded, 4)
+        val head = ByteArray(4)
+        var headLen = 0
+        while (headLen < 4) {
+            val n = pb.read(head, headLen, 4 - headLen)
+            if (n <= 0) break
+            headLen += n
+        }
+        if (headLen == 0) return ImportResult(0, 0, "文件内容为空")
+        val actualHead = head.copyOf(headLen)
+        val bomCharset = detectBomCharset(actualHead)
+        val skip = bomLength(actualHead)
+        if (headLen > skip) {
+            pb.unread(actualHead, skip, headLen - skip)
+        }
+        val charset = bomCharset ?: Charsets.UTF_8
+        val reader = BufferedReader(InputStreamReader(pb, charset), 16 * 1024)
+        val firstChar = peekFirstNonWhitespaceChar(reader)
+            ?: return ImportResult(0, 0, "文件内容为空")
+        if (firstChar == '[') {
+            return tryImportJsonArrayReader(reader, repo)
+                ?: ImportResult(0, 0, "JSON 解析失败")
+        }
+        val text = readBoundedChars(reader, MAX_SINGLE_OBJECT_CHARS)
+            ?: return ImportResult(0, 0, "conversations.json 超过大小限制")
+        return importJsonText(text, repo)
+    }
+
+    /**
+     * 低内存流式解析顶层 JSON 数组（ChatGPT `conversations.json` / Claude 导出数组 / 通用消息数组）。
+     * 每次仅解析单个元素，避免 32 MB 文件在内存构造 250 MB 完整 DOM AST。
+     */
+    private fun tryImportJsonArrayReader(reader: Reader, repo: SessionRepo): ImportResult? {
+        var chatGptSessions = 0
+        var chatGptMsgs = 0
+        var claudeSessions = 0
+        var claudeMsgs = 0
+        val genericMessages = mutableListOf<Message>()
+        var sawAnyElement = false
+
+        val ok = try {
+            streamJsonArrayElements(reader, MAX_SINGLE_OBJECT_CHARS) { rawEl ->
+                sawAnyElement = true
+                val el = json.parseToJsonElement(rawEl)
+                val obj = el as? JsonObject ?: return@streamJsonArrayElements
+                when {
+                    obj["mapping"] is JsonObject -> {
+                        val added = importSingleChatGptConversation(obj, repo)
+                        if (added > 0) {
+                            chatGptSessions++
+                            chatGptMsgs += added
+                        }
+                    }
+                    obj["chat_messages"] is JsonArray -> {
+                        val added = importSingleClaudeConversation(obj, repo)
+                        if (added > 0) {
+                            claudeSessions++
+                            claudeMsgs += added
+                        }
+                    }
+                    else -> {
+                        parseGenericMessageObject(obj)?.let { genericMessages.add(it) }
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+
+        if (!ok) return null
+
+        if (chatGptSessions > 0 && claudeSessions == 0) {
+            return ImportResult(chatGptSessions, chatGptMsgs, "ChatGPT：$chatGptSessions 个会话 / $chatGptMsgs 条消息")
+        }
+        if (claudeSessions > 0 && chatGptSessions == 0) {
+            return ImportResult(claudeSessions, claudeMsgs, "Claude：$claudeSessions 个会话 / $claudeMsgs 条消息")
+        }
+        if (chatGptSessions > 0 && claudeSessions > 0) {
+            val totalS = chatGptSessions + claudeSessions
+            val totalM = chatGptMsgs + claudeMsgs
+            return ImportResult(totalS, totalM, "多格式 JSON：$totalS 个会话 / $totalM 条消息")
+        }
+        if (genericMessages.isNotEmpty()) {
+            val title = genericMessages.firstOrNull()?.content?.take(20)?.ifBlank { "导入会话" } ?: "导入会话"
+            val now = System.currentTimeMillis()
+            repo.save(
+                ChatSession(
+                    id = "imp_${UUID.randomUUID().toString().take(12)}",
+                    title = title,
+                    messages = genericMessages,
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            )
+            return ImportResult(1, genericMessages.size, "通用 JSON：1 个会话 / ${genericMessages.size} 条消息")
+        }
+        if (!sawAnyElement) return ImportResult(0, 0, "没有可导入的消息")
+        return ImportResult(0, 0, "没有可导入的消息")
+    }
+
+    /** 流式切分顶层 JSON 数组的每个元素文本，不构造整数组 AST */
+    internal fun streamJsonArrayElements(
+        reader: Reader,
+        maxElementChars: Int = MAX_SINGLE_OBJECT_CHARS,
+        onElement: (String) -> Unit,
+    ): Boolean {
+        val first = readNextNonWhitespace(reader)
+        if (first != '['.code) return false
+
+        while (true) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedIOException("导入已取消")
+            val ch = readNextNonWhitespace(reader)
+            if (ch == -1) return false
+            if (ch == ']'.code) return true
+
+            val sb = StringBuilder(2048)
+            var trailingDelimiter = -1
+
+            when (ch) {
+                '{'.code, '['.code -> {
+                    var depth = 1
+                    var inString = false
+                    var escaped = false
+                    sb.append(ch.toChar())
+                    while (depth > 0) {
+                        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("导入已取消")
+                        val c = reader.read()
+                        if (c == -1) return false
+                        sb.append(c.toChar())
+                        if (sb.length > maxElementChars) {
+                            throw ImportLimitException("单条会话 JSON 超过安全大小限制")
+                        }
+                        if (inString) {
+                            if (escaped) {
+                                escaped = false
+                            } else if (c == '\\'.code) {
+                                escaped = true
+                            } else if (c == '"'.code) {
+                                inString = false
+                            }
+                        } else {
+                            when (c) {
+                                '"'.code -> inString = true
+                                '{'.code, '['.code -> depth++
+                                '}'.code, ']'.code -> depth--
+                            }
+                        }
+                    }
+                }
+                '"'.code -> {
+                    var escaped = false
+                    sb.append('"')
+                    while (true) {
+                        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("导入已取消")
+                        val c = reader.read()
+                        if (c == -1) return false
+                        sb.append(c.toChar())
+                        if (sb.length > maxElementChars) {
+                            throw ImportLimitException("单条 JSON 字符串超过安全大小限制")
+                        }
+                        if (escaped) {
+                            escaped = false
+                        } else if (c == '\\'.code) {
+                            escaped = true
+                        } else if (c == '"'.code) {
+                            break
+                        }
+                    }
+                }
+                else -> {
+                    sb.append(ch.toChar())
+                    while (true) {
+                        val c = reader.read()
+                        if (c == -1) return false
+                        if (c == ','.code || c == ']'.code) {
+                            trailingDelimiter = c
+                            break
+                        }
+                        if (isJsonWhitespace(c)) break
+                        sb.append(c.toChar())
+                        if (sb.length > maxElementChars) {
+                            throw ImportLimitException("单条 JSON 元素超过安全大小限制")
+                        }
+                    }
+                }
+            }
+
+            onElement(sb.toString())
+
+            val delim = if (trailingDelimiter != -1) trailingDelimiter else readNextNonWhitespace(reader)
+            when (delim) {
+                ','.code -> continue
+                ']'.code -> return true
+                else -> return false
+            }
+        }
+    }
+
+    private fun readNextNonWhitespace(reader: Reader): Int {
+        while (true) {
+            val c = reader.read()
+            if (c == -1 || !isJsonWhitespace(c)) return c
+        }
+    }
+
+    private fun peekFirstNonWhitespaceChar(reader: BufferedReader): Char? {
+        while (true) {
+            reader.mark(1)
+            val c = reader.read()
+            if (c == -1) return null
+            if (!isJsonWhitespace(c)) {
+                reader.reset()
+                return c.toChar()
+            }
+        }
+    }
+
+    private fun readBoundedChars(reader: Reader, maxChars: Int): String? {
+        val sb = StringBuilder(4096)
+        val buf = CharArray(8192)
+        while (true) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedIOException("导入已取消")
+            val n = reader.read(buf)
+            if (n < 0) break
+            if (sb.length + n > maxChars) return null
+            sb.append(buf, 0, n)
+        }
+        return sb.toString()
+    }
+
+    private fun isJsonWhitespace(c: Int): Boolean =
+        c == ' '.code || c == '\t'.code || c == '\r'.code || c == '\n'.code || c == 0xFEFF
+
+    private class CountingBoundedInputStream(
+        private val delegate: InputStream,
+        private val maxEntryBytes: Long,
+        private val maxTotalBytes: Long,
+        private val totalCounter: LongArray,
+        private val entryLimitMessage: String,
+        private val totalLimitMessage: String,
+        private val closeDelegate: Boolean,
+    ) : InputStream() {
+        private var entryBytes = 0L
+
+        override fun read(): Int {
+            checkInterrupted()
+            val b = delegate.read()
+            if (b >= 0) account(1L)
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            checkInterrupted()
+            val n = delegate.read(b, off, len)
+            if (n > 0) account(n.toLong())
+            return n
+        }
+
+        override fun close() {
+            if (closeDelegate) delegate.close()
+        }
+
+        private fun checkInterrupted() {
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("导入已取消")
+            }
+        }
+
+        private fun account(delta: Long) {
+            entryBytes += delta
+            totalCounter[0] += delta
+            if (entryBytes > maxEntryBytes) throw ImportLimitException(entryLimitMessage)
+            if (totalCounter[0] > maxTotalBytes) throw ImportLimitException(totalLimitMessage)
+        }
     }
 
     internal fun isSafeZipEntryPath(rawName: String): Boolean {
@@ -244,19 +696,66 @@ object ChatImporter {
         return segments.none { it == ".." }
     }
 
-    private fun readBoundedBytes(input: InputStream, maxBytes: Long): ByteArray? {
-        if (maxBytes <= 0L) return null
-        val out = ByteArrayOutputStream(minOf(maxBytes, 16_384L).toInt().coerceAtLeast(256))
-        val buf = ByteArray(16 * 1024)
-        var total = 0L
-        while (true) {
-            val n = input.read(buf)
+    private fun deleteTempDbFiles(dbFile: File?) {
+        if (dbFile == null) return
+        runCatching { dbFile.delete() }
+        runCatching { File("${dbFile.path}-wal").delete() }
+        runCatching { File("${dbFile.path}-shm").delete() }
+        runCatching { File("${dbFile.path}-journal").delete() }
+    }
+
+    private fun isZipMagic(bytes: ByteArray): Boolean =
+        bytes.size >= 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
+
+    private fun detectBomCharset(bytes: ByteArray): Charset? = when {
+        bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() -> Charsets.UTF_8
+        bytes.size >= 2 &&
+            bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+        bytes.size >= 2 &&
+            bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+        else -> null
+    }
+
+    private fun bomLength(bytes: ByteArray): Int = when {
+        bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() -> 3
+        bytes.size >= 2 &&
+            ((bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) ||
+                (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte())) -> 2
+        else -> 0
+    }
+
+    private fun skipExactBytes(input: InputStream, count: Int) {
+        var remaining = count
+        while (remaining > 0) {
+            val n = input.read()
             if (n < 0) break
-            total += n.toLong()
-            if (total > maxBytes) return null
-            out.write(buf, 0, n)
+            remaining--
         }
-        return out.toByteArray()
+    }
+
+    /** 字节解码：优先 UTF-16LE/BE/UTF-8 BOM，随后严格 UTF-8，非法 UTF-8 回退 GB18030 */
+    internal fun decodeTextBytes(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val bomCharset = detectBomCharset(bytes)
+        val offset = bomLength(bytes)
+        val length = bytes.size - offset
+        if (length <= 0) return ""
+        if (bomCharset != null) {
+            return String(bytes, offset, length, bomCharset)
+        }
+        return try {
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(ByteBuffer.wrap(bytes, offset, length)).toString()
+        } catch (_: CharacterCodingException) {
+            val fallback = GB18030_CHARSET.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE)
+            fallback.decode(ByteBuffer.wrap(bytes, offset, length)).toString()
+        }
     }
 
     // ===== 2. RikkaHub Room SQLite 数据库 =====
@@ -389,106 +888,115 @@ object ChatImporter {
         var totalMsgs = 0
 
         for (conv in convs) {
-            val mapping = conv["mapping"] as? JsonObject ?: continue
-            val chain = resolveChatGptNodeChain(mapping, conv["current_node"].safeStringOrNull())
-            val messages = mutableListOf<Message>()
-            var pendingThinking: String? = null
-            var detectedModel: String? = conv["default_model_slug"].safeStringOrNull()?.takeIf { it.isNotBlank() }
-
-            for (node in chain) {
-                val msgObj = node["message"] as? JsonObject ?: continue
-                val metadata = msgObj["metadata"] as? JsonObject
-                if (metadata?.get("is_visually_hidden_from_conversation").safeBooleanOrNull() == true) {
-                    continue
-                }
-                val authorRole = (msgObj["author"] as? JsonObject)?.get("role").safeStringOrNull()
-                    ?.lowercase(Locale.ROOT) ?: continue
-                if (authorRole != "user" && authorRole != "assistant") continue
-
-                val msgModel = metadata?.get("model_slug").safeStringOrNull()?.takeIf { it.isNotBlank() }
-                if (msgModel != null && detectedModel == null) detectedModel = msgModel
-
-                val contentObj = msgObj["content"] as? JsonObject ?: continue
-                val contentType = contentObj["content_type"].safeStringOrNull().orEmpty().lowercase(Locale.ROOT)
-                val tsMs = parseTimestampMs(msgObj["create_time"]) ?: 0L
-
-                if (authorRole == "assistant" && (contentType == "thoughts" || contentType == "reasoning_recap")) {
-                    val thoughtText = extractChatGptThoughts(contentObj)
-                    if (thoughtText.isNotBlank()) {
-                        pendingThinking = if (pendingThinking.isNullOrBlank()) {
-                            thoughtText
-                        } else {
-                            "$pendingThinking\n\n$thoughtText"
-                        }
-                    }
-                    continue
-                }
-
-                val body = extractChatGptContentText(contentObj, contentType)
-                if (body.isBlank()) continue
-
-                val attachedThinking = if (authorRole == "assistant") {
-                    val t = pendingThinking
-                    pendingThinking = null
-                    t
-                } else {
-                    pendingThinking = null
-                    null
-                }
-
-                messages.add(
-                    Message(
-                        id = "im_${UUID.randomUUID().toString().take(12)}",
-                        role = authorRole,
-                        content = body,
-                        thinking = attachedThinking,
-                        model = if (authorRole == "assistant") msgModel else null,
-                        timestamp = tsMs,
-                    ),
-                )
+            val added = importSingleChatGptConversation(conv, repo)
+            if (added > 0) {
+                sessionCount++
+                totalMsgs += added
             }
-
-            // 若会话末尾仅有独立思考节点无后续正文，保留为助手思考消息
-            if (!pendingThinking.isNullOrBlank()) {
-                messages.add(
-                    Message(
-                        id = "im_${UUID.randomUUID().toString().take(12)}",
-                        role = "assistant",
-                        content = "",
-                        thinking = pendingThinking,
-                        model = detectedModel,
-                    ),
-                )
-            }
-
-            if (messages.isEmpty()) continue
-            val now = System.currentTimeMillis()
-            val createdAt = parseTimestampMs(conv["create_time"])
-                ?: messages.firstOrNull { it.timestamp > 0L }?.timestamp
-                ?: now
-            val updatedAt = parseTimestampMs(conv["update_time"])
-                ?: messages.lastOrNull { it.timestamp > 0L }?.timestamp
-                ?: createdAt
-            val title = conv["title"].safeStringOrNull()?.takeIf { it.isNotBlank() }
-                ?: messages.firstOrNull { it.role == "user" }?.content?.take(24)?.ifBlank { null }
-                ?: "ChatGPT 导入会话"
-
-            repo.save(
-                ChatSession(
-                    id = "imp_${UUID.randomUUID().toString().take(12)}",
-                    title = title,
-                    messages = messages,
-                    modelId = detectedModel,
-                    createdAt = createdAt,
-                    updatedAt = updatedAt,
-                ),
-            )
-            sessionCount++
-            totalMsgs += messages.size
         }
 
         if (sessionCount == 0) return ImportResult(0, 0, "ChatGPT 文件中没有可导入的对话消息")
         return ImportResult(sessionCount, totalMsgs, "ChatGPT：$sessionCount 个会话 / $totalMsgs 条消息")
+    }
+
+    private fun importSingleChatGptConversation(conv: JsonObject, repo: SessionRepo): Int {
+        val mapping = conv["mapping"] as? JsonObject ?: return 0
+        val chain = resolveChatGptNodeChain(mapping, conv["current_node"].safeStringOrNull())
+        val messages = mutableListOf<Message>()
+        var pendingThinking: String? = null
+        var detectedModel: String? = conv["default_model_slug"].safeStringOrNull()?.takeIf { it.isNotBlank() }
+
+        for (node in chain) {
+            val msgObj = node["message"] as? JsonObject ?: continue
+            val metadata = msgObj["metadata"] as? JsonObject
+            if (metadata?.get("is_visually_hidden_from_conversation").safeBooleanOrNull() == true) {
+                continue
+            }
+            val authorRole = (msgObj["author"] as? JsonObject)?.get("role").safeStringOrNull()
+                ?.lowercase(Locale.ROOT) ?: continue
+            if (authorRole != "user" && authorRole != "assistant") continue
+
+            val msgModel = metadata?.get("model_slug").safeStringOrNull()?.takeIf { it.isNotBlank() }
+            if (msgModel != null && detectedModel == null) detectedModel = msgModel
+
+            val contentObj = msgObj["content"] as? JsonObject ?: continue
+            val contentType = contentObj["content_type"].safeStringOrNull().orEmpty().lowercase(Locale.ROOT)
+            val tsMs = parseTimestampMs(msgObj["create_time"]) ?: 0L
+
+            if (authorRole == "assistant" && (contentType == "thoughts" || contentType == "reasoning_recap")) {
+                val thoughtText = extractChatGptThoughts(contentObj)
+                if (thoughtText.isNotBlank()) {
+                    pendingThinking = if (pendingThinking.isNullOrBlank()) {
+                        thoughtText
+                    } else {
+                        "$pendingThinking\n\n$thoughtText"
+                    }
+                }
+                continue
+            }
+
+            var body = extractChatGptContentText(contentObj, contentType)
+            if (body.isBlank()) {
+                body = extractChatGptAttachmentPlaceholders(metadata)
+            }
+            if (body.isBlank()) continue
+
+            val attachedThinking = if (authorRole == "assistant") {
+                val t = pendingThinking
+                pendingThinking = null
+                t
+            } else {
+                pendingThinking = null
+                null
+            }
+
+            messages.add(
+                Message(
+                    id = "im_${UUID.randomUUID().toString().take(12)}",
+                    role = authorRole,
+                    content = body,
+                    thinking = attachedThinking,
+                    model = if (authorRole == "assistant") msgModel else null,
+                    timestamp = tsMs,
+                ),
+            )
+        }
+
+        if (!pendingThinking.isNullOrBlank()) {
+            messages.add(
+                Message(
+                    id = "im_${UUID.randomUUID().toString().take(12)}",
+                    role = "assistant",
+                    content = "",
+                    thinking = pendingThinking,
+                    model = detectedModel,
+                ),
+            )
+        }
+
+        if (messages.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        val createdAt = parseTimestampMs(conv["create_time"])
+            ?: messages.firstOrNull { it.timestamp > 0L }?.timestamp
+            ?: now
+        val updatedAt = parseTimestampMs(conv["update_time"])
+            ?: messages.lastOrNull { it.timestamp > 0L }?.timestamp
+            ?: createdAt
+        val title = conv["title"].safeStringOrNull()?.takeIf { it.isNotBlank() }
+            ?: messages.firstOrNull { it.role == "user" }?.content?.take(24)?.ifBlank { null }
+            ?: "ChatGPT 导入会话"
+
+        repo.save(
+            ChatSession(
+                id = "imp_${UUID.randomUUID().toString().take(12)}",
+                title = title,
+                messages = messages,
+                modelId = detectedModel,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            ),
+        )
+        return messages.size
     }
 
     /** 沿 `current_node` 向 `parent` 回溯至根并反转为时间顺序（带环路保护；缺省时自动选最深/最新叶节点） */
@@ -561,11 +1069,43 @@ object ChatImporter {
             when (part) {
                 is JsonNull -> null
                 is JsonPrimitive -> part.contentOrNull?.takeIf { it.isNotEmpty() }
-                is JsonObject -> part["text"].safeStringOrNull()?.takeIf { it.isNotEmpty() }
-                    ?: part["content"].safeStringOrNull()?.takeIf { it.isNotEmpty() }
+                is JsonObject -> {
+                    val directText = part["text"].safeStringOrNull()?.takeIf { it.isNotEmpty() }
+                        ?: part["content"].safeStringOrNull()?.takeIf { it.isNotEmpty() }
+                    if (directText != null) {
+                        directText
+                    } else {
+                        val ct = part["content_type"].safeStringOrNull().orEmpty().lowercase(Locale.ROOT)
+                        when {
+                            ct == "image_asset_pointer" -> "[图片]"
+                            ct.contains("audio") || ct.contains("video") -> "[语音/媒体]"
+                            part.containsKey("asset_pointer") || part.containsKey("file_id") -> {
+                                val fileName = part["name"].safeStringOrNull()?.takeIf { it.isNotBlank() }
+                                if (fileName != null) "[附件: $fileName]" else "[附件]"
+                            }
+                            else -> null
+                        }
+                    }
+                }
                 else -> null
             }
         }.joinToString("\n").trim()
+    }
+
+    private fun extractChatGptAttachmentPlaceholders(metadata: JsonObject?): String {
+        val attachments = metadata?.get("attachments") as? JsonArray ?: return ""
+        return attachments.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val mime = obj["mimeType"].safeStringOrNull()?.lowercase(Locale.ROOT)
+                ?: obj["mime_type"].safeStringOrNull()?.lowercase(Locale.ROOT)
+                ?: ""
+            val name = obj["name"].safeStringOrNull()?.takeIf { it.isNotBlank() }
+            when {
+                mime.startsWith("image/") -> if (name != null) "[图片: $name]" else "[图片]"
+                name != null -> "[附件: $name]"
+                else -> "[附件]"
+            }
+        }.joinToString("\n")
     }
 
     // ===== 4. Claude 官方导出（chat_messages[]） =====
@@ -586,24 +1126,39 @@ object ChatImporter {
         var totalMsgs = 0
 
         for (conv in convs) {
-            val msgArr = conv["chat_messages"] as? JsonArray ?: continue
-            val messages = mutableListOf<Message>()
-            for (mEl in msgArr) {
-                val m = mEl as? JsonObject ?: continue
-                val sender = m["sender"].safeStringOrNull()?.lowercase(Locale.ROOT)
-                    ?: m["role"].safeStringOrNull()?.lowercase(Locale.ROOT)
-                    ?: continue
-                val role = when (sender) {
-                    "human", "user" -> "user"
-                    "assistant" -> "assistant"
-                    else -> continue
-                }
+            val added = importSingleClaudeConversation(conv, repo)
+            if (added > 0) {
+                sessionCount++
+                totalMsgs += added
+            }
+        }
 
-                val thinkingParts = mutableListOf<String>()
-                val textParts = mutableListOf<String>()
-                val contentArr = m["content"] as? JsonArray
-                if (contentArr != null) {
-                    for (blockEl in contentArr) {
+        if (sessionCount == 0) return ImportResult(0, 0, "Claude 文件中没有可导入的对话消息")
+        return ImportResult(sessionCount, totalMsgs, "Claude：$sessionCount 个会话 / $totalMsgs 条消息")
+    }
+
+    private fun importSingleClaudeConversation(conv: JsonObject, repo: SessionRepo): Int {
+        val msgArr = conv["chat_messages"] as? JsonArray ?: return 0
+        val messages = mutableListOf<Message>()
+        for (mEl in msgArr) {
+            val m = mEl as? JsonObject ?: continue
+            val sender = m["sender"].safeStringOrNull()?.lowercase(Locale.ROOT)
+                ?: m["role"].safeStringOrNull()?.lowercase(Locale.ROOT)
+                ?: continue
+            val role = when (sender) {
+                "human", "user" -> "user"
+                "assistant" -> "assistant"
+                else -> continue
+            }
+
+            val thinkingParts = mutableListOf<String>()
+            val textParts = mutableListOf<String>()
+            when (val contentEl = m["content"]) {
+                is JsonPrimitive -> {
+                    contentEl.safeStringOrNull()?.takeIf { it.isNotBlank() }?.let { textParts.add(it) }
+                }
+                is JsonArray -> {
+                    for (blockEl in contentEl) {
                         when (blockEl) {
                             is JsonPrimitive -> blockEl.safeStringOrNull()?.takeIf { it.isNotBlank() }?.let { textParts.add(it) }
                             is JsonObject -> {
@@ -618,59 +1173,99 @@ object ChatImporter {
                                         val t = blockEl["text"].safeStringOrNull()
                                         if (!t.isNullOrBlank()) textParts.add(t)
                                     }
+                                    "tool_use" -> {
+                                        formatClaudeToolUseBlock(blockEl)?.let { textParts.add(it) }
+                                    }
+                                    "tool_result" -> {
+                                        formatClaudeToolResultBlock(blockEl)?.let { textParts.add(it) }
+                                    }
+                                    "image" -> textParts.add("[图片]")
+                                    "document" -> {
+                                        val title = blockEl["title"].safeStringOrNull()?.takeIf { it.isNotBlank() }
+                                        textParts.add(if (title != null) "[附件: $title]" else "[附件]")
+                                    }
                                 }
                             }
                             else -> Unit
                         }
                     }
                 }
-
-                val body = textParts.joinToString("\n").trim().ifBlank {
-                    m["text"].safeStringOrNull()?.trim().orEmpty()
-                }
-                val thinking = thinkingParts.joinToString("\n\n").trim().takeIf { it.isNotEmpty() }
-                if (body.isBlank() && thinking.isNullOrBlank()) continue
-
-                val tsMs = parseTimestampMs(m["created_at"]) ?: parseTimestampMs(m["updated_at"]) ?: 0L
-                messages.add(
-                    Message(
-                        id = "im_${UUID.randomUUID().toString().take(12)}",
-                        role = role,
-                        content = body,
-                        thinking = thinking,
-                        timestamp = tsMs,
-                    ),
-                )
+                else -> Unit
             }
 
-            if (messages.isEmpty()) continue
-            val now = System.currentTimeMillis()
-            val createdAt = parseTimestampMs(conv["created_at"])
-                ?: messages.firstOrNull { it.timestamp > 0L }?.timestamp
-                ?: now
-            val updatedAt = parseTimestampMs(conv["updated_at"])
-                ?: messages.lastOrNull { it.timestamp > 0L }?.timestamp
-                ?: createdAt
-            val title = conv["name"].safeStringOrNull()?.takeIf { it.isNotBlank() }
-                ?: conv["title"].safeStringOrNull()?.takeIf { it.isNotBlank() }
-                ?: messages.firstOrNull { it.role == "user" }?.content?.take(24)?.ifBlank { null }
-                ?: "Claude 导入会话"
+            val body = textParts.joinToString("\n").trim().ifBlank {
+                m["text"].safeStringOrNull()?.trim().orEmpty()
+            }
+            val thinking = thinkingParts.joinToString("\n\n").trim().takeIf { it.isNotEmpty() }
+            if (body.isBlank() && thinking.isNullOrBlank()) continue
 
-            repo.save(
-                ChatSession(
-                    id = "imp_${UUID.randomUUID().toString().take(12)}",
-                    title = title,
-                    messages = messages,
-                    createdAt = createdAt,
-                    updatedAt = updatedAt,
+            val tsMs = parseTimestampMs(m["created_at"]) ?: parseTimestampMs(m["updated_at"]) ?: 0L
+            messages.add(
+                Message(
+                    id = "im_${UUID.randomUUID().toString().take(12)}",
+                    role = role,
+                    content = body,
+                    thinking = thinking,
+                    timestamp = tsMs,
                 ),
             )
-            sessionCount++
-            totalMsgs += messages.size
         }
 
-        if (sessionCount == 0) return ImportResult(0, 0, "Claude 文件中没有可导入的对话消息")
-        return ImportResult(sessionCount, totalMsgs, "Claude：$sessionCount 个会话 / $totalMsgs 条消息")
+        if (messages.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        val createdAt = parseTimestampMs(conv["created_at"])
+            ?: messages.firstOrNull { it.timestamp > 0L }?.timestamp
+            ?: now
+        val updatedAt = parseTimestampMs(conv["updated_at"])
+            ?: messages.lastOrNull { it.timestamp > 0L }?.timestamp
+            ?: createdAt
+        val title = conv["name"].safeStringOrNull()?.takeIf { it.isNotBlank() }
+            ?: conv["title"].safeStringOrNull()?.takeIf { it.isNotBlank() }
+            ?: messages.firstOrNull { it.role == "user" }?.content?.take(24)?.ifBlank { null }
+            ?: "Claude 导入会话"
+
+        repo.save(
+            ChatSession(
+                id = "imp_${UUID.randomUUID().toString().take(12)}",
+                title = title,
+                messages = messages,
+                createdAt = createdAt,
+                updatedAt = updatedAt,
+            ),
+        )
+        return messages.size
+    }
+
+    private fun formatClaudeToolUseBlock(block: JsonObject): String? {
+        val toolName = block["name"].safeStringOrNull()?.takeIf { it.isNotBlank() } ?: "tool"
+        val input = block["input"] as? JsonObject
+        val artTitle = input?.get("title").safeStringOrNull()?.takeIf { it.isNotBlank() }
+        val artContent = input?.get("content").safeStringOrNull()?.takeIf { it.isNotBlank() }
+        if (artContent != null && (toolName.equals("artifacts", ignoreCase = true) || artTitle != null)) {
+            val label = artTitle ?: "Artifact"
+            return "[Artifact: $label]\n$artContent"
+        }
+        val brief = input?.entries?.firstNotNullOfOrNull { (k, v) ->
+            val s = v.safeStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            if (s != null) "$k=${s.take(80)}" else null
+        }
+        return if (brief != null) "[工具调用: $toolName] $brief" else "[工具调用: $toolName]"
+    }
+
+    private fun formatClaudeToolResultBlock(block: JsonObject): String? {
+        val text = when (val contentEl = block["content"]) {
+            is JsonPrimitive -> contentEl.safeStringOrNull()?.trim().orEmpty()
+            is JsonArray -> contentEl.mapNotNull { el ->
+                when (el) {
+                    is JsonPrimitive -> el.safeStringOrNull()
+                    is JsonObject -> el["text"].safeStringOrNull() ?: el["content"].safeStringOrNull()
+                    else -> null
+                }
+            }.joinToString("\n").trim()
+            else -> ""
+        }
+        val preview = text.take(240)
+        return if (preview.isNotEmpty()) "[工具结果] $preview" else "[工具结果]"
     }
 
     // ===== 5. Chatbox JSON =====
@@ -724,21 +1319,7 @@ object ChatImporter {
         val messages = mutableListOf<Message>()
         for (mEl in msgsArr) {
             val m = mEl as? JsonObject ?: continue
-            val role = m["role"].safeStringOrNull()?.takeIf { it.isNotBlank() } ?: continue
-            if (role == "system" || role == "tool") continue
-            val content = extractMessageContent(m)
-            val thinking = m["thinking"].safeStringOrNull()?.takeIf { it.isNotBlank() }
-            if (content.isBlank() && thinking.isNullOrBlank()) continue
-            messages.add(
-                Message(
-                    id = "im_${UUID.randomUUID().toString().take(12)}",
-                    role = if (role == "assistant") "assistant" else "user",
-                    content = content,
-                    thinking = thinking,
-                    model = m["model"].safeStringOrNull()?.takeIf { it.isNotBlank() },
-                    timestamp = parseTimestampMs(m["timestamp"]) ?: 0L,
-                ),
-            )
+            parseGenericMessageObject(m)?.let { messages.add(it) }
         }
         if (messages.isEmpty()) return ImportResult(0, 0, "没有可导入的消息")
         val rootObj = root as? JsonObject
@@ -760,10 +1341,27 @@ object ChatImporter {
         return ImportResult(1, messages.size, "通用 JSON：1 个会话 / ${messages.size} 条消息")
     }
 
+    private fun parseGenericMessageObject(m: JsonObject): Message? {
+        val role = m["role"].safeStringOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        if (role == "system" || role == "tool") return null
+        val content = extractMessageContent(m)
+        val thinking = m["thinking"].safeStringOrNull()?.takeIf { it.isNotBlank() }
+        if (content.isBlank() && thinking.isNullOrBlank()) return null
+        return Message(
+            id = "im_${UUID.randomUUID().toString().take(12)}",
+            role = if (role == "assistant") "assistant" else "user",
+            content = content,
+            thinking = thinking,
+            model = m["model"].safeStringOrNull()?.takeIf { it.isNotBlank() },
+            timestamp = parseTimestampMs(m["timestamp"]) ?: 0L,
+        )
+    }
+
     // ===== 7. MaLingAgent / 通用 Markdown 对话记录（.md） =====
 
     private data class ParsedSpeakerMarker(
         val role: String,
+        val style: SpeakerStyle,
         val model: String? = null,
         val inlineRemainder: String = "",
     )
@@ -780,6 +1378,7 @@ object ChatImporter {
         var fenceChar: Char? = null
         var fenceLen = 0
 
+        var lockedStyle: SpeakerStyle? = null
         var currentRole: String? = null
         var currentModel: String? = null
         val currentBody = mutableListOf<String>()
@@ -817,7 +1416,7 @@ object ChatImporter {
         for (line in lines) {
             val trimmed = line.trim()
 
-            // 代码围栏状态维护（围栏内严禁切分轮次）
+            // CommonMark 围栏状态维护（围栏内严禁切分轮次）
             if (fenceChar != null) {
                 if (currentRole != null) currentBody.add(line)
                 else if (inSummarySection) summaryLines.add(line)
@@ -828,11 +1427,10 @@ object ChatImporter {
                 continue
             }
 
-            val openMatch = FENCE_OPEN_REGEX.matchEntire(line)
-            if (openMatch != null) {
-                val marker = openMatch.groupValues[1]
-                fenceChar = marker[0]
-                fenceLen = marker.length
+            val fenceOpen = matchFenceOpen(line)
+            if (fenceOpen != null) {
+                fenceChar = fenceOpen.first
+                fenceLen = fenceOpen.second
                 if (currentRole != null) currentBody.add(line)
                 else if (inSummarySection) summaryLines.add(line)
                 continue
@@ -862,8 +1460,9 @@ object ChatImporter {
                 }
             }
 
-            val speaker = detectMarkdownSpeakerMarker(line, headerModel)
+            val speaker = detectMarkdownSpeakerMarker(line, headerModel, lockedStyle)
             if (speaker != null) {
+                if (lockedStyle == null) lockedStyle = speaker.style
                 inSummarySection = false
                 flushCurrentTurn()
                 currentRole = speaker.role
@@ -907,31 +1506,57 @@ object ChatImporter {
         return ImportResult(1, messages.size, "Markdown：1 个会话 / ${messages.size} 条消息")
     }
 
-    private fun detectMarkdownSpeakerMarker(line: String, headerModel: String?): ParsedSpeakerMarker? {
-        val boldMatch = BOLD_SPEAKER_REGEX.matchEntire(line)
-        if (boldMatch != null) {
-            val rawLabel = normalizeSpeakerLabel(boldMatch.groupValues[1])
-            val remainder = boldMatch.groupValues[2].trim()
-            val role = classifySpeakerLabel(rawLabel, headerModel, allowModelPrefix = false)
-            if (role != null) {
-                val model = if (role == "assistant" && rawLabel.equals(headerModel, ignoreCase = true)) {
-                    headerModel
-                } else {
-                    null
+    /** CommonMark 围栏开启匹配：反引号围栏的 info string 禁止包含反引号，杜绝把行内 ```` ```foo``` ```` 误判为未闭合围栏 */
+    private fun matchFenceOpen(line: String): Pair<Char, Int>? {
+        val bt = BACKTICK_FENCE_OPEN_REGEX.matchEntire(line)
+        if (bt != null) return '`' to bt.groupValues[1].length
+        val td = TILDE_FENCE_OPEN_REGEX.matchEntire(line)
+        if (td != null) return '~' to td.groupValues[1].length
+        return null
+    }
+
+    private fun detectMarkdownSpeakerMarker(
+        line: String,
+        headerModel: String?,
+        lockedStyle: SpeakerStyle?,
+    ): ParsedSpeakerMarker? {
+        if (lockedStyle == null || lockedStyle == SpeakerStyle.BOLD) {
+            val boldMatch = BOLD_SPEAKER_REGEX.matchEntire(line)
+            if (boldMatch != null) {
+                val rawLabel = normalizeSpeakerLabel(boldMatch.groupValues[1])
+                val remainder = boldMatch.groupValues[2].trim()
+                val role = classifySpeakerLabel(rawLabel, headerModel, allowModelPrefix = false)
+                if (role != null) {
+                    val model = if (role == "assistant" && rawLabel.equals(headerModel, ignoreCase = true)) {
+                        headerModel
+                    } else {
+                        null
+                    }
+                    return ParsedSpeakerMarker(
+                        role = role,
+                        style = SpeakerStyle.BOLD,
+                        model = model,
+                        inlineRemainder = remainder,
+                    )
                 }
-                return ParsedSpeakerMarker(role = role, model = model, inlineRemainder = remainder)
             }
         }
 
-        val headingMatch = HEADING_SPEAKER_REGEX.matchEntire(line)
-        if (headingMatch != null) {
-            val rawHeading = headingMatch.groupValues[1].trim()
-            val normalized = normalizeSpeakerLabel(rawHeading)
-            val role = classifySpeakerLabel(normalized, headerModel, allowModelPrefix = true)
-            if (role != null) {
-                val lower = normalized.lowercase(Locale.ROOT)
-                val model = if (role == "assistant" && lower !in ASSISTANT_LABELS) normalized else null
-                return ParsedSpeakerMarker(role = role, model = model)
+        if (lockedStyle == null || lockedStyle == SpeakerStyle.HEADING) {
+            val headingMatch = HEADING_SPEAKER_REGEX.matchEntire(line)
+            if (headingMatch != null) {
+                val rawHeading = headingMatch.groupValues[1].trim()
+                val normalized = normalizeSpeakerLabel(rawHeading)
+                val role = classifySpeakerLabel(normalized, headerModel, allowModelPrefix = true)
+                if (role != null) {
+                    val lower = normalized.lowercase(Locale.ROOT)
+                    val model = if (role == "assistant" && lower !in ASSISTANT_LABELS) normalized else null
+                    return ParsedSpeakerMarker(
+                        role = role,
+                        style = SpeakerStyle.HEADING,
+                        model = model,
+                    )
+                }
             }
         }
         return null

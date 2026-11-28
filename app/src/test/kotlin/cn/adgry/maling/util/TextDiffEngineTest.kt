@@ -114,5 +114,15 @@ class TextDiffEngineTest {
         assertEquals(600, disDiff.removedCount)
         assertEquals(600, disDiff.addedCount)
         assertEquals(0, disDiff.similarityPercent)
+
+        // 3. Identical first 1200 lines + difference past truncation boundary must NOT report false 100% (#193 P2 #10)
+        val tailDiffLeft = (1..1300).joinToString("\n") { "SAME_$it" }
+        val tailDiffRight = (1..1300).joinToString("\n") { if (it == 1250) "TAIL_CHANGED_1250" else "SAME_$it" }
+        val tailDiff = TextDiffEngine.diffLines(tailDiffLeft, tailDiffRight)
+        assertTrue(tailDiff.truncated)
+        assertEquals(0, tailDiff.addedCount)
+        assertEquals(0, tailDiff.removedCount)
+        assertEquals(TextDiffEngine.MAX_LINES_PER_SIDE, tailDiff.equalCount)
+        assertEquals(99, tailDiff.similarityPercent)
     }
 }

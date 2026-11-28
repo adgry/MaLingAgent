@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -76,6 +78,7 @@ import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.ProxySupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -84,8 +87,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.ResponseBody
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -109,32 +110,14 @@ private val pluginMarketBaseClient by lazy {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .callTimeout(20, TimeUnit.SECONDS)
+        .followSslRedirects(false)
+        .dns(SafePublicDns)
+        .addNetworkInterceptor(SafeRemoteHostInterceptor)
         .build()
 }
 
 private fun buildPluginHttpClient(proxyUrl: String): OkHttpClient =
-    if (proxyUrl.isNotEmpty()) {
-        ProxySupport.applyProxy(pluginMarketBaseClient.newBuilder(), proxyUrl).build()
-    } else {
-        pluginMarketBaseClient
-    }
-
-private fun readBoundedPluginText(body: ResponseBody?, maxBytes: Int): String {
-    val stream = body?.byteStream() ?: error("空响应")
-    val out = ByteArrayOutputStream()
-    val buf = ByteArray(8192)
-    var total = 0
-    stream.use { input ->
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            total += n
-            if (total > maxBytes) error("响应体超过大小上限（${maxBytes / 1024}KB）")
-            out.write(buf, 0, n)
-        }
-    }
-    return out.toByteArray().decodeToString()
-}
+    buildSafeRemoteHttpClient(pluginMarketBaseClient, proxyUrl)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -150,27 +133,63 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     var marketItems by remember { mutableStateOf<List<MarketPluginItem>>(emptyList()) }
     var marketLoading by remember { mutableStateOf(false) }
     var marketErr by remember { mutableStateOf<String?>(null) }
+    var installingMarketId by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    fun installMarketItem(
+        target: MarketPluginItem,
+        wasInstalled: Boolean,
+        onSuccess: (() -> Unit)? = null,
+    ) {
+        if (installingMarketId != null) return
+        val busyKey = target.id.ifBlank { target.name }
+        installingMarketId = busyKey
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    vm.pluginRepo.installFromText(target.manifestText)
+                }
+                res.fold(
+                    onSuccess = {
+                        vm.reloadPlugins()
+                        vm.toast.value = if (wasInstalled) "已更新 ${it.name}" else "已安装 ${it.name}"
+                        onSuccess?.invoke()
+                    },
+                    onFailure = { vm.toast.value = "安装失败：${it.message?.take(60)}" },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                installingMarketId = null
+            }
+        }
+    }
 
     fun loadMarket() {
         if (marketLoading) return
         marketLoading = true
         marketErr = null
-        val proxyUrl = ProxySupport.resolveProxyUrl(settings.updateProxyUrl, settings.globalProxyUrl)
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                try {
+            try {
+                val curSettings = vm.settings.first()
+                val proxyUrl = ProxySupport.resolveProxyUrl(curSettings.updateProxyUrl, curSettings.globalProxyUrl)
+                val parsedUrl = AppConfig.MARKETPLACE_URL.toHttpUrlOrNull()
+                    ?: throw IllegalArgumentException("插件市场 URL 格式无效")
+                val result = try {
                     val client = buildPluginHttpClient(proxyUrl)
-                    val req = Request.Builder().url(AppConfig.MARKETPLACE_URL).get().build()
-                    val items = client.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                        val txt = readBoundedPluginText(resp.body, MAX_MARKETPLACE_BYTES)
+                    val txt = executeBoundedGet(client, parsedUrl, MAX_MARKETPLACE_BYTES)
+                    val items = withContext(Dispatchers.Default) {
                         val root = Json.parseToJsonElement(txt) as? JsonObject ?: error("清单格式错误")
                         val arr = root["items"] as? JsonArray ?: JsonArray(emptyList())
+                        val seenIds = HashSet<String>()
                         arr.mapNotNull { e ->
                             val o = e as? JsonObject ?: return@mapNotNull null
-                            fun s(k: String) = (o[k] as? JsonPrimitive)?.content.orEmpty()
-                            MarketPluginItem(s("id"), s("name"), s("desc"), s("author"), s("version"), s("manifestText"))
+                            fun s(k: String) = (o[k] as? JsonPrimitive)?.content?.trim().orEmpty()
+                            val id = s("id")
+                            val manifestText = (o["manifestText"] as? JsonPrimitive)?.content.orEmpty()
+                            if (id.isEmpty() && manifestText.isBlank()) return@mapNotNull null
+                            if (id.isNotEmpty() && !seenIds.add(id)) return@mapNotNull null
+                            MarketPluginItem(id, s("name").ifBlank { id.ifBlank { "未命名插件" } }, s("desc"), s("author"), s("version"), manifestText)
                         }
                     }
                     Result.success(items)
@@ -179,12 +198,17 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 } catch (t: Throwable) {
                     Result.failure(t)
                 }
+                result.fold(
+                    onSuccess = { marketItems = it },
+                    onFailure = { marketErr = it.message ?: "网络异常" },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                marketErr = t.message ?: "网络异常"
+            } finally {
+                marketLoading = false
             }
-            result.fold(
-                onSuccess = { marketItems = it },
-                onFailure = { marketErr = it.message ?: "网络异常" },
-            )
-            marketLoading = false
         }
     }
 
@@ -212,6 +236,16 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     if (onBack != null) {
                         IconButton(onClick = onBack) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+                        }
+                    }
+                },
+                actions = {
+                    if (tab == 1) {
+                        IconButton(
+                            onClick = { loadMarket() },
+                            enabled = !marketLoading,
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "刷新插件市场")
                         }
                     }
                 },
@@ -280,8 +314,9 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                     )
                                 }
                             }
-                            items(filteredMarketItems, key = { it.id }) { m ->
+                            itemsIndexed(filteredMarketItems, key = { idx, m -> "$idx:${m.id}" }) { _, m ->
                                 val installed = plugins.any { it.id == m.id }
+                                val isThisInstalling = installingMarketId == m.id.ifBlank { m.name }
                                 // Match secondary text contrast to the card's container surface (#176 #5)
                                 val cardSubtleColor = if (installed) {
                                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -346,21 +381,17 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                         ) {
                                             if (!installed) {
                                                 Button(
-                                                    onClick = {
-                                                        scope.launch {
-                                                            val res = withContext(Dispatchers.IO) {
-                                                                vm.pluginRepo.installFromText(m.manifestText)
-                                                            }
-                                                            res.fold(
-                                                                onSuccess = {
-                                                                    vm.reloadPlugins()
-                                                                    vm.toast.value = "已安装 ${it.name}"
-                                                                },
-                                                                onFailure = { vm.toast.value = "安装失败：${it.message?.take(60)}" },
-                                                            )
-                                                        }
-                                                    },
-                                                ) { Text("安装") }
+                                                    enabled = installingMarketId == null,
+                                                    onClick = { installMarketItem(m, wasInstalled = false) },
+                                                ) {
+                                                    if (isThisInstalling) {
+                                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text("安装中…")
+                                                    } else {
+                                                        Text("安装")
+                                                    }
+                                                }
                                             } else {
                                                 Text(
                                                     "✓ 已安装",
@@ -521,6 +552,7 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     // Marketplace inspect-before-install preview dialog (tools, endpoints, raw manifest)
     inspectingMarket?.let { item ->
         val installed = plugins.any { it.id == item.id }
+        val isThisInstalling = installingMarketId == item.id.ifBlank { item.name }
         val parsedManifest = remember(item.manifestText) {
             runCatching {
                 pluginPreviewJson.decodeFromString(PluginManifest.serializer(), item.manifestText)
@@ -529,7 +561,7 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         var showRawJson by remember(item.id) { mutableStateOf(false) }
 
         AlertDialog(
-            onDismissRequest = { inspectingMarket = null },
+            onDismissRequest = { if (installingMarketId == null) inspectingMarket = null },
             title = {
                 Text(
                     "${item.name} v${item.version}",
@@ -545,6 +577,9 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (isThisInstalling) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
                     if (item.author.isNotBlank()) {
                         Text(
                             "作者：${item.author}",
@@ -621,26 +656,28 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             },
             confirmButton = {
                 Button(
+                    enabled = installingMarketId == null,
                     onClick = {
                         val target = item
-                        inspectingMarket = null
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                vm.pluginRepo.installFromText(target.manifestText)
-                            }
-                            res.fold(
-                                onSuccess = {
-                                    vm.reloadPlugins()
-                                    vm.toast.value = if (installed) "已更新 ${it.name}" else "已安装 ${it.name}"
-                                },
-                                onFailure = { vm.toast.value = "安装失败：${it.message?.take(60)}" },
-                            )
+                        installMarketItem(target, wasInstalled = installed) {
+                            if (inspectingMarket === target) inspectingMarket = null
                         }
                     },
-                ) { Text(if (installed) "重装/更新" else "安装") }
+                ) {
+                    Text(
+                        when {
+                            isThisInstalling -> "安装中…"
+                            installed -> "重装/更新"
+                            else -> "安装"
+                        },
+                    )
+                }
             },
             dismissButton = {
-                TextButton(onClick = { inspectingMarket = null }) { Text("关闭") }
+                TextButton(
+                    enabled = installingMarketId == null,
+                    onClick = { inspectingMarket = null },
+                ) { Text("关闭") }
             },
         )
     }
@@ -726,34 +763,45 @@ private fun InstallPluginDialog(
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
+        if (uri != null && !busy) {
             scope.launch {
                 busy = true
                 error = null
-                val content = withContext(Dispatchers.IO) {
-                    runCatching {
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            val out = ByteArrayOutputStream()
-                            val buf = ByteArray(8192)
-                            var total = 0
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                total += n
-                                if (total > MAX_PLUGIN_MANIFEST_BYTES) error("文件超过 ${MAX_PLUGIN_MANIFEST_BYTES / 1024}KB 上限")
-                                out.write(buf, 0, n)
+                var ok = false
+                try {
+                    val content = withContext(Dispatchers.IO) {
+                        try {
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                val out = ByteArrayOutputStream()
+                                val buf = ByteArray(8192)
+                                var total = 0
+                                while (true) {
+                                    if (Thread.currentThread().isInterrupted) throw CancellationException("读取已取消")
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    total += n
+                                    if (total > MAX_PLUGIN_MANIFEST_BYTES) error("文件超过 ${MAX_PLUGIN_MANIFEST_BYTES / 1024}KB 上限")
+                                    out.write(buf, 0, n)
+                                }
+                                out.toByteArray().decodeToString()
                             }
-                            out.toByteArray().decodeToString()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
                         }
-                    }.getOrNull()
+                    }
+                    ok = if (content == null) {
+                        error = "读取文件失败或文件过大"
+                        false
+                    } else {
+                        installAsync(content)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } finally {
+                    busy = false
                 }
-                val ok = if (content == null) {
-                    error = "读取文件失败或文件过大"
-                    false
-                } else {
-                    installAsync(content)
-                }
-                busy = false
                 if (ok) onDone()
             }
         }
@@ -776,6 +824,7 @@ private fun InstallPluginDialog(
                 OutlinedTextField(
                     value = url,
                     onValueChange = { url = it },
+                    enabled = !busy,
                     label = { Text("从 URL 安装") },
                     placeholder = { Text("https://example.com/plugin.json") },
                     singleLine = true,
@@ -784,8 +833,13 @@ private fun InstallPluginDialog(
                 TextButton(
                     onClick = {
                         val parsed = url.trim().toHttpUrlOrNull()
-                        if (parsed == null || (parsed.scheme != "http" && parsed.scheme != "https")) {
+                        if (parsed == null) {
                             error = "URL 无效：仅支持 http:// 或 https://"
+                            return@TextButton
+                        }
+                        val urlCheck = runCatching { validateRemoteFetchUrl(parsed) }
+                        if (urlCheck.isFailure) {
+                            error = urlCheck.exceptionOrNull()?.message ?: "URL 被安全策略拦截"
                             return@TextButton
                         }
                         scope.launch {
@@ -793,14 +847,13 @@ private fun InstallPluginDialog(
                             error = null
                             var ok = false
                             try {
-                                val body = withContext(Dispatchers.IO) {
-                                    val client = buildPluginHttpClient(proxyUrl)
-                                    val req = Request.Builder().url(parsed).get().build()
-                                    client.newCall(req).execute().use { resp ->
-                                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                                        readBoundedPluginText(resp.body, MAX_PLUGIN_MANIFEST_BYTES)
-                                    }
-                                }
+                                val curSettings = vm.settings.first()
+                                val liveProxy = ProxySupport.resolveProxyUrl(
+                                    curSettings.updateProxyUrl,
+                                    curSettings.globalProxyUrl,
+                                ).ifEmpty { proxyUrl }
+                                val client = buildPluginHttpClient(liveProxy)
+                                val body = executeBoundedGet(client, parsed, MAX_PLUGIN_MANIFEST_BYTES)
                                 ok = installAsync(body)
                             } catch (ce: CancellationException) {
                                 throw ce
@@ -821,6 +874,7 @@ private fun InstallPluginDialog(
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
+                    enabled = !busy,
                     label = { Text("或粘贴插件 JSON") },
                     minLines = 3,
                     maxLines = 6,
@@ -831,8 +885,14 @@ private fun InstallPluginDialog(
                         scope.launch {
                             busy = true
                             error = null
-                            val ok = installAsync(text)
-                            busy = false
+                            var ok = false
+                            try {
+                                ok = installAsync(text)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } finally {
+                                busy = false
+                            }
                             if (ok) onDone()
                         }
                     },

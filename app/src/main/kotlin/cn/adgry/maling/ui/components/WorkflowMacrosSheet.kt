@@ -63,6 +63,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -816,6 +818,11 @@ private fun WorkflowVariablesDialog(
     )
 }
 
+private data class EditableWorkflowStep(
+    val uid: Long,
+    val step: WorkflowStep,
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WorkflowMacroEditorDialog(
@@ -828,10 +835,14 @@ private fun WorkflowMacroEditorDialog(
     var description by remember(initial.id) { mutableStateOf(initial.description) }
     var iconKey by remember(initial.id) { mutableStateOf(initial.iconKey) }
     var toolProfile by remember(initial.id) { mutableStateOf(initial.toolProfile) }
+    val initialSteps = remember(initial.id) {
+        if (initial.steps.isNotEmpty()) initial.steps
+        else listOf(WorkflowStep(title = "第一步", promptTemplate = ""))
+    }
+    var nextStepUid by remember(initial.id) { mutableLongStateOf(initialSteps.size.toLong() + 1L) }
     var steps by remember(initial.id) {
         mutableStateOf(
-            if (initial.steps.isNotEmpty()) initial.steps
-            else listOf(WorkflowStep(title = "第一步", promptTemplate = "")),
+            initialSteps.mapIndexed { idx, s -> EditableWorkflowStep(uid = idx.toLong() + 1L, step = s) },
         )
     }
     var validationError by remember(initial.id) { mutableStateOf<String?>(null) }
@@ -843,217 +854,245 @@ private fun WorkflowMacroEditorDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
                     .imePadding(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = {
-                        name = it.take(WorkflowMacroRepo.MAX_NAME_LEN)
-                        validationError = null
-                    },
-                    label = { Text("工作流名称 *") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it.take(WorkflowMacroRepo.MAX_DESC_LEN) },
-                    label = { Text("简介说明") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Text(
-                    text = "图标样式",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    WorkflowMacroRepo.ICON_KEYS.forEach { (key, label) ->
-                        FilterChip(
-                            selected = iconKey == key,
-                            onClick = { iconKey = key },
-                            leadingIcon = {
-                                Icon(workflowIconFor(key), contentDescription = null, modifier = Modifier.size(16.dp))
-                            },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-
-                Text(
-                    text = "工具配置方案",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    FilterChip(
-                        selected = toolProfile.isEmpty(),
-                        onClick = { toolProfile = "" },
-                        label = { Text("跟随全局") },
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = {
+                            name = it.take(WorkflowMacroRepo.MAX_NAME_LEN)
+                            validationError = null
+                        },
+                        label = { Text("工作流名称 *") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
                     )
-                    ToolsetProfileId.entries.forEach { pid ->
-                        FilterChip(
-                            selected = toolProfile == pid.id,
-                            onClick = { toolProfile = pid.id },
-                            label = { Text(pid.label) },
-                        )
-                    }
-                }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                    OutlinedTextField(
+                        value = description,
+                        onValueChange = { description = it.take(WorkflowMacroRepo.MAX_DESC_LEN) },
+                        label = { Text("简介说明") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
                     Text(
-                        text = "执行步骤 (${steps.size}/${WorkflowMacroRepo.MAX_STEPS})",
+                        text = "图标样式",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
-                    OutlinedButton(
-                        enabled = steps.size < WorkflowMacroRepo.MAX_STEPS,
-                        onClick = {
-                            val nextNo = steps.size + 1
-                            steps = steps + WorkflowStep(
-                                title = "步骤 $nextNo",
-                                promptTemplate = "基于上一步输出：\n\n{{prev_output}}\n\n请继续完成本步任务。",
-                            )
-                            validationError = null
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text("添加步骤", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                        WorkflowMacroRepo.ICON_KEYS.forEach { (key, label) ->
+                            FilterChip(
+                                selected = iconKey == key,
+                                onClick = { iconKey = key },
+                                leadingIcon = {
+                                    Icon(workflowIconFor(key), contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                label = { Text(label) },
+                            )
+                        }
                     }
-                }
 
-                steps.forEachIndexed { idx, step ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-                        modifier = Modifier.fillMaxWidth(),
+                    Text(
+                        text = "工具配置方案",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                ) {
-                                    Text(
-                                        text = "#${idx + 1}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = WorkflowMono,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    )
-                                }
-                                Spacer(Modifier.weight(1f))
-                                IconButton(
-                                    enabled = idx > 0,
-                                    onClick = { steps = moveWorkflowStep(steps, idx, -1) },
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(Icons.Filled.ArrowUpward, contentDescription = "上移步骤", modifier = Modifier.size(16.dp))
-                                }
-                                IconButton(
-                                    enabled = idx < steps.lastIndex,
-                                    onClick = { steps = moveWorkflowStep(steps, idx, +1) },
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(Icons.Filled.ArrowDownward, contentDescription = "下移步骤", modifier = Modifier.size(16.dp))
-                                }
-                                IconButton(
-                                    enabled = steps.size > 1,
-                                    onClick = { steps = removeWorkflowStepAt(steps, idx) },
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Filled.Delete,
-                                        contentDescription = "删除步骤",
-                                        tint = if (steps.size > 1) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
-
-                            OutlinedTextField(
-                                value = step.title,
-                                onValueChange = { newTitle ->
-                                    steps = steps.mapIndexed { i, s ->
-                                        if (i == idx) s.copy(title = newTitle.take(WorkflowMacroRepo.MAX_STEP_TITLE_LEN)) else s
-                                    }
-                                },
-                                label = { Text("步骤标题") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
+                        FilterChip(
+                            selected = toolProfile.isEmpty(),
+                            onClick = { toolProfile = "" },
+                            label = { Text("跟随全局") },
+                        )
+                        ToolsetProfileId.entries.forEach { pid ->
+                            FilterChip(
+                                selected = toolProfile == pid.id,
+                                onClick = { toolProfile = pid.id },
+                                label = { Text(pid.label) },
                             )
+                        }
+                    }
 
-                            OutlinedTextField(
-                                value = step.promptTemplate,
-                                onValueChange = { newPrompt ->
-                                    steps = steps.mapIndexed { i, s ->
-                                        if (i == idx) s.copy(promptTemplate = newPrompt.take(WorkflowMacroRepo.MAX_STEP_PROMPT_LEN)) else s
-                                    }
-                                    validationError = null
-                                },
-                                label = { Text("提示词模板 *") },
-                                placeholder = {
-                                    Text(
-                                        text = if (idx == 0) "可用 {{topic}} 定义启动变量" else "可用 {{prev_output}} 引用上一步输出",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                },
-                                minLines = 2,
-                                maxLines = 5,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-
-                            if (idx > 0 && !step.promptTemplate.contains("{{prev_output}}")) {
-                                FilterChip(
-                                    selected = false,
-                                    onClick = {
-                                        steps = steps.mapIndexed { i, s ->
-                                            if (i == idx) {
-                                                val prefix = if (s.promptTemplate.isBlank()) "" else "${s.promptTemplate.trimEnd()}\n\n"
-                                                s.copy(promptTemplate = "${prefix}{{prev_output}}")
-                                            } else s
-                                        }
-                                    },
-                                    label = { Text("+ 插入 {{prev_output}}", style = MaterialTheme.typography.labelSmall) },
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "执行步骤 (${steps.size}/${WorkflowMacroRepo.MAX_STEPS})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        OutlinedButton(
+                            enabled = steps.size < WorkflowMacroRepo.MAX_STEPS,
+                            onClick = {
+                                val nextNo = steps.size + 1
+                                val uid = nextStepUid++
+                                steps = steps + EditableWorkflowStep(
+                                    uid = uid,
+                                    step = WorkflowStep(
+                                        title = "步骤 $nextNo",
+                                        promptTemplate = "基于上一步输出：\n\n{{prev_output}}\n\n请继续完成本步任务。",
+                                    ),
                                 )
+                                validationError = null
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("添加步骤", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                        }
+                    }
+
+                    steps.forEachIndexed { idx, entry ->
+                        val step = entry.step
+                        key(entry.uid) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                        ) {
+                                            Text(
+                                                text = "#${idx + 1}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = WorkflowMono,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        IconButton(
+                                            enabled = idx > 0,
+                                            onClick = { steps = moveEditableStep(steps, idx, -1) },
+                                            modifier = Modifier.size(30.dp),
+                                        ) {
+                                            Icon(Icons.Filled.ArrowUpward, contentDescription = "上移步骤", modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(
+                                            enabled = idx < steps.lastIndex,
+                                            onClick = { steps = moveEditableStep(steps, idx, +1) },
+                                            modifier = Modifier.size(30.dp),
+                                        ) {
+                                            Icon(Icons.Filled.ArrowDownward, contentDescription = "下移步骤", modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(
+                                            enabled = steps.size > 1,
+                                            onClick = { steps = removeEditableStepAt(steps, idx) },
+                                            modifier = Modifier.size(30.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.Delete,
+                                                contentDescription = "删除步骤",
+                                                tint = if (steps.size > 1) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+
+                                    OutlinedTextField(
+                                        value = step.title,
+                                        onValueChange = { newTitle ->
+                                            steps = steps.map { cur ->
+                                                if (cur.uid == entry.uid) {
+                                                    cur.copy(step = cur.step.copy(title = newTitle.take(WorkflowMacroRepo.MAX_STEP_TITLE_LEN)))
+                                                } else cur
+                                            }
+                                        },
+                                        label = { Text("步骤标题") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+
+                                    OutlinedTextField(
+                                        value = step.promptTemplate,
+                                        onValueChange = { newPrompt ->
+                                            steps = steps.map { cur ->
+                                                if (cur.uid == entry.uid) {
+                                                    cur.copy(step = cur.step.copy(promptTemplate = newPrompt.take(WorkflowMacroRepo.MAX_STEP_PROMPT_LEN)))
+                                                } else cur
+                                            }
+                                            validationError = null
+                                        },
+                                        label = { Text("提示词模板 *") },
+                                        placeholder = {
+                                            Text(
+                                                text = if (idx == 0) "可用 {{topic}} 定义启动变量" else "可用 {{prev_output}} 引用上一步输出",
+                                                style = MaterialTheme.typography.bodySmall,
+                                            )
+                                        },
+                                        minLines = 2,
+                                        maxLines = 5,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+
+                                    if (idx > 0 && !step.promptTemplate.contains("{{prev_output}}")) {
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = {
+                                                steps = steps.map { cur ->
+                                                    if (cur.uid == entry.uid) {
+                                                        val prefix = if (cur.step.promptTemplate.isBlank()) "" else "${cur.step.promptTemplate.trimEnd()}\n\n"
+                                                        val updated = "${prefix}{{prev_output}}".take(WorkflowMacroRepo.MAX_STEP_PROMPT_LEN)
+                                                        cur.copy(step = cur.step.copy(promptTemplate = updated))
+                                                    } else cur
+                                                }
+                                                validationError = null
+                                            },
+                                            label = { Text("+ 插入 {{prev_output}}", style = MaterialTheme.typography.labelSmall) },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
+                // 固定展示在滚动区外，避免有 3+ 步骤时校验报错被滚动隐藏
                 if (validationError != null) {
-                    Text(
-                        text = validationError.orEmpty(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = validationError.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
                 }
             }
         },
@@ -1065,7 +1104,7 @@ private fun WorkflowMacroEditorDialog(
                         validationError = "请输入工作流名称"
                         return@Button
                     }
-                    val blankStepIdx = steps.indexOfFirst { it.promptTemplate.trim().isEmpty() }
+                    val blankStepIdx = steps.indexOfFirst { it.step.promptTemplate.trim().isEmpty() }
                     if (steps.isEmpty() || blankStepIdx >= 0) {
                         validationError = "第 ${blankStepIdx + 1} 步的提示词模板不能为空"
                         return@Button
@@ -1076,10 +1115,10 @@ private fun WorkflowMacroEditorDialog(
                             description = description.trim(),
                             iconKey = iconKey,
                             toolProfile = toolProfile,
-                            steps = steps.mapIndexed { idx, s ->
+                            steps = steps.mapIndexed { idx, entry ->
                                 WorkflowStep(
-                                    title = s.title.trim().ifEmpty { "步骤 ${idx + 1}" },
-                                    promptTemplate = s.promptTemplate.trim(),
+                                    title = entry.step.title.trim().ifEmpty { "步骤 ${idx + 1}" },
+                                    promptTemplate = entry.step.promptTemplate.trim(),
                                 )
                             },
                             isBuiltin = false,
@@ -1094,6 +1133,20 @@ private fun WorkflowMacroEditorDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
+}
+
+private fun moveEditableStep(steps: List<EditableWorkflowStep>, index: Int, delta: Int): List<EditableWorkflowStep> {
+    val target = index + delta
+    if (index !in steps.indices || target !in steps.indices || index == target) return steps
+    val mutable = steps.toMutableList()
+    val item = mutable.removeAt(index)
+    mutable.add(target, item)
+    return mutable
+}
+
+private fun removeEditableStepAt(steps: List<EditableWorkflowStep>, index: Int): List<EditableWorkflowStep> {
+    if (steps.size <= 1 || index !in steps.indices) return steps
+    return steps.filterIndexed { i, _ -> i != index }
 }
 
 private fun workflowIconFor(iconKey: String): ImageVector = when (iconKey) {

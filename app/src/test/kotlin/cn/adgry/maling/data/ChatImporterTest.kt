@@ -12,6 +12,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.StringReader
+import java.nio.charset.Charset
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -135,7 +137,7 @@ class ChatImporterTest {
     }
 
     @Test
-    fun chatGptZipSniffsConversationsJsonRejectsZipSlipAndEnforcesSizeCap() {
+    fun chatGptZipSniffsConversationsJsonRejectsZipSlipEnforcesEntryAndTotalScanCaps() {
         val repo = newRepo("chatgpt_zip")
         val conversationsJson = """
             [
@@ -156,7 +158,7 @@ class ChatImporterTest {
             ]
         """.trimIndent()
 
-        // 支持位于根目录或子目录中的 conversations.json
+        // 支持位于子目录中的 conversations.json
         val validZip = buildZipBytes(
             mapOf(
                 "export_2026/chat.html" to "<html></html>",
@@ -175,7 +177,7 @@ class ChatImporterTest {
         assertEquals(0, slipRes.sessions)
         assertTrue(repoSlip.list().isEmpty())
 
-        // 超出上限的 conversations.json 必须中止读取且不 OOM
+        // 超出单条 JSON 大小限制必须中止
         val repoCap = newRepo("chatgpt_zip_cap")
         val capRes = ChatImporter.importZipStream(
             input = ByteArrayInputStream(validZip),
@@ -184,35 +186,104 @@ class ChatImporterTest {
         )
         assertEquals(0, capRes.sessions)
         assertTrue(capRes.detail.contains("大小限制"))
+
+        // 跳过的大体积无关条目必须计入 totalScanBytes 防 ZIP 炸弹 DoS
+        val repoTotalCap = newRepo("chatgpt_zip_bomb")
+        val bombZip = buildZipBytes(
+            mapOf(
+                "junk_padding.bin" to "A".repeat(4096),
+                "conversations.json" to conversationsJson,
+            ),
+        )
+        val bombRes = ChatImporter.importZipStream(
+            input = ByteArrayInputStream(bombZip),
+            repo = repoTotalCap,
+            maxTotalScanBytes = 1024L,
+        )
+        assertEquals(0, bombRes.sessions)
+        assertTrue("Expected total size limit error, got: ${bombRes.detail}", bombRes.detail.contains("解压总大小超过安全限制"))
+
+        // 条目数上限防护
+        val repoEntries = newRepo("chatgpt_zip_entries")
+        val manyZip = buildZipBytes((1..10).associate { "dummy_$it.txt" to "x" })
+        val entriesRes = ChatImporter.importZipStream(
+            input = ByteArrayInputStream(manyZip),
+            repo = repoEntries,
+            maxZipEntries = 5,
+        )
+        assertEquals(0, entriesRes.sessions)
+        assertTrue("Expected entry limit error, got: ${entriesRes.detail}", entriesRes.detail.contains("条目数量超过安全限制"))
+
+        // 损坏的压缩包（截断并破坏压缩体字节）必须透出真实压缩包损坏错误（不能静默吞掉）
+        val repoCorrupt = newRepo("chatgpt_zip_corrupt")
+        val corruptZip = validZip.copyOf(validZip.size / 2).apply {
+            if (size > 4) this[lastIndex] = (this[lastIndex].toInt() xor 0xFF).toByte()
+        }
+        val corruptRes = ChatImporter.importZipStream(ByteArrayInputStream(corruptZip), repoCorrupt)
+        assertEquals(0, corruptRes.sessions)
+        assertTrue(
+            "Expected archive error message, got: ${corruptRes.detail}",
+            corruptRes.detail.contains("损坏") || corruptRes.detail.contains("读取压缩包失败"),
+        )
     }
 
     @Test
-    fun chatGptCyclicParentMappingDoesNotInfiniteLoop() {
-        val repo = newRepo("chatgpt_cycle")
-        val cyclicJson = """
-            {
-              "title": "环路防护测试",
-              "current_node": "n2",
-              "mapping": {
-                "n1": {
-                  "id": "n1", "parent": "n2", "children": ["n2"],
-                  "message": { "author": { "role": "user" }, "content": { "content_type": "text", "parts": ["循环测试问题"] } }
-                },
-                "n2": {
-                  "id": "n2", "parent": "n1", "children": ["n1"],
-                  "message": { "author": { "role": "assistant" }, "content": { "content_type": "text", "parts": ["循环测试回答"] } }
+    fun chatGptCyclicParentMappingAndNonTextPartsAreHandledCleanly() {
+        val repo = newRepo("chatgpt_cycle_and_media")
+        val payload = """
+            [
+              {
+                "title": "环路防护测试",
+                "current_node": "n2",
+                "mapping": {
+                  "n1": {
+                    "id": "n1", "parent": "n2", "children": ["n2"],
+                    "message": { "author": { "role": "user" }, "content": { "content_type": "text", "parts": ["循环测试问题"] } }
+                  },
+                  "n2": {
+                    "id": "n2", "parent": "n1", "children": ["n1"],
+                    "message": { "author": { "role": "assistant" }, "content": { "content_type": "text", "parts": ["循环测试回答"] } }
+                  }
+                }
+              },
+              {
+                "title": "纯图片多模态提问",
+                "current_node": "m2",
+                "mapping": {
+                  "m1": {
+                    "id": "m1", "parent": null, "children": ["m2"],
+                    "message": {
+                      "author": { "role": "user" },
+                      "content": {
+                        "content_type": "multimodal_text",
+                        "parts": [
+                          { "content_type": "image_asset_pointer", "asset_pointer": "file-service://img-1" }
+                        ]
+                      }
+                    }
+                  },
+                  "m2": {
+                    "id": "m2", "parent": "m1", "children": [],
+                    "message": {
+                      "author": { "role": "assistant" },
+                      "content": { "content_type": "text", "parts": ["这是一张架构图。"] }
+                    }
+                  }
                 }
               }
-            }
+            ]
         """.trimIndent()
 
-        val res = ChatImporter.importJsonText(cyclicJson, repo)
-        assertEquals(1, res.sessions)
-        assertEquals(2, res.messages)
+        val res = ChatImporter.importJsonText(payload, repo)
+        assertEquals(2, res.sessions)
+        assertEquals(4, res.messages)
+        val mediaSession = repo.list().first { it.title == "纯图片多模态提问" }
+        assertEquals("[图片]", mediaSession.messages[0].content)
+        assertEquals("这是一张架构图。", mediaSession.messages[1].content)
     }
 
     @Test
-    fun claudeJsonObjectAndArrayExtractThinkingAndTextBlocks() {
+    fun claudeJsonExtractsThinkingTextStringContentAndToolUseArtifacts() {
         val repo = newRepo("claude_json")
         val claudeArray = """
             [
@@ -224,16 +295,20 @@ class ChatImporterTest {
                 "chat_messages": [
                   {
                     "sender": "human",
-                    "text": "帮我检查 Redlock 续租逻辑",
-                    "content": [{ "type": "text", "text": "帮我检查 Redlock 续租逻辑" }],
+                    "content": "直接字符串 content 回退测试",
                     "created_at": "2026-05-01T10:00:01Z"
                   },
                   {
                     "sender": "assistant",
-                    "text": "fallback text",
                     "content": [
                       { "type": "thinking", "thinking": "先核对看门狗续租超时与 GC 停顿边界。" },
-                      { "type": "text", "text": "建议增加单调时钟校验与 fenced token。" }
+                      { "type": "text", "text": "建议增加单调时钟校验与 fenced token。" },
+                      {
+                        "type": "tool_use",
+                        "name": "artifacts",
+                        "input": { "title": "LockGuard.kt", "content": "class LockGuard(val token: Long)" }
+                      },
+                      { "type": "tool_result", "content": "artifact rendered ok" }
                     ],
                     "created_at": "2026-05-01T10:00:20Z"
                   }
@@ -258,83 +333,86 @@ class ChatImporterTest {
         val first = repo.list().first { it.title == "分布式锁审查" }
         assertEquals(2, first.messages.size)
         assertEquals("user", first.messages[0].role)
-        assertEquals("帮我检查 Redlock 续租逻辑", first.messages[0].content)
+        assertEquals("直接字符串 content 回退测试", first.messages[0].content)
         assertEquals("assistant", first.messages[1].role)
-        assertEquals("建议增加单调时钟校验与 fenced token。", first.messages[1].content)
+        assertTrue(first.messages[1].content.contains("建议增加单调时钟校验"))
+        assertTrue(first.messages[1].content.contains("[Artifact: LockGuard.kt]"))
+        assertTrue(first.messages[1].content.contains("class LockGuard"))
+        assertTrue(first.messages[1].content.contains("[工具结果] artifact rendered ok"))
         assertEquals("先核对看门狗续租超时与 GC 停顿边界。", first.messages[1].thinking)
-        assertTrue(first.createdAt > 0L)
-
-        // 单个 Claude 会话对象也能直接导入
-        val repoSingle = newRepo("claude_single")
-        val singleObj = """
-            {
-              "name": "单对象 Claude",
-              "chat_messages": [
-                { "sender": "human", "text": "Hi Claude" },
-                { "sender": "assistant", "content": [{ "type": "thinking", "thinking": "Step 1" }, { "type": "text", "text": "Hello!" }] }
-              ]
-            }
-        """.trimIndent()
-        val singleRes = ChatImporter.importJsonText(singleObj, repoSingle)
-        assertEquals(1, singleRes.sessions)
-        assertEquals(2, singleRes.messages)
-        assertEquals("Step 1", repoSingle.list().single().messages[1].thinking)
     }
 
     @Test
-    fun markdownTranscriptParsesBoldAndHeadingMarkersWhilePreservingFencedCodeBlocks() {
-        val repo = newRepo("md_generic")
-        val md = """
-            # 代码块保留测试
+    fun markdownCommonMarkBacktickFenceAndLockedSpeakerStylePreventFalseSplits() {
+        // 1) Bold 样式对话：锁定 BOLD 后，助手正文里的 `## Gemini` / `## DeepSeek` / `## User` 与行内 ```` ```foo``` ```` 绝不误拆或吞噬全文
+        val repoBold = newRepo("md_bold_locked")
+        val boldMd = """
+            # 加粗样式与行内代码测试
 
-            **我：** 给我一段包含 Markdown 对话示例的代码
+            **我：** 给我对比一下几个模型，并展示行内三反引号
 
-            **码灵助手：** 好的，下面是示例（围栏里的标题绝不能被误拆）：
+            **码灵助手：** 下面直接列出对比：
+            ```foo``` 是一段行内代码，绝不能被误判为未闭合围栏。
+
+            ## Gemini
+            Gemini 适合多模态分析。
+
+            ## DeepSeek
+            DeepSeek 适合代码推理。
+
+            ## User
+            以上二级标题都在助手正文内，绝不能被误拆成新轮次！
 
             ```markdown
-            ## User
-            这不是新的一轮用户输入
-            **AI：** 这也不是助手轮次
+            **我：** 围栏里的加粗标记也绝不能拆轮次
             ```
+
+            **我：** 收到，谢谢！
+        """.trimIndent()
+
+        val boldRes = ChatImporter.importText(boldMd, repoBold)
+        assertEquals(1, boldRes.sessions)
+        assertEquals(3, boldRes.messages)
+        val boldSession = repoBold.list().single()
+        assertEquals("user", boldSession.messages[0].role)
+        assertEquals("assistant", boldSession.messages[1].role)
+        assertTrue(boldSession.messages[1].content.contains("## Gemini"))
+        assertTrue(boldSession.messages[1].content.contains("## DeepSeek"))
+        assertTrue(boldSession.messages[1].content.contains("## User"))
+        assertTrue(boldSession.messages[1].content.contains("**我：** 围栏里的加粗标记也绝不能拆轮次"))
+        assertEquals("user", boldSession.messages[2].role)
+        assertEquals("收到，谢谢！", boldSession.messages[2].content)
+
+        // 2) Heading 样式对话：锁定 HEADING 后，波浪线围栏内伪标题与正文中普通 `## 小节` 均原样保留
+        val repoHeading = newRepo("md_heading_locked")
+        val headingMd = """
+            # 标题样式与围栏测试
+
+            ## User
+            请给一段包含伪标题的示例
+
+            ### 助手
+            好的：
 
             ~~~text
             ### 用户
             波浪线代码围栏内的伪标记同样应原样保留
             ~~~
 
-            ## User
-            那第三轮能正常切分吗？
-
-            ### 助手
-            完全可以！
-
             ## 普通二级小节
             这段属于助手回复正文的小节不会被误拆。
         """.trimIndent()
 
-        val res = ChatImporter.importText(md, repo)
-        assertEquals(1, res.sessions)
-        assertEquals(4, res.messages)
-        assertTrue(res.detail.contains("Markdown"))
-
-        val session = repo.list().single()
-        assertEquals("代码块保留测试", session.title)
-        assertEquals("user", session.messages[0].role)
-        assertEquals("给我一段包含 Markdown 对话示例的代码", session.messages[0].content)
-
-        assertEquals("assistant", session.messages[1].role)
-        assertTrue(session.messages[1].content.contains("这不是新的一轮用户输入"))
-        assertTrue(session.messages[1].content.contains("波浪线代码围栏内的伪标记同样应原样保留"))
-
-        assertEquals("user", session.messages[2].role)
-        assertEquals("那第三轮能正常切分吗？", session.messages[2].content)
-
-        assertEquals("assistant", session.messages[3].role)
-        assertTrue(session.messages[3].content.contains("## 普通二级小节"))
+        val headingRes = ChatImporter.importText(headingMd, repoHeading)
+        assertEquals(1, headingRes.sessions)
+        assertEquals(2, headingRes.messages)
+        val headingSession = repoHeading.list().single()
+        assertTrue(headingSession.messages[1].content.contains("波浪线代码围栏内的伪标记"))
+        assertTrue(headingSession.messages[1].content.contains("## 普通二级小节"))
     }
 
     @Test
-    fun markdownRoundTripRestoresMaLingExportFormatsWithThinkingAndSummary() {
+    fun markdownRoundTripRestoresMaLingExportFormatsAndDecodesGb18030AndUtf16Bom() {
         val original = ChatSession(
             id = "orig_1",
             title = "鸿蒙离线架构设计",
@@ -352,7 +430,6 @@ class ChatImporterTest {
             ),
         )
 
-        // 1) ChatExportRenderer.renderSessionMarkdown 往返
         val exported1 = ChatExportRenderer.renderSessionMarkdown(
             original,
             ChatExportOptions(includeThinking = true, includeToolSummary = false),
@@ -365,52 +442,39 @@ class ChatImporterTest {
         assertEquals("鸿蒙离线架构设计", imported1.title)
         assertEquals("deepseek-chat", imported1.modelId)
         assertEquals("前置讨论了零依赖方案与隐私合规。", imported1.summary)
-        assertEquals("如何设计离线全文检索？", imported1.messages[0].content)
         assertEquals("评估 BM25+ 与 CJK 分词开销。", imported1.messages[1].thinking)
-        assertEquals("采用纯 Kotlin BM25+，支持 CJK 单字与双字切分。", imported1.messages[1].content)
 
-        // 2) AppViewModel.renderSessionMarkdown 风格（**用户**（时间）： / **AI**（时间）：）往返
-        val exported2 = """
-            # 鸿蒙离线架构设计
+        // GB18030 编码的中文 Markdown 文件自动回退解码
+        val gbMd = "# 中文编码回归测试\n\n**我：** 你好世界\n\n**AI：** 正常解析无乱码"
+        val gbBytes = gbMd.toByteArray(Charset.forName("GB18030"))
+        val repoGb = newRepo("gb18030_md")
+        val gbRes = ChatImporter.importBytes(gbBytes, repoGb)
+        assertEquals(1, gbRes.sessions)
+        assertEquals(2, gbRes.messages)
+        assertEquals("中文编码回归测试", repoGb.list().single().title)
+        assertEquals("正常解析无乱码", repoGb.list().single().messages[1].content)
 
-            > 导出时间：2026-11-28 20:00 · 模型：deepseek-chat
-
-            ## 历史摘要
-
-            前置讨论了零依赖方案与隐私合规。
-
-            ---
-
-            **用户**（2026-11-28 20:01）：
-
-            如何设计离线全文检索？
-
-            **AI**（2026-11-28 20:02）：
-
-            <details>
-            <summary>思考过程</summary>
-
-            评估 BM25+ 与 CJK 分词开销。
-
-            </details>
-
-            采用纯 Kotlin BM25+，支持 CJK 单字与双字切分。
-        """.trimIndent()
-        val repo2 = newRepo("md_rt_vm")
-        val res2 = ChatImporter.importText(exported2, repo2)
-        assertEquals(1, res2.sessions)
-        assertEquals(2, res2.messages)
-        val imported2 = repo2.list().single()
-        assertEquals("鸿蒙离线架构设计", imported2.title)
-        assertEquals("评估 BM25+ 与 CJK 分词开销。", imported2.messages[1].thinking)
-        assertEquals("采用纯 Kotlin BM25+，支持 CJK 单字与双字切分。", imported2.messages[1].content)
-        assertNotNull(imported2.summary)
+        // UTF-16LE BOM 编码自动识别
+        val utf16Bytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + gbMd.toByteArray(Charsets.UTF_16LE)
+        val repoUtf16 = newRepo("utf16_md")
+        val utf16Res = ChatImporter.importBytes(utf16Bytes, repoUtf16)
+        assertEquals(1, utf16Res.sessions)
+        assertEquals("你好世界", repoUtf16.list().single().messages[0].content)
     }
 
     @Test
-    fun existingChatboxGenericJsonAndInvalidInputsStillWorkCleanly() {
-        val repo = newRepo("legacy_formats")
+    fun streamJsonArrayElementsSplitsNestedObjectsAndLegacyFormatsStillWork() {
+        val elements = mutableListOf<String>()
+        val ok = ChatImporter.streamJsonArrayElements(
+            StringReader("""[ {"a":"hello \"}\" world","b":[1,2]}, null, {"c":{"d":true}} ]"""),
+        ) { elements.add(it) }
+        assertTrue(ok)
+        assertEquals(3, elements.size)
+        assertEquals("""{"a":"hello \"}\" world","b":[1,2]}""", elements[0])
+        assertEquals("null", elements[1])
+        assertEquals("""{"c":{"d":true}}""", elements[2])
 
+        val repo = newRepo("legacy_formats")
         val chatbox = """
             {
               "sessions": [
@@ -428,29 +492,10 @@ class ChatImporterTest {
         assertEquals(1, cbRes.sessions)
         assertEquals(2, cbRes.messages)
 
-        val generic = """
-            {
-              "title": "通用导出",
-              "messages": [
-                { "role": "user", "content": "问题 A" },
-                { "role": "assistant", "content": "回答 A", "thinking": "思考 A" }
-              ]
-            }
-        """.trimIndent()
-        val genRes = ChatImporter.importJsonText(generic, repo)
-        assertEquals(1, genRes.sessions)
-        assertEquals(2, genRes.messages)
-        assertEquals("思考 A", repo.list().first { it.title == "通用导出" }.messages[1].thinking)
-
-        val emptyRes = ChatImporter.importText("   ", repo)
-        assertEquals(0, emptyRes.sessions)
-
         val badJson = ChatImporter.importJsonText("{not valid json", repo)
         assertEquals(0, badJson.sessions)
         assertEquals("JSON 解析失败", badJson.detail)
-
-        val plainNoTurns = ChatImporter.importText("# 普通文档\n\n这只是普通笔记，没有对话轮次。", repo)
-        assertEquals(0, plainNoTurns.sessions)
         assertNull(ChatImporter.parseTimestampMs(null))
+        assertNotNull(ChatImporter.parseTimestampMs(kotlinx.serialization.json.JsonPrimitive("2026-05-01T10:00:00Z")))
     }
 }

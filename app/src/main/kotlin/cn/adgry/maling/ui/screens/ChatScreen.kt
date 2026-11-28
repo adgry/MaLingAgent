@@ -314,6 +314,7 @@ fun ChatScreen(vm: AppViewModel) {
     val view = LocalView.current
     val clipboard = LocalClipboardManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
     val session by vm.activeSession.collectAsState()
@@ -455,6 +456,12 @@ fun ChatScreen(vm: AppViewModel) {
     val installedSkills by produceState<List<SkillRepo.Skill>>(initialValue = emptyList(), context) {
         value = withContext(Dispatchers.IO) {
             runCatching { SkillRepo(context).list() }.getOrDefault(emptyList())
+        }
+    }
+    LaunchedEffect(drawerState.isOpen, drawerState.targetValue) {
+        if (drawerState.isOpen || drawerState.targetValue == DrawerValue.Open) {
+            focusManager.clearFocus()
+            keyboardController?.hide()
         }
     }
     LaunchedEffect(drawerState.isOpen) {
@@ -1393,12 +1400,18 @@ fun ChatScreen(vm: AppViewModel) {
                             Text(
                                 text = "智能体预设",
                                 style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
                                 text = "${assistantPresets.size} 个方案",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -1422,12 +1435,18 @@ fun ChatScreen(vm: AppViewModel) {
                             Text(
                                 text = "多步工作流",
                                 style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
                                 text = "${workflowMacros.size} 个流程",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.tertiary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -1478,7 +1497,13 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                     },
                     navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                        IconButton(
+                            onClick = {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                scope.launch { drawerState.open() }
+                            },
+                        ) {
                             Icon(Icons.Filled.Menu, "会话列表")
                         }
                     },
@@ -2698,23 +2723,73 @@ fun ChatScreen(vm: AppViewModel) {
                 // 可折叠、可关闭的主界面迷你终端窗（独立子 Composable 订阅 TerminalFeed，隔离主树重组）
                 MiniTerminalStrip(isRunning = isRunning)
 
-                // W12-1 多步工作流执行进度 / 异常横幅
-                if (workflowRunState.isRunning || !workflowRunState.error.isNullOrBlank()) {
-                    WorkflowRunHudBanner(
-                        state = workflowRunState,
-                        onStop = {
-                            Haptics.tick(view)
-                            if (workflowRunState.isRunning) {
-                                userStoppedActiveRun = true
-                                vm.stopWorkflowMacro()
-                            } else {
-                                vm.dismissWorkflowRunError()
-                            }
-                        },
+                // W12-1 / W13 多步工作流执行进度 / 异常横幅（按目标会话隔离错误态，后台会话运行提供一键跳转）
+                val wfSessionId = workflowRunState.sessionId
+                val isWfInOtherSession = wfSessionId.isNotBlank() && wfSessionId != session?.id
+                val showWorkflowHud = workflowRunState.isRunning ||
+                    (!workflowRunState.error.isNullOrBlank() && !isWfInOtherSession)
+                if (showWorkflowHud) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        WorkflowRunHudBanner(
+                            state = workflowRunState,
+                            onStop = {
+                                Haptics.tick(view)
+                                if (workflowRunState.isRunning) {
+                                    if (!isWfInOtherSession) {
+                                        userStoppedActiveRun = true
+                                    }
+                                    vm.stopWorkflowMacro()
+                                } else {
+                                    vm.dismissWorkflowRunError()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (workflowRunState.isRunning && isWfInOtherSession) {
+                            val wfTargetTitle = remember(sessions, wfSessionId) {
+                                sessions.firstOrNull { it.id == wfSessionId }?.title?.ifBlank { "工作流会话" } ?: "另一会话"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                                ) {
+                                    Text(
+                                        text = "后台运行于会话「$wfTargetTitle」",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            Haptics.tick(view)
+                                            vm.openSession(wfSessionId)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = "切换查看",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // 输入栏（含 W4-5 长粘贴转附件 chip；上下文占比严格尊重 contextBoundaryMsgId）
@@ -2749,7 +2824,9 @@ fun ChatScreen(vm: AppViewModel) {
                         Haptics.tick(view)
                         when {
                             workflowRunState.isRunning -> {
-                                userStoppedActiveRun = true
+                                if (workflowRunState.sessionId.isBlank() || workflowRunState.sessionId == session?.id) {
+                                    userStoppedActiveRun = true
+                                }
                                 vm.stopWorkflowMacro()
                             }
                             isArenaRunning -> vm.stopArena()

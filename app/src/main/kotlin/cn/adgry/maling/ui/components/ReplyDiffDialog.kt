@@ -12,12 +12,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -55,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -128,10 +129,15 @@ fun ReplyDiffDialog(
             if (hasVersionPicker) initialLeftIndex.coerceIn(0, versionChoices.lastIndex) else 0,
         )
     }
-    var rightIndex by remember(versionChoices, initialRightIndex) {
-        mutableIntStateOf(
-            if (hasVersionPicker) initialRightIndex.coerceIn(0, versionChoices.lastIndex) else 1,
-        )
+    var rightIndex by remember(versionChoices, initialLeftIndex, initialRightIndex) {
+        val safeLeft = if (hasVersionPicker) initialLeftIndex.coerceIn(0, versionChoices.lastIndex) else 0
+        val rawRight = if (hasVersionPicker) initialRightIndex.coerceIn(0, versionChoices.lastIndex) else 1
+        val distinctRight = if (hasVersionPicker && rawRight == safeLeft) {
+            (safeLeft + 1) % versionChoices.size
+        } else {
+            rawRight
+        }
+        mutableIntStateOf(distinctRight)
     }
     var onlyChanges by remember { mutableStateOf(false) }
     var softWrap by remember { mutableStateOf(true) }
@@ -146,7 +152,7 @@ fun ReplyDiffDialog(
         activeLeftText,
         activeRightText,
     ) {
-        value = null
+        // 保留旧结果直至新计算完成，避免切换版本/互换时短暂闪烁空白加载态
         value = try {
             withContext(Dispatchers.Default) {
                 TextDiffEngine.diffLines(activeLeftText, activeRightText)
@@ -222,13 +228,21 @@ fun ReplyDiffDialog(
                                 enabled = diffResult != null,
                                 onClick = {
                                     val res = diffResult ?: return@TextButton
+                                    val snapLeft = activeLeftLabel
+                                    val snapRight = activeRightLabel
                                     Haptics.confirm(hostView)
-                                    val unified = TextDiffEngine.formatUnifiedDiff(
-                                        result = res,
-                                        leftLabel = activeLeftLabel,
-                                        rightLabel = activeRightLabel,
-                                    )
                                     scope.launch {
+                                        val unified = try {
+                                            withContext(Dispatchers.Default) {
+                                                TextDiffEngine.formatUnifiedDiff(
+                                                    result = res,
+                                                    leftLabel = snapLeft,
+                                                    rightLabel = snapRight,
+                                                )
+                                            }
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        }
                                         clipboard.setClipEntry(
                                             ClipEntry(ClipData.newPlainText("reply_diff", unified)),
                                         )
@@ -249,8 +263,8 @@ fun ReplyDiffDialog(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
-                        .imePadding()
-                        .navigationBarsPadding(),
+                        .consumeWindowInsets(innerPadding)
+                        .imePadding(),
                 ) {
                     // 1. 左右版本选择器（多版本支持下拉切换 + 一键互换；双模型直接展示对照条）
                     Surface(
@@ -272,10 +286,17 @@ fun ReplyDiffDialog(
                                         selectedLabel = activeLeftLabel,
                                         choices = versionChoices,
                                         selectedIndex = leftIndex,
+                                        otherSelectedIndex = rightIndex,
                                         accentColor = delFg,
                                         onSelect = { idx ->
                                             Haptics.tick(hostView)
-                                            leftIndex = idx
+                                            if (idx == rightIndex) {
+                                                val prevLeft = leftIndex
+                                                leftIndex = idx
+                                                rightIndex = prevLeft
+                                            } else {
+                                                leftIndex = idx
+                                            }
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
@@ -299,10 +320,17 @@ fun ReplyDiffDialog(
                                         selectedLabel = activeRightLabel,
                                         choices = versionChoices,
                                         selectedIndex = rightIndex,
+                                        otherSelectedIndex = leftIndex,
                                         accentColor = addFg,
                                         onSelect = { idx ->
                                             Haptics.tick(hostView)
-                                            rightIndex = idx
+                                            if (idx == leftIndex) {
+                                                val prevRight = rightIndex
+                                                rightIndex = idx
+                                                leftIndex = prevRight
+                                            } else {
+                                                rightIndex = idx
+                                            }
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
@@ -507,6 +535,7 @@ private fun VersionSelectorDropdown(
     selectedLabel: String,
     choices: List<Pair<String, String>>,
     selectedIndex: Int,
+    otherSelectedIndex: Int,
     accentColor: Color,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
@@ -548,12 +577,17 @@ private fun VersionSelectorDropdown(
             onDismissRequest = { expanded = false },
         ) {
             choices.forEachIndexed { idx, (label, _) ->
+                val isOther = idx == otherSelectedIndex
                 DropdownMenuItem(
                     text = {
                         Text(
-                            text = label,
+                            text = if (isOther) "$label（对侧 · 点击互换）" else label,
                             fontWeight = if (idx == selectedIndex) FontWeight.Bold else FontWeight.Normal,
-                            color = if (idx == selectedIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            color = when {
+                                idx == selectedIndex -> MaterialTheme.colorScheme.primary
+                                isOther -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.onSurface
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -644,7 +678,28 @@ private fun ReplyDiffLinesPane(
         fontSize = 12.5.sp,
         lineHeight = 19.sp,
     )
-    val gutterWidth: Dp = 68.dp
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    // 按当前 fontScale / uiScale 动态测量 4 位行号与符号列宽，杜绝高缩放截断
+    val lineNoColWidth: Dp = remember(density, codeStyle) {
+        val px = textMeasurer.measure(
+            text = AnnotatedString("9999"),
+            style = codeStyle,
+            softWrap = false,
+            maxLines = 1,
+        ).size.width
+        with(density) { px.toDp() } + 4.dp
+    }
+    val signColWidth: Dp = remember(density, codeStyle) {
+        val px = textMeasurer.measure(
+            text = AnnotatedString("+"),
+            style = codeStyle.copy(fontWeight = FontWeight.Bold),
+            softWrap = false,
+            maxLines = 1,
+        ).size.width
+        with(density) { px.toDp() } + 4.dp
+    }
+    val gutterWidth: Dp = lineNoColWidth * 2 + 4.dp + signColWidth
 
     if (softWrap) {
         SelectionContainer(modifier = modifier) {
@@ -657,6 +712,8 @@ private fun ReplyDiffLinesPane(
                         line = line,
                         softWrap = true,
                         codeStyle = codeStyle,
+                        lineNoColWidth = lineNoColWidth,
+                        signColWidth = signColWidth,
                         gutterWidth = gutterWidth,
                         addBg = addBg,
                         addFg = addFg,
@@ -670,25 +727,44 @@ private fun ReplyDiffLinesPane(
             }
         }
     } else {
-        // 单一外层 horizontalScroll：保证全部行整齐对齐，杜绝逐行滚动错位
+        // 单一外层 horizontalScroll：按制表符与宽字符实测多条候选行最大像素宽度，切换版本时重置横向滚动
         val hScroll = rememberScrollState()
-        val textMeasurer = rememberTextMeasurer()
-        val density = LocalDensity.current
-        val longestText = remember(lines) {
-            lines.maxByOrNull { line ->
-                var w = 0
-                for (ch in line.text) w += if (ch.code > 0x7F) 2 else 1
-                w
-            }?.text.orEmpty()
+        LaunchedEffect(lines) {
+            hScroll.scrollTo(0)
         }
-        val measuredContentWidth = remember(longestText, density) {
-            val px = textMeasurer.measure(
-                text = AnnotatedString(longestText.ifEmpty { " " }),
-                style = codeStyle,
-                softWrap = false,
-                maxLines = 1,
-            ).size.width
-            with(density) { px.toDp() } + gutterWidth + 32.dp
+        val candidateLines = remember(lines) {
+            lines
+                .asSequence()
+                .filter { !TextDiffEngine.isSeparatorLine(it) && it.text.isNotEmpty() }
+                .sortedByDescending { line ->
+                    var score = 0
+                    for (ch in line.text) {
+                        score += when {
+                            ch == '\t' -> 8
+                            ch.code > 0x7F -> 2
+                            else -> 1
+                        }
+                    }
+                    score
+                }
+                .take(8)
+                .map { it.text }
+                .toList()
+        }
+        val measuredContentWidth = remember(candidateLines, density, codeStyle, gutterWidth) {
+            var maxPx = 0
+            for (raw in candidateLines) {
+                // 制表符按 8 空格保守展开测宽，避免系统制表位展开后右侧裁切
+                val expanded = if ('\t' in raw) raw.replace("\t", "        ") else raw
+                val px = textMeasurer.measure(
+                    text = AnnotatedString(expanded),
+                    style = codeStyle,
+                    softWrap = false,
+                    maxLines = 1,
+                ).size.width
+                if (px > maxPx) maxPx = px
+            }
+            with(density) { maxPx.toDp() } + gutterWidth + 32.dp
         }
 
         BoxWithConstraints(modifier = modifier) {
@@ -710,6 +786,8 @@ private fun ReplyDiffLinesPane(
                                 line = line,
                                 softWrap = false,
                                 codeStyle = codeStyle,
+                                lineNoColWidth = lineNoColWidth,
+                                signColWidth = signColWidth,
                                 gutterWidth = gutterWidth,
                                 addBg = addBg,
                                 addFg = addFg,
@@ -732,6 +810,8 @@ private fun ReplyDiffRow(
     line: DiffLine,
     softWrap: Boolean,
     codeStyle: TextStyle,
+    lineNoColWidth: Dp,
+    signColWidth: Dp,
     gutterWidth: Dp,
     addBg: Color,
     addFg: Color,
@@ -793,7 +873,7 @@ private fun ReplyDiffRow(
                     textAlign = TextAlign.End,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.width(26.dp),
+                    modifier = Modifier.width(lineNoColWidth),
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
@@ -803,7 +883,7 @@ private fun ReplyDiffRow(
                     textAlign = TextAlign.End,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.width(26.dp),
+                    modifier = Modifier.width(lineNoColWidth),
                 )
                 Text(
                     text = sign,
@@ -812,7 +892,7 @@ private fun ReplyDiffRow(
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.width(12.dp),
+                    modifier = Modifier.width(signColWidth),
                 )
             }
         }

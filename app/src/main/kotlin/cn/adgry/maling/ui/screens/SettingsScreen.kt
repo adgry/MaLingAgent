@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.activity.compose.rememberLauncherForActivityResult
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.fillMaxSize
@@ -151,6 +153,11 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     var importing by remember { mutableStateOf(false) }
     var showChatImportSheet by remember { mutableStateOf(false) }
     var rootSearchQuery by remember { mutableStateOf("") }
+    var hapticsEnabled by remember { mutableStateOf(true) }
+    LaunchedEffect(ctx) {
+        hapticsEnabled = withContext(Dispatchers.IO) { Haptics.isEnabled(ctx) }
+    }
+    var globalProxyInput by remember(settings.globalProxyUrl) { mutableStateOf(settings.globalProxyUrl) }
 
     BackHandler(enabled = page != "root") {
         page = "root"
@@ -445,7 +452,6 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                             if (showHaptics) {
                                 if (printedAny) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                                 val localView = LocalView.current
-                                var hapticsEnabled by remember(ctx) { mutableStateOf(Haptics.isEnabled(ctx)) }
                                 ListItem(
                                     headlineContent = { Text("触觉反馈") },
                                     supportingContent = { Text("发送消息、复制、审批与完成时提供轻柔震动反馈") },
@@ -466,7 +472,6 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
                     // S5 全局网络代理（统一作用于 LLM / MCP / 媒体 / 插件 / 扩展 / 更新兜底）
                     if (showProxyCard) {
-                        var globalProxyInput by remember(settings.globalProxyUrl) { mutableStateOf(settings.globalProxyUrl) }
                         val globalProxyError = ProxySupport.validateProxyUrl(globalProxyInput)
                         Column(
                             Modifier
@@ -571,8 +576,9 @@ private fun ChatImportSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
+                .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
@@ -589,7 +595,7 @@ private fun ChatImportSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 360.dp)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -612,11 +618,14 @@ private fun ChatImportSheet(
                                     text = name,
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = MaterialTheme.colorScheme.secondaryContainer,
+                                    modifier = Modifier.widthIn(max = 116.dp),
                                 ) {
                                     Text(
                                         text = ext,
@@ -625,6 +634,7 @@ private fun ChatImportSheet(
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                                         maxLines = 1,
                                         softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                     )
                                 }
@@ -2635,30 +2645,38 @@ fun AboutPage(
             }
             // Wave 12：一键复制脱敏诊断信息（仅含系统 API / 版本 / 数量统计，绝不含密钥、URL 或本地路径）
             val localViewAbout = LocalView.current
+            var diagBusy by remember { mutableStateOf(false) }
             OutlinedButton(
+                enabled = !diagBusy,
                 onClick = {
+                    if (diagBusy) return@OutlinedButton
+                    diagBusy = true
                     scope.launch {
-                        val diag = withContext(Dispatchers.IO) {
-                            val sessionCount = runCatching { vm.sessionRepo.list().size }.getOrDefault(0)
-                            val memoryCount = runCatching { cn.adgry.maling.data.MemoryRepo(context).list().size }.getOrDefault(0)
-                            val skillCount = runCatching { cn.adgry.maling.data.SkillRepo(context).list().size }.getOrDefault(0)
-                            val activeProviders = settings.providers.count { it.enabled }
-                            val totalProviders = settings.providers.size
-                            val abi = android.os.Build.SUPPORTED_ABIS?.firstOrNull() ?: "unknown"
-                            buildString {
-                                appendLine("${AppConfig.APP_NAME} 脱敏诊断信息")
-                                appendLine("- 应用版本: v${cn.adgry.maling.BuildConfig.VERSION_NAME} (${cn.adgry.maling.BuildConfig.VERSION_CODE})")
-                                appendLine("- 系统环境: Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}, $abi)")
-                                appendLine("- 提供商: 已启用 $activeProviders / 总计 $totalProviders · 备用线路 ${settings.fallbackRoutes.size}")
-                                appendLine("- 数据规模: 会话 $sessionCount · 长期记忆 $memoryCount · 技能 $skillCount · 启用工具 ${settings.enabledTools.size}")
-                                appendLine("- 网络代理: ${if (settings.globalProxyUrl.isNotBlank()) "已启用（地址已隐藏）" else "未启用"}")
-                                append("- 主题外观: ${settings.theme.colorMode}${if (settings.theme.amoled) " / AMOLED" else ""} · 缩放 ${settings.theme.uiScale}x")
+                        try {
+                            val diag = withContext(Dispatchers.IO) {
+                                val sessionCount = runCatching { vm.sessionRepo.list().size }.getOrDefault(0)
+                                val memoryCount = runCatching { cn.adgry.maling.data.MemoryRepo(context).list().size }.getOrDefault(0)
+                                val skillCount = runCatching { cn.adgry.maling.data.SkillRepo(context).list().size }.getOrDefault(0)
+                                val activeProviders = settings.providers.count { it.enabled }
+                                val totalProviders = settings.providers.size
+                                val abi = android.os.Build.SUPPORTED_ABIS?.firstOrNull() ?: "unknown"
+                                buildString {
+                                    appendLine("${AppConfig.APP_NAME} 脱敏诊断信息")
+                                    appendLine("- 应用版本: v${cn.adgry.maling.BuildConfig.VERSION_NAME} (${cn.adgry.maling.BuildConfig.VERSION_CODE})")
+                                    appendLine("- 系统环境: Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}, $abi)")
+                                    appendLine("- 提供商: 已启用 $activeProviders / 总计 $totalProviders · 备用线路 ${settings.fallbackRoutes.size}")
+                                    appendLine("- 数据规模: 会话 $sessionCount · 长期记忆 $memoryCount · 技能 $skillCount · 启用工具 ${settings.enabledTools.size}")
+                                    appendLine("- 网络代理: ${if (settings.globalProxyUrl.isNotBlank()) "已启用（地址已隐藏）" else "未启用"}")
+                                    append("- 主题外观: ${settings.theme.colorMode}${if (settings.theme.amoled) " / AMOLED" else ""} · 缩放 ${settings.theme.uiScale}x")
+                                }
                             }
+                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("maling_diag", diag))
+                            Haptics.tick(localViewAbout)
+                            vm.toast.value = "已复制脱敏诊断信息"
+                        } finally {
+                            diagBusy = false
                         }
-                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("maling_diag", diag))
-                        Haptics.tick(localViewAbout)
-                        vm.toast.value = "已复制脱敏诊断信息"
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -2666,7 +2684,7 @@ fun AboutPage(
             ) {
                 Icon(Icons.Filled.ContentCopy, null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("复制脱敏诊断信息", style = MaterialTheme.typography.labelLarge)
+                Text(if (diagBusy) "生成诊断信息…" else "复制脱敏诊断信息", style = MaterialTheme.typography.labelLarge)
             }
             // 导出命名：maling_log_设备型号_时间.zip（型号取 Build 去空格，时间 yyyyMMdd-HHmmss）
             OutlinedButton(onClick = {

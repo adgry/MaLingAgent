@@ -17,7 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -48,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -63,33 +64,155 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.adgry.maling.AppViewModel
-import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.SkillRepo
+import cn.adgry.maling.provider.await
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.ProxySupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Dns
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.InetAddress
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 private const val MAX_EXT_RESPONSE_BYTES = 2 * 1024 * 1024 // 2 MB hard cap
+
+private val IPV4_DOTTED_REGEX = Regex("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$")
+
+private fun isBlockedIpv4Bytes(b0: Int, b1: Int, b2: Int): Boolean =
+    b0 == 0 || // 0.0.0.0/8 (this network)
+        b0 == 10 || // 10.0.0.0/8 (RFC1918)
+        (b0 == 100 && b1 in 64..127) || // 100.64.0.0/10 (CGNAT)
+        b0 == 127 || // 127.0.0.0/8 (loopback)
+        (b0 == 169 && b1 == 254) || // 169.254.0.0/16 (link-local / cloud metadata)
+        (b0 == 172 && b1 in 16..31) || // 172.16.0.0/12 (RFC1918)
+        (b0 == 192 && b1 == 168) || // 192.168.0.0/16 (RFC1918)
+        (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) || // IETF protocol / TEST-NET-1
+        (b0 == 198 && (b1 == 18 || b1 == 19)) || // 198.18.0.0/15 (benchmarking)
+        b0 >= 224 // multicast & reserved/broadcast
+
+internal fun isBlockedPrivateAddress(addr: InetAddress): Boolean {
+    if (addr.isAnyLocalAddress ||
+        addr.isLoopbackAddress ||
+        addr.isLinkLocalAddress ||
+        addr.isSiteLocalAddress ||
+        addr.isMulticastAddress
+    ) {
+        return true
+    }
+    val bytes = addr.address
+    return when (bytes.size) {
+        4 -> isBlockedIpv4Bytes(
+            bytes[0].toInt() and 0xFF,
+            bytes[1].toInt() and 0xFF,
+            bytes[2].toInt() and 0xFF,
+        )
+        16 -> {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            // IPv6 ULA (fc00::/7) or link-local (fe80::/10)
+            if ((b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80)) {
+                return true
+            }
+            // IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d) IPv6
+            val prefixZero = (0..9).all { bytes[it].toInt() == 0 }
+            val isMapped = prefixZero && (bytes[10].toInt() and 0xFF) == 0xFF && (bytes[11].toInt() and 0xFF) == 0xFF
+            val isCompat = prefixZero && bytes[10].toInt() == 0 && bytes[11].toInt() == 0
+            if (isMapped || isCompat) {
+                isBlockedIpv4Bytes(
+                    bytes[12].toInt() and 0xFF,
+                    bytes[13].toInt() and 0xFF,
+                    bytes[14].toInt() and 0xFF,
+                )
+            } else {
+                false
+            }
+        }
+        else -> false
+    }
+}
+
+internal fun validateRemoteFetchUrl(url: HttpUrl) {
+    if (url.scheme != "http" && url.scheme != "https") {
+        throw IllegalArgumentException("仅支持 http:// 或 https:// 地址")
+    }
+    val host = url.host.trim().trimEnd('.').lowercase(Locale.US)
+    if (host.isEmpty() ||
+        host == "localhost" ||
+        host.endsWith(".localhost") ||
+        host.endsWith(".local") ||
+        host.endsWith(".internal") ||
+        host.endsWith(".home.arpa")
+    ) {
+        throw IllegalArgumentException("安全策略禁止访问本地或内网地址（$host）")
+    }
+    if (IPV4_DOTTED_REGEX.matches(host)) {
+        val parts = host.split('.').mapNotNull { it.toIntOrNull() }
+        if (parts.size == 4 && parts.all { it in 0..255 } && isBlockedIpv4Bytes(parts[0], parts[1], parts[2])) {
+            throw IllegalArgumentException("安全策略禁止访问本地或内网 IP（$host）")
+        }
+    } else if (host.contains(':')) {
+        val parsedAddr = runCatching { InetAddress.getByName(host) }.getOrNull()
+        if (parsedAddr == null || isBlockedPrivateAddress(parsedAddr)) {
+            throw IllegalArgumentException("安全策略禁止访问本地或内网 IPv6 地址（$host）")
+        }
+    }
+}
+
+internal val SafeRemoteHostInterceptor = Interceptor { chain ->
+    val req = chain.request()
+    try {
+        validateRemoteFetchUrl(req.url)
+    } catch (e: IllegalArgumentException) {
+        throw IOException(e.message ?: "安全策略拦截非法目标地址", e)
+    }
+    chain.proceed(req)
+}
+
+internal val SafePublicDns = object : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        val addresses = Dns.SYSTEM.lookup(hostname)
+        if (addresses.any { isBlockedPrivateAddress(it) }) {
+            throw IOException("安全策略禁止访问解析至本地或内网的地址（$hostname）")
+        }
+        return addresses
+    }
+}
+
+internal fun buildSafeRemoteHttpClient(baseClient: OkHttpClient, proxyUrl: String): OkHttpClient =
+    if (proxyUrl.isNotEmpty()) {
+        // Restore Dns.SYSTEM when a user proxy is configured so local proxies (e.g. 127.0.0.1:7890) remain reachable,
+        // while followSslRedirects(false) + SafeRemoteHostInterceptor still guard every target hop.
+        ProxySupport.applyProxy(baseClient.newBuilder().dns(Dns.SYSTEM), proxyUrl).build()
+    } else {
+        baseClient
+    }
 
 private val extensionsBaseClient by lazy {
     OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .callTimeout(60, TimeUnit.SECONDS)
+        .followSslRedirects(false)
+        .dns(SafePublicDns)
+        .addNetworkInterceptor(SafeRemoteHostInterceptor)
         .build()
 }
 
@@ -100,6 +223,7 @@ private fun readBoundedText(body: ResponseBody?, maxBytes: Int): String {
     var total = 0
     stream.use { input ->
         while (true) {
+            if (Thread.currentThread().isInterrupted) throw CancellationException("请求已取消")
             val n = input.read(buf)
             if (n < 0) break
             total += n
@@ -108,6 +232,40 @@ private fun readBoundedText(body: ResponseBody?, maxBytes: Int): String {
         }
     }
     return out.toByteArray().decodeToString()
+}
+
+internal suspend fun executeBoundedGet(
+    client: OkHttpClient,
+    url: HttpUrl,
+    maxBytes: Int,
+): String {
+    validateRemoteFetchUrl(url)
+    return withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(url).get().build()
+        val call = client.newCall(req)
+        val resp = call.await()
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                runCatching { call.cancel() }
+                runCatching { resp.close() }
+            }
+        }
+        try {
+            resp.use { r ->
+                coroutineContext.ensureActive()
+                if (!r.isSuccessful) error("HTTP ${r.code}")
+                readBoundedText(r.body, maxBytes)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            coroutineContext.ensureActive()
+            if (call.isCanceled()) throw CancellationException("请求已取消")
+            throw t
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
 }
 
 private fun formatExtSize(bytes: Long): String? = when {
@@ -127,11 +285,11 @@ private fun normalizeExtKey(raw: String): String =
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
-    val settings by vm.settings.collectAsState(initial = AppSettings())
     val installedPlugins by vm.plugins.collectAsState()
     var installedSkillKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var entries by remember { mutableStateOf<List<ExtEntry>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
+    var installingUrl by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var messageIsError by remember { mutableStateOf(false) }
     var sourceUrl by rememberSaveable { mutableStateOf(AppConfig.EXTENSIONS_INDEX_URL) }
@@ -163,35 +321,36 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         }
     }
 
-    fun clientForProxy(): OkHttpClient {
-        val proxyUrl = ProxySupport.resolveProxyUrl(settings.updateProxyUrl, settings.globalProxyUrl)
-        return if (proxyUrl.isNotEmpty()) {
-            ProxySupport.applyProxy(extensionsBaseClient.newBuilder(), proxyUrl).build()
-        } else {
-            extensionsBaseClient
-        }
+    suspend fun clientForLiveProxy(): OkHttpClient {
+        val curSettings = vm.settings.first()
+        val proxyUrl = ProxySupport.resolveProxyUrl(curSettings.updateProxyUrl, curSettings.globalProxyUrl)
+        return buildSafeRemoteHttpClient(extensionsBaseClient, proxyUrl)
     }
 
     suspend fun load(src: String) {
         if (loading) return
         val trimmedUrl = src.trim()
         val parsed = trimmedUrl.toHttpUrlOrNull()
-        if (parsed == null || (parsed.scheme != "http" && parsed.scheme != "https")) {
+        if (parsed == null) {
             message = "扩展源 URL 格式无效，请使用 http:// 或 https://"
+            messageIsError = true
+            return
+        }
+        val urlCheck = runCatching { validateRemoteFetchUrl(parsed) }
+        if (urlCheck.isFailure) {
+            message = urlCheck.exceptionOrNull()?.message ?: "扩展源 URL 无效"
             messageIsError = true
             return
         }
         loading = true
         message = null
         messageIsError = false
-        val client = clientForProxy()
-        val loadResult = withContext(Dispatchers.IO) {
-            try {
-                val req = Request.Builder().url(parsed).get().build()
-                val list = client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val body = readBoundedText(resp.body, MAX_EXT_RESPONSE_BYTES)
-                    val arr = Json.parseToJsonElement(body) as? JsonArray ?: return@use emptyList()
+        try {
+            val client = clientForLiveProxy()
+            val loadResult = try {
+                val body = executeBoundedGet(client, parsed, MAX_EXT_RESPONSE_BYTES)
+                val list = withContext(Dispatchers.Default) {
+                    val arr = Json.parseToJsonElement(body) as? JsonArray ?: return@withContext emptyList()
                     arr.mapNotNull { e ->
                         val o = e as? JsonObject ?: return@mapNotNull null
                         ExtEntry(
@@ -209,36 +368,41 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             } catch (t: Throwable) {
                 Result.failure(t)
             }
+            loadResult.onSuccess { entries = it }
+                .onFailure {
+                    message = "清单加载失败：${it.message?.take(120)}"
+                    messageIsError = true
+                }
+            refreshInstalledSkills()
+        } finally {
+            loading = false
         }
-        loadResult.onSuccess { entries = it }
-            .onFailure {
-                message = "清单加载失败：${it.message?.take(120)}"
-                messageIsError = true
-            }
-        refreshInstalledSkills()
-        loading = false
     }
 
     suspend fun install(entry: ExtEntry) {
-        if (loading) return
+        if (loading || installingUrl != null) return
         val targetUrl = entry.url.trim().toHttpUrlOrNull()
-        if (targetUrl == null || (targetUrl.scheme != "http" && targetUrl.scheme != "https")) {
+        if (targetUrl == null) {
             message = "扩展下载地址无效：仅支持 http/https"
             messageIsError = true
             return
         }
+        val urlCheck = runCatching { validateRemoteFetchUrl(targetUrl) }
+        if (urlCheck.isFailure) {
+            message = urlCheck.exceptionOrNull()?.message ?: "扩展下载地址被安全策略拦截"
+            messageIsError = true
+            return
+        }
         val wasInstalled = isEntryInstalled(entry)
-        loading = true
+        installingUrl = entry.url
         message = null
         messageIsError = false
-        val appCtx = vm.getApplication<Application>()
-        val client = clientForProxy()
-        val installResult = withContext(Dispatchers.IO) {
-            try {
-                val req = Request.Builder().url(targetUrl).get().build()
-                val installedName = client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val text = readBoundedText(resp.body, MAX_EXT_RESPONSE_BYTES)
+        try {
+            val appCtx = vm.getApplication<Application>()
+            val client = clientForLiveProxy()
+            val installResult = try {
+                val text = executeBoundedGet(client, targetUrl, MAX_EXT_RESPONSE_BYTES)
+                val installedName = withContext(Dispatchers.IO) {
                     when (entry.type) {
                         "plugin" -> vm.pluginRepo.installFromText(text).getOrThrow().name
                         "skill" -> SkillRepo(appCtx).install(text).getOrThrow().name
@@ -251,25 +415,28 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             } catch (t: Throwable) {
                 Result.failure(t)
             }
-        }
-        installResult.onSuccess { installedName ->
-            if (entry.type == "plugin") {
-                vm.reloadPlugins()
-            } else {
-                refreshInstalledSkills()
+            installResult.onSuccess { installedName ->
+                if (entry.type == "plugin") {
+                    vm.reloadPlugins()
+                } else {
+                    refreshInstalledSkills()
+                }
+                val verb = if (wasInstalled) "已更新" else "已安装"
+                message = "✓ $verb「$installedName」（AI 已可调用，插件/技能页可管理）"
+                messageIsError = false
+            }.onFailure { err ->
+                message = "安装失败：${err.message?.take(120) ?: "未知错误"}"
+                messageIsError = true
             }
-            val verb = if (wasInstalled) "已更新" else "已安装"
-            message = "✓ $verb「$installedName」（AI 已可调用，插件/技能页可管理）"
-            messageIsError = false
-        }.onFailure { err ->
-            message = "安装失败：${err.message?.take(120) ?: "未知错误"}"
-            messageIsError = true
+        } finally {
+            installingUrl = null
         }
-        loading = false
     }
 
     LaunchedEffect(Unit) {
         refreshInstalledSkills()
+        // Wait for DataStore settings hydration before first network request so user proxy is applied.
+        vm.settings.first()
         load(sourceUrl)
     }
 
@@ -420,8 +587,9 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 contentPadding = PaddingValues(bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(filteredEntries, key = { "${it.type}:${it.name}:${it.url}" }) { e ->
+                itemsIndexed(filteredEntries, key = { idx, it -> "$idx:${it.type}:${it.name}:${it.url}" }) { _, e ->
                     val isInstalled = isEntryInstalled(e)
+                    val isInstallingThis = installingUrl == e.url
                     val metaParts = buildList {
                         formatExtSize(e.size)?.let { add(it) }
                         val hostPath = e.url.removePrefix("https://").removePrefix("http://").trim()
@@ -506,24 +674,42 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                     )
                                 }
                             }
-                            Spacer(Modifier.width(10.dp))
+                            Spacer(Modifier.width(8.dp))
                             if (isInstalled) {
                                 OutlinedButton(
                                     onClick = { scope.launch { install(e) } },
-                                    enabled = !loading,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    enabled = !loading && installingUrl == null,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                                 ) {
-                                    Icon(Icons.Filled.Refresh, null, Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("重装/更新", style = MaterialTheme.typography.labelMedium)
+                                    if (isInstallingThis) {
+                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Filled.Refresh, null, Modifier.size(14.dp))
+                                        Spacer(Modifier.width(3.dp))
+                                        Text(
+                                            "重装",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
                                 }
                             } else {
                                 FilledTonalButton(
                                     onClick = { scope.launch { install(e) } },
-                                    enabled = !loading,
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    enabled = !loading && installingUrl == null,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 ) {
-                                    Text("安装", style = MaterialTheme.typography.labelMedium)
+                                    if (isInstallingThis) {
+                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Text(
+                                            "安装",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -538,9 +724,21 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         var previewText by remember(item.url) { mutableStateOf<String?>(null) }
         var previewError by remember(item.url) { mutableStateOf<String?>(null) }
         var previewLoading by remember(item.url) { mutableStateOf(false) }
+        var previewJob by remember(item.url) { mutableStateOf<Job?>(null) }
+
+        DisposableEffect(item.url) {
+            onDispose {
+                previewJob?.cancel()
+                previewJob = null
+            }
+        }
 
         AlertDialog(
-            onDismissRequest = { inspecting = null },
+            onDismissRequest = {
+                previewJob?.cancel()
+                previewJob = null
+                inspecting = null
+            },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -644,33 +842,39 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         OutlinedButton(
                             onClick = {
                                 val parsed = item.url.trim().toHttpUrlOrNull()
-                                if (parsed == null || (parsed.scheme != "http" && parsed.scheme != "https")) {
+                                if (parsed == null) {
                                     previewError = "无效的下载地址"
                                     return@OutlinedButton
                                 }
+                                val urlCheck = runCatching { validateRemoteFetchUrl(parsed) }
+                                if (urlCheck.isFailure) {
+                                    previewError = urlCheck.exceptionOrNull()?.message ?: "下载地址被安全策略拦截"
+                                    return@OutlinedButton
+                                }
+                                previewJob?.cancel()
                                 previewLoading = true
                                 previewError = null
-                                val client = clientForProxy()
-                                scope.launch {
-                                    val res = withContext(Dispatchers.IO) {
-                                        try {
-                                            val req = Request.Builder().url(parsed).get().build()
-                                            val raw = client.newCall(req).execute().use { resp ->
-                                                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                                                readBoundedText(resp.body, MAX_EXT_RESPONSE_BYTES)
-                                            }
-                                            Result.success(raw)
+                                previewJob = scope.launch {
+                                    try {
+                                        val client = clientForLiveProxy()
+                                        val res = try {
+                                            Result.success(executeBoundedGet(client, parsed, MAX_EXT_RESPONSE_BYTES))
                                         } catch (ce: CancellationException) {
                                             throw ce
                                         } catch (t: Throwable) {
                                             Result.failure(t)
                                         }
+                                        if (inspecting === item) {
+                                            res.fold(
+                                                onSuccess = { previewText = it },
+                                                onFailure = { previewError = "预览加载失败：${it.message?.take(100)}" },
+                                            )
+                                        }
+                                    } finally {
+                                        if (inspecting === item) {
+                                            previewLoading = false
+                                        }
                                     }
-                                    res.fold(
-                                        onSuccess = { previewText = it },
-                                        onFailure = { previewError = "预览加载失败：${it.message?.take(100)}" },
-                                    )
-                                    previewLoading = false
                                 }
                             },
                             enabled = item.url.isNotBlank(),
@@ -711,9 +915,11 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             },
             confirmButton = {
                 Button(
-                    enabled = !loading,
+                    enabled = !loading && installingUrl == null,
                     onClick = {
                         val target = item
+                        previewJob?.cancel()
+                        previewJob = null
                         inspecting = null
                         scope.launch { install(target) }
                     },
@@ -722,7 +928,13 @@ fun ExtensionsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 }
             },
             dismissButton = {
-                TextButton(onClick = { inspecting = null }) { Text("关闭") }
+                TextButton(
+                    onClick = {
+                        previewJob?.cancel()
+                        previewJob = null
+                        inspecting = null
+                    },
+                ) { Text("关闭") }
             },
         )
     }

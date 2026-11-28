@@ -141,7 +141,8 @@ object TextDiffEngine {
         } else {
             ((2.0 * equal.toDouble() / denom.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
         }
-        val similarity = if ((added > 0 || removed > 0) && rawSim == 100) 99 else rawSim
+        val hasAnyDiff = added > 0 || removed > 0 || (truncated && rawLeft != rawRight)
+        val similarity = if (hasAnyDiff && rawSim == 100) 99 else rawSim
 
         return TextDiffResult(
             lines = out,

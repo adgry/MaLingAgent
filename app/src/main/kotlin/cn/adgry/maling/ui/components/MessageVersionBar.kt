@@ -76,7 +76,7 @@ fun MessageVersionBar(
                     onPrev()
                 },
                 enabled = canPrev,
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(32.dp),
             ) {
                 Icon(
                     imageVector = Icons.Filled.ChevronLeft,
@@ -121,7 +121,7 @@ fun MessageVersionBar(
                     onNext()
                 },
                 enabled = canNext,
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(32.dp),
             ) {
                 Icon(
                     imageVector = Icons.Filled.ChevronRight,
@@ -137,7 +137,7 @@ fun MessageVersionBar(
                         onCompareVersions()
                     },
                     enabled = enabled,
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(32.dp),
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.CompareArrows,
@@ -155,7 +155,7 @@ fun MessageVersionBar(
                         showDeleteConfirm = true
                     },
                     enabled = enabled,
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(32.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.DeleteOutline,
