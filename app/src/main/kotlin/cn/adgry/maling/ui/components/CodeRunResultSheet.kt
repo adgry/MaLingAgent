@@ -3,6 +3,8 @@ package cn.adgry.maling.ui.components
 import android.content.ClipData
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Stop
@@ -67,6 +70,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -107,6 +111,35 @@ private enum class CodeRunPhase {
     DONE,
     CANCELLED,
     ERROR,
+}
+
+/**
+ * 识别沙箱缺少解释器/退出码 127 的输出，并返回面向用户的可操作引导提示（供 UI 展示与 JVM 单测）。
+ */
+internal fun detectMissingRuntimeHint(language: String, output: String): String? {
+    if (output.isBlank()) return null
+    val lower = output.lowercase(Locale.ROOT)
+    val isMissingRuntime = output.contains("沙箱未安装") ||
+        lower.contains("command not found") ||
+        lower.contains("exit=127") ||
+        lower.contains("exit code 127") ||
+        lower.contains("exit status 127") ||
+        (lower.contains("not found") && (
+            lower.contains("python") ||
+                lower.contains("node") ||
+                lower.contains("bash") ||
+                lower.contains("zsh") ||
+                lower.contains("sh:")
+            ))
+    if (!isMissingRuntime) return null
+    return when (language.trim().lowercase(Locale.ROOT).substringBefore(' ')) {
+        "python", "py", "python3" ->
+            "提示：可在「终端」安装 python3（如 apt install python3），或在「扩展」中安装静态 Python / 工具链"
+        "js", "javascript", "node", "mjs", "cjs" ->
+            "提示：可在「终端」安装 Node.js（如 apt install nodejs），或在「扩展」中安装静态工具链"
+        else ->
+            "提示：可在「终端」安装运行环境，或在「扩展」中安装静态 Python / 工具链"
+    }
 }
 
 /**
@@ -176,7 +209,7 @@ fun CodeRunResultSheet(
         val job = launch(Dispatchers.IO) {
             val result = try {
                 val raw = ShellAccess.execSandbox(command = cmd, timeoutSec = 60)
-                val isErr = raw.startsWith("ERROR")
+                val isErr = raw.startsWith("ERROR") || detectMissingRuntimeHint(language, raw) != null
                 raw to if (isErr) CodeRunPhase.ERROR else CodeRunPhase.DONE
             } catch (ce: CancellationException) {
                 throw ce
@@ -374,6 +407,37 @@ fun CodeRunResultSheet(
                             ),
                             color = if (output.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else terminalFg,
                             softWrap = softWrap,
+                        )
+                    }
+                }
+            }
+
+            val runtimeHint = remember(language, output, phase) {
+                if (phase == CodeRunPhase.RUNNING || phase == CodeRunPhase.CANCELLED) null
+                else detectMissingRuntimeHint(language, output)
+            }
+            if (runtimeHint != null) {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = runtimeHint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
                         )
                     }
                 }
@@ -620,7 +684,59 @@ private fun OfflineDiagramWebView(
     darkTheme: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val overlayBg = if (darkTheme) Color(0xFF0D1117) else Color(0xFFF8FAFC)
+    // 先让弹窗首帧完成绘制并展示加载指示器，再构造 Chromium WebView，消除冷启动约 2-3s 黑屏等待
+    var allowWebViewCreate by remember(darkTheme) { mutableStateOf(false) }
+    var isWebLoading by remember(html, darkTheme) { mutableStateOf(true) }
+
+    LaunchedEffect(darkTheme) {
+        withFrameNanos { }
+        allowWebViewCreate = true
+    }
+
+    Box(modifier = modifier.background(overlayBg)) {
+        if (allowWebViewCreate) {
+            OfflineDiagramWebViewHost(
+                html = html,
+                darkTheme = darkTheme,
+                onLoadFinished = { isWebLoading = false },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (isWebLoading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(overlayBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(modifier = Modifier.size(32.dp), strokeWidth = 3.dp)
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "正在渲染离线图表…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfflineDiagramWebViewHost(
+    html: String,
+    darkTheme: Boolean,
+    onLoadFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
+    val loadIssued = remember(darkTheme) { AtomicBoolean(false) }
+    val disposed = remember(darkTheme) { AtomicBoolean(false) }
+    val latestOnLoadFinished = remember { mutableStateOf(onLoadFinished) }
+    latestOnLoadFinished.value = onLoadFinished
+
     val webView = remember(darkTheme) {
         WebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
@@ -661,16 +777,50 @@ private fun OfflineDiagramWebView(
                     view: WebView?,
                     request: WebResourceRequest?,
                 ): Boolean = true
+
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    if (!disposed.get() && loadIssued.get()) {
+                        latestOnLoadFinished.value()
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (!disposed.get() && loadIssued.get()) {
+                        latestOnLoadFinished.value()
+                    }
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?,
+                ) {
+                    if (!disposed.get() && request?.isForMainFrame == true) {
+                        latestOnLoadFinished.value()
+                    }
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?,
+                ): Boolean {
+                    if (!disposed.get()) {
+                        latestOnLoadFinished.value()
+                    }
+                    return true
+                }
             }
         }
     }
 
     DisposableEffect(webView) {
         onDispose {
+            disposed.set(true)
+            loadIssued.set(false)
             runCatching {
                 webView.stopLoading()
-                webView.loadUrl("about:blank")
-                webView.clearHistory()
+                webView.webViewClient = WebViewClient()
+                webView.onPause()
                 (webView.parent as? ViewGroup)?.removeView(webView)
                 webView.removeAllViews()
                 webView.destroy()
@@ -680,7 +830,10 @@ private fun OfflineDiagramWebView(
 
     LaunchedEffect(webView, html) {
         awaitDiagramViewReady(webView)
-        webView.loadDataWithBaseURL("about:blank", html, "text/html", "UTF-8", null)
+        if (!disposed.get()) {
+            loadIssued.set(true)
+            webView.loadDataWithBaseURL("about:blank", html, "text/html", "UTF-8", null)
+        }
     }
 
     key(webView) {

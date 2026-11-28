@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
@@ -831,6 +833,8 @@ fun InputBar(
     showSavePasteChip: Boolean = false,
     pasteSuggestedName: String = "",
     onSavePasteAsAttachment: () -> Unit = {},
+    onOpenContextInspector: () -> Unit = {},
+    onAnnotateAttachment: (ChatAttachment) -> Unit = {},
 ) {
     val effortLevels = remember {
         listOf(
@@ -872,7 +876,10 @@ fun InputBar(
                 val outPct = (usageOutTokens * 100 / 4000).coerceIn(0, 30)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenContextInspector() }
+                        .padding(horizontal = 16.dp, vertical = 3.dp),
                 ) {
                     Text("上下文", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(6.dp))
@@ -1046,6 +1053,34 @@ fun InputBar(
                         )
                     }
                 }
+
+                // W4-3 上下文预算检查器快捷徽章（点击随时展开堆叠 Token 构成）
+                val ctxWarn = ctxUsedPct >= 70
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (ctxWarn) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onOpenContextInspector() },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Memory,
+                            "上下文占用",
+                            Modifier.size(14.dp),
+                            tint = if (ctxWarn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            if (ctxUsedPct > 0) "占用 $ctxUsedPct%" else "上下文",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (ctxWarn) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
 
             if (reasoningExpanded) {
@@ -1118,17 +1153,21 @@ fun InputBar(
                         .padding(horizontal = 12.dp, vertical = 4.dp),
                 ) {
                     attachments.forEach { att ->
+                        val canAnnotate = att.isImage && att.file != null
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .then(if (canAnnotate) Modifier.clickable { onAnnotateAttachment(att) } else Modifier),
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                             ) {
-                                if (att.isImage && att.file != null) {
+                                if (canAnnotate) {
                                     AsyncImage(
                                         model = att.file,
                                         contentDescription = att.label,
@@ -1148,8 +1187,35 @@ fun InputBar(
                                     style = MaterialTheme.typography.labelSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 120.dp),
+                                    modifier = Modifier.widthIn(max = 110.dp),
                                 )
+                                if (canAnnotate) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable { onAnnotateAttachment(att) },
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.Brush,
+                                                "标注图片",
+                                                Modifier.size(11.dp),
+                                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            )
+                                            Text(
+                                                "标注",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            )
+                                        }
+                                    }
+                                }
                                 Icon(
                                     Icons.Filled.Close,
                                     "移除附件",

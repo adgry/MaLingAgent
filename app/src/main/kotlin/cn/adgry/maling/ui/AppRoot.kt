@@ -1,13 +1,21 @@
 package cn.adgry.maling.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Chat
@@ -15,6 +23,8 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ViewSidebar
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -27,15 +37,20 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -48,6 +63,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.ui.components.ImageAnnotateUtils
 import cn.adgry.maling.ui.screens.ChatScreen
 import cn.adgry.maling.ui.screens.ExtensionsScreen
 import cn.adgry.maling.ui.screens.PluginsScreen
@@ -82,8 +98,10 @@ fun AppRoot(vm: AppViewModel) {
     val latestTheme by rememberUpdatedState(theme)
 
     val cfg = LocalConfiguration.current
-    val isExpanded = cfg.screenWidthDp >= 840
+    val supportsSplitPane = ImageAnnotateUtils.supportsSplitPane(cfg.screenWidthDp)
+    val isExpanded = supportsSplitPane
     val uiScale = theme.uiScale.takeIf { it in 0.7f..1.6f } ?: 1.0f
+    var splitWorkspaceEnabled by rememberSaveable { mutableStateOf(false) }
 
     // B3: FLAG_KEEP_SCREEN_ON is managed exclusively in MainActivity.kt to avoid duplicate window mutations.
 
@@ -148,6 +166,7 @@ fun AppRoot(vm: AppViewModel) {
     val showNav = currentRoute != "terminal" && !(isImmersiveMode && currentRoute == "chat")
     val showRail = showNav && (theme.navPosition == "rail" || isExpanded)
     val showBottomBar = showNav && !showRail
+    val showSplitToggle = supportsSplitPane && currentRoute == "chat"
     val alwaysShowBottomLabels = cfg.screenWidthDp >= 380 && uiScale <= 1.15f
     val backAction: (() -> Unit)? = if (isImmersiveMode && currentRoute != "chat") {
         { navigateBackToChat() }
@@ -182,12 +201,44 @@ fun AppRoot(vm: AppViewModel) {
                                 },
                             )
                         }
+                        if (showSplitToggle) {
+                            Spacer(Modifier.weight(1f))
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                            )
+                            NavigationRailItem(
+                                selected = splitWorkspaceEnabled,
+                                onClick = { splitWorkspaceEnabled = !splitWorkspaceEnabled },
+                                icon = { Icon(Icons.Filled.ViewSidebar, contentDescription = "分屏工作区") },
+                                label = {
+                                    Text(
+                                        "分屏工作区",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                            )
+                        }
                     }
                 }
                 Box(Modifier.weight(1f).fillMaxHeight()) {
                     Scaffold(
                         modifier = Modifier.fillMaxSize(),
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        snackbarHost = {
+                            // P2-E: Anchor Snackbar at the bottom on non-chat routes so Workspace's
+                            // top search bar is never covered by rollback/action snackbars.
+                            if (currentRoute != "chat") {
+                                SnackbarHost(
+                                    hostState = snackbar,
+                                    modifier = Modifier
+                                        .then(if (showBottomBar) Modifier else Modifier.navigationBarsPadding())
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                )
+                            }
+                        },
                         bottomBar = {
                             if (showBottomBar) {
                                 NavigationBar {
@@ -220,7 +271,27 @@ fun AppRoot(vm: AppViewModel) {
                                 .padding(padding)
                                 .consumeWindowInsets(padding),
                         ) {
-                            composable("chat") { ChatScreen(vm) }
+                            composable("chat") {
+                                val splitRatios = ImageAnnotateUtils.computeSplitPaneRatios(
+                                    screenWidthDp = cfg.screenWidthDp,
+                                    splitEnabled = splitWorkspaceEnabled,
+                                )
+                                // Keep ChatScreen in the same slot across split toggles so scroll & state persist.
+                                Row(Modifier.fillMaxSize()) {
+                                    Box(Modifier.weight(splitRatios?.first ?: 1f).fillMaxHeight()) {
+                                        ChatScreen(vm)
+                                    }
+                                    if (splitRatios != null) {
+                                        VerticalDivider(
+                                            thickness = 1.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                                        )
+                                        Box(Modifier.weight(splitRatios.second).fillMaxHeight()) {
+                                            WorkspaceScreen(vm, onBack = { splitWorkspaceEnabled = false })
+                                        }
+                                    }
+                                }
+                            }
                             composable("workspace") { WorkspaceScreen(vm, onBack = backAction) }
                             composable("providers") { ProvidersScreen(vm, onBack = backAction) }
                             composable("plugins") { PluginsScreen(vm, onBack = backAction) }
@@ -230,14 +301,67 @@ fun AppRoot(vm: AppViewModel) {
                         }
                     }
 
-                    // Top-anchored Snackbar overlay: never covers or slices the bottom Chat Input Bar.
-                    SnackbarHost(
-                        hostState = snackbar,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .statusBarsPadding()
-                            .padding(top = 64.dp, start = 16.dp, end = 16.dp),
-                    )
+                    // W4-6: In immersive wide/landscape mode (when NavigationRail is hidden), expose a
+                    // subtle right-edge split-pane toggle so users can still open/close 分屏工作区 in 1 tap.
+                    if (showSplitToggle && !showRail) {
+                        val edgeShape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp)
+                        Surface(
+                            shape = edgeShape,
+                            color = if (splitWorkspaceEnabled) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                            ),
+                            tonalElevation = 3.dp,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .clip(edgeShape)
+                                .clickable { splitWorkspaceEnabled = !splitWorkspaceEnabled },
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ViewSidebar,
+                                    contentDescription = "分屏工作区",
+                                    tint = if (splitWorkspaceEnabled) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = if (splitWorkspaceEnabled) "收起" else "分屏",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (splitWorkspaceEnabled) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+
+                    // P2-E: Top-anchored Snackbar overlay ONLY on Chat so it never slices the bottom composer.
+                    if (currentRoute == "chat") {
+                        SnackbarHost(
+                            hostState = snackbar,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .padding(top = 60.dp, start = 16.dp, end = 16.dp),
+                        )
+                    }
                 }
             }
         }

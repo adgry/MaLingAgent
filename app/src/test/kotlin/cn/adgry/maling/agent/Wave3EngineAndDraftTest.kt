@@ -1,10 +1,14 @@
 package cn.adgry.maling.agent
 
+import cn.adgry.maling.AgentFailureInfo
+import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.DraftRepo
 import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.provider.ModelKind
 import cn.adgry.maling.provider.ModelRegistry
+import cn.adgry.maling.tools.BuiltinTools
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.buildJsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -207,5 +211,58 @@ class Wave3EngineAndDraftTest {
             AgentEngine.RetryDecision.ABORT_FATAL,
             AgentEngine.decideStreamRetry(CancellationException("user stopped"), hasPartialOutput = false, attemptIndex = 0),
         )
+    }
+
+    // ============ Wave 4B: PermissionLevel P1-B & AgentFailureInfo P1-A ============
+
+    @Test
+    fun permissionResolverDoesNotMidWordTruncateToolDescriptions() {
+        val settings = AppSettings(permissionDefault = "ASK")
+        val fsWriteDecision = PermissionResolver.resolve(
+            def = BuiltinTools.fsWrite,
+            settings = settings,
+            sessionAllows = emptySet(),
+            outsideWorkspaceWrite = false,
+        )
+        assertEquals(PermissionLevel.ASK, fsWriteDecision.level)
+        assertFalse("Description must not be chopped mid-word at 'And': ${fsWriteDecision.reason}", fsWriteDecision.reason.endsWith("And"))
+        assertTrue(
+            "Full Android sandbox description should be preserved: ${fsWriteDecision.reason}",
+            fsWriteDecision.reason.contains("Android 应用沙箱权限限制"),
+        )
+
+        // 超长（>90 字符）说明按首句中文句号自然截断，不半截断词
+        val longDesc = "在内置 Linux 沙箱中执行用户指定的命令并捕获完整输出。该操作支持 PRoot Ubuntu 与 Termux 环境，运行期间可能会修改工作区文件或消耗较多内存与 CPU 资源，请务必确认后再放行。"
+        val longTool = ToolDef(
+            name = "custom_long",
+            description = longDesc,
+            parameters = buildJsonObject {},
+            risk = ToolDef.Risk.HIGH,
+        ) { "OK" }
+        val longDecision = PermissionResolver.resolve(longTool, settings, emptySet(), outsideWorkspaceWrite = false)
+        assertEquals(PermissionLevel.ASK, longDecision.level)
+        assertTrue(longDecision.reason.endsWith("在内置 Linux 沙箱中执行用户指定的命令并捕获完整输出。"))
+    }
+
+    @Test
+    fun agentFailureInfoDistinguishesPreTtftStopFromPartialStop() {
+        val preTtft = AgentFailureInfo(
+            sessionId = "sess-1",
+            reason = "已停止生成",
+            hasPartialOutput = false,
+            msgId = null,
+        )
+        assertFalse(preTtft.hasPartialOutput)
+        assertNull(preTtft.msgId)
+        assertEquals("已停止生成", preTtft.reason)
+
+        val midStream = AgentFailureInfo(
+            sessionId = "sess-1",
+            reason = "已停止生成，可继续输出或重试本轮",
+            hasPartialOutput = true,
+            msgId = "msg-42",
+        )
+        assertTrue(midStream.hasPartialOutput)
+        assertEquals("msg-42", midStream.msgId)
     }
 }

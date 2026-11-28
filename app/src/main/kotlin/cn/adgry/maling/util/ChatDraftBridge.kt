@@ -8,6 +8,7 @@ data class ChatDraftPayload(
     val fileRelPaths: List<String> = emptyList(),
     val externalUris: List<String> = emptyList(),
     val autoSend: Boolean = false,
+    val openCamera: Boolean = false,
     val id: Long = System.nanoTime(),
 )
 

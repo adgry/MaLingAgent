@@ -234,7 +234,7 @@ object DiagramPreviewRenderer {
             else -> renderMermaidHtml(source, darkTheme)
         }
 
-    /** 将清洗后的 Raw SVG 包装为支持缩放、拖拽、源码切换与复制 SVG 的完全离线 HTML 查看器。 */
+    /** 将清洗后的 Raw SVG 包装为支持缩放、拖拽的完全离线 HTML 查看器（源码/复制由宿主 TopAppBar 提供）。 */
     fun renderSvgHtml(rawSvg: String, darkTheme: Boolean, title: String = "SVG 预览"): String {
         val safeSvg = sanitizeSvg(rawSvg)
         val hasSvgTag = safeSvg.contains("<svg", ignoreCase = true)
@@ -372,7 +372,6 @@ object DiagramPreviewRenderer {
     cursor: pointer; white-space: nowrap; user-select: none;
   }
   .btn:active { opacity: 0.72; }
-  .btn.primary { border-color: var(--accent); color: var(--accent); }
   .viewport {
     position: fixed; top: 44px; left: 0; right: 0; bottom: 0;
     overflow: auto; -webkit-overflow-scrolling: touch;
@@ -392,11 +391,6 @@ object DiagramPreviewRenderer {
   .stage svg {
     display: block; max-width: none; height: auto;
   }
-  .source-view {
-    display: none; position: fixed; top: 44px; left: 0; right: 0; bottom: 0;
-    overflow: auto; padding: 14px; background: var(--bg);
-  }
-  .source-view.active { display: block; }
   .src-pre {
     margin: 0; padding: 14px; border-radius: 10px;
     background: var(--surface); border: 1px solid var(--border);
@@ -413,13 +407,6 @@ object DiagramPreviewRenderer {
   .kw { color: var(--accent); font-weight: 600; }
   .cm { color: var(--muted); font-style: italic; }
   .str { color: #22C55E; }
-  .toast {
-    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
-    background: rgba(15, 23, 42, 0.9); color: #F8FAFC; font-size: 12px;
-    padding: 6px 14px; border-radius: 18px; opacity: 0; pointer-events: none;
-    transition: opacity 0.2s ease; z-index: 40;
-  }
-  .toast.show { opacity: 1; }
 </style>
 </head>
 <body>
@@ -429,18 +416,12 @@ object DiagramPreviewRenderer {
   <button class="btn" id="btn-zout" type="button">-</button>
   <button class="btn" id="btn-zreset" type="button">100%</button>
   <button class="btn" id="btn-zin" type="button">+</button>
-  <button class="btn" id="btn-copy" type="button">复制</button>
-  <button class="btn primary" id="btn-src" type="button">源码</button>
 </div>
 <div class="viewport" id="ml-viewport">
   <div class="stage-wrap">
     <div class="stage" id="ml-stage">__INITIAL_STAGE__</div>
   </div>
 </div>
-<div class="source-view" id="ml-source-view">
-  <pre class="src-pre" id="ml-source-pre"></pre>
-</div>
-<div class="toast" id="ml-toast"></div>
 <script id="ml-source-b64" type="application/octet-stream">__SOURCE_B64__</script>
 <script>
 (function() {
@@ -461,18 +442,9 @@ object DiagramPreviewRenderer {
   }
   var RAW_SOURCE = decodeUtf8B64(rawB64);
   var stage = document.getElementById('ml-stage');
-  var srcView = document.getElementById('ml-source-view');
-  var srcPre = document.getElementById('ml-source-pre');
   var subtitle = document.getElementById('ml-subtitle');
-  var toastEl = document.getElementById('ml-toast');
   var zoom = 1;
-  var showingSource = false;
 
-  function showToast(msg) {
-    toastEl.textContent = msg;
-    toastEl.classList.add('show');
-    setTimeout(function() { toastEl.classList.remove('show'); }, 1600);
-  }
   function applyZoom(next) {
     zoom = Math.max(0.35, Math.min(3.5, next));
     stage.style.transform = 'scale(' + zoom.toFixed(2) + ')';
@@ -493,43 +465,10 @@ object DiagramPreviewRenderer {
       .replace(/\b(flowchart|graph|subgraph|end|sequenceDiagram|participant|actor|Note|loop|alt|else|opt|par|pie|title|showData|classDef|style)\b/g, '<span class="kw">$1</span>')
       .replace(/(&quot;[^&]*?&quot;)/g, '<span class="str">$1</span>');
   }
-  if (srcPre) srcPre.innerHTML = highlightSource(RAW_SOURCE);
 
   document.getElementById('btn-zout').addEventListener('click', function() { applyZoom(zoom - 0.2); });
   document.getElementById('btn-zin').addEventListener('click', function() { applyZoom(zoom + 0.2); });
   document.getElementById('btn-zreset').addEventListener('click', function() { applyZoom(1); });
-  document.getElementById('btn-src').addEventListener('click', function() {
-    showingSource = !showingSource;
-    srcView.classList.toggle('active', showingSource);
-    document.getElementById('btn-src').textContent = showingSource ? '图表' : '源码';
-  });
-  document.getElementById('btn-copy').addEventListener('click', function() {
-    var svgEl = stage.querySelector('svg');
-    var payload = (!showingSource && svgEl) ? svgEl.outerHTML : RAW_SOURCE;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(payload).then(
-        function() { showToast('已复制'); },
-        function() { fallbackCopy(payload); }
-      );
-    } else {
-      fallbackCopy(payload);
-    }
-  });
-  function fallbackCopy(txt) {
-    try {
-      var ta = document.createElement('textarea');
-      ta.value = txt;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      showToast('已复制');
-    } catch (e) {
-      showToast('复制失败');
-    }
-  }
   __BOOTSTRAP_JS__
 })();
 </script>

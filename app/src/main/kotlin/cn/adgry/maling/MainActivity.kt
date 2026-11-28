@@ -9,22 +9,23 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.ViewModelProvider
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.theme.ColorMode
 import cn.adgry.maling.theme.DcTheme
 import cn.adgry.maling.theme.ThemePrefs
 import cn.adgry.maling.ui.AppRoot
+import cn.adgry.maling.ui.components.ImageAnnotateUtils
 import cn.adgry.maling.util.ChatDraftBridge
 import cn.adgry.maling.util.ChatDraftPayload
-import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
 
-    private val shareNavTick = MutableStateFlow(0L)
+    private val vm: AppViewModel by lazy(LazyThreadSafetyMode.NONE) {
+        ViewModelProvider(this, AppViewModel.FACTORY)[AppViewModel::class.java]
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -37,16 +38,9 @@ class MainActivity : ComponentActivity() {
             handleIncomingIntent(intent)
         }
         setContent {
-            val vm: AppViewModel = viewModel(factory = AppViewModel.FACTORY)
-            val settings by vm.settings.collectAsState(initial = AppSettings())
-            val isRunning by vm.isRunning.collectAsState()
-            val navTick by shareNavTick.collectAsState()
-
-            LaunchedEffect(navTick) {
-                if (navTick > 0L) {
-                    vm.navRequest.value = "chat"
-                }
-            }
+            val appVm = vm
+            val settings by appVm.settings.collectAsState(initial = AppSettings())
+            val isRunning by appVm.isRunning.collectAsState()
 
             // 运行中保持屏幕常亮（可选设置，防止长时间 Agent 执行被熄屏挂起）
             val keepScreenOn = settings.keepScreenOnWhileRunning && isRunning
@@ -71,9 +65,19 @@ class MainActivity : ComponentActivity() {
                     chatFont = settings.theme.chatFont,
                 ),
             ) {
-                AppRoot(vm)
+                AppRoot(appVm)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        vm.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        vm.setAppInForeground(false)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -82,10 +86,32 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
-    /** 解析系统分享与全局划词意图，仅提取文本与 URI 字符串入队（绝不在主线程读文件） */
+    /** 解析桌面快捷方式、系统分享与全局划词意图（绝不在主线程读文件） */
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+
+        // W4-6：桌面长按快捷方式路由
+        when (ImageAnnotateUtils.parseShortcutAction(intent.action)) {
+            ImageAnnotateUtils.ROUTE_NEW_CHAT -> {
+                vm.openSession(null)
+                vm.navRequest.value = "chat"
+                return
+            }
+            ImageAnnotateUtils.ROUTE_CAMERA -> {
+                ChatDraftBridge.enqueue(ChatDraftPayload(openCamera = true))
+                vm.navRequest.value = "chat"
+                return
+            }
+            ImageAnnotateUtils.ROUTE_WORKSPACE -> {
+                vm.navRequest.value = "workspace"
+                return
+            }
+            ImageAnnotateUtils.ROUTE_TERMINAL -> {
+                vm.navRequest.value = "terminal"
+                return
+            }
+        }
 
         when (intent.action) {
             Intent.ACTION_SEND -> {
@@ -102,7 +128,7 @@ class MainActivity : ComponentActivity() {
                             externalUris = uris.toList(),
                         ),
                     )
-                    shareNavTick.value = System.nanoTime()
+                    vm.navRequest.value = "chat"
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
@@ -119,14 +145,14 @@ class MainActivity : ComponentActivity() {
                             externalUris = uris.toList(),
                         ),
                     )
-                    shareNavTick.value = System.nanoTime()
+                    vm.navRequest.value = "chat"
                 }
             }
             Intent.ACTION_PROCESS_TEXT -> {
                 val selected = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim().orEmpty()
                 if (selected.isNotBlank()) {
                     ChatDraftBridge.enqueue(ChatDraftPayload(text = selected))
-                    shareNavTick.value = System.nanoTime()
+                    vm.navRequest.value = "chat"
                 }
             }
         }

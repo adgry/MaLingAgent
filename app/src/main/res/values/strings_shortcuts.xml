@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_new_chat_short">新建对话</string>
+    <string name="shortcut_new_chat_long">新建 AI 对话</string>
+    <string name="shortcut_camera_short">拍照提问</string>
+    <string name="shortcut_camera_long">拍照并向 AI 提问</string>
+    <string name="shortcut_workspace_short">工作区</string>
+    <string name="shortcut_workspace_long">打开工作区文件</string>
+    <string name="shortcut_terminal_short">终端</string>
+    <string name="shortcut_terminal_long">打开内置终端</string>
+</resources>

@@ -44,7 +44,7 @@ object PermissionResolver {
             else -> PermissionLevel.ASK
         }
         if (level != PermissionLevel.ASK) return PermissionDecision(level, "")
-        val hint = def.description.take(50)
+        val hint = formatApprovalHint(def.description)
         val reason = when {
             outsideWorkspaceWrite -> "写入工作区之外的路径，需确认"
             def.risk == ToolDef.Risk.HIGH -> "高危操作，需确认：$hint"
@@ -52,5 +52,20 @@ object PermissionResolver {
             else -> "该工具已设为每次询问：$hint"
         }
         return PermissionDecision(PermissionLevel.ASK, reason)
+    }
+
+    /** 保留完整工具说明或在首句标点处自然截断，避免盲目按字符数截断英文/中文词语 */
+    internal fun formatApprovalHint(description: String): String {
+        val clean = description.trim().replace(Regex("\\s+"), " ")
+        if (clean.length <= 90) return clean
+        val cnSentenceEnd = clean.indexOf('。')
+        if (cnSentenceEnd in 1..90) {
+            return clean.substring(0, cnSentenceEnd + 1)
+        }
+        val enSentenceEnd = clean.indexOf(". ")
+        if (enSentenceEnd in 1..90) {
+            return clean.substring(0, enSentenceEnd + 1)
+        }
+        return clean
     }
 }

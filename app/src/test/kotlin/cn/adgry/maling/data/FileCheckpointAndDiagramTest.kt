@@ -1,6 +1,7 @@
 package cn.adgry.maling.data
 
 import cn.adgry.maling.preview.DiagramPreviewRenderer
+import cn.adgry.maling.ui.components.detectMissingRuntimeHint
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -360,14 +361,43 @@ class FileCheckpointAndDiagramTest {
                 assertTrue("Must embed offline flowchart renderer", html.contains("renderFlowchart"))
                 assertTrue("Must embed offline sequence renderer", html.contains("renderSequence"))
                 assertTrue("Must embed offline pie renderer", html.contains("renderPie"))
-                assertTrue("Must include source toggle control", html.contains("btn-src"))
+                assertTrue("Must keep zoom controls and diagram subtitle", html.contains("btn-zout") && html.contains("btn-zreset") && html.contains("btn-zin") && html.contains("ml-subtitle"))
+                assertFalse("Must NOT render duplicate inner HTML source toggle button", html.contains("btn-src"))
+                assertFalse("Must NOT render duplicate inner HTML copy button", html.contains("btn-copy"))
             }
         }
+
+        // SVG viewer toolbar must also omit duplicate source/copy buttons
+        val svgHtml = DiagramPreviewRenderer.renderSvgHtml("<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>", darkTheme = true)
+        assertFalse("SVG viewer must NOT render duplicate source toggle button", svgHtml.contains("btn-src"))
+        assertFalse("SVG viewer must NOT render duplicate copy button", svgHtml.contains("btn-copy"))
+        assertTrue("SVG viewer must keep zoom controls", svgHtml.contains("btn-zout") && svgHtml.contains("btn-zreset") && svgHtml.contains("btn-zin"))
 
         // </script> injection inside Mermaid label must be safely Base64-encoded and never break out of <script>
         val breakAttempt = "flowchart TD\nA[\"</script><script>alert(1)</script>\"] --> B[OK]"
         val safeHtml = DiagramPreviewRenderer.renderMermaidHtml(breakAttempt, darkTheme = true)
         assertFalse("Raw </script><script> must never appear in HTML", safeHtml.contains("</script><script>alert(1)"))
+    }
+
+    @Test
+    fun missingRuntimeHintDetectsExit127AndMissingInterpreters() {
+        val pyHint = detectMissingRuntimeHint("python", "ERROR: 沙箱未安装 python3/python")
+        assertNotNull("Missing python3 must produce actionable hint", pyHint)
+        assertTrue(pyHint!!.contains("终端") && pyHint.contains("扩展"))
+
+        val sandboxPrefixedPyHint = detectMissingRuntimeHint("py", "[sandbox|app权限] ERROR: 沙箱未安装 python3/python")
+        assertNotNull(sandboxPrefixedPyHint)
+
+        val nodeHint = detectMissingRuntimeHint("js", "ERROR: 沙箱未安装 node")
+        assertNotNull(nodeHint)
+        assertTrue(nodeHint!!.contains("Node.js"))
+
+        val exit127Hint = detectMissingRuntimeHint("bash", "sh: 1: foo: command not found\n(exit=127)")
+        assertNotNull(exit127Hint)
+        assertTrue(exit127Hint!!.contains("终端"))
+
+        assertNull("Normal stdout must not trigger missing-runtime hint", detectMissingRuntimeHint("python", "Hello, world!\n42"))
+        assertNull("Blank output must not trigger missing-runtime hint", detectMissingRuntimeHint("bash", "   "))
     }
 
     @Test

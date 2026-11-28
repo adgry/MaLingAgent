@@ -1,5 +1,6 @@
 package cn.adgry.maling.util
 
+import cn.adgry.maling.ui.components.stripMarkdownSnippet
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -140,5 +141,30 @@ class TtsSpeakerTest {
         // Second consume returns null and state flow is cleared
         assertNull(ChatDraftBridge.pending.value)
         assertNull(ChatDraftBridge.consume())
+    }
+
+    @Test
+    fun chatDraftBridge_supportsOpenCameraShortcutPayload() {
+        ChatDraftBridge.consume()
+        val cameraPayload = ChatDraftPayload(openCamera = true)
+        ChatDraftBridge.enqueue(cameraPayload)
+        val consumed = ChatDraftBridge.consume()
+        assertNotNull(consumed)
+        assertTrue(consumed!!.openCamera)
+        assertEquals("", consumed.text)
+    }
+
+    @Test
+    fun stripMarkdownSnippet_preservesSnakeCaseAndStripsLoneHashesAndItalics() {
+        assertEquals("live_demo.html", stripMarkdownSnippet("## `live_demo.html`"))
+        assertEquals(
+            "已保存 wave3_qa_status 与 live_demo.html",
+            stripMarkdownSnippet("> **已保存** `wave3_qa_status` 与 live_demo.html"),
+        )
+        assertEquals("italic and bold", stripMarkdownSnippet("_italic_ and __bold__"))
+        assertEquals("foo_bar", stripMarkdownSnippet("_foo_bar_"))
+        assertEquals("", stripMarkdownSnippet("#"))
+        assertEquals("", stripMarkdownSnippet("###"))
+        assertEquals("标题", stripMarkdownSnippet("#\n## 标题"))
     }
 }

@@ -76,6 +76,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
@@ -162,11 +163,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.BuildConfig
+import cn.adgry.maling.agent.ContextBudgetAnalyzer
+import cn.adgry.maling.agent.ContextBudgetReport
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.CharacterCard
 import cn.adgry.maling.data.CharacterRepo
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.FileCheckpoint
+import cn.adgry.maling.data.MemoryRepo
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.PromptTemplate
 import cn.adgry.maling.data.SkillRepo
@@ -194,8 +198,10 @@ import cn.adgry.maling.ui.components.CheckpointDiffDialog
 import cn.adgry.maling.ui.components.CheckpointHistorySheet
 import cn.adgry.maling.ui.components.ClaudeSpark
 import cn.adgry.maling.ui.components.CodeRunResultSheet
+import cn.adgry.maling.ui.components.ContextInspectorSheet
 import cn.adgry.maling.ui.components.DiagramPreviewDialog
 import cn.adgry.maling.ui.components.FilePreviewDialog
+import cn.adgry.maling.ui.components.ImageAnnotateDialog
 import cn.adgry.maling.ui.components.InputBar
 import cn.adgry.maling.ui.components.ModelLogo
 import cn.adgry.maling.ui.components.SessionOutlineSheet
@@ -304,8 +310,10 @@ fun ChatScreen(vm: AppViewModel) {
     var showSessionSettings by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showOutline by remember { mutableStateOf(false) }
+    var showContextInspector by remember { mutableStateOf(false) }
     var showCheckpointSheet by remember { mutableStateOf(false) }
     var inspectingCheckpoint by remember { mutableStateOf<Triple<FileCheckpoint, String, String>?>(null) }
+    var annotatingAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var showInChatSearch by remember { mutableStateOf(false) }
     var inChatQuery by remember { mutableStateOf("") }
     var activeMatchIdx by remember { mutableIntStateOf(0) }
@@ -489,6 +497,31 @@ fun ChatScreen(vm: AppViewModel) {
         if (uri != null) importExternalUri(uri)
     }
 
+    // W4-5 & W4-6 共享零权限相机拍照入口（+ 附件菜单与桌面快捷方式共用）
+    fun launchCameraCapture() {
+        scope.launch {
+            val prepared = withContext(Dispatchers.IO) {
+                runCatching {
+                    val shareDir = File(context.cacheDir, "preview_share").apply { mkdirs() }
+                    val tmp = File(shareDir, "cam_${System.currentTimeMillis()}.jpg")
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tmp)
+                    tmp to uri
+                }.getOrNull()
+            }
+            if (prepared != null) {
+                pendingCameraFile = prepared.first
+                runCatching { cameraLauncher.launch(prepared.second) }
+                    .onFailure { err ->
+                        prepared.first.delete()
+                        pendingCameraFile = null
+                        vm.toast.value = "无法启动系统相机：${err.message}"
+                    }
+            } else {
+                vm.toast.value = "无法准备临时拍照文件"
+            }
+        }
+    }
+
     // W4-6 引用回复辅助：提取干净摘要并以 Markdown 引用块插入输入框
     fun quoteMessageIntoComposer(raw: String) {
         val snippet = stripMarkdownSnippet(raw, maxLen = 180)
@@ -623,6 +656,10 @@ fun ChatScreen(vm: AppViewModel) {
                 vm.toast.value = "已接收 ${imported.size} 个分享文件"
             failCount > 0 ->
                 vm.toast.value = "有 $failCount 个分享文件无法读取"
+        }
+
+        if (payload.openCamera) {
+            launchCameraCapture()
         }
 
         if (payload.autoSend && (nextText.isNotBlank() || mergedAtt.isNotEmpty())) {
@@ -1194,7 +1231,7 @@ fun ChatScreen(vm: AppViewModel) {
                                     fontFamily = Mono,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 128.dp),
+                                    modifier = Modifier.widthIn(max = 210.dp),
                                 )
                                 Icon(
                                     Icons.Filled.ArrowDropDown,
@@ -1215,19 +1252,12 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                     },
                     actions = {
-                        // W4-4 对话大纲入口
-                        IconButton(
-                            onClick = { showOutline = true },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(Icons.Filled.Toc, "对话大纲")
-                        }
+                        // #61 P2-F：顶栏精简为最多 2 个右侧图标（搜索 + ⋮ 溢出菜单），给会话标题与模型名充足呼吸空间
                         IconButton(
                             onClick = {
                                 showInChatSearch = !showInChatSearch
                                 if (!showInChatSearch) inChatQuery = ""
                             },
-                            modifier = Modifier.size(36.dp),
                         ) {
                             Icon(
                                 Icons.Filled.Search,
@@ -1235,36 +1265,37 @@ fun ChatScreen(vm: AppViewModel) {
                                 tint = if (showInChatSearch) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                             )
                         }
-                        IconButton(
-                            onClick = { vm.navRequest.value = "workspace" },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(Icons.Filled.Folder, "工作区")
-                        }
-                        IconButton(
-                            onClick = { vm.navRequest.value = "settings" },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(Icons.Filled.Settings, "设置")
-                        }
                         var showMore by remember { mutableStateOf(false) }
                         Box {
-                            IconButton(
-                                onClick = { showMore = true },
-                                modifier = Modifier.size(36.dp),
-                            ) {
+                            IconButton(onClick = { showMore = true }) {
                                 Icon(Icons.Filled.MoreVert, "更多")
                             }
                             DropdownMenu(expanded = showMore, onDismissRequest = { showMore = false }) {
                                 DropdownMenuItem(
-                                    text = { Text("会话设置") },
-                                    leadingIcon = { Icon(Icons.Filled.Tune, null) },
-                                    onClick = { showMore = false; showSessionSettings = true },
-                                )
-                                DropdownMenuItem(
                                     text = { Text("对话大纲") },
                                     leadingIcon = { Icon(Icons.Filled.Toc, null) },
                                     onClick = { showMore = false; showOutline = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("上下文占用") },
+                                    leadingIcon = { Icon(Icons.Filled.Memory, null) },
+                                    onClick = { showMore = false; showContextInspector = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("工作区") },
+                                    leadingIcon = { Icon(Icons.Filled.Folder, null) },
+                                    onClick = { showMore = false; vm.navRequest.value = "workspace" },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("设置") },
+                                    leadingIcon = { Icon(Icons.Filled.Settings, null) },
+                                    onClick = { showMore = false; vm.navRequest.value = "settings" },
+                                )
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("会话设置") },
+                                    leadingIcon = { Icon(Icons.Filled.Tune, null) },
+                                    onClick = { showMore = false; showSessionSettings = true },
                                 )
                                 DropdownMenuItem(
                                     text = { Text("文件回滚历史") },
@@ -1293,7 +1324,7 @@ fun ChatScreen(vm: AppViewModel) {
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("导出会话 (Markdown)") },
+                                    text = { Text("导出对话 (Markdown)") },
                                     leadingIcon = { Icon(Icons.Filled.Share, null) },
                                     onClick = {
                                         showMore = false
@@ -1303,7 +1334,7 @@ fun ChatScreen(vm: AppViewModel) {
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("导出会话 (JSON)") },
+                                    text = { Text("导出对话 (JSON)") },
                                     leadingIcon = { Icon(Icons.Filled.Code, null) },
                                     onClick = {
                                         showMore = false
@@ -1797,12 +1828,11 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // W4-1 内联异常/中断恢复条（继续生成 / 重试本轮 / 换模型重试 / 关闭）
+                // W4-1 & #61 P1-A 内联异常/中断恢复条（首包前停止隐藏「继续生成」，直接高亮「重试本轮」+「换模型重试」）
                 val activeFailure = lastRunFailure?.takeIf { !isRunning && (session == null || it.sessionId == session?.id) }
                 if (activeFailure != null) {
                     val retryMsgId = activeFailure.msgId
-                        ?: messages.lastOrNull { it.role == "assistant" }?.id
-                        ?: messages.lastOrNull { it.role == "user" }?.id
+                        ?: messages.lastOrNull { it.role == "user" || it.role == "assistant" }?.id
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.88f),
                         shape = RoundedCornerShape(14.dp),
@@ -1860,18 +1890,31 @@ fun ChatScreen(vm: AppViewModel) {
                                     }
                                 }
                                 if (retryMsgId != null) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            Haptics.tick(view)
-                                            vm.clearLastRunFailure()
-                                            val target = messages.firstOrNull { it.id == retryMsgId }
-                                            if (target?.role == "user") vm.resendFrom(retryMsgId)
-                                            else vm.regenerateFrom(retryMsgId)
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.height(32.dp),
-                                    ) {
-                                        Text("重试本轮", style = MaterialTheme.typography.labelSmall)
+                                    val triggerRetry = {
+                                        Haptics.tick(view)
+                                        vm.clearLastRunFailure()
+                                        val target = messages.firstOrNull { it.id == retryMsgId }
+                                        if (target?.role == "user") vm.resendFrom(retryMsgId)
+                                        else vm.regenerateFrom(retryMsgId)
+                                    }
+                                    if (!activeFailure.hasPartialOutput) {
+                                        Button(
+                                            onClick = triggerRetry,
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(32.dp),
+                                        ) {
+                                            Icon(Icons.Filled.Replay, null, Modifier.size(14.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("重试本轮", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = triggerRetry,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(32.dp),
+                                        ) {
+                                            Text("重试本轮", style = MaterialTheme.typography.labelSmall)
+                                        }
                                     }
                                     OutlinedButton(
                                         onClick = {
@@ -2360,6 +2403,16 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                         }
                     },
+                    onOpenContextInspector = {
+                        Haptics.tick(view)
+                        showContextInspector = true
+                    },
+                    onAnnotateAttachment = { att ->
+                        if (att.isImage && att.file != null) {
+                            Haptics.tick(view)
+                            annotatingAttachment = att
+                        }
+                    },
                 )
             }
         }
@@ -2376,27 +2429,7 @@ fun ChatScreen(vm: AppViewModel) {
                     subtitle = "调用系统相机拍照并自动附加到对话（无需相机权限）",
                     onClick = {
                         showAttachSheet = false
-                        scope.launch {
-                            val prepared = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val shareDir = File(context.cacheDir, "preview_share").apply { mkdirs() }
-                                    val tmp = File(shareDir, "cam_${System.currentTimeMillis()}.jpg")
-                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tmp)
-                                    tmp to uri
-                                }.getOrNull()
-                            }
-                            if (prepared != null) {
-                                pendingCameraFile = prepared.first
-                                runCatching { cameraLauncher.launch(prepared.second) }
-                                    .onFailure { err ->
-                                        prepared.first.delete()
-                                        pendingCameraFile = null
-                                        vm.toast.value = "无法启动系统相机：${err.message}"
-                                    }
-                            } else {
-                                vm.toast.value = "无法准备临时拍照文件"
-                            }
-                        }
+                        launchCameraCapture()
                     },
                 )
                 AttachOptionRow(
@@ -2442,6 +2475,93 @@ fun ChatScreen(vm: AppViewModel) {
             },
             onDismiss = { showOutline = false },
         )
+    }
+
+    // ============ W4-3 上下文预算检查器弹层（IO 线程计算构成与记忆占用） ============
+    if (showContextInspector) {
+        val activeSess = session ?: ChatSession(id = "empty")
+        val budgetReport by produceState<ContextBudgetReport?>(
+            initialValue = null,
+            activeSess,
+            settings,
+            curModelId,
+        ) {
+            value = withContext(Dispatchers.IO) {
+                val basePrompt = activeSess.systemPrompt?.takeIf { it.isNotBlank() }
+                    ?: settings.customSystemPrompt.takeIf { it.isNotBlank() }
+                    ?: runCatching {
+                        if (settings.jianshangMode) {
+                            context.assets.open("jianshang/system_prompt.md").bufferedReader().use { it.readText() }
+                        } else ""
+                    }.getOrDefault("")
+                val memoryText = if (settings.autoInjectMemory) {
+                    runCatching { MemoryRepo(context).exportMarkdown().take(MemoryRepo.INJECT_BUDGET_BYTES) }.getOrDefault("")
+                } else {
+                    ""
+                }
+                val modelMeta = ModelRegistry.lookup(curModelId)
+                val effectiveWindow = ContextBudgetAnalyzer.resolveEffectiveWindow(activeSess, modelMeta.contextLength)
+                ContextBudgetAnalyzer.analyze(
+                    session = activeSess,
+                    settings = settings,
+                    systemPrompt = basePrompt,
+                    memoryText = memoryText,
+                    enabledToolCount = settings.enabledTools.size + settings.customTools.count { it.enabled },
+                    effectiveWindow = effectiveWindow,
+                )
+            }
+        }
+        budgetReport?.let { report ->
+            ContextInspectorSheet(
+                report = report,
+                session = activeSess,
+                onCompactNow = {
+                    vm.compactSessionNow()
+                    showContextInspector = false
+                },
+                onInsertBoundary = { vm.insertContextBoundary() },
+                onClearBoundary = { vm.clearContextBoundary() },
+                onOpenMemoryVault = {
+                    showContextInspector = false
+                    vm.settingsPageRequest.value = "memory"
+                    vm.navRequest.value = "settings"
+                },
+                onOpenToolsSettings = {
+                    showContextInspector = false
+                    vm.settingsPageRequest.value = "tools"
+                    vm.navRequest.value = "settings"
+                },
+                onDismiss = { showContextInspector = false },
+            )
+        }
+    }
+
+    // ============ W4-5 纯 Compose 图片画笔/框选标注弹窗 ============
+    annotatingAttachment?.let { att ->
+        val srcFile = att.file
+        if (srcFile != null && srcFile.exists()) {
+            ImageAnnotateDialog(
+                sourceFile = srcFile,
+                onSaveAnnotated = { annotatedFile ->
+                    val newRel = runCatching {
+                        annotatedFile.canonicalFile.relativeTo(wsRoot.canonicalFile).invariantSeparatorsPath
+                    }.getOrElse { annotatedFile.name }
+                    val replaced = ChatAttachment(
+                        label = annotatedFile.name,
+                        relPath = newRel,
+                        file = annotatedFile,
+                        isImage = true,
+                    )
+                    attachments = attachments.map { if (it.relPath == att.relPath) replaced else it }
+                    Haptics.confirm(view)
+                    vm.toast.value = "已完成图片标注：${annotatedFile.name}"
+                    annotatingAttachment = null
+                },
+                onDismiss = { annotatingAttachment = null },
+            )
+        } else {
+            annotatingAttachment = null
+        }
     }
 
     // ============ A5 文件变更回滚历史 & Diff 弹窗 ============

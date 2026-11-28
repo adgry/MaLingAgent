@@ -54,10 +54,11 @@ import java.util.Locale
 
 private val OutlineMono = FontFamily.Monospace
 
-private val MD_PREFIX_REGEX = Regex("(?m)^\\s*(?:#{1,6}\\s+|>+\\s*|[-*+]\\s+(?:\\[[ xX]\\]\\s+)?|\\d+\\.\\s+)")
+private val MD_PREFIX_REGEX = Regex("(?m)^\\s*(?:#{1,6}(?:\\s+|$)|>+\\s*|[-*+]\\s+(?:\\[[ xX]\\]\\s+)?|\\d+\\.\\s+)")
 private val MD_IMAGE_REGEX = Regex("!\\[[^\\]]*\\]\\([^)]*\\)")
 private val MD_LINK_REGEX = Regex("\\[([^\\]]+)\\]\\([^)]*\\)")
-private val MD_INLINE_NOISE_REGEX = Regex("[`*_~]+")
+// 保留单词内部下划线（如 live_demo.html、wave3_qa_status），仅清理边界斜体/粗体下划线与其他 Markdown 标记
+private val MD_INLINE_NOISE_REGEX = Regex("[`*~]+|(?<!\\w)_+|_+(?!\\w)")
 private val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
 
 /** 去除前导及行内 Markdown 语法噪声，生成干净的单行/双行预览摘要 */

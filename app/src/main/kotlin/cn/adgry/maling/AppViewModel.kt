@@ -18,10 +18,12 @@ import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.PluginManifest
 import cn.adgry.maling.data.PromptTemplate
 import cn.adgry.maling.data.ProviderConfig
+import cn.adgry.maling.data.ToolStatus
 import cn.adgry.maling.data.WorkspaceRepo
 import cn.adgry.maling.provider.MediaClient
 import cn.adgry.maling.provider.ModelKind
 import cn.adgry.maling.provider.ModelRegistry
+import cn.adgry.maling.service.AgentForegroundService
 import cn.adgry.maling.tools.BuiltinTools
 import cn.adgry.maling.util.DebugLog
 import cn.adgry.maling.util.ProxySupport
@@ -43,6 +45,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /** W4-1 失败/中断恢复信息（驱动聊天页底部内联「继续生成 / 重试 / 换模型」恢复条） */
@@ -162,8 +165,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // 最新设置快照（供非挂起上下文读取）
     @Volatile private var latestSettings = AppSettings()
 
+    // 前后台状态（W4-2：后台运行时推送审批/完成通知）
+    private val appInForeground = AtomicBoolean(true)
+
+    fun setAppInForeground(inForeground: Boolean) {
+        appInForeground.set(inForeground)
+        if (inForeground) {
+            AgentForegroundService.cancelApprovalNotification(getApplication())
+        }
+    }
+
     init {
         runCatching { CharacterRepo.init(getApplication()) }
+        AgentForegroundService.onStopRequested = { stop() }
+        AgentForegroundService.onApprovalAction = { approve ->
+            respondApproval(granted = approve, always = false)
+        }
         viewModelScope.launch {
             settings.collect {
                 latestSettings = it
@@ -629,7 +646,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             var finalSession = session
             var wasCancelled = false
             var runFailed = false
+            val fgsStartMs = System.currentTimeMillis()
+            var lastFgsUpdateMs = fgsStartMs
+            var lastFgsStatus = "正在思考…"
+            var lastFgsStep = 1
             try {
+                AgentForegroundService.startOrUpdate(
+                    context = getApplication(),
+                    statusText = lastFgsStatus,
+                    stepCount = lastFgsStep,
+                    elapsedSec = 0,
+                )
                 // 若含 @引用，在 IO 线程展开工作区附件内容，不阻塞主线程
                 if (expandMentionsForMsgId != null) {
                     val target = finalSession.messages.firstOrNull { it.id == expandMentionsForMsgId }
@@ -654,7 +681,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     onStatus = { status ->
                         if (runningJob === myJob) {
                             _retryStatus.value = status
-                            if (!status.isNullOrBlank()) toast.value = status
+                            if (!status.isNullOrBlank()) {
+                                toast.value = status
+                                val elapsed = ((System.currentTimeMillis() - fgsStartMs) / 1000L).toInt().coerceAtLeast(0)
+                                lastFgsStatus = status
+                                lastFgsUpdateMs = System.currentTimeMillis()
+                                AgentForegroundService.startOrUpdate(getApplication(), status, lastFgsStep, elapsed)
+                            }
                         }
                     },
                     onFailure = { reason, hasPartialOutput, msgId ->
@@ -680,6 +713,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         lastSave = now
                         saveSessionBg(merged)
                     }
+                    // W4-2：节流更新后台保活通知（工具/步骤变化立即更新，流式期间每 2s 更新一次）
+                    if (runningJob === myJob) {
+                        val activeTool = merged.messages.lastOrNull {
+                            it.role == "tool" && (it.toolStatus == ToolStatus.RUNNING || it.toolStatus == ToolStatus.AWAITING_APPROVAL)
+                        }
+                        val stepCount = merged.messages.count { it.role == "assistant" && it.timestamp >= fgsStartMs }.coerceAtLeast(1)
+                        val statusText = when {
+                            activeTool != null && activeTool.toolStatus == ToolStatus.AWAITING_APPROVAL ->
+                                "等待审批：${activeTool.toolName ?: "工具"}"
+                            activeTool != null ->
+                                "执行工具：${activeTool.toolName ?: "工具"}"
+                            else ->
+                                "正在生成回复…"
+                        }
+                        if (statusText != lastFgsStatus || stepCount != lastFgsStep || now - lastFgsUpdateMs >= 2000L) {
+                            lastFgsStatus = statusText
+                            lastFgsStep = stepCount
+                            lastFgsUpdateMs = now
+                            val elapsedSec = ((now - fgsStartMs) / 1000L).toInt().coerceAtLeast(0)
+                            AgentForegroundService.startOrUpdate(getApplication(), statusText, stepCount, elapsedSec)
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 wasCancelled = true
@@ -701,34 +756,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } finally {
                 // P0-5 修复：仅当当前任务仍是活跃 runningJob 时才清理运行态，避免 Stop→Send 后旧任务覆写新任务状态
-                if (runningJob === myJob) {
+                val isCurrentRun = runningJob === myJob
+                if (isCurrentRun) {
                     runningJob = null
                     runningSessionId = null
                     isRunning.value = false
                     _pendingApproval.value = null
                     _retryStatus.value = null
+                    AgentForegroundService.stop(getApplication())
                 }
                 val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                 if (genClean) {
                     finalSession = mergeMeta(finalSession, _activeSession.value?.takeIf { it.id == finalSession.id })
                     if (wasCancelled) {
-                        // 用户主动停止：保留已流出的部分文本/工具并激活继续生成恢复条；若首 token 前即停止（纯空壳）则移除空壳
+                        // P1-A：用户主动停止——保留部分文本时激活「继续生成」恢复条；首 token 前停止移除空壳但仍激活「重试本轮」恢复条
                         val last = finalSession.messages.lastOrNull()
                         if (last != null && last.role == "assistant" &&
                             last.content.isBlank() && last.toolCalls.isEmpty() &&
                             last.thinking.isNullOrBlank() && last.toolResult.isNullOrBlank()
                         ) {
                             finalSession = finalSession.copy(messages = finalSession.messages.dropLast(1))
+                            _lastRunFailure.value = AgentFailureInfo(
+                                sessionId = finalSession.id,
+                                reason = "已停止生成",
+                                hasPartialOutput = false,
+                                msgId = null,
+                            )
                         } else {
                             val lastAsst = finalSession.messages.lastOrNull { it.role == "assistant" }
-                            if (lastAsst != null) {
-                                _lastRunFailure.value = AgentFailureInfo(
-                                    sessionId = finalSession.id,
-                                    reason = "已停止生成，可继续输出或重试本轮",
-                                    hasPartialOutput = lastAsst.content.isNotBlank() || !lastAsst.thinking.isNullOrBlank() || lastAsst.toolCalls.isNotEmpty(),
-                                    msgId = lastAsst.id,
-                                )
-                            }
+                            val hasPartial = lastAsst != null &&
+                                (lastAsst.content.isNotBlank() || !lastAsst.thinking.isNullOrBlank() || lastAsst.toolCalls.isNotEmpty())
+                            _lastRunFailure.value = AgentFailureInfo(
+                                sessionId = finalSession.id,
+                                reason = if (hasPartial) "已停止生成，可继续输出或重试本轮" else "已停止生成",
+                                hasPartialOutput = hasPartial,
+                                msgId = if (hasPartial) lastAsst?.id else null,
+                            )
                         }
                     } else if (runFailed) {
                         // 失败场景：若有部分输出则完整保留；若为 0 token 空壳则移除空壳（底部恢复条已展示原因与重试入口）
@@ -749,6 +812,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 val fixed = last.copy(content = "（模型未返回正文：可能被截断或接口异常，请重试或换模型）")
                                 finalSession = finalSession.copy(messages = finalSession.messages.map { if (it.id == last.id) fixed else it })
                             }
+                        }
+                        // W4-2：后台运行完成时推送结果通知
+                        if (!appInForeground.get()) {
+                            val snippet = finalSession.messages
+                                .lastOrNull { it.role == "assistant" && it.content.isNotBlank() }
+                                ?.content
+                                ?.trim()
+                                ?.take(160)
+                                .orEmpty()
+                            AgentForegroundService.notifyCompletion(
+                                context = getApplication(),
+                                title = finalSession.title.ifBlank { "对话已完成" },
+                                snippet = snippet.ifBlank { "点击返回查看回复" },
+                            )
                         }
                     }
                     if (_activeSession.value?.id == finalSession.id) {
@@ -774,6 +851,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _pendingApproval.value = null
         _retryStatus.value = null
         isRunning.value = false
+        AgentForegroundService.stop(getApplication())
         // 会话结束：清工具会话授权（下次重新审批）
         engine.engineSessionAllows.clear()
     }
@@ -1182,15 +1260,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val providerName = latestSettings.providers.find { p -> p.id == _activeSession.value?.providerId }?.name ?: ""
             _pendingApproval.value = req to providerName
+            if (!appInForeground.get()) {
+                AgentForegroundService.notifyApprovalNeeded(getApplication(), req.toolCall.name, req.reason)
+            }
             cont.invokeOnCancellation {
                 approvalWaiters.remove(req.toolCall.id)
                 if (_pendingApproval.value?.first?.toolCall?.id == req.toolCall.id) {
                     _pendingApproval.value = null
                 }
+                AgentForegroundService.cancelApprovalNotification(getApplication())
             }
         }
 
     fun respondApproval(granted: Boolean, always: Boolean = false) {
+        AgentForegroundService.cancelApprovalNotification(getApplication())
         val pending = _pendingApproval.value ?: return
         if (granted && always) {
             val toolName = pending.first.toolCall.name
@@ -1254,6 +1337,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch { settingsRepo.update(transform) }
+    }
+
+    override fun onCleared() {
+        AgentForegroundService.onStopRequested = null
+        AgentForegroundService.onApprovalAction = null
+        AgentForegroundService.stop(getApplication())
+        super.onCleared()
     }
 
     companion object {
