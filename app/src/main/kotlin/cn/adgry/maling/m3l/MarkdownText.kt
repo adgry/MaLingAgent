@@ -124,6 +124,7 @@ internal fun MarkdownText(
 ) {
     val context = LocalContext.current
     val linkHandler = LocalMarkdownLinkHandler.current
+    val localMarkdownTypeface = LocalMarkdownTypeface.current
     val density = LocalDensity.current
     val textSizePx = with(density) { style.fontSize.toPx() }
     val lineHeightPx = with(density) { style.lineHeight.toPx() }
@@ -189,9 +190,14 @@ internal fun MarkdownText(
             val targetColor = style.color.toArgb()
             if (view.currentTextColor != targetColor) view.setTextColor(targetColor)
             if (view.linkTextColors?.defaultColor != linkColorArgb) view.setLinkTextColor(linkColorArgb)
+            val desiredTypeface = localMarkdownTypeface ?: typeface ?: Typeface.DEFAULT
+            if (view.typeface != desiredTypeface) {
+                view.typeface = desiredTypeface
+            }
             if (view.textSize != textSizePx) {
                 view.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
             }
+            // Compute lineSpacingExtra AFTER setting typeface & textSize so fontSpacing reflects Anthropic Serif.
             val targetExtra = (lineHeightPx - view.paint.fontSpacing).coerceAtLeast(0f)
             if (view.lineSpacingExtra != targetExtra) {
                 view.setLineSpacing(targetExtra, 1f)
@@ -204,10 +210,6 @@ internal fun MarkdownText(
                 }
             } else if (!isTextSelectable && view.movementMethod !is LinkMovementMethod) {
                 view.movementMethod = LinkMovementMethod.getInstance()
-            }
-            val desiredTypeface = typeface ?: Typeface.DEFAULT
-            if (view.typeface != desiredTypeface) {
-                view.typeface = desiredTypeface
             }
             val renderKey = Triple(markdown, markwon, styleKey)
             if (viewTag.renderKey != renderKey) {

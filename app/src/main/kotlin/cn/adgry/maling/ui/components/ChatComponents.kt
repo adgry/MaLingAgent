@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,17 +35,21 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
-import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
@@ -53,30 +58,40 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -89,6 +104,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
@@ -108,6 +125,7 @@ import java.io.File
 import java.util.Locale
 
 private val Mono = FontFamily.Monospace
+private val ClaudeComposerTerracotta = Color(0xFFD97757)
 
 /** 输入栏已选附件项（工作区文件或导入图片） */
 data class ChatAttachment(
@@ -160,7 +178,7 @@ fun MessageContextBadges(
     }
 }
 
-// ============ 用户消息：rikkahub 式右侧主色气泡 ============
+// ============ 用户消息：Claude Mobile 暖中性石色柔和胶囊（无尖角尾翼、非橙色主底） ============
 @Composable
 fun UserBubble(
     msg: Message,
@@ -169,6 +187,9 @@ fun UserBubble(
     onPreviewFile: ((File) -> Unit)? = null,
 ) {
     val contentAlpha = if (msg.excludedFromContext) 0.55f else 1f
+    val isAmoled = MaterialTheme.colorScheme.background == Color.Black
+    val bubbleBg = if (isAmoled) Color(0xFF1A1A18) else MaterialTheme.colorScheme.surfaceContainerHigh
+    val bubbleFg = MaterialTheme.colorScheme.onSurface
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             MessageContextBadges(msg)
@@ -194,7 +215,7 @@ fun UserBubble(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .size(120.dp)
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .clip(RoundedCornerShape(14.dp))
                                     .then(
                                         if (onPreviewFile != null) Modifier.clickable { onPreviewFile(f) }
                                         else Modifier,
@@ -206,8 +227,8 @@ fun UserBubble(
             }
             DynamicBubble(
                 text = msg.content,
-                backgroundColor = MaterialTheme.colorScheme.primaryContainer,
-                textColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                backgroundColor = bubbleBg,
+                textColor = bubbleFg,
                 maxLines = 2000,
                 modifier = Modifier.widthIn(max = 340.dp).alpha(contentAlpha),
                 onLongClick = onLongClick,
@@ -857,8 +878,188 @@ fun ApprovalCard(
     }
 }
 
-// ============ 输入栏（智能工具条 + 附件胶囊 + 长粘贴转附件 + 联网搜索 + 模板 + 推理档位） ============
+// ============ W18 Claude Mobile 极简内联成品卡片 ============
+@Composable
+fun ClaudeArtifactCard(
+    title: String,
+    kindLabel: String,
+    versionLabel: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val subtitle = remember(kindLabel, versionLabel) {
+        listOf(kindLabel.trim(), versionLabel.trim(), "点击打开成品画布")
+            .filter { it.isNotEmpty() }
+            .joinToString(" · ")
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 0.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 13.dp, vertical = 11.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Description,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = title.ifBlank { "未命名成品" },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.Filled.ChevronRight,
+                contentDescription = "打开成品",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+// ============ W18 Claude Mobile 极简单色图标操作栏（Copy / Regen / Star / TTS / More + 版本切换 + 静默统计） ============
 @OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ClaudeAssistantActionBar(
+    isBookmarked: Boolean,
+    isSpeaking: Boolean,
+    canRegen: Boolean,
+    statsCaption: String,
+    onCopy: () -> Unit,
+    onRegenerate: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onToggleSpeak: () -> Unit,
+    onMore: () -> Unit,
+    versionBar: (@Composable () -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val mutedIconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+    val disabledIconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f)
+    val activeTint = MaterialTheme.colorScheme.primary
+
+    @Composable
+    fun MinimalIconBtn(
+        icon: ImageVector,
+        contentDescription: String,
+        enabled: Boolean = true,
+        highlighted: Boolean = false,
+        onClick: () -> Unit,
+    ) {
+        val tint = when {
+            !enabled -> disabledIconTint
+            highlighted -> activeTint
+            else -> mutedIconTint
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .clickable(enabled = enabled, onClick = onClick),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            MinimalIconBtn(
+                icon = Icons.Filled.ContentCopy,
+                contentDescription = "复制",
+                onClick = onCopy,
+            )
+            MinimalIconBtn(
+                icon = Icons.Filled.Refresh,
+                contentDescription = "重新生成",
+                enabled = canRegen,
+                onClick = onRegenerate,
+            )
+            MinimalIconBtn(
+                icon = if (isBookmarked) Icons.Filled.Star else Icons.Filled.StarBorder,
+                contentDescription = if (isBookmarked) "取消收藏" else "收藏",
+                highlighted = isBookmarked,
+                onClick = onToggleBookmark,
+            )
+            MinimalIconBtn(
+                icon = if (isSpeaking) Icons.Filled.StopCircle else Icons.AutoMirrored.Filled.VolumeUp,
+                contentDescription = if (isSpeaking) "停止朗读" else "朗读",
+                highlighted = isSpeaking,
+                onClick = onToggleSpeak,
+            )
+            MinimalIconBtn(
+                icon = Icons.Filled.MoreHoriz,
+                contentDescription = "更多操作",
+                onClick = onMore,
+            )
+            if (versionBar != null) {
+                Spacer(Modifier.width(4.dp))
+                versionBar()
+            }
+        }
+        if (statsCaption.isNotBlank()) {
+            Text(
+                text = statsCaption,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 6.dp),
+            )
+        }
+    }
+}
+
+// ============ W18 Claude Mobile 统一悬浮输入卡片（无边框 BasicTextField + 单行底栏 + 「+」工具与附件抽屉） ============
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun InputBar(
     value: String,
@@ -896,15 +1097,25 @@ fun InputBar(
     sessionEffortOverride: String? = null,
     thinkingBudgetOverride: Int? = null,
     onSessionEffortOverride: ((String?) -> Unit)? = null,
+    modelDisplayName: String = "",
+    onModelClick: (() -> Unit)? = null,
+    onOpenWorkflows: (() -> Unit)? = null,
+    onOpenToolProfile: (() -> Unit)? = null,
+    activeToolProfileLabel: String = "",
+    onPickGallery: (() -> Unit)? = null,
+    onTakePhoto: (() -> Unit)? = null,
+    onPickWorkspaceFile: (() -> Unit)? = null,
 ) {
+    var showToolsSheet by remember { mutableStateOf(false) }
+
     val effortLevels = remember {
         listOf(
             "" to "关闭",
-            "low" to "Low",
-            "medium" to "Medium",
-            "high" to "High",
-            "xhigh" to "xHigh",
-            "max" to "Max",
+            "low" to "低",
+            "medium" to "中",
+            "high" to "高",
+            "xhigh" to "极高",
+            "max" to "极限",
             "ultra" to "Ultra",
         )
     }
@@ -920,402 +1131,122 @@ fun InputBar(
             "max" to "极限",
         )
     }
-    fun shortEffortLabel(level: String): String = when (level.lowercase()) {
-        "off" -> "关"
-        "minimal" -> "极简"
-        "low" -> "低"
-        "medium" -> "中"
-        "high" -> "高"
-        "xhigh" -> "极高"
-        "max" -> "极限"
-        "ultra" -> "Ultra"
-        else -> level
+
+    val effectiveEffort = if (onSessionEffortOverride != null) {
+        sessionEffortOverride ?: effort
+    } else {
+        effort
     }
-    val effortShort = remember(effort, sessionEffortOverride, thinkingBudgetOverride, onSessionEffortOverride != null) {
-        if (onSessionEffortOverride != null) {
-            val budgetTag = thinkingBudgetOverride?.takeIf { it > 0 }?.let { b ->
-                if (!sessionEffortOverride.equals("off", ignoreCase = true)) {
-                    if (b >= 1024 && b % 1024 == 0) "·${b / 1024}k" else "·$b"
-                } else {
-                    ""
-                }
-            }.orEmpty()
-            when {
-                sessionEffortOverride == null -> {
-                    val g = effort.trim().lowercase()
-                    if (g.isEmpty() || g == "off") "推理$budgetTag" else "推理·${shortEffortLabel(g)}$budgetTag"
-                }
-                sessionEffortOverride.equals("off", ignoreCase = true) -> "推理·关"
-                else -> "推理·${shortEffortLabel(sessionEffortOverride)}$budgetTag"
-            }
-        } else {
-            when (effort.lowercase()) {
-                "" -> "推理"
-                "low" -> "推理·Low"
-                "medium" -> "推理·Med"
-                "high" -> "推理·High"
-                "xhigh" -> "推理·xHigh"
-                "max" -> "推理·Max"
-                "ultra" -> "推理·Ultra"
-                else -> "推理·$effort"
-            }
-        }
+    val effortEnabled = effectiveEffort.isNotBlank() && !effectiveEffort.equals("off", ignoreCase = true)
+    val effortHighlighted = effortEnabled || reasoningExpanded
+
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val isAmoled = MaterialTheme.colorScheme.background == Color.Black
+    val cardBg = when {
+        isAmoled -> Color(0xFF141412)
+        isDark -> Color(0xFF30302E)
+        else -> Color(0xFFFFFFFF)
     }
+    val cardBorderColor = MaterialTheme.colorScheme.outlineVariant
+
+    val resolvedModelName = remember(modelDisplayName, modelLabel) {
+        modelDisplayName.trim().ifBlank {
+            modelLabel?.substringAfterLast('/').orEmpty().trim()
+        }.ifBlank { "选择模型" }
+    }
+    val resolvedModelClick = onModelClick ?: onPickModel
 
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        shape = MaterialTheme.shapes.extraLarge,
+        color = cardBg,
+        shape = RoundedCornerShape(26.dp),
         tonalElevation = 0.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+        shadowElevation = if (isDark) 0.dp else 2.dp,
+        border = BorderStroke(1.dp, cardBorderColor),
         modifier = Modifier
             .fillMaxWidth()
             .imePadding()
-            .padding(horizontal = 8.dp)
-            .padding(bottom = 6.dp),
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 8.dp),
     ) {
         Column(Modifier.fillMaxWidth().animateContentSize()) {
-            if (ctxUsedPct >= 20) {
+            // 仅上下文占用 >= 50% 时显示极细进度条（保持平时 100% 干净）
+            if (ctxUsedPct >= 50) {
                 val totalUsed = ctxUsedPct.coerceIn(1, 100)
                 val outPct = (usageOutTokens * 100 / 4000).coerceIn(0, (totalUsed / 2).coerceAtMost(30))
                 val inPct = (totalUsed - outPct).coerceAtLeast(1)
                 val remainPct = (100 - inPct - outPct).coerceAtLeast(0)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                val warn = ctxUsedPct >= 75
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onOpenContextInspector() }
-                        .padding(horizontal = 16.dp, vertical = 3.dp),
+                        .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Text("上下文", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(6.dp))
-                    Box(Modifier.weight(1f).height(5.dp).clip(RoundedCornerShape(3.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
-                        Row(Modifier.fillMaxSize()) {
-                            Box(Modifier.weight(inPct.toFloat()).fillMaxHeight().background(MaterialTheme.colorScheme.primary))
-                            if (outPct > 0) {
-                                Box(Modifier.weight(outPct.toFloat()).fillMaxHeight().background(MaterialTheme.colorScheme.tertiary))
-                            }
-                            if (remainPct > 0) {
-                                Spacer(Modifier.weight(remainPct.toFloat()))
-                            }
-                        }
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text("$ctxUsedPct%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    TextButton(onClick = onCompact, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text("压缩", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-            }
-
-            // 第一行：模型选择 chip + 上下文档位胶囊
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .clip(RoundedCornerShape(50))
-                        .clickable { onPickModel() }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                ) {
-                    ModelLogo(modelId.ifBlank { modelLabel ?: "默认模型" }, 18.dp)
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        modelLabel?.substringAfterLast('/') ?: "选择模型",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 152.dp),
-                    )
-                    Icon(
-                        Icons.Filled.ArrowDropDown,
-                        "切换模型",
-                        Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                Row(
-                    Modifier
-                        .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f), RoundedCornerShape(50))
-                        .padding(2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    listOf(0 to "默认", 262144 to "256k", 1048576 to "1M").forEach { (opt, label) ->
-                        val support = opt == 0 || opt <= modelMaxCtx
-                        val selected = curCtx == opt && support
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         Box(
                             Modifier
-                                .clip(RoundedCornerShape(50))
-                                .alpha(if (support) 1f else 0.35f)
-                                .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
-                                .clickable(enabled = support) { onCtx(opt) }
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                .weight(1f)
+                                .height(2.dp)
+                                .clip(RoundedCornerShape(1.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                         ) {
-                            Text(
-                                label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 第二行：功能快捷条（联网搜索开关 / @知识库 / 提示词模板 / 推理档位展开 / 上下文 / 对比）
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (webSearch) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = if (webSearch) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)) else null,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .clickable { onToggleWebSearch() },
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Icon(
-                            Icons.Filled.Public,
-                            "联网搜索",
-                            Modifier.size(14.dp),
-                            tint = if (webSearch) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            if (webSearch) "联网已开" else "联网",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (webSearch) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-
-                // W10-2 离线工作区知识库快捷入口（高亮表示当前会话已开启本地 BM25 检索）
-                if (onOpenKnowledgeBase != null) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = if (workspaceRagEnabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                        border = if (workspaceRagEnabled) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)) else null,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .clickable { onOpenKnowledgeBase() },
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Icon(
-                                Icons.Filled.Description,
-                                "工作区知识库",
-                                Modifier.size(14.dp),
-                                tint = if (workspaceRagEnabled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                if (workspaceRagEnabled) "@知识库已开" else "@知识库",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (workspaceRagEnabled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .clickable { onOpenTemplates() },
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Icon(
-                            Icons.Filled.AutoAwesome,
-                            "提示词模板",
-                            Modifier.size(14.dp),
-                            tint = MaterialTheme.colorScheme.tertiary,
-                        )
-                        Text(
-                            "模板",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-
-                val effectiveEffort = if (onSessionEffortOverride != null) {
-                    sessionEffortOverride ?: effort
-                } else {
-                    effort
-                }
-                val effortEnabled = effectiveEffort.isNotBlank() && !effectiveEffort.equals("off", ignoreCase = true)
-                val effortActive = effortEnabled || reasoningExpanded
-                val effortBordered = effortEnabled || (onSessionEffortOverride != null && (sessionEffortOverride != null || thinkingBudgetOverride != null))
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (effortActive) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = if (effortBordered) BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)) else null,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .clickable { onToggleReasoning() },
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Icon(
-                            Icons.Filled.Psychology,
-                            if (reasoningExpanded) "收起推理档位" else "展开推理档位",
-                            Modifier.size(14.dp),
-                            tint = if (effortActive) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            effortShort,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (effortActive) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Icon(
-                            if (reasoningExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                            if (reasoningExpanded) "收起推理档位" else "展开推理档位",
-                            Modifier.size(15.dp),
-                            tint = if (effortActive) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-
-                // W4-3 上下文预算检查器快捷徽章（点击随时展开堆叠 Token 构成）
-                val ctxWarn = ctxUsedPct >= 70
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (ctxWarn) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .clickable { onOpenContextInspector() },
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Icon(
-                            Icons.Filled.Memory,
-                            "上下文占用",
-                            Modifier.size(14.dp),
-                            tint = if (ctxWarn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            if (ctxUsedPct > 0) "占用 $ctxUsedPct%" else "上下文",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (ctxWarn) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-
-                // W6-1 双模型同屏对比快捷入口（存在 >=2 个启用模型时展示）
-                if (onStartArena != null) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .alpha(if (running) 0.45f else 1f)
-                            .clickable(enabled = !running) { onStartArena() },
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.CompareArrows,
-                                "双模型对比",
-                                Modifier.size(14.dp),
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                            Text(
-                                "对比",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (reasoningExpanded) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 5.dp),
-                ) {
-                    if (onSessionEffortOverride != null) {
-                        sessionEffortLevels.forEach { (lv, label) ->
-                            val sel = if (lv == null) {
-                                sessionEffortOverride == null
-                            } else {
-                                sessionEffortOverride.equals(lv, ignoreCase = true)
-                            }
-                            Box(
-                                Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
-                                    .clickable { onSessionEffortOverride(lv) }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text(
-                                    label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            Row(Modifier.fillMaxSize()) {
+                                Box(
+                                    Modifier
+                                        .weight(inPct.toFloat())
+                                        .fillMaxHeight()
+                                        .background(if (warn) MaterialTheme.colorScheme.error else ClaudeComposerTerracotta),
                                 )
+                                if (outPct > 0) {
+                                    Box(
+                                        Modifier
+                                            .weight(outPct.toFloat())
+                                            .fillMaxHeight()
+                                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)),
+                                    )
+                                }
+                                if (remainPct > 0) {
+                                    Spacer(Modifier.weight(remainPct.toFloat()))
+                                }
                             }
                         }
-                    } else {
-                        effortLevels.forEach { (lv, label) ->
-                            val sel = effort.equals(lv, ignoreCase = true)
-                            Box(
-                                Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
-                                    .clickable { onEffort(lv) }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text(
-                                    label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                        Text(
+                            text = "上下文 $ctxUsedPct%",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            color = if (warn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        if (warn) {
+                            Text(
+                                text = "压缩",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onCompact() }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
                         }
                     }
                 }
             }
 
-            // W4-5 长文本智能粘贴防护：超 2000 字一键转为工作区附件
+            // 长文本智能粘贴防护（超 2000 字一键转为工作区附件）
             if (showSavePasteChip && value.length > 2000) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
                     modifier = Modifier
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .padding(start = 14.dp, end = 14.dp, top = 8.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .clickable { onSavePasteAsAttachment() },
                 ) {
@@ -1328,12 +1259,12 @@ fun InputBar(
                             Icons.Filled.Description,
                             null,
                             Modifier.size(15.dp),
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                         Text(
                             "存为附件 (${pasteSuggestedName.ifBlank { "paste.txt" }}) · ${value.length} 字",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1341,6 +1272,7 @@ fun InputBar(
                 }
             }
 
+            // 已选图片与工作区文件附件胶囊（仅非空时显示）
             if (attachments.isNotEmpty()) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1348,14 +1280,14 @@ fun InputBar(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 2.dp),
                 ) {
                     attachments.forEach { att ->
                         val canAnnotate = att.isImage && att.file != null
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
                             shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(12.dp))
                                 .then(if (canAnnotate) Modifier.clickable { onAnnotateAttachment(att) } else Modifier),
@@ -1383,6 +1315,7 @@ fun InputBar(
                                 Text(
                                     att.label,
                                     style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.widthIn(max = 110.dp),
@@ -1429,58 +1362,620 @@ fun InputBar(
                 }
             }
 
-            val canSend = running || value.isNotBlank() || attachments.isNotEmpty()
-            Row(
-                Modifier
+            // 无边框极简输入区（BasicTextField + 陶土红光标）
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(
+                    fontSize = 16.sp,
+                    lineHeight = 23.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                ),
+                cursorBrush = SolidColor(ClaudeComposerTerracotta),
+                minLines = 1,
+                maxLines = 6,
+                modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                    .padding(bottom = 6.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                OutlinedTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    modifier = Modifier.weight(1f),
-                    placeholder = { Text("输入消息、/ 命令或 @ 引用文件…") },
-                    maxLines = 6,
-                    shape = MaterialTheme.shapes.extraLarge,
-                    leadingIcon = {
-                        Box(
-                            Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
-                                .clickable { onAttach() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Filled.Add,
-                                "添加附件",
-                                Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                decorationBox = { innerTextField ->
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        if (value.isEmpty()) {
+                            Text(
+                                text = "向码灵提问…",
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = 16.sp,
+                                    lineHeight = 23.sp,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                    },
-                )
-                Spacer(Modifier.width(8.dp))
-                FilledIconButton(
-                    onClick = { if (running) onStop() else if (canSend) onSend() },
-                    enabled = canSend,
-                    modifier = Modifier.size(50.dp),
-                    shape = CircleShape,
-                    colors = if (running) {
-                        IconButtonDefaults.filledIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError,
-                        )
-                    } else {
-                        IconButtonDefaults.filledIconButtonColors()
-                    },
+                        innerTextField()
+                    }
+                },
+            )
+
+            // 推理档位内联单行展开条（点击思考图标时平滑展开）
+            if (reasoningExpanded) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
                 ) {
-                    if (running) Icon(Icons.Filled.Stop, "停止生成")
-                    else Icon(Icons.AutoMirrored.Filled.Send, "发送消息")
+                    if (onSessionEffortOverride != null) {
+                        sessionEffortLevels.forEach { (lv, label) ->
+                            val sel = if (lv == null) {
+                                sessionEffortOverride == null
+                            } else {
+                                sessionEffortOverride.equals(lv, ignoreCase = true)
+                            }
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (sel) MaterialTheme.colorScheme.primaryContainer
+                                        else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    )
+                                    .border(
+                                        width = if (sel) 1.dp else 0.dp,
+                                        color = if (sel) ClaudeComposerTerracotta.copy(alpha = 0.55f) else Color.Transparent,
+                                        shape = RoundedCornerShape(50),
+                                    )
+                                    .clickable { onSessionEffortOverride(lv) }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (sel) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    } else {
+                        effortLevels.forEach { (lv, label) ->
+                            val sel = effort.equals(lv, ignoreCase = true)
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (sel) MaterialTheme.colorScheme.primaryContainer
+                                        else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    )
+                                    .border(
+                                        width = if (sel) 1.dp else 0.dp,
+                                        color = if (sel) ClaudeComposerTerracotta.copy(alpha = 0.55f) else Color.Transparent,
+                                        shape = RoundedCornerShape(50),
+                                    )
+                                    .clickable { onEffort(lv) }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (sel) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+                    thinkingBudgetOverride?.takeIf { it > 0 && !sessionEffortOverride.equals("off", ignoreCase = true) }?.let { b ->
+                        val budgetText = if (b >= 1024 && b % 1024 == 0) "${b / 1024}k" else "$b"
+                        Text(
+                            text = "预算 $budgetText",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = Mono,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
+                }
+            }
+
+            // 单行精简底栏（44dp）：左「+」「深度思考」+ 仅激活态微胶囊；右「模型名 ⌄」+ 34dp 圆形陶土红发送/停止按钮
+            val canSend = running || value.isNotBlank() || attachments.isNotEmpty()
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 8.dp),
+            ) {
+                // 左侧控制区
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    // 「+」打开 Claude 风格工具与附件抽屉
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable { showToolsSheet = true },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "工具与附件",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+
+                    // 思考/推理开关图标（激活态柔和陶土洗色 + 陶土红图标，点击展开内联单行档位）
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (effortHighlighted) MaterialTheme.colorScheme.primaryContainer
+                                else Color.Transparent,
+                            )
+                            .clickable { onToggleReasoning() },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = if (reasoningExpanded) "收起推理档位" else "展开推理档位",
+                            tint = if (effortHighlighted) ClaudeComposerTerracotta else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+
+                    // 静默激活微胶囊（仅开启对应能力时出现，平时零噪音）
+                    if (webSearch || workspaceRagEnabled || activeToolProfileLabel.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .horizontalScroll(rememberScrollState()),
+                        ) {
+                            if (webSearch) {
+                                ComposerActiveMicroChip(
+                                    label = "联网",
+                                    accent = true,
+                                    onClick = onToggleWebSearch,
+                                )
+                            }
+                            if (workspaceRagEnabled && onOpenKnowledgeBase != null) {
+                                ComposerActiveMicroChip(
+                                    label = "@知识库",
+                                    accent = true,
+                                    onClick = onOpenKnowledgeBase,
+                                )
+                            }
+                            if (activeToolProfileLabel.isNotBlank()) {
+                                ComposerActiveMicroChip(
+                                    label = activeToolProfileLabel,
+                                    accent = false,
+                                    onClick = { onOpenToolProfile?.invoke() ?: run { showToolsSheet = true } },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 右侧：紧凑模型选择器 + 34dp 圆形陶土红发送 / 停止按钮
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { resolvedModelClick() }
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = resolvedModelName,
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 116.dp),
+                        )
+                        Icon(
+                            imageVector = Icons.Filled.KeyboardArrowDown,
+                            contentDescription = "切换模型",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+
+                    val sendBg = when {
+                        running -> ClaudeComposerTerracotta
+                        canSend -> ClaudeComposerTerracotta
+                        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)
+                    }
+                    val sendFg = if (running || canSend) {
+                        Color.White
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = sendBg,
+                        tonalElevation = 0.dp,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable(enabled = canSend) {
+                                if (running) onStop() else onSend()
+                            },
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                            Icon(
+                                imageVector = if (running) Icons.Filled.Stop else Icons.Filled.ArrowUpward,
+                                contentDescription = if (running) "停止生成" else "发送消息",
+                                tint = sendFg,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+
+    // Claude 风格「+」工具与附件统一抽屉（单窗口 skipPartiallyExpanded = true，保留全部 v1.3.0 能力 1 键直达）
+    if (showToolsSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showToolsSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "工具与附件",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                )
+
+                // 1. 附件入口（相册 / 拍照 / 工作区文件）
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    ComposerSheetTile(
+                        icon = Icons.Filled.Image,
+                        label = "相册",
+                        onClick = {
+                            showToolsSheet = false
+                            (onPickGallery ?: onAttach)()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    ComposerSheetTile(
+                        icon = Icons.Filled.CameraAlt,
+                        label = "拍照",
+                        onClick = {
+                            showToolsSheet = false
+                            (onTakePhoto ?: onAttach)()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    ComposerSheetTile(
+                        icon = Icons.Filled.Folder,
+                        label = "工作区文件",
+                        onClick = {
+                            showToolsSheet = false
+                            (onPickWorkspaceFile ?: onAttach)()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+
+                // 2. 会话开关与上下文控制
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onToggleWebSearch() }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Public,
+                            null,
+                            Modifier.size(20.dp),
+                            tint = if (webSearch) ClaudeComposerTerracotta else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text("联网搜索", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+                            Text(
+                                "允许实时检索网页信息",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(checked = webSearch, onCheckedChange = { onToggleWebSearch() })
+                    }
+
+                    if (onOpenKnowledgeBase != null) {
+                        ComposerSheetRow(
+                            icon = Icons.Filled.Description,
+                            title = "@知识库（离线工作区检索）",
+                            subtitle = if (workspaceRagEnabled) "当前会话已自动注入相关文档片段" else "本地 BM25 索引工作区 PDF / Office / 代码",
+                            trailingBadge = if (workspaceRagEnabled) "已开" else null,
+                            accent = workspaceRagEnabled,
+                            onClick = {
+                                showToolsSheet = false
+                                onOpenKnowledgeBase()
+                            },
+                        )
+                    }
+
+                    if (onOpenToolProfile != null) {
+                        ComposerSheetRow(
+                            icon = Icons.Filled.Tune,
+                            title = "工具集方案",
+                            subtitle = "切换纯对话 / 轻办公 / 编程开发等权限档位",
+                            trailingBadge = activeToolProfileLabel.ifBlank { "跟随全局" },
+                            accent = activeToolProfileLabel.isNotBlank(),
+                            onClick = {
+                                showToolsSheet = false
+                                onOpenToolProfile()
+                            },
+                        )
+                    }
+
+                    // 上下文档位快速切换 + 占用检查器
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Memory,
+                            null,
+                            Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "上下文窗口",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(50))
+                                .padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            listOf(0 to "默认", 262144 to "256k", 1048576 to "1M").forEach { (opt, label) ->
+                                val support = opt == 0 || opt <= modelMaxCtx
+                                val selected = curCtx == opt && support
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .alpha(if (support) 1f else 0.35f)
+                                        .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                        .clickable(enabled = support) { onCtx(opt) }
+                                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    ComposerSheetRow(
+                        icon = Icons.Filled.Memory,
+                        title = "上下文占用详情",
+                        subtitle = if (ctxUsedPct > 0) "当前估算已占 $ctxUsedPct% · 查看钉选/压缩" else "查看消息 Token 占比与钉选文件",
+                        trailingBadge = if (ctxUsedPct > 0) "$ctxUsedPct%" else null,
+                        accent = ctxUsedPct >= 75,
+                        onClick = {
+                            showToolsSheet = false
+                            onOpenContextInspector()
+                        },
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+
+                // 3. 效率工具（提示词模板 / 多步工作流 / 双模型竞技）
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ComposerSheetRow(
+                        icon = Icons.Filled.AutoAwesome,
+                        title = "提示词模板",
+                        subtitle = "一键套用常用分析、翻译与代码审查模板",
+                        onClick = {
+                            showToolsSheet = false
+                            onOpenTemplates()
+                        },
+                    )
+                    if (onOpenWorkflows != null) {
+                        ComposerSheetRow(
+                            icon = Icons.Filled.Bolt,
+                            title = "多步工作流",
+                            subtitle = "自动串联多轮智能体步骤与产物接力",
+                            onClick = {
+                                showToolsSheet = false
+                                onOpenWorkflows()
+                            },
+                        )
+                    }
+                    if (onStartArena != null) {
+                        ComposerSheetRow(
+                            icon = Icons.AutoMirrored.Filled.CompareArrows,
+                            title = "双模型竞技对比",
+                            subtitle = if (running) "当前生成中，完成后可发起对比" else "同屏并行对比两款模型回复与耗时",
+                            enabled = !running,
+                            onClick = {
+                                showToolsSheet = false
+                                onStartArena()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComposerActiveMicroChip(
+    label: String,
+    accent: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = if (accent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+            color = if (accent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun ComposerSheetTile(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 14.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(22.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ComposerSheetRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    trailingBadge: String? = null,
+    accent: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (accent) ClaudeComposerTerracotta else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (!trailingBadge.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (accent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Text(
+                    text = trailingBadge,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (accent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+            }
+        }
+        Icon(
+            imageVector = Icons.Filled.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+            modifier = Modifier.size(18.dp),
+        )
     }
 }

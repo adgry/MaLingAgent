@@ -292,9 +292,9 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     ),
                     SettingsRootNavItem(
                         title = "主题与字体",
-                        subtitle = "预设主题 · 深色/AMOLED · 字体 · 语音朗读 TTS",
+                        subtitle = "Claude 手机版 · 深色/AMOLED · 双轨字体 · 语音朗读 TTS",
                         icon = Icons.Filled.Palette,
-                        keywords = "主题 字体 theme font dark amoled 配色 缩放 语音 朗读 tts 语速 自动朗读 头像 昵称",
+                        keywords = "主题 字体 theme font claude anthropic google sans flex 界面字体 正文字体 衬线 dark amoled 配色 缩放 语音 朗读 tts 语速 自动朗读 头像 昵称",
                         onClick = { page = "theme" },
                     ),
                     SettingsRootNavItem(
@@ -799,24 +799,114 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         Spacer(Modifier.height(12.dp))
 
         val isDarkUi = MaterialTheme.colorScheme.background.luminance() < 0.5f
+        val claudePreset = remember { PresetThemes.firstOrNull { it.id == "claude" } }
+        val otherPresets = remember { PresetThemes.filterNot { it.id == "claude" } }
         Text("主题预设", style = MaterialTheme.typography.titleMedium)
+        Text(
+            text = if (t.dynamicColor) {
+                "当前已启用「动态取色」；点选任一预设将立即切换并生效"
+            } else {
+                "默认采用 Claude 手机版暖纸色调；点选任意预设立即生效"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp),
+        )
         Spacer(Modifier.height(8.dp))
-        // 非嵌套网格布局：4列自动撑开全部行，绝不裁切第二行色卡与文字
+        // 默认推荐：Claude 手机版（默认）整行精选卡，避免 4 列窄格截断标签
+        claudePreset?.let { preset ->
+            val previewScheme = preset.scheme(isDarkUi)
+            val selected = t.presetId2 == preset.id && !t.dynamicColor
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .border(
+                        width = if (selected) 2.dp else 0.8.dp,
+                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                    .clickable { save { it.copy(presetId2 = preset.id, dynamicColor = false) } },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        Modifier
+                            .width(72.dp)
+                            .height(54.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(previewScheme.surface)
+                            .border(0.8.dp, previewScheme.outlineVariant, RoundedCornerShape(10.dp))
+                            .padding(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)).background(previewScheme.primary))
+                        Box(
+                            Modifier
+                                .align(Alignment.End)
+                                .clip(RoundedCornerShape(5.dp, 5.dp, 2.dp, 5.dp))
+                                .background(previewScheme.surfaceContainerHigh)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        ) {
+                            Text("Hi", style = MaterialTheme.typography.labelSmall, color = previewScheme.onSurface)
+                        }
+                        Box(
+                            Modifier
+                                .fillMaxWidth(0.75f)
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(previewScheme.primaryContainer),
+                        )
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "Claude 手机版（默认）",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "温暖纸感画布 · 陶土橙点缀 · 浅色 / 深色 / AMOLED",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (selected) {
+                        Icon(
+                            Icons.Filled.CheckCircle,
+                            contentDescription = "已选中",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+        // 非嵌套网格布局：其余预设 4 列自动撑开全部行，绝不裁切色卡与文字
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            PresetThemes.chunked(4).forEach { rowPresets ->
+            otherPresets.chunked(4).forEach { rowPresets ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     rowPresets.forEach { preset ->
                         val previewScheme = preset.scheme(isDarkUi)
-                        val selected = t.presetId2 == preset.id
+                        val selected = t.presetId2 == preset.id && !t.dynamicColor
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable { save { it.copy(presetId2 = preset.id) } }
+                                .clickable { save { it.copy(presetId2 = preset.id, dynamicColor = false) } }
                                 .padding(vertical = 2.dp),
                         ) {
                             Column(
@@ -909,15 +999,83 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
 
         Text("字体", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(6.dp))
-        Text("应用界面字体", style = MaterialTheme.typography.labelLarge)
-        Spacer(Modifier.height(4.dp))
-        val appFonts = listOf("gsf" to "Sans Flex", "serif" to "衬线", "anthropic" to "Anthropic", "oplus" to "Oplus Serif", "mono" to "JetBrains Mono", "system" to "系统默认")
-        val chatFonts = listOf("gsf" to "Sans Flex", "serif" to "衬线", "anthropic" to "Anthropic Serif", "oplus" to "Oplus Serif", "mono" to "JetBrains Mono", "system" to "系统默认")
+        Text("界面字体", style = MaterialTheme.typography.labelLarge)
+        Text(
+            "默认 Google Sans Flex 无衬线 — 顶栏、按钮、用户输入、思考步骤",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp, bottom = 6.dp),
+        )
+        val appFonts = listOf(
+            "gsf" to "Google Sans Flex（默认）",
+            "system" to "系统默认",
+            "anthropic" to "Anthropic Serif",
+            "oplus" to "Oplus Serif",
+            "serif" to "衬线",
+            "mono" to "JetBrains Mono",
+        )
+        val chatFonts = listOf(
+            "anthropic" to "Anthropic Serif（默认）",
+            "oplus" to "Oplus Serif",
+            "gsf" to "Google Sans Flex",
+            "serif" to "衬线",
+            "mono" to "JetBrains Mono",
+            "system" to "系统默认",
+        )
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             appFonts.forEach { (v, label) ->
                 FilterChip(
                     selected = t.appFont == v,
                     onClick = { save { it.copy(appFont = v) } },
+                    label = {
+                        Text(
+                            "Aa " + label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
+                        )
+                    },
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Text("AI 正文字体", style = MaterialTheme.typography.labelLarge)
+        Text(
+            "默认 Anthropic Serif（Claude 原版衬线，含完整中文）— AI 回答与首页问候",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp, bottom = 6.dp),
+        )
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    "下午好，今天想做点什么？",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontFamily = cn.adgry.maling.theme.LocalEditorialFontFamily.current,
+                        fontWeight = FontWeight.Normal,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    "AI 回答正文实时预览：中英文与标点以当前正文字体优雅混排，代码块独立保持等宽字体。",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = cn.adgry.maling.theme.LocalEditorialFontFamily.current,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            chatFonts.forEach { (v, label) ->
+                FilterChip(
+                    selected = t.chatFont == v,
+                    onClick = { save { it.copy(chatFont = v) } },
                     label = {
                         Text(
                             "Aa " + label,
@@ -936,7 +1094,7 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                 cn.adgry.maling.theme.CustomFonts.list(ctx)
             }
         }
-        // 自定义字体导入：查询原始文件名保留 .ttf/.otf 扩展名，在 IO 线程导入并立即刷新列表
+        // 自定义字体导入：查询原始文件名保留 .ttf/.otf 扩展名，在 IO 线程导入并立即应用于 AI 正文字体
         val fontPicker = rememberLauncherForActivityResult(
             androidx.activity.result.contract.ActivityResultContracts.GetContent()
         ) { uri: android.net.Uri? ->
@@ -964,7 +1122,7 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                     if (imported != null) {
                         fontRefreshTick++
                         save { it.copy(chatFont = "custom:$imported") }
-                        vm.toast.value = "字体已导入：$imported"
+                        vm.toast.value = "字体已导入并设为 AI 正文字体：$imported"
                     } else {
                         vm.toast.value = "导入失败：请选择有效的 .ttf 或 .otf 字体文件"
                     }
@@ -974,7 +1132,7 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         OutlinedButton(onClick = { fontPicker.launch("*/*") }) {
             Icon(Icons.Filled.Add, null, Modifier.size(14.dp))
             Spacer(Modifier.width(4.dp))
-            Text("导入自定义字体（ttf/otf）", style = MaterialTheme.typography.labelSmall)
+            Text("导入自定义 AI 正文字体（ttf/otf）", style = MaterialTheme.typography.labelSmall)
         }
         if (customFontNames.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
@@ -986,24 +1144,6 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                         label = { Text("Aa " + name.take(14), style = MaterialTheme.typography.labelSmall) },
                     )
                 }
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        Text("对话字体（聊天气泡与 Markdown）", style = MaterialTheme.typography.labelLarge)
-        Spacer(Modifier.height(4.dp))
-        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            chatFonts.forEach { (v, label) ->
-                FilterChip(
-                    selected = t.chatFont == v,
-                    onClick = { save { it.copy(chatFont = v) } },
-                    label = {
-                        Text(
-                            "Aa " + label,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
-                        )
-                    },
-                )
             }
         }
         Spacer(Modifier.height(12.dp))

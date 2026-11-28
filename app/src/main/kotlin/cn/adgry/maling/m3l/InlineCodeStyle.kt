@@ -27,7 +27,8 @@ internal fun applyInlineCodeStyle(
     textView: TextView,
     backgroundColor: Int,
     textColor: Int,
-    @Suppress("UNUSED_PARAMETER") sourceMarkdown: String? = null
+    @Suppress("UNUSED_PARAMETER") sourceMarkdown: String? = null,
+    monoTypeface: Typeface? = null,
 ) {
     val rendered = textView.text as? Spanned ?: return
     val codeSpans = rendered.getSpans(0, rendered.length, CodeSpan::class.java)
@@ -40,7 +41,7 @@ internal fun applyInlineCodeStyle(
         styled.removeSpan(span)
         if (start in 0 until end) {
             styled.setSpan(
-                RoundedInlineCodeSpan(textView, start, end, backgroundColor, textColor),
+                RoundedInlineCodeSpan(textView, start, end, backgroundColor, textColor, monoTypeface),
                 start, end, flags
             )
         }
@@ -58,7 +59,8 @@ private class RoundedInlineCodeSpan(
     private val codeStart: Int,
     private val codeEnd: Int,
     backgroundColor: Int,
-    private val textColor: Int
+    private val textColor: Int,
+    private val monoTypeface: Typeface? = null,
 ) : MetricAffectingSpan(), LineBackgroundSpan {
     private val density = textView.resources.displayMetrics.density
     private val radius = 4f * density
@@ -69,8 +71,8 @@ private class RoundedInlineCodeSpan(
     private val bounds = Rect()
 
     override fun updateMeasureState(paint: TextPaint) {
-        paint.typeface = Typeface.MONOSPACE
-        paint.textSize *= 0.95f
+        paint.typeface = monoTypeface ?: Typeface.MONOSPACE
+        paint.textSize *= 0.90f
     }
 
     override fun updateDrawState(paint: TextPaint) {

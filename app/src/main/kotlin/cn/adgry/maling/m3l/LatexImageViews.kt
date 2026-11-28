@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -136,15 +137,18 @@ internal fun LatexInlineLine(
     val density = LocalDensity.current
     val theme = LocalMarkdownRendererTheme.current
     val isDarkTheme = LocalCodeBlockDark.current
-    val textSizePx = with(density) { 15.sp.toPx() }
+    val editorialFontFamily = LocalEditorialFontFamily.current
+    val localMarkdownTypeface = LocalMarkdownTypeface.current
+    val localMonoTypeface = LocalMarkdownMonoTypeface.current
+    val textSizePx = with(density) { (if (compact) 14.5.sp else 16.sp).toPx() }
+    val lineHeightPx = with(density) { (if (compact) 22.sp else 26.sp).toPx() }
     val latexTextSizePx = with(density) { LatexTextSizeSp.sp.toPx() }
     val colorArgb = textColor.toArgb()
     val linkColorArgb = theme.primary.toArgb()
     val (inlineCodeBg, inlineCodeText) = remember(theme, isDarkTheme) {
         resolveInlineCodeColors(theme, isDarkTheme)
     }
-    val currentFam = androidx.compose.material3.LocalTextStyle.current.fontFamily
-    val resolvedTypeface = rememberResolvedTypeface(currentFam)
+    val resolvedTypeface = localMarkdownTypeface ?: rememberResolvedTypeface(editorialFontFamily)
 
     val tokenized = remember(line) { tokenizeInlineLatex(line) }
     val results by produceState<List<LatexRenderResult?>>(
@@ -259,19 +263,28 @@ internal fun LatexInlineLine(
             viewTag.linkHandler = linkHandler
             if (textView.currentTextColor != colorArgb) textView.setTextColor(colorArgb)
             if (textView.linkTextColors?.defaultColor != linkColorArgb) textView.setLinkTextColor(linkColorArgb)
-            if (textView.textSize != textSizePx) textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
-            val desiredTypeface = resolvedTypeface ?: Typeface.DEFAULT
+            val desiredTypeface = localMarkdownTypeface ?: resolvedTypeface ?: Typeface.DEFAULT
             if (textView.typeface != desiredTypeface) textView.typeface = desiredTypeface
+            if (textView.textSize != textSizePx) textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
+            val targetExtra = (lineHeightPx - textView.paint.fontSpacing).coerceAtLeast(0f)
+            if (textView.lineSpacingExtra != targetExtra) {
+                textView.setLineSpacing(targetExtra, 1f)
+            }
             if (textView.isTextSelectable != selectable) {
                 textView.setTextIsSelectable(selectable)
                 if (!selectable) textView.movementMethod = LinkMovementMethod.getInstance()
             } else if (!selectable && textView.movementMethod !is LinkMovementMethod) {
                 textView.movementMethod = LinkMovementMethod.getInstance()
             }
-            val key = Triple(spanned, inlineCodeBg, inlineCodeText)
+            val key = listOf(spanned, inlineCodeBg, inlineCodeText, localMonoTypeface)
             if (viewTag.renderKey != key) {
                 textView.text = spanned
-                applyInlineCodeStyle(textView, inlineCodeBg, inlineCodeText)
+                applyInlineCodeStyle(
+                    textView = textView,
+                    backgroundColor = inlineCodeBg,
+                    textColor = inlineCodeText,
+                    monoTypeface = localMonoTypeface,
+                )
                 viewTag.renderKey = key
             }
         },

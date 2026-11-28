@@ -1,14 +1,20 @@
 package cn.adgry.maling.theme
 
+import android.content.Context
+import android.graphics.Typeface
 import androidx.compose.material3.Typography
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import androidx.core.content.res.ResourcesCompat
 import cn.adgry.maling.R
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
-/** Google Sans Flex 变量字体（移植自 rikkahub 方案）：weight/grade/ROND/opsz 四轴 */
+/** Google Sans Flex 变量字体（UI 无衬线）+ Anthropic Serif（编辑体回复）+ JetBrains Mono（代码）三轨字体体系 */
 object FlexFonts {
     val GoogleSansFlex = FontFamily(
         Font(R.font.google_sans_flex, weight = FontWeight.Normal),
@@ -23,8 +29,8 @@ object FlexFonts {
     )
     val System = FontFamily.Default
 
-    val AnthropicSerif by lazy { FontFamily(androidx.compose.ui.text.font.Font(R.font.anthropic_serif)) }
-    val OplusSerif by lazy { FontFamily(androidx.compose.ui.text.font.Font(R.font.oplus_serif)) }
+    val AnthropicSerif by lazy { FontFamily(Font(R.font.anthropic_serif)) }
+    val OplusSerif by lazy { FontFamily(Font(R.font.oplus_serif)) }
 
     fun byId(id: String): FontFamily = when {
         id.startsWith("custom:") -> cn.adgry.maling.tools.BuiltinTools.appContext()
@@ -38,52 +44,96 @@ object FlexFonts {
     }
 }
 
-private fun flexStyle(size: Int, weight: FontWeight, mono: Boolean = false): TextStyle {
-    val family = if (mono) FlexFonts.JetBrainsMono else FlexFonts.GoogleSansFlex
-    return TextStyle(
-        fontFamily = family,
-        fontSize = size.sp,
-        fontWeight = weight,
-    )
+/** Editorial Serif font family for AI prose, Empty Home greeting, and sidebar wordmark. */
+val LocalEditorialFontFamily = staticCompositionLocalOf<FontFamily> { FlexFonts.AnthropicSerif }
+
+/** Dedicated monospace font family (JetBrains Mono) for code blocks and telemetry. */
+val LocalCodeFontFamily = staticCompositionLocalOf<FontFamily> { FlexFonts.JetBrainsMono }
+
+private class CachedNativeTypeface(val typeface: Typeface?)
+
+private val nativeTypefaceCache = ConcurrentHashMap<String, CachedNativeTypeface>()
+private val CUSTOM_FONT_EXTS = setOf("ttf", "otf")
+
+internal fun peekNativeFontTypeface(fontKey: String): Typeface? =
+    nativeTypefaceCache[fontKey.trim()]?.typeface
+
+internal fun isNativeFontTypefaceCached(fontKey: String): Boolean =
+    nativeTypefaceCache.containsKey(fontKey.trim())
+
+/**
+ * Thread-safe cached Android native [Typeface] loader bridging bundled `res/font/` assets and
+ * user-imported custom fonts into Android `TextView` / `Markwon` spans without repeated disk I/O.
+ */
+fun resolveNativeFontTypeface(context: Context, fontKey: String): Typeface? {
+    val key = fontKey.trim()
+    if (key.isEmpty()) return Typeface.DEFAULT
+    nativeTypefaceCache[key]?.let { return it.typeface }
+    val appCtx = context.applicationContext
+    val loaded: Typeface? = when {
+        key.startsWith("custom:") -> {
+            val customName = key.removePrefix("custom:").trim()
+            if (customName.isEmpty()) {
+                null
+            } else {
+                val fontFile = runCatching {
+                    CustomFonts.dir(appCtx).listFiles()?.firstOrNull { f ->
+                        f.isFile &&
+                            f.nameWithoutExtension == customName &&
+                            f.extension.lowercase(Locale.US) in CUSTOM_FONT_EXTS
+                    }
+                }.getOrNull()
+                fontFile?.let { runCatching { Typeface.createFromFile(it) }.getOrNull() }
+            }
+        }
+        key == "anthropic" ->
+            runCatching { ResourcesCompat.getFont(appCtx, R.font.anthropic_serif) }.getOrNull()
+                ?: Typeface.SERIF
+        key == "oplus" ->
+            runCatching { ResourcesCompat.getFont(appCtx, R.font.oplus_serif) }.getOrNull()
+                ?: Typeface.SERIF
+        key == "gsf" ->
+            runCatching { ResourcesCompat.getFont(appCtx, R.font.google_sans_flex) }.getOrNull()
+                ?: Typeface.SANS_SERIF
+        key == "mono" ->
+            runCatching { ResourcesCompat.getFont(appCtx, R.font.jetbrains_mono) }.getOrNull()
+                ?: Typeface.MONOSPACE
+        key == "serif" -> Typeface.SERIF
+        key == "system" -> Typeface.DEFAULT
+        else -> Typeface.DEFAULT
+    }
+    nativeTypefaceCache[key] = CachedNativeTypeface(loaded)
+    return loaded
 }
 
-/** M3 排版：应用字体(appFont) + 对话字体(chatFont) 双轨 */
-fun dcTypography(appFont: String = "gsf", chatFont: String = "gsf"): Typography {
-    val chatMono = chatFont == "mono"
-    val chatFamily = FlexFonts.byId(chatFont)   // 对话字体全量支持（anthropic/oplus/serif/mono/gsf）
-    val base = Typography(
-        displaySmall = flexStyle(36, FontWeight.Normal),
-        headlineLarge = flexStyle(32, FontWeight.Normal),
-        headlineMedium = flexStyle(28, FontWeight.Normal),
-        headlineSmall = flexStyle(24, FontWeight.Normal),
-        titleLarge = flexStyle(22, FontWeight.Normal),
-        titleMedium = flexStyle(16, FontWeight.Medium),
-        titleSmall = flexStyle(14, FontWeight.Medium),
-        bodyLarge = flexStyle(16, FontWeight.Normal, chatMono),
-        bodyMedium = flexStyle(14, FontWeight.Normal, chatMono),
-        bodySmall = flexStyle(12, FontWeight.Normal, chatMono),
-        labelLarge = flexStyle(14, FontWeight.Medium),
-        labelMedium = flexStyle(12, FontWeight.Medium),
-        labelSmall = flexStyle(11, FontWeight.Medium),
-    )
+private fun uiTextStyle(size: Int, weight: FontWeight, family: FontFamily): TextStyle = TextStyle(
+    fontFamily = family,
+    fontSize = size.sp,
+    fontWeight = weight,
+)
+
+/**
+ * M3 UI 排版：保持全部界面元素（顶栏、输入框、用户气泡、思考时间线、设置、侧边栏）为干净 UI 字体 (`appFont`)；
+ * `chatFont` 独立通过 [LocalEditorialFontFamily] 与 `LocalMarkdownTypeface` 专供 AI 编辑体正文与空态问候。
+ */
+fun dcTypography(
+    appFont: String = "gsf",
+    @Suppress("UNUSED_PARAMETER") chatFont: String = "anthropic",
+): Typography {
     val appFamily = FlexFonts.byId(appFont)
-    // 对话字体（body 三级）应用 chatFont 家族（anthropic/oplus/serif 实时生效）
-    val withChat = if (chatFamily == FlexFonts.GoogleSansFlex) base else base.copy(
-        bodyLarge = base.bodyLarge.copy(fontFamily = chatFamily),
-        bodyMedium = base.bodyMedium.copy(fontFamily = chatFamily),
-        bodySmall = base.bodySmall.copy(fontFamily = chatFamily),
-    )
-    if (appFamily == FlexFonts.GoogleSansFlex) return withChat
-    return withChat.copy(
-        displaySmall = withChat.displaySmall.copy(fontFamily = appFamily),
-        headlineLarge = withChat.headlineLarge.copy(fontFamily = appFamily),
-        headlineMedium = withChat.headlineMedium.copy(fontFamily = appFamily),
-        headlineSmall = withChat.headlineSmall.copy(fontFamily = appFamily),
-        titleLarge = withChat.titleLarge.copy(fontFamily = appFamily),
-        titleMedium = withChat.titleMedium.copy(fontFamily = appFamily),
-        titleSmall = withChat.titleSmall.copy(fontFamily = appFamily),
-        labelLarge = withChat.labelLarge.copy(fontFamily = appFamily),
-        labelMedium = withChat.labelMedium.copy(fontFamily = appFamily),
-        labelSmall = withChat.labelSmall.copy(fontFamily = appFamily),
+    return Typography(
+        displaySmall = uiTextStyle(36, FontWeight.Normal, appFamily),
+        headlineLarge = uiTextStyle(32, FontWeight.Normal, appFamily),
+        headlineMedium = uiTextStyle(28, FontWeight.Normal, appFamily),
+        headlineSmall = uiTextStyle(24, FontWeight.Normal, appFamily),
+        titleLarge = uiTextStyle(22, FontWeight.Normal, appFamily),
+        titleMedium = uiTextStyle(16, FontWeight.Medium, appFamily),
+        titleSmall = uiTextStyle(14, FontWeight.Medium, appFamily),
+        bodyLarge = uiTextStyle(16, FontWeight.Normal, appFamily),
+        bodyMedium = uiTextStyle(14, FontWeight.Normal, appFamily),
+        bodySmall = uiTextStyle(12, FontWeight.Normal, appFamily),
+        labelLarge = uiTextStyle(14, FontWeight.Medium, appFamily),
+        labelMedium = uiTextStyle(12, FontWeight.Medium, appFamily),
+        labelSmall = uiTextStyle(11, FontWeight.Medium, appFamily),
     )
 }

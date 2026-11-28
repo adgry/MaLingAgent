@@ -430,6 +430,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { settingsRepo.migrateMediaToolsIfNeeded() }
             runCatching { settingsRepo.migrateNavImmersiveIfNeeded() }
             runCatching { settingsRepo.migrateJianshangModeIfNeeded() }
+            try {
+                settingsRepo.update { cur ->
+                    if (cur.claudeUiMigrated) return@update cur
+                    cur.copy(
+                        claudeUiMigrated = true,
+                        theme = cur.theme.copy(
+                            presetId2 = "claude",
+                            appFont = "gsf",
+                            chatFont = "anthropic",
+                            dynamicColor = false,
+                        ),
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                DebugLog.w("Migration", "claudeUiMigrated failed: ${e.message}")
+            }
         }
         // P1 #16 & #105 P1：首屏会话列表移至后台 IO 线程加载；若冷启动通过 shortcut.NEW_CHAT 显式请求了新会话则绝不覆写为旧会话
         viewModelScope.launch(Dispatchers.IO) {

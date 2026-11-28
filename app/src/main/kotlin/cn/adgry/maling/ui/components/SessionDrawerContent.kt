@@ -1,7 +1,9 @@
 package cn.adgry.maling.ui.components
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -14,7 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -26,11 +28,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
@@ -39,7 +41,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.ManageSearch
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
@@ -71,6 +73,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -79,20 +83,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.adgry.maling.data.BatchExportHelper
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.theme.LocalEditorialFontFamily
+import cn.adgry.maling.theme.presets.ClaudeTerracotta
 import cn.adgry.maling.util.Haptics
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
- * Wave 6A 模块化历史会话抽屉内容（可直接嵌入 `ModalDrawerSheet`）：
- * - 头部：标题「历史会话」、全局跨库搜索入口、批量管理开关、新建会话按钮；
- * - 过滤层：会话搜索框 + 横向分组/标签 `FilterChip` 栏（全部 / 置顶 / 自定义分组 / 标签）；
- * - 列表层：按「置顶 / 今天 / 昨天 / 7 天内 / 更早」分组，使用 `stripMarkdownSnippet` 保留 `snake_case`，
- *   展示 `[草稿]`、分组徽章、标签胶囊与单项菜单（含「设置分组/标签」）；
- * - 批量模式：每项复选框 + 底部吸底操作栏（全选/取消、移动分组、批量导出 ZIP、批量删除确认）。
- *
- * 通过 [folderOf] 与 [tagsOf] 回调解耦，在 `Models.kt` 尚未新增 `folder`/`tags` 字段前即可独立编译与单测。
+ * Wave 18 Claude Mobile 温暖极简风格历史会话抽屉内容（可直接嵌入 `ModalDrawerSheet`）：
+ * - 画布背景：`surfaceContainerLow`（Light `#F5F4EE` / Dark `#1F1E1D` / AMOLED `#0A0A09`）；
+ * - 顶栏：`LocalEditorialFontFamily` Anthropic Serif 品牌字标「码灵」+ 全局搜索、极简「批量」开关与陶土红 `+` 新建按钮；
+ * - 搜索栏：无边框柔色胶囊搜索框（`RoundedCornerShape(20.dp)` + `surfaceContainerHigh`）；
+ * - 分组/标签筛选栏：仅在存在分组/标签、开启筛选或输入搜索词时呈现，常态零视觉噪点；
+ * - 列表层：无边框时间分组（置顶 / 今天 / 昨天 / 最近 7 天 / 更早），单行 `14.5.sp` Sans 标题、柔色选中胶囊与 `⋯` 菜单；
+ * - 批量模式：每项复选框 + `BackHandler` 返回退出 + 底部吸底操作栏（全选、移动分组、导出 ZIP、批量删除确认）。
  */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -128,6 +130,15 @@ fun SessionDrawerContent(
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val isAmoled = MaterialTheme.colorScheme.background == Color.Black
+    val drawerBg = if (isAmoled) Color(0xFF0A0A09) else MaterialTheme.colorScheme.surfaceContainerLow
+    val searchPillBg = if (isAmoled) Color(0xFF161614) else MaterialTheme.colorScheme.surfaceContainerHigh
+    val activePillBg = when {
+        isAmoled -> Color(0xFF1C1C1A)
+        isDark -> Color(0xFF30302E)
+        else -> Color(0xFFEAE7DE)
+    }
 
     var localQuery by remember { mutableStateOf("") }
     var localPinnedOnly by remember { mutableStateOf(false) }
@@ -192,6 +203,7 @@ fun SessionDrawerContent(
     val availableTags = remember(sessions, tagsOf) {
         BatchExportHelper.collectDistinctTags(sessions, tagsOf)
     }
+    val hasAnyPinned = remember(sessions) { sessions.any { it.pinned } }
 
     // 清理已不存在的选中 ID 或筛选条件
     LaunchedEffect(sessions, availableFolders, availableTags) {
@@ -223,41 +235,59 @@ fun SessionDrawerContent(
         BatchExportHelper.groupSessionsForDrawer(filteredSessions)
     }
 
+    val showFilterStrip = availableFolders.isNotEmpty() ||
+        availableTags.isNotEmpty() ||
+        effectiveQuery.isNotBlank() ||
+        effectivePinnedOnly ||
+        effectiveFolder != null ||
+        effectiveTag != null
+
     val filteredIds = remember(filteredSessions) { filteredSessions.mapTo(LinkedHashSet()) { it.id } }
     val allVisibleSelected = filteredIds.isNotEmpty() && selectedIds.containsAll(filteredIds)
     val selectedSessionList = remember(sessions, selectedIds) {
         sessions.filter { it.id in selectedIds }
     }
+    val canBatchManage = onBatchMoveFolder != null || onBatchExportZip != null || onBatchDelete != null
 
-    Column(modifier = modifier.fillMaxSize()) {
-        // 1. 顶部标题与操作栏
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(drawerBg),
+    ) {
+        // 1. Claude Mobile 风格顶栏：Anthropic Serif 字标「码灵」+ 极简操作
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 8.dp),
+                .padding(start = 18.dp, end = 12.dp, top = 16.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                text = "历史会话",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
+                text = "码灵",
+                fontFamily = LocalEditorialFontFamily.current,
+                fontSize = 22.sp,
+                lineHeight = 28.sp,
+                fontWeight = FontWeight.Normal,
+                letterSpacing = (-0.3).sp,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (onOpenUniversalSearch != null) {
+            if (onOpenUniversalSearch != null && !batchMode) {
                 IconButton(
                     onClick = onOpenUniversalSearch,
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.ManageSearch,
                         contentDescription = "全局搜索",
-                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp),
                     )
                 }
             }
-            if (onBatchMoveFolder != null || onBatchExportZip != null || onBatchDelete != null) {
+            if (canBatchManage) {
                 if (batchMode) {
                     TextButton(
                         onClick = {
@@ -267,180 +297,248 @@ fun SessionDrawerContent(
                         enabled = !batchExportBusy,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     ) {
-                        Text("完成", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            text = "完成",
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
+                            fontWeight = FontWeight.Medium,
+                            color = ClaudeTerracotta,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 } else {
-                    IconButton(
-                        onClick = {
-                            batchMode = true
-                            selectedIds = emptySet()
-                        },
-                        modifier = Modifier.size(36.dp),
+                    Surface(
+                        color = Color.Transparent,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                batchMode = true
+                                selectedIds = emptySet()
+                            },
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Checklist,
-                            contentDescription = "批量管理",
-                            modifier = Modifier.size(20.dp),
+                        Text(
+                            text = "批量",
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                         )
                     }
                 }
             }
-            Spacer(Modifier.width(4.dp))
+            Spacer(Modifier.width(2.dp))
             FilledIconButton(
                 onClick = onNewSession,
-                modifier = Modifier.size(34.dp),
+                modifier = Modifier.size(32.dp),
                 shape = CircleShape,
                 colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = Color(0xFFD97757),
+                    containerColor = ClaudeTerracotta,
                     contentColor = Color.White,
                 ),
             ) {
-                Icon(Icons.Filled.Add, contentDescription = "新建会话", modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.Add, contentDescription = "新建会话", modifier = Modifier.size(17.dp))
             }
         }
 
-        // 2. 会话搜索框
-        OutlinedTextField(
-            value = effectiveQuery,
-            onValueChange = { updateQuery(it) },
-            placeholder = {
-                Text(
-                    text = "搜索会话、分组或标签…",
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+        // 2. 无边框柔色胶囊搜索栏
+        Surface(
+            color = searchPillBg,
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 40.dp)
+                    .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    modifier = Modifier.size(17.dp),
                 )
-            },
-            singleLine = true,
-            leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-            trailingIcon = {
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (effectiveQuery.isEmpty()) {
+                        Text(
+                            text = "搜索对话…",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = effectiveQuery,
+                        onValueChange = { updateQuery(it) },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        cursorBrush = SolidColor(ClaudeTerracotta),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 if (effectiveQuery.isNotEmpty()) {
-                    IconButton(onClick = { updateQuery("") }, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Filled.Close, "清空搜索", Modifier.size(16.dp))
+                    IconButton(
+                        onClick = { updateQuery("") },
+                        modifier = Modifier.size(26.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "清空搜索",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp),
+                        )
                     }
                 }
-            },
-            shape = MaterialTheme.shapes.medium,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-        )
-
-        // 3. 横向筛选芯片栏（全部 / 置顶 / 分组 / 标签）
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 4.dp),
-            contentPadding = PaddingValues(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            val isAll = !effectivePinnedOnly && effectiveFolder == null && effectiveTag == null
-            item(key = "chip-all") {
-                FilterChip(
-                    selected = isAll,
-                    onClick = {
-                        updatePinnedOnly(false)
-                        updateActiveFolder(null)
-                        updateActiveTag(null)
-                    },
-                    label = { Text("全部", style = MaterialTheme.typography.labelSmall) },
-                )
-            }
-            item(key = "chip-pinned") {
-                FilterChip(
-                    selected = effectivePinnedOnly,
-                    onClick = { updatePinnedOnly(!effectivePinnedOnly) },
-                    leadingIcon = {
-                        Icon(Icons.Filled.PushPin, contentDescription = null, modifier = Modifier.size(14.dp))
-                    },
-                    label = { Text("置顶", style = MaterialTheme.typography.labelSmall) },
-                )
-            }
-            items(availableFolders, key = { "folder:$it" }) { folder ->
-                val isSelected = effectiveFolder?.equals(folder, ignoreCase = true) == true
-                FilterChip(
-                    selected = isSelected,
-                    onClick = { updateActiveFolder(if (isSelected) null else folder) },
-                    leadingIcon = {
-                        Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(14.dp))
-                    },
-                    label = {
-                        Text(
-                            text = folder,
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                )
-            }
-            items(availableTags, key = { "tag:$it" }) { tag ->
-                val isSelected = effectiveTag?.equals(tag, ignoreCase = true) == true
-                FilterChip(
-                    selected = isSelected,
-                    onClick = { updateActiveTag(if (isSelected) null else tag) },
-                    label = {
-                        Text(
-                            text = "#$tag",
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                )
             }
         }
 
-        // 4. 角色卡快捷入口（保持原抽屉入口）
+        // 3. 条件显示分组/标签筛选栏（仅在存在分组/标签或搜索/筛选激活时展示，干净会话零干扰）
+        if (showFilterStrip) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, bottom = 2.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val isAll = !effectivePinnedOnly && effectiveFolder == null && effectiveTag == null
+                item(key = "chip-all") {
+                    DrawerFilterPill(
+                        label = "全部",
+                        selected = isAll,
+                        activeBg = activePillBg,
+                        onClick = {
+                            updatePinnedOnly(false)
+                            updateActiveFolder(null)
+                            updateActiveTag(null)
+                        },
+                    )
+                }
+                if (hasAnyPinned || effectivePinnedOnly) {
+                    item(key = "chip-pinned") {
+                        DrawerFilterPill(
+                            label = "置顶",
+                            selected = effectivePinnedOnly,
+                            activeBg = activePillBg,
+                            leadingIcon = Icons.Filled.PushPin,
+                            onClick = { updatePinnedOnly(!effectivePinnedOnly) },
+                        )
+                    }
+                }
+                items(availableFolders, key = { "folder:$it" }) { folder ->
+                    val isSelected = effectiveFolder?.equals(folder, ignoreCase = true) == true
+                    DrawerFilterPill(
+                        label = folder,
+                        selected = isSelected,
+                        activeBg = activePillBg,
+                        leadingIcon = Icons.Filled.Folder,
+                        onClick = { updateActiveFolder(if (isSelected) null else folder) },
+                    )
+                }
+                items(availableTags, key = { "tag:$it" }) { tag ->
+                    val isSelected = effectiveTag?.equals(tag, ignoreCase = true) == true
+                    DrawerFilterPill(
+                        label = "#$tag",
+                        selected = isSelected,
+                        activeBg = activePillBg,
+                        onClick = { updateActiveTag(if (isSelected) null else tag) },
+                    )
+                }
+            }
+        }
+
+        // 4. 角色卡轻量化入口（保持原抽屉回调完整可达）
         if (onOpenCharacters != null && !batchMode) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
                     .clickable(onClick = onOpenCharacters)
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Filled.Psychology, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(8.dp))
-                Text("角色卡", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                Text("查看/导入", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Icon(
+                    imageVector = Icons.Filled.Psychology,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(17.dp),
+                )
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    text = "角色卡",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "管理",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
 
-        HorizontalDivider()
-
-        // 5. 分组会话列表
+        // 5. 无边框时间分组会话列表（置顶 / 今天 / 昨天 / 最近 7 天 / 更早）
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             if (drawerSections.isEmpty()) {
                 item(key = "drawer-empty") {
                     Text(
                         text = when {
-                            effectiveQuery.isNotBlank() -> "未找到匹配「$effectiveQuery」的会话"
-                            effectivePinnedOnly || effectiveFolder != null || effectiveTag != null -> "当前筛选条件下暂无会话"
-                            else -> "暂无历史会话"
+                            effectiveQuery.isNotBlank() -> "未找到匹配「$effectiveQuery」的对话"
+                            effectivePinnedOnly || effectiveFolder != null || effectiveTag != null -> "当前筛选条件下暂无对话"
+                            else -> "还没有历史对话，点右上角 + 开始"
                         },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp),
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 22.dp),
                     )
                 }
             } else {
+                var sectionIdx = 0
                 drawerSections.forEach { (group, groupItems) ->
+                    val isFirstSection = sectionIdx == 0
+                    sectionIdx++
+                    val displayGroup = if (group == "7 天内") "最近 7 天" else group
                     item(key = "grp-$group") {
                         Text(
-                            text = group,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = displayGroup,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 12.sp,
+                                letterSpacing = 0.2.sp,
+                            ),
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.76f),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 12.dp, top = 8.dp, bottom = 2.dp),
+                                .padding(
+                                    start = 12.dp,
+                                    top = if (isFirstSection) 6.dp else 14.dp,
+                                    bottom = 4.dp,
+                                ),
                         )
                     }
                     items(groupItems, key = { it.id }) { s ->
@@ -449,9 +547,11 @@ fun SessionDrawerContent(
                         val hasDraft = s.id in draftSessionIds
                         val folder = remember(s, folderOf) { BatchExportHelper.normalizeFolderName(folderOf(s)) }
                         val tags = remember(s, tagsOf) { BatchExportHelper.normalizeTags(tagsOf(s)) }
-                        val preview = remember(s.messages) {
-                            val raw = s.messages.lastOrNull { it.role != "tool" && it.content.isNotBlank() }?.content.orEmpty()
-                            stripMarkdownSnippet(raw, maxLen = 90)
+                        val metaLine = remember(folder, tags) {
+                            buildList {
+                                if (folder.isNotEmpty()) add(folder)
+                                tags.take(3).forEach { add("#$it") }
+                            }.joinToString(" · ")
                         }
                         var showItemMenu by remember(s.id) { mutableStateOf(false) }
 
@@ -461,15 +561,16 @@ fun SessionDrawerContent(
 
                         Surface(
                             color = when {
-                                batchMode && isChecked -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-                                isActive -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                batchMode && isChecked -> MaterialTheme.colorScheme.primaryContainer.copy(
+                                    alpha = if (isDark) 0.45f else 0.65f,
+                                )
+                                isActive -> activePillBg
                                 else -> Color.Transparent
                             },
-                            shape = MaterialTheme.shapes.small,
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 2.dp)
-                                .clip(MaterialTheme.shapes.small)
+                                .clip(RoundedCornerShape(12.dp))
                                 .combinedClickable(
                                     onClick = {
                                         if (batchMode) toggleItemSelection() else onSelectSession(s)
@@ -484,7 +585,12 @@ fun SessionDrawerContent(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = if (batchMode) 2.dp else 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    .padding(
+                                        start = if (batchMode) 4.dp else 12.dp,
+                                        end = 4.dp,
+                                        top = 7.dp,
+                                        bottom = 7.dp,
+                                    ),
                             ) {
                                 if (batchMode) {
                                     Checkbox(
@@ -493,115 +599,76 @@ fun SessionDrawerContent(
                                     )
                                 }
                                 Column(Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
                                         if (s.pinned) {
                                             Icon(
                                                 imageVector = Icons.Filled.PushPin,
                                                 contentDescription = "已置顶",
-                                                modifier = Modifier.size(13.dp),
-                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(12.dp),
+                                                tint = ClaudeTerracotta.copy(alpha = 0.88f),
                                             )
-                                            Spacer(Modifier.width(4.dp))
                                         }
                                         if (hasDraft) {
                                             Surface(
-                                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                                color = MaterialTheme.colorScheme.primaryContainer,
                                                 shape = RoundedCornerShape(4.dp),
                                             ) {
                                                 Text(
                                                     text = "草稿",
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    maxLines = 1,
+                                                    softWrap = false,
                                                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
                                                 )
                                             }
-                                            Spacer(Modifier.width(4.dp))
                                         }
                                         Text(
-                                            text = s.title.ifBlank { "新会话" },
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                            text = s.title.ifBlank { "新对话" },
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontSize = 14.5.sp,
+                                                lineHeight = 20.sp,
+                                            ),
+                                            fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
+                                            color = if (isActive) {
+                                                MaterialTheme.colorScheme.onSurface
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.90f)
+                                            },
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
                                         )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            text = formatDrawerRelativeTime(s.updatedAt),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
                                     }
-                                    if (preview.isNotBlank()) {
+                                    if (metaLine.isNotEmpty()) {
                                         Text(
-                                            text = preview,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            text = metaLine,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(top = 1.dp),
                                         )
-                                    }
-                                    if (folder.isNotEmpty() || tags.isNotEmpty()) {
-                                        Spacer(Modifier.height(3.dp))
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            if (folder.isNotEmpty()) {
-                                                Surface(
-                                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                                    shape = RoundedCornerShape(4.dp),
-                                                ) {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Filled.Folder,
-                                                            contentDescription = null,
-                                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                            modifier = Modifier.size(10.dp),
-                                                        )
-                                                        Spacer(Modifier.width(3.dp))
-                                                        Text(
-                                                            text = folder,
-                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            tags.take(3).forEach { tag ->
-                                                Surface(
-                                                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                                    shape = RoundedCornerShape(4.dp),
-                                                ) {
-                                                    Text(
-                                                        text = "#$tag",
-                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                                    )
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                                 if (!batchMode) {
                                     Box {
                                         IconButton(
                                             onClick = { showItemMenu = true },
-                                            modifier = Modifier.size(32.dp),
+                                            modifier = Modifier.size(30.dp),
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Filled.MoreVert,
+                                                imageVector = Icons.Filled.MoreHoriz,
                                                 contentDescription = "会话操作",
-                                                modifier = Modifier.size(16.dp),
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(17.dp),
+                                                tint = if (isActive) {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.56f)
+                                                },
                                             )
                                         }
                                         DropdownMenu(
@@ -677,16 +744,16 @@ fun SessionDrawerContent(
 
         // 6. 批量管理吸底操作栏
         if (batchMode) {
-            HorizontalDivider()
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
             Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                color = searchPillBg,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
@@ -771,7 +838,7 @@ fun SessionDrawerContent(
     val editingTarget = editingMetaSession
     if (editingTarget != null && onUpdateFolderAndTags != null) {
         SessionFolderTagDialog(
-            sessionTitle = editingTarget.title.ifBlank { "新会话" },
+            sessionTitle = editingTarget.title.ifBlank { "新对话" },
             initialFolder = folderOf(editingTarget),
             initialTags = tagsOf(editingTarget),
             existingFolders = availableFolders,
@@ -823,6 +890,50 @@ fun SessionDrawerContent(
                 TextButton(onClick = { showBatchDeleteConfirm = false }) { Text("取消") }
             },
         )
+    }
+}
+
+@Composable
+private fun DrawerFilterPill(
+    label: String,
+    selected: Boolean,
+    activeBg: Color,
+    leadingIcon: ImageVector? = null,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = if (selected) activeBg else Color.Transparent,
+        shape = RoundedCornerShape(16.dp),
+        border = if (selected) null else BorderStroke(
+            0.8.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+        ),
+        modifier = Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1041,17 +1152,5 @@ private fun DrawerBatchActionButton(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-private fun formatDrawerRelativeTime(ts: Long): String {
-    if (ts <= 0L) return ""
-    val diff = System.currentTimeMillis() - ts
-    return when {
-        diff < 60_000L -> "刚刚"
-        diff < 3_600_000L -> "${diff / 60_000L}分钟前"
-        diff < 86_400_000L -> "${diff / 3_600_000L}小时前"
-        diff < 86_400_000L * 7 -> "${diff / 86_400_000L}天前"
-        else -> SimpleDateFormat("MM-dd", Locale.US).format(Date(ts))
     }
 }

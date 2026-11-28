@@ -24,6 +24,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cn.adgry.maling.theme.LocalEditorialFontFamily
 import kotlinx.coroutines.delay
 
 /**
@@ -46,6 +47,12 @@ val LocalMarkdownRendererTheme = compositionLocalOf {
 
 /** The host decides how to open links. No external activity is launched by default. */
 val LocalMarkdownLinkHandler = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
+/** Native Android [Typeface] bridged from `DcTheme` for Markwon `TextView` editorial AI prose. */
+val LocalMarkdownTypeface = staticCompositionLocalOf<Typeface?> { null }
+
+/** Native Android monospace [Typeface] (JetBrains Mono) bridged into inline code spans. */
+val LocalMarkdownMonoTypeface = staticCompositionLocalOf<Typeface?> { null }
 
 @Composable
 internal fun rememberResolvedTypeface(fontFamily: FontFamily?): Typeface? {
@@ -130,9 +137,13 @@ fun MixedMarkdownLatex(
             delay(90)
         }
     }
-    // FontFamily -> Typeface (handles built-in variable/serif/mono AND imported custom fonts)
-    val currentFam = androidx.compose.material3.LocalTextStyle.current.fontFamily
-    val resolvedTypeface = rememberResolvedTypeface(currentFam)
+    // Native Typeface bridged from DcTheme (Anthropic Serif + JetBrains Mono), with Compose resolver fallback.
+    val editorialFontFamily = LocalEditorialFontFamily.current
+    val localMarkdownTypeface = LocalMarkdownTypeface.current
+    val localMonoTypeface = LocalMarkdownMonoTypeface.current
+    val resolvedTypeface = localMarkdownTypeface ?: rememberResolvedTypeface(editorialFontFamily)
+    val proseFontSize = if (compact) 14.5.sp else 16.sp
+    val proseLineHeight = if (compact) 22.sp else 26.sp
 
     // Split raw markdown BEFORE HTML normalization so fenced code blocks and inline code are never altered.
     val segments by remember(renderedText) {
@@ -161,21 +172,22 @@ fun MixedMarkdownLatex(
                             textSelectionColors = markdownSelectionColors,
                             style = TextStyle(
                                 color = textColor,
-                                fontSize = 15.sp,
-                                lineHeight = 22.sp,
-                                fontFamily = currentFam,
+                                fontSize = proseFontSize,
+                                lineHeight = proseLineHeight,
+                                fontFamily = editorialFontFamily,
                             ),
                             isTextSelectable = !compact,
                             typeface = resolvedTypeface,
-                            styleKey = Triple(inlineCodeBackground, inlineCodeText, resolvedTypeface),
+                            styleKey = listOf(inlineCodeBackground, inlineCodeText, resolvedTypeface, localMonoTypeface),
                             isDarkTheme = isDarkTheme,
                             afterSetMarkdown = { textView ->
                                 textView.typeface = resolvedTypeface ?: Typeface.DEFAULT
                                 applyInlineCodeStyle(
-                                    textView,
-                                    inlineCodeBackground,
-                                    inlineCodeText,
-                                    markdown
+                                    textView = textView,
+                                    backgroundColor = inlineCodeBackground,
+                                    textColor = inlineCodeText,
+                                    sourceMarkdown = markdown,
+                                    monoTypeface = localMonoTypeface,
                                 )
                             }
                         )

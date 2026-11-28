@@ -23,7 +23,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
@@ -41,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import dev.textmate.theme.FontStyle as TextMateFontStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -113,6 +113,14 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
         value = highlightCodeLinesForLanguage(codeLines, normalizedLanguage, darkCodeBlock, codeTheme, appContext)
     }
 
+    val isAmoled = darkCodeBlock && LocalMarkdownRendererTheme.current.surface == Color.Black
+    val codeCardShape = RoundedCornerShape(12.dp)
+    val codeBorderColor = when {
+        codeTheme != "github" -> palette.muted.copy(alpha = 0.24f)
+        !darkCodeBlock -> Color(0xFFE5E1D6)
+        isAmoled -> Color(0xFF2C2B28)
+        else -> Color(0xFF383733)
+    }
     val header = LocalCodeBlockHeader.current
     val block = CodeBlockContent(
         code = code,
@@ -125,9 +133,11 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 12.dp)
+            .padding(vertical = 10.dp)
             .onGloballyPositioned { blockCoordinates = it }
-            .background(palette.background, RoundedCornerShape(8.dp))
+            .clip(codeCardShape)
+            .background(palette.background, codeCardShape)
+            .border(1.dp, codeBorderColor, codeCardShape)
     ) {
         if (header != null) {
             header(block)
@@ -253,8 +263,9 @@ fun CodeBlockBody(
 ) {
     val hBarVisible by rememberScrollbarVisibility(horizontalState)
     val hBarActive by rememberScrollActivity(horizontalState)
-    val numberStyle = codeLineStyle(numberColor)
-    val textStyle = codeLineStyle(textColor)
+    val codeFontFamily = LocalCodeFontFamily.current
+    val numberStyle = codeLineStyle(numberColor, codeFontFamily)
+    val textStyle = codeLineStyle(textColor, codeFontFamily)
     val gutterWidth = rememberNumberColumnWidth(maxLineNumberWidth)
     val scrollbarThumb = if (!textColor.isDark()) {
         Color.White.copy(alpha = 0.4f)
@@ -384,11 +395,11 @@ private fun rememberNumberColumnWidth(digits: Int): Dp {
     return with(density) { (CODE_FONT_SIZE.toPx() * 0.65f * digits.coerceAtLeast(1)).toDp() } + CODE_GUTTER
 }
 
-private fun codeLineStyle(color: Color) = TextStyle(
+private fun codeLineStyle(color: Color, fontFamily: FontFamily) = TextStyle(
     color = color,
     fontSize = CODE_FONT_SIZE,
     lineHeight = CODE_LINE_HEIGHT,
-    fontFamily = FontFamily.Monospace
+    fontFamily = fontFamily,
 )
 
 private fun Color.isDark(): Boolean {
@@ -479,7 +490,7 @@ private fun rememberScrollActivity(vararg states: ScrollState): State<Boolean> {
 
 
 private val CODE_FONT_SIZE = 13.sp
-private val CODE_LINE_HEIGHT = 22.sp
+private val CODE_LINE_HEIGHT = 21.sp
 private val CODE_GUTTER = 14.dp
 private const val SCROLLBAR_HIDE_DELAY = 700L
 private const val SCROLLBAR_FADE_MILLIS = 220
@@ -660,13 +671,13 @@ internal fun darkPaletteForTheme(theme: String): CodeBlockPalette = when (theme)
 }
 
 internal val DarkCodeBlockPalette = CodeBlockPalette(
-    background = Color(0xFF161B22),
-    text = Color(0xFFC9D1D9),
-    muted = Color(0xFF8B949E),
+    background = Color(0xFF1E1D1B),
+    text = Color(0xFFECEBE6),
+    muted = Color(0xFF8F8D85),
     keyword = Color(0xFFC792EA),
     string = Color(0xFFC3E88D),
     number = Color(0xFFF78C6C),
-    comment = Color(0xFF7C8495),
+    comment = Color(0xFF83817A),
     type = Color(0xFFFFCB6B),
     function = Color(0xFF82AAFF),
     operator = Color(0xFF89DDFF),
@@ -675,9 +686,9 @@ internal val DarkCodeBlockPalette = CodeBlockPalette(
 )
 
 internal val LightCodeBlockPalette = CodeBlockPalette(
-    background = Color.White,
-    text = Color(0xFF1F2328),
-    muted = Color(0xFF6B7280),
+    background = Color(0xFFF4F2EC),
+    text = Color(0xFF1E1D1B),
+    muted = Color(0xFF6E6D68),
     keyword = Color(0xFFCF222E),
     string = Color(0xFF0A3069),
     number = Color(0xFF0550AE),
@@ -689,39 +700,24 @@ internal val LightCodeBlockPalette = CodeBlockPalette(
     property = Color(0xFF116329)
 )
 
-// 浅色用 primary 6% 叠白而非纯白：跟主题联动，又不压过语法高亮
+// Claude 风格暖调代码底色（Light #F4F2EC / Dark #1E1D1B / AMOLED #0E0E0D），其余代码主题保持各自官方配色
 @Composable
-fun codeBlockPalette(dark: Boolean, primaryTint: Color): CodeBlockPalette {
+fun codeBlockPalette(dark: Boolean, @Suppress("UNUSED_PARAMETER") primaryTint: Color): CodeBlockPalette {
     val theme = LocalCodeTheme.current
+    val isAmoled = dark && LocalMarkdownRendererTheme.current.surface == Color.Black
     if (!dark) {
-        // v0.4.11：浅色也按 codeTheme 出配色（GitHub 浅色仍走 primary 6% 融白，其余主题用官方浅色底）
-        return if (theme == "github") LightCodeBlockPalette.copy(
-            background = primaryTint.copy(alpha = 0.06f).compositeOver(Color.White)
-        ) else lightPaletteForTheme(theme)
+        return if (theme == "github") LightCodeBlockPalette else lightPaletteForTheme(theme)
     }
-    // 深色：按预设方案（MChat 式多方案）
     return when (theme) {
-        "dracula" -> DarkCodeBlockPalette.copy(
-            background = Color(0xFF282A36), text = Color(0xFFF8F8F2),
-            keyword = Color(0xFFFF79C6), string = Color(0xFFF1FA8C), number = Color(0xFFBD93F9),
-            comment = Color(0xFF6272A4), type = Color(0xFFFFB86C),
-        )
-        "onedark" -> DarkCodeBlockPalette.copy(
-            background = Color(0xFF282C34), text = Color(0xFFABB2BF),
-            keyword = Color(0xFFC678DD), string = Color(0xFF98C379), number = Color(0xFFD19A66),
-            comment = Color(0xFF5C6370), type = Color(0xFFE5C07B),
-        )
-        "solar" -> DarkCodeBlockPalette.copy(
-            background = Color(0xFF002B36), text = Color(0xFF839496),
-            keyword = Color(0xFF859900), string = Color(0xFF2AA198), number = Color(0xFFD33682),
-            comment = Color(0xFF586E75), type = Color(0xFFB58900),
-        )
+        "dracula" -> darkPaletteForTheme("dracula")
+        "onedark" -> darkPaletteForTheme("onedark")
+        "solar" -> darkPaletteForTheme("solar")
         "highcontrast" -> darkPaletteForTheme("highcontrast")
         "monokai" -> darkPaletteForTheme("monokai")
         "nord" -> darkPaletteForTheme("nord")
         "gruvbox" -> darkPaletteForTheme("gruvbox")
         "vscode" -> darkPaletteForTheme("vscode")
-        else -> DarkCodeBlockPalette  // github
+        else -> if (isAmoled) DarkCodeBlockPalette.copy(background = Color(0xFF0E0E0D)) else DarkCodeBlockPalette
     }
 }
 

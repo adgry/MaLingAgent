@@ -207,6 +207,8 @@ data class AppSettings(
     val fallbackRoutes: List<FallbackRoute> = emptyList(),
     val dailyBudgetUsd: Double = 0.0,
     val monthlyBudgetUsd: Double = 0.0,
+    // 一次性迁移：升级到 Claude Mobile 视觉体系（Claude 暖纸配色 + Google Sans Flex 界面 + Anthropic Serif 回复）
+    val claudeUiMigrated: Boolean = false,
 ) {
     companion object {
         fun defaultTools(): Set<String> = setOf(
@@ -227,7 +229,7 @@ data class AppSettings(
 
 @Serializable
 data class ThemePrefsData(
-    val presetId2: String = "operitpaper",   // v0.4.14 字段改名迁移：全员落纸感主题（Operit2 同款）
+    val presetId2: String = "claude",         // Claude Mobile 暖纸/暖炭主题（默认旗舰外观）
     val colorMode: String = "SYSTEM",    // SYSTEM LIGHT DARK
     val dynamicColor: Boolean = false,
     val amoled: Boolean = false,
@@ -236,8 +238,8 @@ data class ThemePrefsData(
     val avatarEnabled: Boolean = false,           // 显示头像（v0.4.13 默认关——用户在设置里自行开启）
     val codeTheme: String = "github",         // 代码块配色：github/dracula/onedark/solar
     val approvalMode: String = "ASSISTED",   // 工具审批模式：FULL(全自动) / ASSISTED(高危审) / REQUEST(每步审)
-    val appFont: String = "anthropic",   // Anthropic Serif（英文），中文回退系统
-    val chatFont: String = "anthropic",
+    val appFont: String = "gsf",         // UI 界面默认干净无衬线（Google Sans Flex + 系统中文无衬线）
+    val chatFont: String = "anthropic",  // AI 回复与空态问候使用编辑体衬线（Anthropic Serif，含完整 CJK）
     val navPosition: String = "immersive",    // immersive（沉浸，默认）| bottom | rail（左侧）
     val immersive: Boolean = false,        // 沉浸模式：隐藏导航栏（聊天页全屏）
     val userNick: String = "我",
