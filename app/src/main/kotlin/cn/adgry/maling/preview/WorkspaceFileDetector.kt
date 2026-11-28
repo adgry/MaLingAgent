@@ -19,6 +19,11 @@ object WorkspaceFileDetector {
 
     private const val CONTAINER_PREFIX_ROOT = "/root/workspace/"
     private const val CONTAINER_PREFIX_HOME = "/home/user/workspace/"
+    private const val CONTAINER_PREFIX_BODY = """/(?:root|home/user)/workspace/"""
+    private const val LEFT_BOUNDARY_PREFIX = """(?:^|(?<=[\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’=:,;|]))"""
+    private const val DISALLOWED_TOKEN_CHARS = """\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’"""
+    private const val DISALLOWED_SPACED_CHARS = """\r\n"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’"""
+    private const val RIGHT_BOUNDARY_SUFFIX = """(?=$|[\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’,.;:!?|])"""
 
     private val PATH_ARG_KEYS = setOf(
         "path", "file", "file_path", "out", "output", "output_path", "output_file",
@@ -31,21 +36,15 @@ object WorkspaceFileDetector {
 
     private val URL_SCHEME_PREFIX_REGEX = Regex("^[A-Za-z][A-Za-z0-9+.-]*://|^(?:data|blob|about|javascript|mailto|tel|file|content):", RegexOption.IGNORE_CASE)
     private val URL_SPAN_REGEX = Regex(
-        """(?i)(?:[A-Za-z][A-Za-z0-9+.-]*://|(?:data|blob|about|javascript|mailto|tel|file|content):)[^\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’]+""",
+        """(?i)(?:[A-Za-z][A-Za-z0-9+.-]*://|(?:data|blob|about|javascript|mailto|tel|file|content):)[^$DISALLOWED_TOKEN_CHARS]+""",
     )
     private val FILE_LINE_REGEX = Regex("""(?m)^[ \t]*FILE:[ \t]*([^\r\n]+)$""")
     private val INLINE_BACKTICK_REGEX = Regex("""(?<!`)`([^`\r\n]{1,300})`(?!`)""")
     private val MARKDOWN_LINK_REGEX = Regex("""\[[^\]\r\n]*\]\(((?:[^()\r\n]|\([^()\r\n]*\)){1,300})\)""")
     private val DOUBLE_QUOTED_REGEX = Regex(""""([^"\r\n]{1,300})"""")
     private val SINGLE_QUOTED_REGEX = Regex("""'([^'\r\n]{1,300})'""")
-    private val CONTAINER_TOKEN_REGEX = Regex(
-        """(?:^|(?<=[\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’=:：,;|]))(/(?:root|home/user)/workspace/[^\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’]+)""",
-    )
-    private val CONTAINER_SPACED_EXT_REGEX = Regex(
-        """(/(?:root|home/user)/workspace/[^\r\n"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’]{1,200}?\.[A-Za-z0-9]{1,10})(?=$|[\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’,.;:!?|])""",
-    )
     private val STANDALONE_TOKEN_REGEX = Regex(
-        """[^\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’=:,;|]+""",
+        """[^$DISALLOWED_TOKEN_CHARS=:,;|]+""",
     )
     private val FALLBACK_JSON_PATH_REGEX = Regex(
         """"(?:path|file|file_path|out|output|output_path|output_file|dest|dst|target|src|source|image_path)"\s*:\s*"([^"\r\n]+)"""",
@@ -206,28 +205,32 @@ object WorkspaceFileDetector {
         for (m in SINGLE_QUOTED_REGEX.findAll(text)) {
             matches += CandidateMatch(m.range.first, priority = 3, raw = m.groupValues[1].trim(), requirePreviewableExt = false)
         }
-        for (m in CONTAINER_TOKEN_REGEX.findAll(text)) {
-            val raw = trimTrailingSentencePunct(m.groupValues[1])
-            matches += CandidateMatch(m.range.first, priority = 4, raw = raw, requirePreviewableExt = false)
-        }
-        for (m in CONTAINER_SPACED_EXT_REGEX.findAll(text)) {
-            matches += CandidateMatch(m.range.first, priority = 5, raw = m.groupValues[1], requirePreviewableExt = false)
-        }
-
         val hostPrefixes = listOf(workspaceRoot.path, rootCanon.path)
             .map { it.trimEnd(File.separatorChar) }
             .filter { it.isNotEmpty() }
             .distinct()
-        for (prefix in hostPrefixes) {
-            val escaped = Regex.escape(prefix + File.separator)
-            val absTokenRegex = Regex("""(?:^|(?<=[\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’=:：,;|]))($escaped[^\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’]+)""")
-            val absSpacedRegex = Regex("""($escaped[^\r\n"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’]{1,200}?\.[A-Za-z0-9]{1,10})(?=$|[\s"'`<>()\[\]{}，。；：！？、（）【】「」『』《》“”‘’,.;:!?|])""")
-            for (m in absTokenRegex.findAll(text)) {
-                matches += CandidateMatch(m.range.first, priority = 6, raw = trimTrailingSentencePunct(m.groupValues[1]), requirePreviewableExt = false)
-            }
-            for (m in absSpacedRegex.findAll(text)) {
-                matches += CandidateMatch(m.range.first, priority = 7, raw = m.groupValues[1], requirePreviewableExt = false)
-            }
+        val escapedHostPrefixes = hostPrefixes.map { Regex.escape(it + File.separator) }
+        val allPrefixAlternation = (listOf(CONTAINER_PREFIX_BODY) + escapedHostPrefixes).joinToString("|")
+
+        collectPrefixedMatches(
+            text = text,
+            prefixBodyRegex = CONTAINER_PREFIX_BODY,
+            allPrefixAlternation = allPrefixAlternation,
+            excludedUrlRanges = excludedUrlRanges,
+            tokenPriority = 4,
+            spacedPriority = 5,
+            out = matches,
+        )
+        for (escapedHost in escapedHostPrefixes) {
+            collectPrefixedMatches(
+                text = text,
+                prefixBodyRegex = escapedHost,
+                allPrefixAlternation = allPrefixAlternation,
+                excludedUrlRanges = excludedUrlRanges,
+                tokenPriority = 6,
+                spacedPriority = 7,
+                out = matches,
+            )
         }
 
         for (m in STANDALONE_TOKEN_REGEX.findAll(text)) {
@@ -245,6 +248,48 @@ object WorkspaceFileDetector {
         }
 
         return matches.sortedWith(compareBy<CandidateMatch>({ it.startOffset }, { it.priority }))
+    }
+
+    private fun collectPrefixedMatches(
+        text: String,
+        prefixBodyRegex: String,
+        allPrefixAlternation: String,
+        excludedUrlRanges: List<IntRange>,
+        tokenPriority: Int,
+        spacedPriority: Int,
+        out: MutableList<CandidateMatch>,
+    ) {
+        val prefixFinder = Regex("""$LEFT_BOUNDARY_PREFIX($prefixBodyRegex)""")
+        val tokenAtPrefix = Regex("""$prefixBodyRegex[^$DISALLOWED_TOKEN_CHARS]+""")
+        val spacedAtPrefix = Regex(
+            """$prefixBodyRegex(?:(?!$allPrefixAlternation)[^$DISALLOWED_SPACED_CHARS]){1,200}?\.[A-Za-z0-9]{1,10}$RIGHT_BOUNDARY_SUFFIX""",
+        )
+
+        for (pm in prefixFinder.findAll(text)) {
+            val start = pm.range.first
+            if (overlapsAnyRange(pm.range, excludedUrlRanges)) continue
+
+            tokenAtPrefix.matchAt(text, start)?.let { tokenMatch ->
+                if (!overlapsAnyRange(tokenMatch.range, excludedUrlRanges)) {
+                    out += CandidateMatch(
+                        startOffset = tokenMatch.range.first,
+                        priority = tokenPriority,
+                        raw = trimTrailingSentencePunct(tokenMatch.value),
+                        requirePreviewableExt = false,
+                    )
+                }
+            }
+            spacedAtPrefix.matchAt(text, start)?.let { spacedMatch ->
+                if (!overlapsAnyRange(spacedMatch.range, excludedUrlRanges)) {
+                    out += CandidateMatch(
+                        startOffset = spacedMatch.range.first,
+                        priority = spacedPriority,
+                        raw = spacedMatch.value,
+                        requirePreviewableExt = false,
+                    )
+                }
+            }
+        }
     }
 
     private fun addResolvedIfValid(

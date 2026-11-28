@@ -372,4 +372,78 @@ class WorkspaceWebInterceptorAndDetectorTest {
             specialDetected,
         )
     }
+
+    @Test
+    fun detectIgnoresMidStringUrlsAndOutOfWorkspacePrefixesInContainerAndHostPaths() {
+        val ws = newWorkspace()
+        createFile(ws, "summary.md", "# Summary")
+        createFile(ws, "Q3 report.xlsx", "xlsx")
+
+        val falsePositiveText = """
+            External URLs:
+            https://example.com/root/workspace/summary.md
+            https://example.com/view?path=/root/workspace/summary.md
+            https://example.com/view?path=/root/workspace/Q3 report.xlsx
+            file://${ws.absolutePath}/summary.md
+            file://${ws.canonicalPath}/summary.md
+            file://${ws.canonicalPath}/Q3 report.xlsx
+            Out-of-workspace mid-string prefixes:
+            /var/backups/root/workspace/summary.md
+            /var/backups/home/user/workspace/summary.md
+            /var/backups/root/workspace/Q3 report.xlsx
+            /var/backups${ws.canonicalPath}/summary.md
+            /var/backups${ws.canonicalPath}/Q3 report.xlsx
+        """.trimIndent()
+
+        assertEquals(
+            emptyList<File>(),
+            WorkspaceFileDetector.detectInAssistantText(falsePositiveText, ws),
+        )
+        assertEquals(
+            emptyList<File>(),
+            WorkspaceFileDetector.detectInToolCall(
+                toolName = "linux_exec",
+                argsJson = "{}",
+                result = falsePositiveText,
+                workspaceRoot = ws,
+            ),
+        )
+    }
+
+    @Test
+    fun detectFindsSpacedFilenameAfterEarlierExtensionlessPathOnSameLine() {
+        val ws = newWorkspace()
+        File(ws, "sub").mkdirs()
+        val spacedXlsx = createFile(ws, "Q3 report.xlsx", "xlsx")
+        val spacedDocx = createFile(ws, "final plan.docx", "docx")
+
+        val containerLine = "在 /root/workspace/sub 目录生成了 /root/workspace/Q3 report.xlsx"
+        assertEquals(
+            listOf(spacedXlsx.canonicalFile),
+            WorkspaceFileDetector.detectInAssistantText(containerLine, ws),
+        )
+
+        val mixedContainerLine = "在 /home/user/workspace/sub 目录生成了 /root/workspace/Q3 report.xlsx"
+        assertEquals(
+            listOf(spacedXlsx.canonicalFile),
+            WorkspaceFileDetector.detectInAssistantText(mixedContainerLine, ws),
+        )
+
+        val hostAbsLine = "在 ${ws.absolutePath}/sub 目录生成了 ${ws.absolutePath}/final plan.docx"
+        assertEquals(
+            listOf(spacedDocx.canonicalFile),
+            WorkspaceFileDetector.detectInAssistantText(hostAbsLine, ws),
+        )
+
+        val hostCanonLine = "在 ${ws.canonicalPath}/sub 目录生成了 ${ws.canonicalPath}/final plan.docx"
+        assertEquals(
+            listOf(spacedDocx.canonicalFile),
+            WorkspaceFileDetector.detectInToolCall(
+                toolName = "linux_exec",
+                argsJson = "{}",
+                result = hostCanonLine,
+                workspaceRoot = ws,
+            ),
+        )
+    }
 }
