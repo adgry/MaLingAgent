@@ -513,5 +513,14 @@ class ChatTurnGrouperTest {
         assertEquals(3, writeDiff.addedLines)
         assertEquals(0, writeDiff.removedLines)
         assertEquals(listOf("+line1", "+line2", "+line3"), writeDiff.previewLines)
+
+        // Wave 23 #351 P2 #5: replace_all=true prefers total +N / -M reported by fs_edit result
+        val replaceAllArgs = """{"path":"app/Config.kt","old_text":"FOO","new_text":"BAR","replace_all":true}"""
+        val replaceAllDiff = buildInlineToolDiffPreview("fs_edit", replaceAllArgs, "已替换 5 处 (+5 / -5)")
+        assertTrue(replaceAllDiff != null)
+        assertEquals(5, replaceAllDiff!!.addedLines)
+        assertEquals(5, replaceAllDiff.removedLines)
+        assertTrue(replaceAllDiff.previewLines.any { it == "-FOO" })
+        assertTrue(replaceAllDiff.previewLines.any { it == "+BAR" })
     }
 }

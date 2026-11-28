@@ -54,6 +54,7 @@ object ConversationBranchHelper {
                     imagePaths = target.imagePaths,
                     timestamp = target.timestamp,
                     tailMessages = currentTail,
+                    contextBoundaryMsgId = currentBoundaryMsgId,
                 ),
             )
         } else {
@@ -66,6 +67,7 @@ object ConversationBranchHelper {
                         imagePaths = target.imagePaths,
                         timestamp = target.timestamp,
                         tailMessages = currentTail,
+                        contextBoundaryMsgId = currentBoundaryMsgId,
                     )
                 } else {
                     b
@@ -81,6 +83,7 @@ object ConversationBranchHelper {
                 imagePaths = emptyList(),
                 timestamp = nowMs,
                 tailMessages = emptyList(),
+                contextBoundaryMsgId = null,
             ),
         )
 
@@ -138,8 +141,12 @@ object ConversationBranchHelper {
                     imagePaths = target.imagePaths,
                     timestamp = target.timestamp,
                     tailMessages = currentTail,
+                    contextBoundaryMsgId = currentBoundaryMsgId,
                 )
-                nextIdx -> b.copy(tailMessages = emptyList())
+                nextIdx -> b.copy(
+                    tailMessages = emptyList(),
+                    contextBoundaryMsgId = null,
+                )
                 else -> b
             }
         }
@@ -153,12 +160,53 @@ object ConversationBranchHelper {
             activeBranchIndex = nextIdx,
         )
         val nextMessages = messages.take(idx) + restoredMsg + chosen.tailMessages
-        val reconciledBoundary = currentBoundaryMsgId?.takeIf { bid -> nextMessages.any { it.id == bid } }
+        val candidateBoundary = chosen.contextBoundaryMsgId ?: currentBoundaryMsgId
+        val reconciledBoundary = candidateBoundary?.takeIf { bid -> nextMessages.any { it.id == bid } }
         return BranchSwitchResult(
             messages = nextMessages,
             contextBoundaryMsgId = reconciledBoundary,
             activeIndex = nextIdx,
             totalCount = nextBranches.size,
         )
+    }
+
+    /**
+     * W23 (#351 P2 #5)：淘汰最早的一条非激活分支（永不触碰当前激活对话树），
+     * 供 `SessionRepo.save` 在序列化体积接近 16 MB 上限时优雅收敛，防止重启后静默丢会话。
+     */
+    fun pruneOldestInactiveBranch(messages: List<Message>): Pair<List<Message>, Boolean> {
+        var bestMsgIdx = -1
+        var bestBranchIdx = -1
+        var bestTimestamp = Long.MAX_VALUE
+        for (mIdx in messages.indices) {
+            val m = messages[mIdx]
+            if (m.branches.size <= 1) continue
+            val activeIdx = m.activeBranchIndex.coerceIn(0, m.branches.lastIndex)
+            for (bIdx in m.branches.indices) {
+                if (bIdx == activeIdx) continue
+                val ts = m.branches[bIdx].timestamp
+                if (bestMsgIdx < 0 || ts < bestTimestamp) {
+                    bestMsgIdx = mIdx
+                    bestBranchIdx = bIdx
+                    bestTimestamp = ts
+                }
+            }
+        }
+        if (bestMsgIdx < 0) return messages to false
+
+        val target = messages[bestMsgIdx]
+        val activeIdx = target.activeBranchIndex.coerceIn(0, target.branches.lastIndex)
+        val remaining = target.branches.filterIndexed { i, _ -> i != bestBranchIdx }
+        val nextActiveIdx = if (bestBranchIdx < activeIdx) activeIdx - 1 else activeIdx
+        val prunedMsg = if (remaining.size <= 1) {
+            target.copy(branches = emptyList(), activeBranchIndex = 0)
+        } else {
+            target.copy(
+                branches = remaining,
+                activeBranchIndex = nextActiveIdx.coerceIn(0, remaining.lastIndex),
+            )
+        }
+        val nextMessages = messages.mapIndexed { i, m -> if (i == bestMsgIdx) prunedMsg else m }
+        return nextMessages to true
     }
 }

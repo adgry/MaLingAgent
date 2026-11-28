@@ -223,7 +223,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val checkingProviderIds: StateFlow<Set<String>> = _checkingProviderIds
     private val deletedProviderIds = ConcurrentHashMap.newKeySet<String>()
     private val autoTitledSessions = ConcurrentHashMap.newKeySet<String>()
+    private val titleGen = ConcurrentHashMap<String, AtomicLong>()
     private val artifactSaveMutex = Mutex()
+
+    private fun bumpTitleGen(sessionId: String): Long =
+        titleGen.computeIfAbsent(sessionId) { AtomicLong(0L) }.incrementAndGet()
+
+    private fun currentTitleGen(sessionId: String): Long =
+        titleGen[sessionId]?.get() ?: 0L
 
     private data class RegenerateBackup(
         val priorVersions: List<MessageVersion>,
@@ -1641,6 +1648,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _activeSession.value ?: return
         if (isRunning.value || _workflowRunState.value.isRunning) stop()
         clearPendingLocalNotices(cur.id)
+        bumpTitleGen(cur.id)
         val cleared = cur.copy(messages = emptyList(), contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
         bumpGen(cleared.id)
         _activeSession.value = cleared
@@ -1656,6 +1664,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _activeSession.value ?: return
         if (isRunning.value || _workflowRunState.value.isRunning) stop()
         clearPendingLocalNotices(cur.id)
+        bumpTitleGen(cur.id)
         val cleared = cur.copy(messages = emptyList(), summary = null, contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
         bumpGen(cleared.id)
         _activeSession.value = cleared
@@ -1879,11 +1888,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** S2 / W22：重命名会话（标记 titleCustomized = true，防止自动命名覆盖手动标题） */
+    /** S2 / W22 / W23 (#351 P1 #3)：重命名会话（标记 titleCustomized = true 并递增 titleGen 阻断在途异步改名） */
     fun renameSession(sessionId: String, newTitle: String) {
         val trimmed = newTitle.trim()
         if (trimmed.isEmpty()) return
         val target = findSession(sessionId) ?: return
+        bumpTitleGen(sessionId)
         val updated = target.copy(
             title = trimmed,
             titleCustomized = true,
@@ -1903,7 +1913,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSettings { it.copy(autoGenerateTitle = enabled) }
     }
 
-    /** W22 (#329 #3)：一键 AI 智能重命名指定会话（优先轻量 LLM 提炼，失败自动回退本地智能提炼） */
+    /** W22 / W23 (#351 P1 #3)：一键 AI 智能重命名指定会话（titleGen 围栏防覆写中途手动改名或已清空会话） */
     fun aiRenameSession(sessionId: String) {
         val target = findSession(sessionId) ?: return
         val firstUser = target.messages.firstOrNull { it.role == "user" && it.content.isNotBlank() }?.content.orEmpty()
@@ -1914,6 +1924,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             toast.value = "该对话暂无内容，无法智能命名"
             return
         }
+        val expectedTitleGen = bumpTitleGen(sessionId)
         val (provider, model) = resolveTitleProviderAndModel(target)
         viewModelScope.launch {
             val llmTitle = if (provider != null && model != null) {
@@ -1932,8 +1943,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 toast.value = "未能提炼出有效标题"
                 return@launch
             }
-            if (deletedSessions.contains(sessionId)) return@launch
+            if (currentTitleGen(sessionId) != expectedTitleGen || deletedSessions.contains(sessionId)) return@launch
             val latest = latestSessionMeta(sessionId) ?: findSession(sessionId) ?: return@launch
+            if (latest.messages.isEmpty()) return@launch
             val updated = latest.copy(
                 title = nextTitle,
                 titleCustomized = true,
@@ -1964,6 +1976,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val snap = latestSessionMeta(sessionId) ?: return
         val (provider, model) = resolveTitleProviderAndModel(snap)
         if (provider == null || model == null) return
+        val expectedTitleGen = currentTitleGen(sessionId)
         val proxyUrl = latestSettings.globalProxyUrl
         viewModelScope.launch {
             val llmTitle = SmartTitleGenerator.generateLlmTitle(
@@ -1973,9 +1986,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 assistantText = assistantText,
                 globalProxyUrl = proxyUrl,
             ) ?: return@launch
-            if (deletedSessions.contains(sessionId)) return@launch
+            if (currentTitleGen(sessionId) != expectedTitleGen || deletedSessions.contains(sessionId)) return@launch
             val latest = latestSessionMeta(sessionId) ?: return@launch
-            if (latest.titleCustomized || latest.title == llmTitle) return@launch
+            if (latest.messages.isEmpty() || latest.titleCustomized || latest.title == llmTitle) return@launch
             val updated = latest.copy(title = llmTitle)
             if (_activeSession.value?.id == sessionId) {
                 _activeSession.value = updated

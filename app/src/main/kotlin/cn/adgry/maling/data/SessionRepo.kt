@@ -1,6 +1,7 @@
 package cn.adgry.maling.data
 
 import android.content.Context
+import cn.adgry.maling.agent.ConversationBranchHelper
 import cn.adgry.maling.util.DebugLog
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
@@ -89,7 +90,20 @@ class SessionRepo private constructor(
 
     fun save(session: ChatSession, syncToDisk: Boolean = true) {
         val target = safeFileForId(session.id)
-        val payload = json.encodeToString(ChatSession.serializer(), session)
+        var working = session
+        var payload = json.encodeToString(ChatSession.serializer(), working)
+        val pruneThreshold = minOf(BRANCH_PRUNE_THRESHOLD_BYTES, (maxSessionBytes * 3L) / 4L)
+        var prunedCount = 0
+        while (payload.toByteArray(Charsets.UTF_8).size.toLong() > pruneThreshold && prunedCount < MAX_BRANCH_PRUNE_STEPS) {
+            val (prunedMessages, didPrune) = ConversationBranchHelper.pruneOldestInactiveBranch(working.messages)
+            if (!didPrune) break
+            working = working.copy(messages = prunedMessages)
+            payload = json.encodeToString(ChatSession.serializer(), working)
+            prunedCount++
+        }
+        if (prunedCount > 0) {
+            DebugLog.w("SessionRepo", "会话 ${session.id} 体积接近上限，已自动裁剪 $prunedCount 条较早历史分支")
+        }
         lockFor(session.id).withLock {
             atomicWrite(target, payload, syncToDisk = syncToDisk)
         }
@@ -144,6 +158,8 @@ class SessionRepo private constructor(
 
     companion object {
         internal const val MAX_SESSION_BYTES: Long = 16L * 1024L * 1024L
+        internal const val BRANCH_PRUNE_THRESHOLD_BYTES: Long = 12L * 1024L * 1024L
+        private const val MAX_BRANCH_PRUNE_STEPS = 64
         private val VALID_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
 
         fun isValidSessionId(id: String): Boolean = VALID_ID_REGEX.matches(id)

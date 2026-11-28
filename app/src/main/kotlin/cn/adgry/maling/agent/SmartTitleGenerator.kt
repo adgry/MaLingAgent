@@ -1,6 +1,7 @@
 package cn.adgry.maling.agent
 
 import cn.adgry.maling.data.ProviderConfig
+import cn.adgry.maling.data.ProviderType
 import cn.adgry.maling.provider.ChatTurn
 import cn.adgry.maling.provider.ProviderGateway
 import cn.adgry.maling.provider.StreamEvent
@@ -22,7 +23,8 @@ object SmartTitleGenerator {
     private val HEADING_RX = Regex("^#{1,3}\\s+(.+)$")
     private val FENCE_RX = Regex("^\\s*(?:`{3,}|~{3,})")
     private val WHITESPACE_RX = Regex("\\s+")
-    private val MARKDOWN_INLINE_RX = Regex("[*_`~#\\[\\]]+")
+    // 仅清除 Markdown 强调/行内代码/标题符号，保留标识符与文件名中的单下划线（如 w19_check.json、fs_edit）
+    private val MARKDOWN_INLINE_RX = Regex("[*`~#\\[\\]]+|(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])")
     private val TITLE_PREFIX_RX = Regex("^(?:标题|主题|对话标题|title)\\s*[:：\\-—]\\s*", RegexOption.IGNORE_CASE)
     private val POLITE_PREFIX_RX = Regex(
         "^(?:你好|您好|嗨|哈喽|请问|麻烦你?|请帮我|帮我|帮忙|能不能帮我|能否帮我|可以帮我|请给我|给我|我想让你|请你|请|" +
@@ -84,10 +86,15 @@ object SmartTitleGenerator {
                         append("助手回复摘要：").append(cleanAsst)
                     }
                 }
-                val turns = listOf(
-                    ChatTurn(role = "system", content = TITLE_SYSTEM_PROMPT),
-                    ChatTurn(role = "user", content = prompt),
-                )
+                // Anthropic 由 chatRequest(..., systemPrompt=...) 独立下发；OpenAI-Compat / Ollama 仅读取 turns 中的 system 消息
+                val turns = if (provider.type == ProviderType.ANTHROPIC) {
+                    listOf(ChatTurn(role = "user", content = prompt))
+                } else {
+                    listOf(
+                        ChatTurn(role = "system", content = TITLE_SYSTEM_PROMPT),
+                        ChatTurn(role = "user", content = prompt),
+                    )
+                }
                 val req = ProviderGateway.chatRequest(
                     p = provider,
                     model = model,
@@ -97,7 +104,7 @@ object SmartTitleGenerator {
                     stream = true,
                     reasoningEffort = "off",
                     temperature = 0.2f,
-                    maxTokens = 28,
+                    maxTokens = 64,
                 )
                 val client = ProviderGateway.httpClient(provider, globalProxyUrl)
                 val sb = StringBuilder()

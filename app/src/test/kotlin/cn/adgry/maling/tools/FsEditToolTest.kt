@@ -171,6 +171,65 @@ class FsEditToolTest {
     }
 
     @Test
+    fun crlfFileEditedWithLfOldTextPreservesCrlfLineEndings() {
+        val ws = tmp.newFolder("ws_crlf")
+        val dataDir = tmp.newFolder("priv_crlf")
+        val target = File(ws, "win.ini").apply {
+            writeText("header=1\r\noldA=foo\r\noldB=bar\r\nfooter=2\r\n", Charsets.UTF_8)
+        }
+
+        val res = BuiltinTools.editFileCore(
+            rawPath = "win.ini",
+            oldText = "oldA=foo\noldB=bar",
+            newText = "newA=1\nnewB=2\nnewC=3",
+            replaceAll = false,
+            wsRoot = ws,
+            appDataDir = dataDir,
+        )
+
+        assertTrue("Expected OK confirmation, got: $res", res.startsWith("OK（工作区: win.ini"))
+        assertTrue("Expected +3 / -2 delta, got: $res", res.contains("+3 / -2 行"))
+        assertTrue("Expected 1 replacement, got: $res", res.contains("替换 1 处"))
+        val actual = target.readText(Charsets.UTF_8)
+        assertEquals("header=1\r\nnewA=1\r\nnewB=2\r\nnewC=3\r\nfooter=2\r\n", actual)
+        assertFalse("Must not introduce bare LF", actual.replace("\r\n", "").contains('\n'))
+    }
+
+    @Test
+    fun replaceAllProjectedAndUtf8SizeExceedingTwoMegabytesRejectedWithoutMutation() {
+        val ws = tmp.newFolder("ws_oom")
+        val dataDir = tmp.newFolder("priv_oom")
+
+        // 1. Projected char length > 2 MB (5000 * 600 = 3 MB) rejected before allocation
+        val asciiOriginal = "x\n".repeat(5000)
+        val asciiTarget = File(ws, "expand_ascii.txt").apply { writeText(asciiOriginal, Charsets.UTF_8) }
+        val asciiRes = BuiltinTools.editFileCore(
+            rawPath = "expand_ascii.txt",
+            oldText = "x",
+            newText = "y".repeat(600),
+            replaceAll = true,
+            wsRoot = ws,
+            appDataDir = dataDir,
+        )
+        assertTrue("Expected 2MB OOM rejection, got: $asciiRes", asciiRes.startsWith("ERROR:") && asciiRes.contains("2MB"))
+        assertEquals(asciiOriginal, asciiTarget.readText(Charsets.UTF_8))
+
+        // 2. Projected char length <= 2 MB (~808k chars) but UTF-8 byte length > 2 MB (~2.4 MB) rejected
+        val utf8Original = "a\n".repeat(4000)
+        val utf8Target = File(ws, "expand_utf8.txt").apply { writeText(utf8Original, Charsets.UTF_8) }
+        val utf8Res = BuiltinTools.editFileCore(
+            rawPath = "expand_utf8.txt",
+            oldText = "a",
+            newText = "汉".repeat(200),
+            replaceAll = true,
+            wsRoot = ws,
+            appDataDir = dataDir,
+        )
+        assertTrue("Expected 2MB UTF-8 rejection, got: $utf8Res", utf8Res.startsWith("ERROR:") && utf8Res.contains("2MB"))
+        assertEquals(utf8Original, utf8Target.readText(Charsets.UTF_8))
+    }
+
+    @Test
     fun debugLogFlushCompletesCleanlyUnderQueueSaturation() {
         val logDir = tmp.newFolder("debug_log_test")
         try {

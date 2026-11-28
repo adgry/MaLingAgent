@@ -173,7 +173,10 @@ class SettingsRepo(private val context: Context) {
          * 全新安装 / 设置损坏回退时的默认值：`AppSettings()` 已是 Claude 外观（claude + gsf + anthropic），
          * 直接标记 `claudeUiMigrated = true`，避免首次写入后被误判为旧版而触发迁移覆盖用户之后的选择。
          */
-        internal fun freshInstallDefaults(): AppSettings = AppSettings(claudeUiMigrated = true)
+        internal fun freshInstallDefaults(): AppSettings = AppSettings(
+            claudeUiMigrated = true,
+            fsEditMigrated = true,
+        )
 
         internal data class StartupMigrationResult(
             val settings: AppSettings,
@@ -181,8 +184,8 @@ class SettingsRepo(private val context: Context) {
         )
 
         /**
-         * Wave 20 (#297 P2 #2) 纯函数：单趟依次合并执行 5 项幂等启动迁移
-         * （permissions / mediaTools / navImmersive / jianshang / claudeUi），二次调用纯无操作（changed = false）。
+         * Wave 20 / Wave 23 (#297 P2 #2, #351 P1 #1) 纯函数：单趟依次合并执行 6 项幂等启动迁移
+         * （permissions / mediaTools / navImmersive / jianshang / claudeUi / fsEdit），二次调用纯无操作（changed = false）。
          */
         internal fun applyStartupMigrations(
             current: AppSettings,
@@ -235,6 +238,19 @@ class SettingsRepo(private val context: Context) {
                     next = claudeNext
                     changed = true
                 }
+            }
+
+            if (!next.fsEditMigrated) {
+                val nextTools = if ("fs_write" in next.enabledTools) {
+                    next.enabledTools + "fs_edit"
+                } else {
+                    next.enabledTools
+                }
+                next = next.copy(
+                    enabledTools = nextTools,
+                    fsEditMigrated = true,
+                )
+                changed = true
             }
 
             return StartupMigrationResult(settings = next, changed = changed)

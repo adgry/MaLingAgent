@@ -73,6 +73,9 @@ class StartupMigrationBatchTest {
         assertEquals("claude", migrated.theme.presetId2)
         assertEquals("gsf", migrated.theme.appFont)
         assertEquals("anthropic", migrated.theme.chatFont)
+        // 6. fs_edit migration (added because fs_write was enabled)
+        assertTrue(migrated.fsEditMigrated)
+        assertTrue("fs_edit" in migrated.enabledTools)
         // Unrelated user preferences preserved
         assertTrue(migrated.theme.amoled)
         assertEquals("DARK", migrated.theme.colorMode)
@@ -89,6 +92,27 @@ class StartupMigrationBatchTest {
         assertFalse("Second pass must report changed = false", secondPass.changed)
         assertEquals(migrated, secondPass.settings)
         assertEquals("Second pass must not read legacy SharedPreferences", 1, spReads.get())
+    }
+
+    @Test
+    fun fsEditMigrationSkipsAddingFsEditWhenFsWriteDisabledAndIsIdempotent() {
+        val noWrite = AppSettings(
+            permissionsMigrated = true,
+            mediaToolsMigrated = true,
+            navImmersiveMigrated = true,
+            jianshangMigrationDone = true,
+            claudeUiMigrated = true,
+            fsEditMigrated = false,
+            enabledTools = setOf("fs_read", "web_search"),
+        )
+        val first = SettingsRepo.applyStartupMigrations(noWrite, hasExistingStoredSettings = true)
+        assertTrue(first.changed)
+        assertTrue(first.settings.fsEditMigrated)
+        assertFalse("fs_edit must not be added when fs_write is disabled", "fs_edit" in first.settings.enabledTools)
+
+        val second = SettingsRepo.applyStartupMigrations(first.settings, hasExistingStoredSettings = true)
+        assertFalse(second.changed)
+        assertEquals(first.settings, second.settings)
     }
 
     @Test

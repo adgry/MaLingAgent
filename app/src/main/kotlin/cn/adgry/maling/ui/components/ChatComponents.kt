@@ -272,7 +272,7 @@ fun ClaudeUserBranchBar(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(28.dp)
+                .size(width = 36.dp, height = 32.dp)
                 .clip(CircleShape)
                 .clickable(enabled = canPrev) {
                     Haptics.tick(view)
@@ -300,7 +300,7 @@ fun ClaudeUserBranchBar(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(28.dp)
+                .size(width = 36.dp, height = 32.dp)
                 .clip(CircleShape)
                 .clickable(enabled = canNext) {
                     Haptics.tick(view)

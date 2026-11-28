@@ -918,8 +918,8 @@ internal fun buildInlineToolDiffPreview(
             }
             return InlineToolDiffPreview(
                 relativePath = relPath,
-                addedLines = diff.added,
-                removedLines = diff.removed,
+                addedLines = resultAdded ?: diff.added,
+                removedLines = resultRemoved ?: diff.removed,
                 previewLines = lines,
                 truncated = diff.lines.size > MAX_INLINE_DIFF_PREVIEW_LINES || diff.truncated,
             )

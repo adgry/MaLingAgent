@@ -53,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +67,7 @@ import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.ProjectSpace
 import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
+import kotlinx.coroutines.launch
 import java.util.UUID
 
 private val PROJECT_REASONING_OPTIONS: List<Pair<String?, String>> = listOf(
@@ -107,10 +109,21 @@ fun ProjectHubSheet(
     startInCreateMode: Boolean = false,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
     val isAmoled = MaterialTheme.colorScheme.background == Color.Black
     val sheetBg = if (isAmoled) Color(0xFF0E0E0D) else MaterialTheme.colorScheme.surface
     val editorialFont = LocalEditorialFontFamily.current
     val codeFont = LocalCodeFontFamily.current
+
+    fun dismissSheet() {
+        scope.launch {
+            try {
+                sheetState.hide()
+            } finally {
+                onDismiss()
+            }
+        }
+    }
 
     var selectedProjectId by remember(initialProject?.id) { mutableStateOf(initialProject?.id) }
     var editingMode by remember(initialProject?.id, startInCreateMode) { mutableStateOf(startInCreateMode) }
@@ -249,6 +262,14 @@ fun ProjectHubSheet(
                         p.id != editingExistingId && p.name.trim().equals(trimmedName, ignoreCase = true)
                     }
                     val canSave = trimmedName.isNotEmpty() && !duplicateName
+                    fun cancelEditing() {
+                        confirmDeleteProject = null
+                        if (startInCreateMode && !isEdit && selectedProjectId == null) {
+                            dismissSheet()
+                        } else {
+                            editingMode = false
+                        }
+                    }
 
                     // 表单顶栏
                     Row(
@@ -256,10 +277,7 @@ fun ProjectHubSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(
-                            onClick = {
-                                confirmDeleteProject = null
-                                editingMode = false
-                            },
+                            onClick = { cancelEditing() },
                             modifier = Modifier.size(34.dp),
                         ) {
                             Icon(
@@ -536,10 +554,7 @@ fun ProjectHubSheet(
                         }
                         Spacer(Modifier.weight(1f))
                         TextButton(
-                            onClick = {
-                                confirmDeleteProject = null
-                                editingMode = false
-                            },
+                            onClick = { cancelEditing() },
                         ) {
                             Text("取消")
                         }

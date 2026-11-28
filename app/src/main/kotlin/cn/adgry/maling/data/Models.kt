@@ -91,6 +91,7 @@ data class ConversationBranch(
     val imagePaths: List<String> = emptyList(),
     val timestamp: Long = 0L,
     val tailMessages: List<Message> = emptyList(),
+    val contextBoundaryMsgId: String? = null,
 )
 
 @Serializable
@@ -222,6 +223,8 @@ data class AppSettings(
     val monthlyBudgetUsd: Double = 0.0,
     // 一次性迁移：升级到 Claude Mobile 视觉体系（Claude 暖纸配色 + Google Sans Flex 界面 + Anthropic Serif 回复）
     val claudeUiMigrated: Boolean = false,
+    // 一次性迁移（W23）：将 fs_edit 自动并入已启用 fs_write 的升级用户工具集
+    val fsEditMigrated: Boolean = false,
     // W21 Claude Projects（项目空间列表；旧版 JSON 缺省安全回退空列表）
     val projects: List<ProjectSpace> = emptyList(),
     // W22 智能自动命名对话（首轮回复后自动提炼精炼标题，不覆盖手动重命名）

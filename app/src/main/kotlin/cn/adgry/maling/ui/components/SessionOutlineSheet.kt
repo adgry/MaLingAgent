@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -17,7 +18,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -41,6 +42,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -60,7 +62,10 @@ import cn.adgry.maling.preview.ChatArtifact
 import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.util.ModelPricing
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -405,39 +410,57 @@ fun SessionOutlineSheet(
     val isAmoled = MaterialTheme.colorScheme.background == Color.Black
     val sheetContainerColor = if (isAmoled) Color(0xFF121210) else MaterialTheme.colorScheme.surfaceContainerLow
 
-    val summary = remember(session?.id, session?.messages, session?.contextBoundaryMsgId, session?.modelId, bookmarkedMsgIds) {
-        buildSessionOutline(session, bookmarkedMsgIds)
+    val summaryState by produceState<SessionOutlineSummary?>(
+        initialValue = null,
+        session?.id,
+        session?.messages,
+        session?.contextBoundaryMsgId,
+        session?.modelId,
+        bookmarkedMsgIds,
+    ) {
+        value = try {
+            withContext(Dispatchers.Default) {
+                buildSessionOutline(session, bookmarkedMsgIds)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        }
     }
+    val summary = summaryState
     var selectedTab by remember(session?.id) { mutableStateOf(OutlineTab.TURNS) }
     var query by remember(session?.id) { mutableStateOf("") }
     val q = query.trim()
 
-    val filteredTurns = remember(summary.turns, q) {
-        if (q.isEmpty()) summary.turns
-        else summary.turns.filter { it.preview.contains(q, ignoreCase = true) || "#${it.turnNumber}".contains(q) }
+    val filteredTurns = remember(summary?.turns, q) {
+        val list = summary?.turns.orEmpty()
+        if (q.isEmpty()) list
+        else list.filter { it.preview.contains(q, ignoreCase = true) || "#${it.turnNumber}".contains(q) }
     }
-    val filteredArtifacts = remember(summary.artifactsAndCode, q) {
-        if (q.isEmpty()) summary.artifactsAndCode
-        else summary.artifactsAndCode.filter {
+    val filteredArtifacts = remember(summary?.artifactsAndCode, q) {
+        val list = summary?.artifactsAndCode.orEmpty()
+        if (q.isEmpty()) list
+        else list.filter {
             it.title.contains(q, ignoreCase = true) || it.language.contains(q, ignoreCase = true) || it.kindLabel.contains(q, ignoreCase = true)
         }
     }
-    val filteredTools = remember(summary.toolChanges, q) {
-        if (q.isEmpty()) summary.toolChanges
-        else summary.toolChanges.filter {
+    val filteredTools = remember(summary?.toolChanges, q) {
+        val list = summary?.toolChanges.orEmpty()
+        if (q.isEmpty()) list
+        else list.filter {
             it.verb.contains(q, ignoreCase = true) || it.target.contains(q, ignoreCase = true) || it.toolName.contains(q, ignoreCase = true)
         }
     }
-    val filteredBookmarks = remember(summary.bookmarks, q) {
-        if (q.isEmpty()) summary.bookmarks
-        else summary.bookmarks.filter {
+    val filteredBookmarks = remember(summary?.bookmarks, q) {
+        val list = summary?.bookmarks.orEmpty()
+        if (q.isEmpty()) list
+        else list.filter {
             it.preview.contains(q, ignoreCase = true) || it.model.contains(q, ignoreCase = true)
         }
     }
 
-    val totalTokens = summary.totalInputTokens + summary.totalOutputTokens
-    val cachePct = if (summary.totalInputTokens > 0L) {
-        (summary.totalCachedTokens * 100L / summary.totalInputTokens).coerceIn(0L, 100L)
+    val totalTokens = (summary?.totalInputTokens ?: 0L) + (summary?.totalOutputTokens ?: 0L)
+    val cachePct = if ((summary?.totalInputTokens ?: 0L) > 0L) {
+        ((summary?.totalCachedTokens ?: 0L) * 100L / summary!!.totalInputTokens).coerceIn(0L, 100L)
     } else {
         0L
     }
@@ -474,17 +497,41 @@ fun SessionOutlineSheet(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(50),
+                if (summary != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(50),
+                    ) {
+                        Text(
+                            text = "${summary.turns.size} 轮对话",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = codeFont),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+
+            if (summary == null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 28.dp, horizontal = 8.dp),
                 ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                     Text(
-                        text = "${summary.turns.size} 轮对话",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = codeFont),
+                        text = "正在整理会话大纲…",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
+                return@Column
             }
 
             Spacer(Modifier.height(10.dp))
@@ -580,9 +627,10 @@ fun SessionOutlineSheet(
                                         Box(
                                             contentAlignment = Alignment.Center,
                                             modifier = Modifier
-                                                .size(26.dp)
-                                                .clip(CircleShape)
-                                                .background(MaterialTheme.colorScheme.primaryContainer),
+                                                .defaultMinSize(minWidth = 26.dp, minHeight = 26.dp)
+                                                .clip(RoundedCornerShape(50))
+                                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                                .padding(horizontal = 6.dp),
                                         ) {
                                             Text(
                                                 text = "#${turn.turnNumber}",

@@ -269,10 +269,9 @@ object BuiltinTools {
         return false
     }
 
-    private fun writeUtf8Atomically(target: File, text: String) {
+    private fun writeUtf8Atomically(target: File, payload: ByteArray) {
         val parent = target.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
-        val payload = text.toByteArray(Charsets.UTF_8)
         val tmp = File(parent ?: File("."), ".${target.name}.${System.nanoTime()}.tmp")
         try {
             tmp.outputStream().use { fos ->
@@ -286,6 +285,19 @@ object BuiltinTools {
         } finally {
             if (tmp.exists()) runCatching { tmp.delete() }
         }
+    }
+
+    private fun countOccurrences(haystack: String, needle: String): Int {
+        if (needle.isEmpty()) return 0
+        var count = 0
+        var searchFrom = 0
+        while (true) {
+            val idx = haystack.indexOf(needle, searchFrom)
+            if (idx < 0) break
+            count++
+            searchFrom = idx + needle.length
+        }
+        return count
     }
 
     internal fun editFileCore(
@@ -318,13 +330,17 @@ object BuiltinTools {
         }
 
         val original = String(rawBytes, Charsets.UTF_8)
-        var count = 0
-        var searchFrom = 0
-        while (true) {
-            val idx = original.indexOf(oldText, searchFrom)
-            if (idx < 0) break
-            count++
-            searchFrom = idx + oldText.length
+        var effectiveOld = oldText
+        var effectiveNew = newText
+        var count = countOccurrences(original, effectiveOld)
+        if (count == 0 && original.contains("\r\n") && !oldText.contains("\r\n") && oldText.contains('\n')) {
+            val crlfOld = oldText.replace("\n", "\r\n")
+            val crlfCount = countOccurrences(original, crlfOld)
+            if (crlfCount > 0) {
+                effectiveOld = crlfOld
+                effectiveNew = newText.replace("\r\n", "\n").replace("\n", "\r\n")
+                count = crlfCount
+            }
         }
         if (count == 0) {
             return "ERROR: 未找到匹配的 old_text，请先使用 fs_read 核对文件内容"
@@ -334,11 +350,25 @@ object BuiltinTools {
         }
 
         val replaced = if (replaceAll) count else 1
-        val updated = if (replaceAll) original.replace(oldText, newText) else original.replaceFirst(oldText, newText)
-        val (added, removed) = computeEditLineDelta(oldText, newText, replaced)
+        val projectedChars = original.length.toLong() +
+            (effectiveNew.length.toLong() - effectiveOld.length.toLong()) * replaced.toLong()
+        if (projectedChars > MAX_EDIT_FILE_BYTES) {
+            return "ERROR: 替换后文件大小预计超过 2MB 上限（约 ${projectedChars / 1024} KB），已拒绝以防内存溢出"
+        }
+
+        val updated = if (replaceAll) {
+            original.replace(effectiveOld, effectiveNew)
+        } else {
+            original.replaceFirst(effectiveOld, effectiveNew)
+        }
+        val updatedBytes = updated.toByteArray(Charsets.UTF_8)
+        if (updatedBytes.size.toLong() > MAX_EDIT_FILE_BYTES) {
+            return "ERROR: 替换后文件超过 2MB 上限（${updatedBytes.size / 1024} KB），已拒绝写入"
+        }
+        val (added, removed) = computeEditLineDelta(effectiveOld, effectiveNew, replaced)
 
         return runCatching {
-            writeUtf8Atomically(resolvedFile, updated)
+            writeUtf8Atomically(resolvedFile, updatedBytes)
             if (isPathInside(resolvedFile, wsRoot)) {
                 onWorkspaceFileWritten?.invoke(resolvedFile)
                 val rel = runCatching {

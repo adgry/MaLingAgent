@@ -17,6 +17,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -71,6 +73,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -85,6 +88,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -833,43 +838,63 @@ private fun ToolStepTimelineRow(
                             val delBg = if (isDark) Color(0xFF521818) else Color(0xFFFFEBE9)
                             val delFg = if (isDark) Color(0xFFFF7B72) else Color(0xFF82071E)
                             if (inlineDiff.previewLines.isNotEmpty()) {
+                                val density = LocalDensity.current
+                                var diffViewportWidthPx by remember(step.call.id) { mutableIntStateOf(0) }
+                                val diffViewportMinWidth = with(density) { diffViewportWidthPx.toDp() }
                                 Surface(
                                     color = MaterialTheme.colorScheme.surface,
                                     border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                                     shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onSizeChanged { diffViewportWidthPx = it.width },
                                 ) {
-                                    SelectionContainer {
-                                        Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                                            inlineDiff.previewLines.forEach { diffLine ->
-                                                val (bg, fg) = when {
-                                                    diffLine.startsWith("+") -> addBg to addFg
-                                                    diffLine.startsWith("-") -> delBg to delFg
-                                                    else -> Color.Transparent to MaterialTheme.colorScheme.onSurfaceVariant
+                                    // 用 onSizeChanged + horizontalScroll + IntrinsicSize.Max 代替 BoxWithConstraints，
+                                    // 既支持长代码行水平滚动与全宽绿/红高亮，又完全兼容外层时间线 Row(IntrinsicSize.Min)
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                    ) {
+                                        SelectionContainer {
+                                            Column(
+                                                modifier = Modifier
+                                                    .width(IntrinsicSize.Max)
+                                                    .defaultMinSize(minWidth = diffViewportMinWidth)
+                                                    .padding(vertical = 4.dp),
+                                            ) {
+                                                inlineDiff.previewLines.forEach { diffLine ->
+                                                    val (bg, fg) = when {
+                                                        diffLine.startsWith("+") -> addBg to addFg
+                                                        diffLine.startsWith("-") -> delBg to delFg
+                                                        else -> Color.Transparent to MaterialTheme.colorScheme.onSurfaceVariant
+                                                    }
+                                                    Text(
+                                                        text = diffLine.ifEmpty { " " },
+                                                        style = MaterialTheme.typography.bodySmall.copy(
+                                                            fontFamily = codeFont,
+                                                            fontSize = 11.sp,
+                                                            lineHeight = 16.sp,
+                                                        ),
+                                                        color = fg,
+                                                        softWrap = false,
+                                                        maxLines = 1,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .background(bg)
+                                                            .padding(horizontal = 8.dp, vertical = 1.dp),
+                                                    )
                                                 }
-                                                Text(
-                                                    text = diffLine.ifEmpty { " " },
-                                                    style = MaterialTheme.typography.bodySmall.copy(
-                                                        fontFamily = codeFont,
-                                                        fontSize = 11.sp,
-                                                        lineHeight = 16.sp,
-                                                    ),
-                                                    color = fg,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .background(bg)
-                                                        .padding(horizontal = 8.dp, vertical = 1.dp),
-                                                )
-                                            }
-                                            if (inlineDiff.truncated) {
-                                                Text(
-                                                    text = "… 仅展示前 ${inlineDiff.previewLines.size} 行变更",
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                                )
+                                                if (inlineDiff.truncated) {
+                                                    Text(
+                                                        text = "… 仅展示前 ${inlineDiff.previewLines.size} 行变更",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        softWrap = false,
+                                                        maxLines = 1,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                    )
+                                                }
                                             }
                                         }
                                     }

@@ -2347,18 +2347,24 @@ fun ChatScreen(vm: AppViewModel) {
                                                                         val activeSid = session?.id.orEmpty()
                                                                         val found = withContext(Dispatchers.IO) {
                                                                             val allCps = vm.checkpointRepo.list()
-                                                                            val matched = allCps.firstOrNull { cp ->
-                                                                                cp.sessionId == activeSid &&
-                                                                                    (cp.relPath.equals(norm, ignoreCase = true) ||
-                                                                                        cp.relPath.endsWith("/$norm", ignoreCase = true))
-                                                                            } ?: allCps.firstOrNull { cp ->
-                                                                                cp.relPath.equals(norm, ignoreCase = true) ||
+                                                                            val matched =
+                                                                                allCps.firstOrNull { cp ->
+                                                                                    cp.sessionId == activeSid && cp.relPath.equals(norm, ignoreCase = true)
+                                                                                } ?: allCps.firstOrNull { cp ->
+                                                                                    cp.relPath.equals(norm, ignoreCase = true)
+                                                                                } ?: allCps.firstOrNull { cp ->
+                                                                                    cp.sessionId == activeSid && cp.relPath.endsWith("/$norm", ignoreCase = true)
+                                                                                } ?: allCps.firstOrNull { cp ->
                                                                                     cp.relPath.endsWith("/$norm", ignoreCase = true)
-                                                                            }
+                                                                                }
                                                                             matched?.let { cp ->
                                                                                 val before = vm.checkpointRepo.readBeforeContent(cp.id).orEmpty()
                                                                                 val curFile = vm.workspaceRepo.resolve(cp.relPath)
-                                                                                val after = if (curFile.isFile) runCatching { curFile.readText() }.getOrDefault("") else ""
+                                                                                val after = if (curFile.isFile && curFile.length() <= 2_000_000L) {
+                                                                                    runCatching { curFile.readText() }.getOrDefault("")
+                                                                                } else {
+                                                                                    ""
+                                                                                }
                                                                                 Triple(cp, before, after)
                                                                             }
                                                                         }
@@ -3414,7 +3420,7 @@ fun ChatScreen(vm: AppViewModel) {
             onOpenArtifact = { art ->
                 showOutline = false
                 Haptics.tick(view)
-                adHocArtifactList = null
+                adHocArtifactList = if (sessionArtifacts.none { it.id == art.id }) listOf(art) else null
                 selectedArtifactId = art.id
                 showArtifactStudio = true
             },

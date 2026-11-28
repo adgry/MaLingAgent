@@ -3,6 +3,7 @@ package cn.adgry.maling.agent
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.SessionRepo
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 class BranchAndTitleTest {
 
@@ -41,7 +43,7 @@ class BranchAndTitleTest {
         // Simulate assistant reply on branch 2
         val branch2Live = edit1.messages + Message(id = "a1_b2", role = "assistant", content = "忽如一夜春风来", timestamp = 310L)
 
-        // Switch back to branch 1 (delta = -1)
+        // Switch back to branch 1 (delta = -1) — restores branch 1's saved contextBoundaryMsgId ("a1")!
         val backTo1 = ConversationBranchHelper.switchBranch(
             messages = branch2Live,
             targetMsgId = "u1",
@@ -54,6 +56,7 @@ class BranchAndTitleTest {
         assertEquals("写一首关于秋天的诗", backTo1.messages[0].content)
         assertEquals("a1", backTo1.messages[1].id)
         assertEquals("a2", backTo1.messages[3].id)
+        assertEquals("Branch 1's contextBoundaryMsgId must be restored", "a1", backTo1.contextBoundaryMsgId)
         // Active branch entry stores empty tailMessages to avoid duplicate JSON serialization
         assertTrue(backTo1.messages[0].branches[0].tailMessages.isEmpty())
         assertEquals(1, backTo1.messages[0].branches[1].tailMessages.size)
@@ -161,9 +164,61 @@ class BranchAndTitleTest {
         )
         assertEquals("debug OkHttp SSE", tEn)
 
-        // LLM title sanitizer strips quotes, label prefix, punctuation
+        // LLM title sanitizer strips quotes, label prefix, punctuation while keeping snake_case underscores
         val cleaned = SmartTitleGenerator.cleanGeneratedTitle("标题：「Kotlin 协程取消实战」。\n第二行解释")
         assertNotNull(cleaned)
         assertEquals("Kotlin 协程取消实战", cleaned)
+        assertEquals(
+            "更新 w19_check.json",
+            SmartTitleGenerator.cleanGeneratedTitle("「**更新** `w19_check.json`」。"),
+        )
+    }
+
+    @Test
+    fun pruneOldestInactiveBranchPreservesActiveBranchAndSessionRepoKeepsPayloadUnderCap() {
+        val bigText = "X".repeat(1200)
+        var msgs = listOf(
+            Message(id = "u1", role = "user", content = "b1", timestamp = 10L),
+            Message(id = "a1", role = "assistant", content = bigText, timestamp = 11L),
+        )
+        val edit2 = ConversationBranchHelper.createBranchOnEdit(msgs, "u1", "b2", nowMs = 20L)!!
+        msgs = edit2.messages + Message(id = "a2", role = "assistant", content = bigText, timestamp = 21L)
+        val edit3 = ConversationBranchHelper.createBranchOnEdit(msgs, "u1", "b3_active", nowMs = 30L)!!
+        msgs = edit3.messages + Message(id = "a3", role = "assistant", content = "active_reply", timestamp = 31L)
+
+        // Direct prune removes oldest inactive branch (b1) while preserving b2 & active b3
+        val (pruned1, didPrune1) = ConversationBranchHelper.pruneOldestInactiveBranch(msgs)
+        assertTrue(didPrune1)
+        assertEquals(2, pruned1[0].branches.size)
+        assertEquals(1, pruned1[0].activeBranchIndex)
+        assertEquals("b2", pruned1[0].branches[0].userContent)
+        assertEquals("b3_active", pruned1[0].content)
+
+        // Pruning again removes b2 and collapses branches to empty while active branch stays intact
+        val (pruned2, didPrune2) = ConversationBranchHelper.pruneOldestInactiveBranch(pruned1)
+        assertTrue(didPrune2)
+        assertTrue(pruned2[0].branches.isEmpty())
+        assertEquals(0, pruned2[0].activeBranchIndex)
+        assertEquals("b3_active", pruned2[0].content)
+        assertEquals("active_reply", pruned2[1].content)
+
+        // No inactive branches left -> returns false
+        val (_, didPrune3) = ConversationBranchHelper.pruneOldestInactiveBranch(pruned2)
+        assertFalse(didPrune3)
+
+        // End-to-end SessionRepo.save prunes inactive branches before breaching maxSessionBytes
+        val tmpDir = Files.createTempDirectory("maling_branch_prune_test").toFile()
+        try {
+            val repo = SessionRepo(tmpDir, maxSessionBytes = 2_400L)
+            val session = ChatSession(id = "sess_prune_01", title = "分支裁剪测试", messages = msgs)
+            repo.save(session)
+            val reloaded = repo.get("sess_prune_01")
+            assertNotNull("Pruned session must remain readable under maxSessionBytes", reloaded)
+            assertEquals("b3_active", reloaded!!.messages[0].content)
+            assertEquals("active_reply", reloaded.messages[1].content)
+            assertTrue("Inactive branches should be pruned to stay under cap", reloaded.messages[0].branches.size < 3)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }
