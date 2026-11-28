@@ -46,7 +46,7 @@ class OfficePreviewConvertersTest {
     fun classifyRoutesAllFileTypesCorrectlyIncludingHtmlNotCode() {
         assertEquals(FilePreviewType.HTML, FilePreviewClassifier.classify(File("demo.html")))
         assertEquals(FilePreviewType.HTML, FilePreviewClassifier.classify(File("INDEX.HTM")))
-        assertEquals(FilePreviewType.HTML, FilePreviewClassifier.classify(File("chart.svg")))
+        assertEquals(FilePreviewType.SVG, FilePreviewClassifier.classify(File("chart.svg")))
         assertFalse(FilePreviewClassifier.classify(File("demo.html")) == FilePreviewType.CODE)
         assertFalse(FilePreviewClassifier.classify(File("chart.svg")) == FilePreviewType.CODE)
 
@@ -132,16 +132,17 @@ class OfficePreviewConvertersTest {
         assertEquals("application/json", FilePreviewClassifier.mimeTypeFor(File("a.json")))
 
         assertTrue(FilePreviewClassifier.supportsSourceToggle(FilePreviewType.HTML))
+        assertTrue(FilePreviewClassifier.supportsSourceToggle(FilePreviewType.SVG))
         assertTrue(FilePreviewClassifier.supportsSourceToggle(FilePreviewType.MARKDOWN))
         assertTrue(FilePreviewClassifier.supportsSourceToggle(FilePreviewType.CSV))
         for (type in FilePreviewType.entries) {
-            if (type !in setOf(FilePreviewType.HTML, FilePreviewType.MARKDOWN, FilePreviewType.CSV)) {
+            if (type !in setOf(FilePreviewType.HTML, FilePreviewType.SVG, FilePreviewType.MARKDOWN, FilePreviewType.CSV)) {
                 assertFalse("Unexpected source toggle for $type", FilePreviewClassifier.supportsSourceToggle(type))
             }
         }
 
         assertEquals("HTML", FilePreviewClassifier.badgeLabel(FilePreviewType.HTML, "html"))
-        assertEquals("SVG", FilePreviewClassifier.badgeLabel(FilePreviewType.HTML, "svg"))
+        assertEquals("SVG", FilePreviewClassifier.badgeLabel(FilePreviewType.SVG, "svg"))
         assertEquals("DOCX", FilePreviewClassifier.badgeLabel(FilePreviewType.DOCX, "docx"))
         assertEquals("XLSX", FilePreviewClassifier.badgeLabel(FilePreviewType.XLSX, "xlsx"))
         assertEquals("PPTX", FilePreviewClassifier.badgeLabel(FilePreviewType.PPTX, "pptx"))

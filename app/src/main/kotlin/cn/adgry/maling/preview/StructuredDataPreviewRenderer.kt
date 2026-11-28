@@ -57,6 +57,7 @@ object StructuredDataPreviewRenderer {
         file: File,
         darkTheme: Boolean,
         maxBytes: Int = DEFAULT_MAX_JSON_BYTES,
+        amoled: Boolean = false,
     ): Result<ConvertedHtml> = runCatching {
         require(file.isFile) { "JSON 文件不存在：${file.name}" }
         val limit = maxBytes.coerceAtLeast(1024)
@@ -65,7 +66,7 @@ object StructuredDataPreviewRenderer {
             throw IllegalArgumentException("JSON 文件超过 ${limit / 1024} KB 交互树上限，请使用源码视图查看")
         }
         val text = decodeUtf8OrGb18030(read.bytes, read.length, truncatedAtEnd = false)
-        renderJsonHtml(text, darkTheme = darkTheme, maxBytes = limit, title = file.name).getOrThrow()
+        renderJsonHtml(text, darkTheme = darkTheme, maxBytes = limit, title = file.name, amoled = amoled).getOrThrow()
     }
 
     /**
@@ -76,6 +77,7 @@ object StructuredDataPreviewRenderer {
         darkTheme: Boolean,
         maxBytes: Int = DEFAULT_MAX_JSON_BYTES,
         title: String = "JSON 预览",
+        amoled: Boolean = false,
     ): Result<ConvertedHtml> = runCatching {
         val trimmed = rawJson.trimStart('\uFEFF').trim()
         require(trimmed.isNotEmpty()) { "JSON 内容为空" }
@@ -94,7 +96,7 @@ object StructuredDataPreviewRenderer {
 
         val nonce = generateCspNonce()
         val dataB64 = Base64.getEncoder().encodeToString(utf8Bytes)
-        val html = applyThemeTokens(JSON_HTML_TEMPLATE, darkTheme)
+        val html = applyThemeTokens(JSON_HTML_TEMPLATE, darkTheme, amoled)
             .replace("__CSP_NONCE__", nonce)
             .replace("__TITLE__", escapeHtml(title))
             .replace("__SUMMARY__", escapeHtml(summary))
@@ -112,6 +114,7 @@ object StructuredDataPreviewRenderer {
         darkTheme: Boolean = false,
         maxRows: Int = MAX_CSV_ROWS,
         maxCols: Int = MAX_CSV_COLS,
+        amoled: Boolean = false,
     ): Result<ConvertedHtml> = runCatching {
         require(file.isFile) { "表格文件不存在：${file.name}" }
         val effectiveDelimiter = if (delimiter == ',' && file.extension.equals("tsv", ignoreCase = true)) {
@@ -146,7 +149,7 @@ object StructuredDataPreviewRenderer {
 
         val summary = "${dataRows.size} 行数据 · $colCount 列" + if (truncated) "（已截断）" else ""
         val nonce = generateCspNonce()
-        val html = applyThemeTokens(CSV_HTML_TEMPLATE, darkTheme)
+        val html = applyThemeTokens(CSV_HTML_TEMPLATE, darkTheme, amoled)
             .replace("__CSP_NONCE__", nonce)
             .replace("__TITLE__", escapeHtml(file.name))
             .replace("__SUMMARY__", escapeHtml(summary))
@@ -435,20 +438,23 @@ object StructuredDataPreviewRenderer {
         return CsvParsed(rows = rows, colCount = maxSeenCols, truncated = truncated)
     }
 
-    private fun applyThemeTokens(template: String, darkTheme: Boolean): String = template
-        .replace("__BG__", if (darkTheme) "#0B0E14" else "#F8FAFC")
-        .replace("__SURFACE__", if (darkTheme) "#141923" else "#FFFFFF")
-        .replace("__SURFACE_ALT__", if (darkTheme) "#1C2331" else "#F1F5F9")
-        .replace("__BORDER__", if (darkTheme) "#2D3648" else "#CBD5E1")
-        .replace("__TEXT__", if (darkTheme) "#E6EDF3" else "#0F172A")
-        .replace("__MUTED__", if (darkTheme) "#94A3B8" else "#475569")
-        .replace("__ACCENT__", if (darkTheme) "#60A5FA" else "#2563EB")
-        .replace("__KEY__", if (darkTheme) "#93C5FD" else "#1D4ED8")
-        .replace("__STR__", if (darkTheme) "#86EFAC" else "#15803D")
-        .replace("__NUM__", if (darkTheme) "#FDBA74" else "#C2410C")
-        .replace("__BOOL__", if (darkTheme) "#C4B5FD" else "#7C3AED")
-        .replace("__NULL__", if (darkTheme) "#F87171" else "#B91C1C")
-        .replace("__HIT_BG__", if (darkTheme) "#422006" else "#FEF08A")
+    private fun applyThemeTokens(template: String, darkTheme: Boolean, amoled: Boolean = false): String {
+        val useAmoled = darkTheme && amoled
+        return template
+            .replace("__BG__", when { useAmoled -> "#000000"; darkTheme -> "#262624"; else -> "#FAF9F5" })
+            .replace("__SURFACE__", when { useAmoled -> "#121210"; darkTheme -> "#2F2E2B"; else -> "#FFFFFF" })
+            .replace("__SURFACE_ALT__", when { useAmoled -> "#1A1A18"; darkTheme -> "#353430"; else -> "#F2EFE7" })
+            .replace("__BORDER__", when { useAmoled -> "#292826"; darkTheme -> "#3E3D3A"; else -> "#E5E1D6" })
+            .replace("__TEXT__", if (darkTheme) "#ECEBE6" else "#141413")
+            .replace("__MUTED__", if (useAmoled) "#96948E" else if (darkTheme) "#9E9C96" else "#6E6A63")
+            .replace("__ACCENT__", if (darkTheme) "#D97757" else "#B85635")
+            .replace("__KEY__", if (darkTheme) "#E2A68C" else "#9A4224")
+            .replace("__STR__", if (darkTheme) "#86D993" else "#236B39")
+            .replace("__NUM__", if (darkTheme) "#F3B678" else "#B45309")
+            .replace("__BOOL__", if (darkTheme) "#C8B3F6" else "#6D28D9")
+            .replace("__NULL__", if (darkTheme) "#F08C8C" else "#B42318")
+            .replace("__HIT_BG__", if (darkTheme) "#422006" else "#FEF08A")
+    }
 
     private val JSON_HTML_TEMPLATE = """
 <!doctype html>

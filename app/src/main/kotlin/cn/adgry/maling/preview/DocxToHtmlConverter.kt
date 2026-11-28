@@ -11,6 +11,7 @@ import java.util.zip.ZipFile
 object DocxToHtmlConverter {
 
     private const val MAX_BODY_BLOCKS = 10_000
+    private const val MAX_TEXTBOX_DEPTH = 4
 
     private val HIGHLIGHT_COLORS = mapOf(
         "yellow" to "#FEF08A",
@@ -69,13 +70,14 @@ object DocxToHtmlConverter {
         var paragraphCount: Int = 0
         var tableCount: Int = 0
         var blockCount: Int = 0
+        var textBoxDepth: Int = 0
         var contentTruncated: Boolean = false
     }
 
     /**
      * 将 `.docx` 文件转换为自包含静态 HTML。
      */
-    fun convert(file: File, darkTheme: Boolean = false): Result<ConvertedHtml> = runCatching {
+    fun convert(file: File, darkTheme: Boolean = false, amoled: Boolean = false): Result<ConvertedHtml> = runCatching {
         if (!file.exists() || !file.isFile) {
             throw IllegalArgumentException("无法打开 Word 文档：文件不存在")
         }
@@ -128,6 +130,7 @@ object DocxToHtmlConverter {
                 darkTheme = darkTheme,
                 extraCss = docxCss(),
                 bodyHtml = bodyHtml.toString(),
+                amoled = amoled,
             )
 
             val summary = "${ctx.paragraphCount} 段 · ${ctx.tableCount} 个表格 · ${imageBudget.loadedCount} 张图片"
@@ -382,6 +385,42 @@ object DocxToHtmlConverter {
                     .append("\" alt=\"").append(OfficeXmlUtils.escapeHtml(alt)).append("\"/>")
             }
         }
+
+        // 递归渲染 DrawingML / VML 文本框内容（兼容简历、封面与 WPS 批注框），走 effectiveChildElements 避免 mc:Choice+Fallback 重复渲染
+        if (ctx.textBoxDepth < MAX_TEXTBOX_DEPTH && ctx.blockCount < MAX_BODY_BLOCKS && !ctx.contentTruncated) {
+            val textBoxes = collectEffectiveTextBoxes(node)
+            for (txbx in textBoxes) {
+                if (ctx.blockCount >= MAX_BODY_BLOCKS || ctx.contentTruncated) {
+                    ctx.contentTruncated = true
+                    break
+                }
+                ctx.textBoxDepth++
+                try {
+                    val tbHtml = StringBuilder()
+                    renderBlockContainer(txbx, ctx, tbHtml)
+                    if (tbHtml.isNotBlank()) {
+                        out.append("<div class=\"doc-textbox\">").append(tbHtml).append("</div>")
+                    }
+                } finally {
+                    ctx.textBoxDepth--
+                }
+            }
+        }
+    }
+
+    private fun collectEffectiveTextBoxes(root: Element): List<Element> {
+        val out = mutableListOf<Element>()
+        fun walk(el: Element) {
+            for (child in OfficeXmlUtils.effectiveChildElements(el)) {
+                if (OfficeXmlUtils.localNameOf(child) == "txbxContent") {
+                    out.add(child)
+                } else {
+                    walk(child)
+                }
+            }
+        }
+        walk(root)
+        return out
     }
 
     private fun renderTable(tbl: Element, ctx: DocxContext, out: StringBuilder) {
@@ -515,7 +554,12 @@ object DocxToHtmlConverter {
                 ?.let { OfficeXmlUtils.attr(it, "val", "w")?.toIntOrNull() }
                 ?.takeIf { it in 0..5 }
 
-            val headingLevel = parseHeadingLevel(nameVal) ?: parseHeadingLevel(styleId) ?: outlineLvl?.plus(1)
+            val isTitle = nameVal.equals("Title", ignoreCase = true) || styleId.equals("Title", ignoreCase = true)
+            val headingLevel = if (isTitle) {
+                1
+            } else {
+                parseHeadingLevel(nameVal) ?: parseHeadingLevel(styleId) ?: outlineLvl?.plus(1)
+            }
             val isSubtitle = nameVal.equals("Subtitle", ignoreCase = true) || styleId.equals("Subtitle", ignoreCase = true)
             if (headingLevel != null || isSubtitle) {
                 map[styleId] = StyleInfo(headingLevel = headingLevel, isSubtitle = isSubtitle)
@@ -619,6 +663,14 @@ object DocxToHtmlConverter {
 .docx-root ul, .docx-root ol { margin: 0.45em 0; padding-left: 1.5em; }
 .docx-root li { margin: 0.22em 0; }
 .docx-root .doc-img { display: block; margin: 10px auto; max-width: 100%; }
+.docx-root .doc-textbox {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 10px 0;
+}
 .docx-root hr.page-break { border: 0; border-top: 1px dashed var(--border); margin: 18px 0; }
 .docx-root td p, .docx-root th p { margin: 0.15em 0; }
 """.trimIndent()

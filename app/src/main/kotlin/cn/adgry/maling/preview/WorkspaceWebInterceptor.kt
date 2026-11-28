@@ -55,9 +55,14 @@ object WorkspaceWebInterceptor {
      * 判定 HTML 预览 WebView 请求的拦截策略：
      * - `https://workspace.maling.local/...`：严格解码校验后映射到 `workspaceRoot` 内真实文件；
      * - `http://workspace.maling.local/...`、危险 scheme、路径穿越、编码绕过与符号链接逃逸：返回 [InterceptDecision.Forbidden]；
-     * - 其他合法外部 `http(s)://`、`about:`、`data:`、安全 `blob:`：返回 [InterceptDecision.PassThrough]。
+     * - 外部 `http(s)://` 请求默认阻断（[allowExternalNetwork] = `false`，防本地工作区文件被外带泄漏），仅在用户显式开启联网模式时放行；
+     * - `about:`、`data:`、安全 `blob:`（离线模式仅放行 `workspace.maling.local` / `null/` origin）：返回 [InterceptDecision.PassThrough]。
      */
-    fun decideForHtmlPreview(requestUrl: String, workspaceRoot: File): InterceptDecision {
+    fun decideForHtmlPreview(
+        requestUrl: String,
+        workspaceRoot: File,
+        allowExternalNetwork: Boolean = false,
+    ): InterceptDecision {
         if (requestUrl.contains('\u0000')) return InterceptDecision.Forbidden
         val trimmed = requestUrl.trim()
         if (trimmed.isEmpty()) return InterceptDecision.Forbidden
@@ -69,8 +74,8 @@ object WorkspaceWebInterceptor {
         return when (scheme) {
             "about" -> if (hasControlChars(rest)) InterceptDecision.Forbidden else InterceptDecision.PassThrough
             "data" -> InterceptDecision.PassThrough
-            "blob" -> if (hasControlChars(rest)) InterceptDecision.Forbidden else decideBlobScheme(rest)
-            "http", "https" -> if (hasControlChars(rest)) InterceptDecision.Forbidden else decideHttpOrHttps(scheme, rest, workspaceRoot)
+            "blob" -> if (hasControlChars(rest)) InterceptDecision.Forbidden else decideBlobScheme(rest, allowExternalNetwork)
+            "http", "https" -> if (hasControlChars(rest)) InterceptDecision.Forbidden else decideHttpOrHttps(scheme, rest, workspaceRoot, allowExternalNetwork)
             else -> InterceptDecision.Forbidden
         }
     }
@@ -93,20 +98,25 @@ object WorkspaceWebInterceptor {
         }
     }
 
-    private fun decideBlobScheme(rest: String): InterceptDecision {
+    private fun decideBlobScheme(rest: String, allowExternalNetwork: Boolean): InterceptDecision {
         val inner = rest.trimStart()
-        return if (
-            inner.startsWith("https://", ignoreCase = true) ||
-            inner.startsWith("http://", ignoreCase = true) ||
-            inner.startsWith("null/", ignoreCase = true)
-        ) {
-            InterceptDecision.PassThrough
-        } else {
-            InterceptDecision.Forbidden
+        return when {
+            inner.startsWith("$VIRTUAL_ORIGIN/", ignoreCase = true) ||
+                inner.startsWith("null/", ignoreCase = true) -> InterceptDecision.PassThrough
+            allowExternalNetwork && (
+                inner.startsWith("https://", ignoreCase = true) ||
+                    inner.startsWith("http://", ignoreCase = true)
+                ) -> InterceptDecision.PassThrough
+            else -> InterceptDecision.Forbidden
         }
     }
 
-    private fun decideHttpOrHttps(scheme: String, rest: String, workspaceRoot: File): InterceptDecision {
+    private fun decideHttpOrHttps(
+        scheme: String,
+        rest: String,
+        workspaceRoot: File,
+        allowExternalNetwork: Boolean,
+    ): InterceptDecision {
         if (!rest.startsWith("//")) return InterceptDecision.Forbidden
         val afterSlashes = rest.substring(2)
 
@@ -132,7 +142,7 @@ object WorkspaceWebInterceptor {
             return resolveVirtualHostPath(tail, workspaceRoot)
         }
 
-        return InterceptDecision.PassThrough
+        return if (allowExternalNetwork) InterceptDecision.PassThrough else InterceptDecision.Forbidden
     }
 
     private fun resolveVirtualHostPath(tail: String, workspaceRoot: File): InterceptDecision {

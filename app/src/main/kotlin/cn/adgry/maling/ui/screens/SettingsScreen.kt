@@ -103,6 +103,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -116,6 +117,7 @@ import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.theme.PresetThemes
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.AppUpdate
+import cn.adgry.maling.util.SourceProbeStat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -2386,9 +2388,32 @@ fun AboutPage(
     var availableRelease by remember { mutableStateOf<AppUpdate.ReleaseInfo?>(null) }
     var downloading by remember { mutableStateOf(false) }
     var downloadState by remember { mutableStateOf<AppUpdate.DownloadProgress?>(null) }
+    var latestProbeStats by remember(availableRelease?.tagName) { mutableStateOf<List<SourceProbeStat>>(emptyList()) }
     var downloadError by remember { mutableStateOf<String?>(null) }
     var pendingInstallApk by remember { mutableStateOf<java.io.File?>(null) }
     var downloadJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(availableRelease?.tagName) {
+        pendingInstallApk = null
+    }
+
+    val hasDownloadedApk by androidx.compose.runtime.produceState(
+        initialValue = false,
+        pendingInstallApk,
+        availableRelease?.tagName,
+        availableRelease?.apkName,
+    ) {
+        val apk = pendingInstallApk
+        val rel = availableRelease
+        value = if (apk == null || rel == null) {
+            false
+        } else {
+            val expectedName = AppUpdate.sanitizeApkFileName(rel.apkName, rel.tagName)
+            withContext(Dispatchers.IO) {
+                apk.isFile && apk.name == expectedName
+            }
+        }
+    }
 
     fun launchApkInstaller(apkFile: java.io.File) {
         runCatching {
@@ -2402,18 +2427,21 @@ fun AboutPage(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
     ) {
         val apk = pendingInstallApk ?: return@rememberLauncherForActivityResult
-        if (!apk.isFile) {
-            downloadError = "安装包缓存已失效，请重新下载"
-            pendingInstallApk = null
-            return@rememberLauncherForActivityResult
-        }
-        val canInstall = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O ||
-            context.packageManager.canRequestPackageInstalls()
-        if (canInstall) {
-            downloadError = null
-            launchApkInstaller(apk)
-        } else {
-            downloadError = "尚未授予「安装未知应用」权限，请授权后重试或点击「浏览器打开 Release」"
+        scope.launch {
+            val exists = withContext(Dispatchers.IO) { apk.isFile }
+            if (!exists) {
+                downloadError = "安装包缓存已失效，请重新下载"
+                pendingInstallApk = null
+                return@launch
+            }
+            val canInstall = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O ||
+                context.packageManager.canRequestPackageInstalls()
+            if (canInstall) {
+                downloadError = null
+                launchApkInstaller(apk)
+            } else {
+                downloadError = "尚未授予「安装未知应用」权限，请授权后重试或点击「浏览器打开 Release」"
+            }
         }
     }
 
@@ -2444,10 +2472,15 @@ fun AboutPage(
         config: AppUpdate.UpdateConfig,
         forceRestart: Boolean = false,
     ) {
-        val existingApk = pendingInstallApk
-        if (existingApk != null && existingApk.isFile) {
-            tryInstallApk(existingApk)
-            return
+        val expectedApkName = AppUpdate.sanitizeApkFileName(release.apkName, release.tagName)
+        if (forceRestart) {
+            pendingInstallApk = null
+        } else {
+            val existingApk = pendingInstallApk
+            if (existingApk != null && hasDownloadedApk && existingApk.name == expectedApkName) {
+                tryInstallApk(existingApk)
+                return
+            }
         }
         if (release.apkUrl.isNullOrBlank()) {
             openUri(release.htmlUrl.ifBlank { "${AppConfig.REPO_URL}/releases" })
@@ -2474,7 +2507,12 @@ fun AboutPage(
             try {
                 val res = AppUpdate.downloadApk(context, release, config = config) { progress ->
                     withContext(Dispatchers.Main) {
-                        if (downloadJob === selfJob) downloadState = progress
+                        if (downloadJob === selfJob) {
+                            downloadState = progress
+                            if (progress.probeStats.isNotEmpty()) {
+                                latestProbeStats = progress.probeStats
+                            }
+                        }
                     }
                 }
                 withContext(Dispatchers.Main) {
@@ -2527,13 +2565,15 @@ fun AboutPage(
             onClose = { showReleaseNotes = false },
         )
     }
-    availableRelease?.let { release ->
+    val activeRelease = availableRelease
+    if (activeRelease != null && !showSourcePicker && !showNetworkSettings) {
+        val release = activeRelease
         UpdateAvailableDialog(
             release = release,
             downloading = downloading,
             downloadState = downloadState,
             downloadError = downloadError,
-            hasDownloadedApk = pendingInstallApk?.isFile == true,
+            hasDownloadedApk = hasDownloadedApk,
             networkSummary = networkSummary,
             onDownloadAndInstall = {
                 startDownload(release, updateConfig)
@@ -2560,6 +2600,7 @@ fun AboutPage(
         UpdateSourcePickerDialog(
             currentMode = settings.updateSourceMode,
             customMirrorUrl = settings.updateMirrorUrl,
+            probeStats = latestProbeStats,
             onSelect = { option ->
                 showSourcePicker = false
                 val options = AppUpdate.availableSourceOptions(settings.updateMirrorUrl)
@@ -2571,7 +2612,7 @@ fun AboutPage(
                 val newConfig = updateConfig.copy(sourceMode = option.modeKey)
                 vm.saveSettings { it.copy(updateSourceMode = option.modeKey) }
                 val shouldRestart = !release.apkUrl.isNullOrBlank() &&
-                    pendingInstallApk?.isFile != true &&
+                    !hasDownloadedApk &&
                     (isRunning || !downloadError.isNullOrBlank() || downloadState != null)
                 if (shouldRestart) {
                     startDownload(release, newConfig, forceRestart = true)
@@ -2612,7 +2653,7 @@ fun AboutPage(
                 if (release != null && configChanged) {
                     if (downloading || downloadJob?.isActive == true) {
                         startDownload(release, newConfig, forceRestart = true)
-                    } else if (pendingInstallApk?.isFile != true) {
+                    } else if (!hasDownloadedApk) {
                         downloadError = null
                     }
                 }
@@ -2958,7 +2999,16 @@ private fun UpdateAvailableDialog(
     val hasApk = !release.apkUrl.isNullOrBlank()
     AlertDialog(
         onDismissRequest = { if (!downloading) onDismiss() },
-        title = { Text("发现新版本 ${release.tagName}") },
+        title = {
+            Text(
+                text = "发现新版本 ${release.tagName}",
+                style = MaterialTheme.typography.titleLarge.copy(
+                    fontFamily = LocalEditorialFontFamily.current,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Normal,
+                ),
+            )
+        },
         text = {
             Column(
                 Modifier.fillMaxWidth(),
@@ -3025,7 +3075,9 @@ private fun UpdateAvailableDialog(
                     }
                     Text(
                         text = formatDownloadStatusLine(progress),
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = LocalCodeFontFamily.current,
+                        ),
                         color = MaterialTheme.colorScheme.primary,
                     )
                     if (!isPreparingOrProbing && progress.sourceLabel.isNotBlank()) {
@@ -3106,14 +3158,27 @@ private fun UpdateAvailableDialog(
 private fun UpdateSourcePickerDialog(
     currentMode: String,
     customMirrorUrl: String,
+    probeStats: List<SourceProbeStat> = emptyList(),
     onSelect: (AppUpdate.SourceOption) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val options = remember(customMirrorUrl) { AppUpdate.availableSourceOptions(customMirrorUrl) }
     val activeMode = normalizeSourceMode(currentMode, options)
+    val fastestProbe = remember(probeStats) {
+        probeStats.filter { it.ok }.minByOrNull { it.ttfbMs.coerceAtLeast(0L) }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("切换下载线路") },
+        title = {
+            Text(
+                text = "切换下载线路",
+                style = MaterialTheme.typography.titleLarge.copy(
+                    fontFamily = LocalEditorialFontFamily.current,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Normal,
+                ),
+            )
+        },
         text = {
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
@@ -3127,6 +3192,26 @@ private fun UpdateSourcePickerDialog(
                 )
                 options.forEach { option ->
                     val selected = activeMode == option.modeKey
+                    val matchedStat = remember(probeStats, option.modeKey, option.label) {
+                        val keyNorm = option.modeKey.trimEnd('/')
+                        probeStats.firstOrNull { stat ->
+                            stat.sourceId.trimEnd('/').equals(keyNorm, ignoreCase = true) ||
+                                stat.label.equals(option.label, ignoreCase = true)
+                        }
+                    }
+                    val badgeText = when {
+                        option.modeKey == "auto" && fastestProbe != null ->
+                            "最快 ${fastestProbe.ttfbMs} ms"
+                        matchedStat != null && matchedStat.ok ->
+                            if (matchedStat.bytesPerSec > 0L) {
+                                "${matchedStat.ttfbMs} ms · ${formatTransferSpeed(matchedStat.bytesPerSec)}"
+                            } else {
+                                "${matchedStat.ttfbMs} ms"
+                            }
+                        matchedStat != null && !matchedStat.ok -> "超时/不可用"
+                        else -> null
+                    }
+                    val badgeOk = (option.modeKey == "auto" && fastestProbe != null) || (matchedStat?.ok == true)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3144,11 +3229,31 @@ private fun UpdateSourcePickerDialog(
                             onClick = null,
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = option.label,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = option.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (badgeText != null) {
+                                Text(
+                                    text = badgeText,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = LocalCodeFontFamily.current,
+                                        fontSize = 11.sp,
+                                    ),
+                                    color = if (badgeOk) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                                    } else {
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.8f)
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -3196,7 +3301,16 @@ private fun UpdateNetworkSettingsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("更新线路与代理设置") },
+        title = {
+            Text(
+                text = "更新线路与代理设置",
+                style = MaterialTheme.typography.titleLarge.copy(
+                    fontFamily = LocalEditorialFontFamily.current,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Normal,
+                ),
+            )
+        },
         text = {
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
@@ -3338,6 +3452,13 @@ private fun formatTransferSpeed(bytesPerSec: Long): String {
     }
 }
 
+private fun formatEtaSeconds(etaSeconds: Long): String {
+    if (etaSeconds <= 0L) return ""
+    val mins = etaSeconds / 60L
+    val secs = etaSeconds % 60L
+    return if (mins > 0L) "剩余约 ${mins}分${secs}秒" else "剩余约 ${secs}s"
+}
+
 private fun formatDownloadStatusLine(progress: AppUpdate.DownloadProgress?): String {
     if (progress == null) return "正在准备下载…"
     if (progress.phase.contains("测速") || progress.phase.contains("准备")) {
@@ -3352,9 +3473,10 @@ private fun formatDownloadStatusLine(progress: AppUpdate.DownloadProgress?): Str
     }
     val downloaded = formatApkSize(progress.downloadedBytes.coerceAtLeast(0L))
     val speed = formatTransferSpeed(progress.speedBytesPerSec)
+    val etaPart = if (progress.etaSeconds > 0L) " · ${formatEtaSeconds(progress.etaSeconds)}" else ""
     return if (progress.totalBytes > 0L) {
         val total = formatApkSize(progress.totalBytes)
-        "$downloaded / $total · $speed · ${progress.percent.coerceIn(0, 100)}%"
+        "$downloaded / $total · $speed · ${progress.percent.coerceIn(0, 100)}%$etaPart"
     } else {
         "已下载 $downloaded · $speed"
     }

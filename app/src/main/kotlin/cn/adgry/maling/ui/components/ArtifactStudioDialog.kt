@@ -248,8 +248,10 @@ fun ArtifactStudioDialog(
                     .filter { it.groupKey == activeArtifact.groupKey }
                     .sortedBy { it.versionNumber }
             }
-            val previewHtml = remember(activeArtifact.id, activeArtifact.content, isDark) {
-                ArtifactExtractor.buildPreviewHtml(activeArtifact, isDark)
+            val isAmoled = MaterialTheme.colorScheme.background == Color.Black
+            val webBgColor = MaterialTheme.colorScheme.background
+            val previewHtml = remember(activeArtifact.id, activeArtifact.content, isDark, isAmoled) {
+                ArtifactExtractor.buildPreviewHtml(activeArtifact, isDark, amoled = isAmoled)
             }
 
             BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -344,7 +346,7 @@ fun ArtifactStudioDialog(
                                                 return@OutlinedButton
                                             }
                                             // 在主线程同步完成 WebView 绘制，彻底避免销毁竞态与滚动偏移空白
-                                            val bmp = captureWebViewBitmapSafely(wv, isDark)
+                                            val bmp = captureWebViewBitmapSafely(wv, webBgColor.toArgb())
                                             if (bmp == null) {
                                                 showLocalFeedback("当前页面尚未完成渲染，请稍后再试")
                                                 return@OutlinedButton
@@ -539,6 +541,7 @@ fun ArtifactStudioDialog(
                                     ArtifactOfflineWebView(
                                         html = previewHtml,
                                         isDark = isDark,
+                                        bgColor = webBgColor,
                                         onWebViewReady = { activeWebView = it },
                                         onWebViewDisposed = { wv ->
                                             if (activeWebView === wv) activeWebView = null
@@ -582,6 +585,7 @@ fun ArtifactStudioDialog(
                                                 ArtifactOfflineWebView(
                                                     html = previewHtml,
                                                     isDark = isDark,
+                                                    bgColor = webBgColor,
                                                     onWebViewReady = { activeWebView = it },
                                                     onWebViewDisposed = { wv ->
                                                         if (activeWebView === wv) activeWebView = null
@@ -601,6 +605,7 @@ fun ArtifactStudioDialog(
                                         ArtifactOfflineWebView(
                                             html = previewHtml,
                                             isDark = isDark,
+                                            bgColor = webBgColor,
                                             onWebViewReady = { activeWebView = it },
                                             onWebViewDisposed = { wv ->
                                                 if (activeWebView === wv) activeWebView = null
@@ -675,13 +680,14 @@ private fun ArtifactSourcePane(
 private fun ArtifactOfflineWebView(
     html: String,
     isDark: Boolean,
+    bgColor: Color = MaterialTheme.colorScheme.background,
     onWebViewReady: (WebView) -> Unit,
     onWebViewDisposed: (WebView) -> Unit,
     onLoadingChanged: (Boolean) -> Unit,
     onRenderError: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val overlayBg = if (isDark) Color(0xFF0B0E14) else Color(0xFFF8FAFC)
+    val overlayBg = bgColor
     var allowCreate by remember(isDark) { mutableStateOf(false) }
     var isLoading by remember(html, isDark) { mutableStateOf(true) }
 
@@ -699,6 +705,7 @@ private fun ArtifactOfflineWebView(
             ArtifactOfflineWebViewHost(
                 html = html,
                 isDark = isDark,
+                bgColorArgb = bgColor.toArgb(),
                 onLoadStateChanged = { loading -> isLoading = loading },
                 onWebViewReady = onWebViewReady,
                 onWebViewDisposed = onWebViewDisposed,
@@ -731,6 +738,7 @@ private fun ArtifactOfflineWebView(
 private fun ArtifactOfflineWebViewHost(
     html: String,
     isDark: Boolean,
+    bgColorArgb: Int,
     onLoadStateChanged: (Boolean) -> Unit,
     onWebViewReady: (WebView) -> Unit,
     onWebViewDisposed: (WebView) -> Unit,
@@ -757,7 +765,7 @@ private fun ArtifactOfflineWebViewHost(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            setBackgroundColor((if (isDark) Color(0xFF0B0E14) else Color(0xFFF8FAFC)).toArgb())
+            setBackgroundColor(bgColorArgb)
             settings.apply {
                 javaScriptEnabled = true
                 blockNetworkLoads = true
@@ -862,6 +870,7 @@ private fun ArtifactOfflineWebViewHost(
 
     AndroidView(
         factory = { webView },
+        update = { it.setBackgroundColor(bgColorArgb) },
         modifier = modifier,
     )
 }
@@ -911,14 +920,14 @@ private fun forbiddenResponse(): WebResourceResponse = WebResourceResponse(
     ByteArrayInputStream(ByteArray(0)),
 )
 
-private fun captureWebViewBitmapSafely(webView: WebView, isDark: Boolean): Bitmap? {
+private fun captureWebViewBitmapSafely(webView: WebView, bgColorArgb: Int): Bitmap? {
     if (!webView.isAttachedToWindow) return null
     val w = webView.width.coerceIn(0, MAX_ARTIFACT_SHOT_WIDTH_PX)
     val h = webView.height.coerceIn(0, MAX_ARTIFACT_SHOT_HEIGHT_PX)
     if (w <= 0 || h <= 0) return null
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
-    canvas.drawColor(if (isDark) 0xFF0B0E14.toInt() else 0xFFFFFFFF.toInt())
+    canvas.drawColor(bgColorArgb)
     canvas.translate(-webView.scrollX.toFloat(), -webView.scrollY.toFloat())
     webView.draw(canvas)
     return bmp

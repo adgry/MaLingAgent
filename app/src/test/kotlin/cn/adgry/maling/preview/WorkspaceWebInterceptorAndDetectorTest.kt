@@ -179,22 +179,37 @@ class WorkspaceWebInterceptorAndDetectorTest {
             WorkspaceWebInterceptor.decideForHtmlPreview("https://workspace.maling.local/missing.html", ws),
         )
 
-        val passThroughUrls = listOf(
-            "https://cdn.example.com/echarts.min.js",
-            "https://fonts.googleapis.com/css2?family=Inter",
-            "http://cdn.example.com/legacy.js",
+        val offlinePassThroughUrls = listOf(
             "about:blank",
             "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8bQAAAAASUVORK5CYII=",
             "data:image/svg+xml;utf8,<svg>\n  <rect/>\n</svg>",
             "blob:https://workspace.maling.local/550e8400-e29b-41d4-a716-446655440000",
-            "blob:http://cdn.example.com/550e8400-e29b-41d4-a716-446655440000",
             "blob:null/550e8400-e29b-41d4-a716-446655440000",
         )
-        for (url in passThroughUrls) {
+        for (url in offlinePassThroughUrls) {
             assertEquals(
                 "Expected PassThrough for $url",
                 WorkspaceWebInterceptor.InterceptDecision.PassThrough,
                 WorkspaceWebInterceptor.decideForHtmlPreview(url, ws),
+            )
+        }
+
+        val externalUrls = listOf(
+            "https://cdn.example.com/echarts.min.js",
+            "https://fonts.googleapis.com/css2?family=Inter",
+            "http://cdn.example.com/legacy.js",
+            "blob:http://cdn.example.com/550e8400-e29b-41d4-a716-446655440000",
+        )
+        for (url in externalUrls) {
+            assertEquals(
+                "Expected Forbidden by default (offline) for $url",
+                WorkspaceWebInterceptor.InterceptDecision.Forbidden,
+                WorkspaceWebInterceptor.decideForHtmlPreview(url, ws),
+            )
+            assertEquals(
+                "Expected PassThrough when allowExternalNetwork=true for $url",
+                WorkspaceWebInterceptor.InterceptDecision.PassThrough,
+                WorkspaceWebInterceptor.decideForHtmlPreview(url, ws, allowExternalNetwork = true),
             )
         }
 

@@ -325,8 +325,9 @@ object OfficeXmlUtils {
         extraCss: String = "",
         bodyHtml: String,
         extraScript: String = "",
+        amoled: Boolean = false,
     ): String {
-        val baseCss = sharedMobileCss(darkTheme)
+        val baseCss = sharedMobileCss(darkTheme = darkTheme, amoled = amoled)
         val scriptBlock = if (extraScript.isNotBlank()) "\n<script>\n$extraScript\n</script>" else ""
         return """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -536,18 +537,50 @@ $bodyHtml$scriptBlock
         return !ch.isLetterOrDigit() && ch != '_' && ch != '-'
     }
 
-    private fun sharedMobileCss(darkTheme: Boolean): String {
-        val bg = if (darkTheme) "#0F172A" else "#FFFFFF"
-        val surface = if (darkTheme) "#1E293B" else "#F8FAFC"
-        val text = if (darkTheme) "#E2E8F0" else "#1E293B"
-        val muted = if (darkTheme) "#94A3B8" else "#64748B"
-        val border = if (darkTheme) "#334155" else "#E2E8F0"
-        val accent = if (darkTheme) "#60A5FA" else "#2563EB"
-        val tblHead = if (darkTheme) "#1E293B" else "#F1F5F9"
-        val tblStripe = if (darkTheme) "#162032" else "#F8FAFC"
-        val noticeBg = if (darkTheme) "#422006" else "#FFFBEB"
-        val noticeBorder = if (darkTheme) "#B45309" else "#F59E0B"
-        val noticeText = if (darkTheme) "#FDE68A" else "#92400E"
+    /**
+     * 统一 Claude Mobile 暖纸（Parchment）/ 暖炭（Charcoal）/ 纯黑（AMOLED）移动端预览基础样式。
+     */
+    fun sharedMobileCss(darkTheme: Boolean, amoled: Boolean = false): String {
+        val isAmoled = darkTheme && amoled
+        val bg = when {
+            isAmoled -> "#000000"
+            darkTheme -> "#262624"
+            else -> "#FAF9F5"
+        }
+        val surface = when {
+            isAmoled -> "#121210"
+            darkTheme -> "#2F2E2B"
+            else -> "#FFFFFF"
+        }
+        val text = if (darkTheme) "#ECEBE6" else "#141413"
+        val muted = when {
+            isAmoled -> "#9E9B93"
+            darkTheme -> "#A6A39B"
+            else -> "#5F5D57"
+        }
+        val border = when {
+            isAmoled -> "#292826"
+            darkTheme -> "#3E3D3A"
+            else -> "#E5E1D6"
+        }
+        val accent = if (darkTheme) "#D97757" else "#B85635"
+        val tblHead = when {
+            isAmoled -> "#121210"
+            darkTheme -> "#2F2E2B"
+            else -> "#F4F2EC"
+        }
+        val tblStripe = when {
+            isAmoled -> "#0C0C0B"
+            darkTheme -> "#2B2A27"
+            else -> "#FBF9F4"
+        }
+        val noticeBg = when {
+            isAmoled -> "#241610"
+            darkTheme -> "#36251C"
+            else -> "#FDF3EC"
+        }
+        val noticeBorder = if (darkTheme) "#D97757" else "#C86A47"
+        val noticeText = if (darkTheme) "#F5C2AC" else "#8C3B1F"
         return """
 :root {
   --bg: $bg;
@@ -570,19 +603,24 @@ html, body {
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", sans-serif;
   font-size: 15px;
-  line-height: 1.65;
+  line-height: 1.72;
   -webkit-text-size-adjust: 100%;
   word-wrap: break-word;
 }
-img { max-width: 100%; height: auto; border-radius: 4px; }
-a { color: var(--accent); text-decoration: underline; }
+h1, h2, h3 {
+  font-family: Georgia, "Noto Serif CJK SC", "Songti SC", "STSong", serif;
+  letter-spacing: -0.01em;
+}
+img { max-width: 100%; height: auto; border-radius: 6px; }
+a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 .table-wrap {
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   margin: 12px 0;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 10px;
+  background: var(--surface);
 }
 table {
   border-collapse: collapse;
@@ -603,7 +641,7 @@ th {
 .truncation-notice {
   margin: 14px 0;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--notice-bg);
   border: 1px solid var(--notice-border);
   color: var(--notice-text);

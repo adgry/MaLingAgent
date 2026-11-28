@@ -7,6 +7,7 @@ import java.io.File
  */
 enum class FilePreviewType {
     HTML,
+    SVG,
     MARKDOWN,
     DOCX,
     XLSX,
@@ -27,7 +28,7 @@ enum class FilePreviewType {
  */
 object FilePreviewClassifier {
 
-    private val HTML_EXTS = setOf("html", "htm", "svg")
+    private val HTML_EXTS = setOf("html", "htm")
     private val MARKDOWN_EXTS = setOf("md", "markdown")
     private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
     private val ARCHIVE_EXTS = setOf("zip", "jar", "apk", "aar", "war", "aab", "tar", "tgz")
@@ -111,6 +112,7 @@ object FilePreviewClassifier {
 
         when {
             ext in HTML_EXTS -> return FilePreviewType.HTML
+            ext == "svg" -> return FilePreviewType.SVG
             ext in MARKDOWN_EXTS -> return FilePreviewType.MARKDOWN
             ext == "docx" -> return FilePreviewType.DOCX
             ext == "xlsx" -> return FilePreviewType.XLSX
@@ -158,7 +160,8 @@ object FilePreviewClassifier {
     fun badgeLabel(type: FilePreviewType, ext: String): String {
         val cleanExt = ext.trim().trimStart('.').uppercase()
         return when (type) {
-            FilePreviewType.HTML -> if (cleanExt == "SVG") "SVG" else "HTML"
+            FilePreviewType.HTML -> "HTML"
+            FilePreviewType.SVG -> "SVG"
             FilePreviewType.MARKDOWN -> "MD"
             FilePreviewType.DOCX -> "DOCX"
             FilePreviewType.XLSX -> "XLSX"
@@ -179,7 +182,10 @@ object FilePreviewClassifier {
      * 是否支持在预览界面切换「渲染视图 / 原始源码」。
      */
     fun supportsSourceToggle(type: FilePreviewType): Boolean =
-        type == FilePreviewType.HTML || type == FilePreviewType.MARKDOWN || type == FilePreviewType.CSV
+        type == FilePreviewType.HTML ||
+            type == FilePreviewType.SVG ||
+            type == FilePreviewType.MARKDOWN ||
+            type == FilePreviewType.CSV
 
     private fun looksLikeDiff(text: String): Boolean {
         val trimmed = text.trimStart()

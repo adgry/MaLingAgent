@@ -2,13 +2,19 @@ package cn.adgry.maling.util
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.content.FileProvider
 import cn.adgry.maling.BuildConfig
 import cn.adgry.maling.data.AppSettings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -23,15 +29,35 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.Proxy
 import java.net.URI
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 
-/** 应用内 GitHub Releases 更新器：版本比对、Release 解析、多源竞速分片下载、SHA-256 校验与 FileProvider 安装 */
+/** 单条下载线路的实测探速指标（供 UI 线路选择器展示延迟与吞吐徽章） */
+data class SourceProbeStat(
+    val sourceId: String,
+    val label: String,
+    val ttfbMs: Long,
+    val bytesPerSec: Long,
+    val ok: Boolean,
+)
+
+/** 应用内 GitHub Releases 更新器：版本比对、Release 解析、镜像容灾检查、多源竞速分片下载、SHA-256 与签名校验、FileProvider 安装 */
 object AppUpdate {
     private val json = Json { ignoreUnknownKeys = true }
     private val sha256LineRegex = Regex("^([0-9a-fA-F]{64})(?:\\s+.*)?$")
+    private val releaseTagPathRegex = Regex("""/releases/tag/([^/?#"'<>]+)""", RegexOption.IGNORE_CASE)
+    private val releaseDownloadHrefRegex = Regex(
+        """href\s*=\s*["']([^"']*?/releases/download/([^/"']+)/([^"'?#]+))["']""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val atomEntryRegex = Regex("""<entry\b[^>]*>(.*?)</entry>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val atomLinkTagRegex = Regex("""href\s*=\s*["'][^"']*?/releases/tag/([^"'/?#]+)["']""", RegexOption.IGNORE_CASE)
+    private val atomContentRegex = Regex("""<content\b[^>]*>(.*?)</content>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val htmlTagRegex = Regex("""<[^>]+>""")
 
     private val metadataClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -73,6 +99,8 @@ object AppUpdate {
         val sourceLabel: String,
         val concurrency: Int,
         val phase: String,
+        val etaSeconds: Long = -1L,
+        val probeStats: List<SourceProbeStat> = emptyList(),
     )
 
     data class SourceOption(
@@ -275,7 +303,102 @@ object AppUpdate {
         }.getOrDefault(false)
     }
 
-    /** 检查 GitHub 最新 Release（支持更新专属代理并自动回退全局代理） */
+    /** 计算字节数组 SHA-256 十六进制小写摘要 */
+    internal fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    /** 校验解析出的 APK 包名与签名证书 SHA-256 集合是否与当前运行应用匹配（纯 JVM 可测） */
+    internal fun verifyApkIdentity(
+        archivePackageName: String?,
+        archiveCertSha256s: Set<String>,
+        expectedPackageName: String,
+        expectedCertSha256s: Set<String>,
+    ): Result<Unit> {
+        if (expectedPackageName.isBlank() || expectedCertSha256s.isEmpty()) {
+            return Result.failure(SecurityException("无法读取当前应用签名信息，已中止安装校验"))
+        }
+        val pkg = archivePackageName?.trim().orEmpty()
+        if (pkg.isEmpty()) {
+            return Result.failure(SecurityException("安装包已损坏或无法解析应用包信息，已删除"))
+        }
+        if (pkg != expectedPackageName) {
+            return Result.failure(
+                SecurityException("安装包应用包名不匹配（期望 $expectedPackageName，实际 $pkg），已拦截并删除"),
+            )
+        }
+        val normArchive = archiveCertSha256s.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.toSet()
+        val normExpected = expectedCertSha256s.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.toSet()
+        if (normArchive.isEmpty()) {
+            return Result.failure(SecurityException("安装包缺少有效签名证书，已拦截并删除"))
+        }
+        if (normArchive.none { it in normExpected }) {
+            return Result.failure(SecurityException("安装包签名证书与当前应用不一致，疑似被篡改，已拦截并删除"))
+        }
+        return Result.success(Unit)
+    }
+
+    /** 强制校验待安装 APK 的包名与签名证书 SHA-256 与当前运行应用一致（防缺失 .sha256 或恶意镜像替换包名/签名） */
+    fun verifyApkSignature(context: Context, apkFile: File): Result<Unit> {
+        if (!apkFile.isFile || apkFile.length() <= 0L) {
+            return Result.failure(SecurityException("安装包文件不存在或为空，已中止安装"))
+        }
+        return try {
+            val pm = context.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
+            val currentPkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, flags)
+            }
+            val archivePkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            }
+            val currentCerts = extractSigningCertSha256s(currentPkgInfo)
+            val archiveCerts = extractSigningCertSha256s(archivePkgInfo)
+            verifyApkIdentity(
+                archivePackageName = archivePkgInfo?.packageName,
+                archiveCertSha256s = archiveCerts,
+                expectedPackageName = context.packageName,
+                expectedCertSha256s = currentCerts,
+            )
+        } catch (e: SecurityException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            Result.failure(SecurityException("安装包签名校验异常：${e.message ?: "无法解析 APK 签名"}", e))
+        }
+    }
+
+    private fun extractSigningCertSha256s(info: PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val certs = linkedSetOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val si = info.signingInfo
+            if (si != null) {
+                val list = if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+                list?.forEach { sig ->
+                    runCatching { sha256Hex(sig.toByteArray()) }.getOrNull()?.let { certs.add(it) }
+                }
+            }
+        }
+        if (certs.isEmpty()) {
+            @Suppress("DEPRECATION")
+            info.signatures?.forEach { sig ->
+                runCatching { sha256Hex(sig.toByteArray()) }.getOrNull()?.let { certs.add(it) }
+            }
+        }
+        return certs
+    }
+
+    /** 检查 GitHub 最新 Release：优先直连 api.github.com；超时/网络错误/限流（403/429）时自动并发竞速 HTTPS 镜像容灾 */
     suspend fun checkLatest(
         currentVersion: String = BuildConfig.VERSION_NAME,
         config: UpdateConfig = UpdateConfig(),
@@ -284,7 +407,236 @@ object AppUpdate {
         val client = buildClientForConfig(metadataClient, effectiveConfig).getOrElse { err ->
             return CheckResult.Error(err.message ?: "代理配置无效")
         }
-        return checkLatestFromUrl(AppConfig.RELEASE_API_URL, currentVersion, client)
+        val directResult = checkLatestFromUrl(AppConfig.RELEASE_API_URL, currentVersion, client)
+        if (directResult !is CheckResult.Error) return directResult
+        if (directResult.message.contains("暂未发布可用版本")) return directResult
+        if (effectiveConfig.sourceMode.equals("direct", ignoreCase = true)) return directResult
+
+        val mirrors = buildMetadataMirrorPrefixes(effectiveConfig)
+        if (mirrors.isEmpty()) return directResult
+
+        val fallback = checkLatestViaMirrors(
+            mirrorPrefixes = mirrors,
+            owner = AppConfig.GITHUB_OWNER,
+            repo = AppConfig.GITHUB_REPO,
+            currentVersion = currentVersion,
+            client = client,
+        )
+        return fallback ?: directResult
+    }
+
+    internal fun buildMetadataMirrorPrefixes(config: UpdateConfig): List<String> {
+        val mode = config.sourceMode.trim()
+        if (mode.equals("direct", ignoreCase = true)) return emptyList()
+        val ordered = LinkedHashSet<String>()
+        if (mode.isNotEmpty() && !mode.equals("auto", ignoreCase = true)) {
+            validateMirrorPrefix(mode).getOrNull()?.let { ordered.add(it) }
+        }
+        validateMirrorPrefix(config.customMirrorUrl).getOrNull()?.let { ordered.add(it) }
+        AppConfig.UPDATE_MIRROR_PREFIXES.forEach { prefix ->
+            validateMirrorPrefix(prefix).getOrNull()?.let { ordered.add(it) }
+        }
+        return ordered.toList()
+    }
+
+    /** 从 releases/latest 的最终跳转 URL、Location 头或页面 HTML 提取最新 tag */
+    internal fun parseReleaseTagFromUrlOrHtml(
+        finalUrl: String?,
+        locationHeader: String?,
+        htmlBody: String?,
+    ): String? {
+        fun extractFrom(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val m = releaseTagPathRegex.find(raw) ?: return null
+            val decoded = runCatching { URLDecoder.decode(m.groupValues[1].trim(), "UTF-8") }.getOrDefault(m.groupValues[1].trim())
+            return decoded.takeIf { it.isNotBlank() && !it.contains('/') && !it.contains("..") }
+        }
+        return extractFrom(locationHeader) ?: extractFrom(finalUrl) ?: extractFrom(htmlBody)
+    }
+
+    /** 从 GitHub releases.atom XML 提取最新 Release 的 (tagName, notes) */
+    internal fun parseReleasesAtomLatest(atomXml: String): Pair<String, String>? {
+        val entry = atomEntryRegex.find(atomXml)?.groupValues?.get(1) ?: return null
+        val tagRaw = atomLinkTagRegex.find(entry)?.groupValues?.get(1)?.trim() ?: return null
+        val tag = runCatching { URLDecoder.decode(tagRaw, "UTF-8") }.getOrDefault(tagRaw)
+            .takeIf { it.isNotBlank() && !it.contains('/') && !it.contains("..") }
+            ?: return null
+        val rawContent = atomContentRegex.find(entry)?.groupValues?.get(1).orEmpty()
+        val notes = decodeHtmlEntities(rawContent).replace(htmlTagRegex, " ").replace(Regex("\\s+"), " ").trim().take(1500)
+        return tag to notes
+    }
+
+    /** 从 GitHub `releases/expanded_assets/<tag>` HTML 片段解析 ARM64 APK 与对应 .sha256 标准直链 */
+    internal fun parseExpandedAssetsRelease(
+        html: String,
+        owner: String,
+        repo: String,
+        tagName: String,
+        notes: String = "",
+    ): ReleaseInfo {
+        val seenNames = LinkedHashSet<String>()
+        val assets = mutableListOf<ReleaseAsset>()
+        releaseDownloadHrefRegex.findAll(html).forEach { m ->
+            val rawName = m.groupValues[3].trim()
+            val decodedName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            if (decodedName.isNotEmpty() && !decodedName.contains('/') && seenNames.add(decodedName)) {
+                val canonicalUrl = "https://github.com/$owner/$repo/releases/download/$tagName/$rawName"
+                assets.add(ReleaseAsset(name = decodedName, url = canonicalUrl, size = 0L))
+            }
+        }
+        val apkAssets = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
+        val selectedApk = apkAssets.firstOrNull { it.name.contains("arm64", ignoreCase = true) }
+            ?: apkAssets.firstOrNull()
+        val shaAssets = assets.filter { it.name.endsWith(".sha256", ignoreCase = true) }
+        val selectedSha = if (selectedApk != null) {
+            val apkLower = selectedApk.name.lowercase(Locale.US)
+            val apkBaseLower = apkLower.removeSuffix(".apk")
+            shaAssets.firstOrNull { it.name.lowercase(Locale.US) == "$apkLower.sha256" }
+                ?: shaAssets.firstOrNull { it.name.lowercase(Locale.US).removeSuffix(".sha256") == apkBaseLower }
+        } else {
+            shaAssets.firstOrNull { it.name.contains("arm64", ignoreCase = true) } ?: shaAssets.firstOrNull()
+        }
+        return ReleaseInfo(
+            tagName = tagName,
+            apkUrl = selectedApk?.url,
+            apkName = selectedApk?.name,
+            apkSizeBytes = selectedApk?.size ?: 0L,
+            sha256Url = selectedSha?.url,
+            htmlUrl = "https://github.com/$owner/$repo/releases/tag/$tagName",
+            notes = notes,
+        )
+    }
+
+    private fun decodeHtmlEntities(raw: String): String = raw
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+
+    internal suspend fun checkLatestViaMirrors(
+        mirrorPrefixes: List<String>,
+        owner: String,
+        repo: String,
+        currentVersion: String,
+        client: OkHttpClient,
+    ): CheckResult? = withContext(Dispatchers.IO) {
+        if (mirrorPrefixes.isEmpty()) return@withContext null
+        val mirrorClient = secureClient(client).newBuilder()
+            .connectTimeout(minOf(client.connectTimeoutMillis.coerceAtLeast(1000), 8_000).toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(minOf(client.readTimeoutMillis.coerceAtLeast(1000), 10_000).toLong(), TimeUnit.MILLISECONDS)
+            .callTimeout(15_000L, TimeUnit.MILLISECONDS)
+            .followSslRedirects(false)
+            .build()
+
+        val winner = CompletableDeferred<ReleaseInfo?>()
+        val remaining = AtomicInteger(mirrorPrefixes.size)
+        val info = coroutineScope {
+            val jobs = mirrorPrefixes.map { rawPrefix ->
+                launch {
+                    val found = fetchReleaseViaSingleMirror(
+                        mirrorPrefix = rawPrefix.trimEnd('/') + "/",
+                        owner = owner,
+                        repo = repo,
+                        currentVersion = currentVersion,
+                        client = mirrorClient,
+                    )
+                    if (found != null) {
+                        winner.complete(found)
+                    } else if (remaining.decrementAndGet() <= 0) {
+                        winner.complete(null)
+                    }
+                }
+            }
+            val result = winner.await()
+            jobs.forEach { if (it.isActive) it.cancel() }
+            result
+        } ?: return@withContext null
+
+        if (isNewerVersion(info.tagName, currentVersion)) {
+            CheckResult.Available(info)
+        } else {
+            CheckResult.UpToDate
+        }
+    }
+
+    private suspend fun fetchReleaseViaSingleMirror(
+        mirrorPrefix: String,
+        owner: String,
+        repo: String,
+        currentVersion: String,
+        client: OkHttpClient,
+    ): ReleaseInfo? {
+        if (!mirrorPrefix.startsWith("https://", ignoreCase = true)) return null
+        val ua = "${AppConfig.USER_AGENT_PREFIX}/$currentVersion"
+        var tag: String? = null
+        var notes = ""
+
+        // 1) 首选 releases.atom（体积小、含 tag 与发布说明、不触发 GitHub REST 限流）
+        val atomUrl = "${mirrorPrefix}https://github.com/$owner/$repo/releases.atom"
+        val atomParsed = try {
+            AppUpdateDownloader.executeCancellable(
+                client,
+                Request.Builder().url(atomUrl).header("User-Agent", ua).get().build(),
+            ) { resp ->
+                if (!resp.isSuccessful) null
+                else parseReleasesAtomLatest(resp.body?.string().orEmpty())
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (atomParsed != null) {
+            tag = atomParsed.first
+            notes = atomParsed.second
+        }
+
+        // 2) 若 atom 不可用，回退探测 releases/latest 重定向或页面中的 /releases/tag/<tag>
+        if (tag == null) {
+            val latestUrl = "${mirrorPrefix}https://github.com/$owner/$repo/releases/latest"
+            tag = try {
+                AppUpdateDownloader.executeCancellable(
+                    client,
+                    Request.Builder().url(latestUrl).header("User-Agent", ua).get().build(),
+                ) { resp ->
+                    val bodySnippet = if (resp.isSuccessful) resp.body?.string()?.take(32_768) else null
+                    parseReleaseTagFromUrlOrHtml(
+                        finalUrl = resp.request.url.toString(),
+                        locationHeader = resp.header("Location"),
+                        htmlBody = bodySnippet,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val resolvedTag = tag ?: return null
+
+        // 3) 拉取 expanded_assets/<tag> 提取 ARM64 APK 与 .sha256 资产链接
+        val assetsUrl = "${mirrorPrefix}https://github.com/$owner/$repo/releases/expanded_assets/$resolvedTag"
+        val expandedHtml = try {
+            AppUpdateDownloader.executeCancellable(
+                client,
+                Request.Builder().url(assetsUrl).header("User-Agent", ua).get().build(),
+            ) { resp ->
+                if (!resp.isSuccessful) "" else resp.body?.string()?.take(131_072).orEmpty()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            ""
+        }
+        return parseExpandedAssetsRelease(
+            html = expandedHtml,
+            owner = owner,
+            repo = repo,
+            tagName = resolvedTag,
+            notes = notes,
+        )
     }
 
     internal suspend fun checkLatestFromUrl(
@@ -366,6 +718,7 @@ object AppUpdate {
             client = configuredClient,
             config = effectiveConfig,
             applyProxy = false,
+            apkSignatureVerifier = { apkFile -> verifyApkSignature(context, apkFile) },
             onProgress = onProgress,
         )
     }
@@ -386,6 +739,7 @@ object AppUpdate {
         userAgentVersion: String = BuildConfig.VERSION_NAME,
         config: UpdateConfig,
         applyProxy: Boolean = true,
+        apkSignatureVerifier: ((File) -> Result<Unit>)? = null,
         onProgress: suspend (DownloadProgress) -> Unit,
     ): Result<File> {
         val apkUrl = info.apkUrl?.takeIf { it.isNotBlank() }
@@ -405,6 +759,7 @@ object AppUpdate {
             candidateSources = candidates,
             client = effectiveClient,
             userAgentVersion = userAgentVersion,
+            apkSignatureVerifier = apkSignatureVerifier,
             onProgress = onProgress,
         )
     }

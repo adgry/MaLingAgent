@@ -20,8 +20,12 @@ object SpreadsheetToHtmlConverter {
 
     private val CELL_REF_REGEX = Regex("^([A-Za-z]+)([0-9]+)$")
     private val MERGE_REF_REGEX = Regex("^([A-Za-z]+)([0-9]+):([A-Za-z]+)([0-9]+)$")
-    private val DATE_TOKEN_REGEX = Regex("(yyyy|yy|dd|hh|ss|am/pm|[年|月|日|时|分|秒])", RegexOption.IGNORE_CASE)
+    private val DATE_TOKEN_REGEX = Regex("(yyyy|yy|dd|hh|ss|am/pm|[年月日时分秒]|h:m|m:s|m/d|d/m)", RegexOption.IGNORE_CASE)
     private val BUILTIN_DATE_FMT_IDS = (14..22).toSet() + (27..36).toSet() + (45..47).toSet() + (50..58).toSet()
+    private const val MAX_WORKBOOK_TOTAL_CELLS = 150_000
+    private const val MAX_WORKBOOK_HTML_CHARS = 8_000_000
+    private const val MERGE_ROW_OVERHANG = 20
+    private const val MERGE_COL_OVERHANG = 10
 
     private data class SheetMeta(val name: String, val path: String)
 
@@ -54,9 +58,9 @@ object SpreadsheetToHtmlConverter {
     )
 
     /**
-     * 解析 `.xlsx` 工作簿，输出带顶部 Sheet 标签栏、冻结首行表头与局部纯本地切换脚本的 HTML。
+     * 解析 `.xlsx` 工作簿，输出带顶部 Sheet 标签栏、单元格内联筛选、冻结首行表头与行号列的 HTML。
      */
-    fun convertXlsx(file: File, darkTheme: Boolean = false): Result<ConvertedHtml> = runCatching {
+    fun convertXlsx(file: File, darkTheme: Boolean = false, amoled: Boolean = false): Result<ConvertedHtml> = runCatching {
         if (!file.exists() || !file.isFile) {
             throw IllegalArgumentException("无法打开 Excel 文件：文件不存在")
         }
@@ -90,18 +94,34 @@ object SpreadsheetToHtmlConverter {
             if (stringsTruncated) truncated = true
             val stylesIndex = parseStyles(zip)
 
+            var remainingCellBudget = MAX_WORKBOOK_TOTAL_CELLS
             val grids = mutableListOf<SheetGrid>()
             for (meta in sheetMetas) {
                 val sheetRead = OfficeXmlUtils.readEntryWithStatus(zip, meta.path)
                 when (sheetRead) {
                     is OfficeXmlUtils.EntryReadResult.Found -> {
+                        if (remainingCellBudget <= 0) {
+                            truncated = true
+                            grids.add(
+                                SheetGrid(
+                                    name = meta.name,
+                                    rows = listOf(listOf("工作簿总单元格数已达安全上限（$MAX_WORKBOOK_TOTAL_CELLS），此工作表已略过")),
+                                    colCount = 1,
+                                    merges = emptyList(),
+                                    truncated = true,
+                                ),
+                            )
+                            continue
+                        }
                         val grid = parseSheetGrid(
                             name = meta.name,
                             bytes = sheetRead.bytes,
                             sharedStrings = sharedStrings,
                             styles = stylesIndex,
                             date1904 = date1904,
+                            remainingCellBudget = remainingCellBudget,
                         )
+                        remainingCellBudget = (remainingCellBudget - grid.rows.size * grid.colCount).coerceAtLeast(0)
                         if (grid.truncated) truncated = true
                         grids.add(grid)
                     }
@@ -127,6 +147,7 @@ object SpreadsheetToHtmlConverter {
             }
 
             val body = StringBuilder(4096)
+            body.append("<div class=\"sheet-bar\">\n")
             body.append("<div class=\"sheet-tabs\" role=\"tablist\">\n")
             grids.forEachIndexed { idx, grid ->
                 val activeClass = if (idx == 0) " active" else ""
@@ -135,21 +156,39 @@ object SpreadsheetToHtmlConverter {
                     .append("</button>\n")
             }
             body.append("</div>\n")
+            body.append("<div class=\"sheet-search\"><input type=\"search\" class=\"sheet-search-input\" placeholder=\"筛选当前表单元格…\" aria-label=\"筛选单元格\"/><span class=\"sheet-search-count\"></span></div>\n")
+            body.append("</div>\n")
+
+            var htmlCapped = false
+            val panelsHtml = StringBuilder(4096)
+            grids.forEachIndexed { idx, grid ->
+                val hiddenStyle = if (idx == 0) "" else " style=\"display:none\""
+                panelsHtml.append("<div class=\"sheet-panel xlsx-panel\" data-sheet=\"$idx\"$hiddenStyle>\n")
+                if (panelsHtml.length >= MAX_WORKBOOK_HTML_CHARS) {
+                    htmlCapped = true
+                    panelsHtml.append(OfficeXmlUtils.truncationBannerHtml("工作簿渲染体积已达 8 MB 安全上限，后续工作表已截断。"))
+                } else {
+                    val tableCapped = renderGridTable(
+                        grid = grid,
+                        out = panelsHtml,
+                        preserveLineBreaks = false,
+                        showRowNumbers = true,
+                        maxOutputChars = MAX_WORKBOOK_HTML_CHARS,
+                    )
+                    if (tableCapped) htmlCapped = true
+                }
+                panelsHtml.append("</div>\n")
+            }
+            if (htmlCapped) truncated = true
 
             if (truncated) {
                 body.append(
                     OfficeXmlUtils.truncationBannerHtml(
-                        "表格规模较大，已按安全上限（最多 ${OfficeXmlUtils.MAX_SPREADSHEET_SHEETS} 个 Sheet、单表 ${OfficeXmlUtils.MAX_SPREADSHEET_ROWS} 行 × ${OfficeXmlUtils.MAX_SPREADSHEET_COLS} 列）截断显示。",
+                        "表格规模较大，已按安全上限（最多 ${OfficeXmlUtils.MAX_SPREADSHEET_SHEETS} 个 Sheet、单表 ${OfficeXmlUtils.MAX_SPREADSHEET_ROWS} 行 × ${OfficeXmlUtils.MAX_SPREADSHEET_COLS} 列、总计 $MAX_WORKBOOK_TOTAL_CELLS 单元格）截断显示。",
                     ),
                 )
             }
-
-            grids.forEachIndexed { idx, grid ->
-                val hiddenStyle = if (idx == 0) "" else " style=\"display:none\""
-                body.append("<div class=\"sheet-panel\" data-sheet=\"$idx\"$hiddenStyle>\n")
-                renderGridTable(grid, body)
-                body.append("</div>\n")
-            }
+            body.append(panelsHtml)
 
             val html = OfficeXmlUtils.wrapHtmlDocument(
                 title = file.name,
@@ -157,6 +196,7 @@ object SpreadsheetToHtmlConverter {
                 extraCss = spreadsheetCss(),
                 bodyHtml = body.toString(),
                 extraScript = SHEET_SWITCH_SCRIPT,
+                amoled = amoled,
             )
 
             val totalRows = grids.sumOf { it.rows.size }
@@ -179,6 +219,7 @@ object SpreadsheetToHtmlConverter {
         file: File,
         darkTheme: Boolean = false,
         delimiter: Char = ',',
+        amoled: Boolean = false,
     ): Result<ConvertedHtml> = runCatching {
         if (!file.exists() || !file.isFile) {
             throw IllegalArgumentException("无法打开表格文件：文件不存在")
@@ -206,7 +247,13 @@ object SpreadsheetToHtmlConverter {
             truncated = parsed.truncated,
         )
         body.append("<div class=\"sheet-panel\" data-sheet=\"0\">\n")
-        renderGridTable(grid, body, preserveLineBreaks = true)
+        val htmlCapped = renderGridTable(
+            grid = grid,
+            out = body,
+            preserveLineBreaks = true,
+            showRowNumbers = true,
+            maxOutputChars = MAX_WORKBOOK_HTML_CHARS,
+        )
         body.append("</div>\n")
 
         val html = OfficeXmlUtils.wrapHtmlDocument(
@@ -214,9 +261,10 @@ object SpreadsheetToHtmlConverter {
             darkTheme = darkTheme,
             extraCss = spreadsheetCss(),
             bodyHtml = body.toString(),
+            amoled = amoled,
         )
         val summary = "${parsed.rows.size} 行 · ${parsed.colCount} 列"
-        ConvertedHtml(html = html, truncated = parsed.truncated, summary = summary)
+        ConvertedHtml(html = html, truncated = parsed.truncated || htmlCapped, summary = summary)
     }.recoverCatching { err ->
         val message = when (err) {
             is IllegalArgumentException -> err.message ?: "无法解析表格文件"
@@ -311,6 +359,7 @@ object SpreadsheetToHtmlConverter {
         sharedStrings: List<String>,
         styles: StylesIndex,
         date1904: Boolean,
+        remainingCellBudget: Int = MAX_WORKBOOK_TOTAL_CELLS,
     ): SheetGrid {
         val doc = OfficeXmlUtils.parseXml(bytes)
         val root = doc.documentElement
@@ -318,6 +367,8 @@ object SpreadsheetToHtmlConverter {
             ?: return SheetGrid(name, emptyList(), 0, emptyList(), truncated = false)
 
         val rowMap = LinkedHashMap<Int, MutableMap<Int, String>>()
+        var maxDataRow = -1
+        var maxDataCol = -1
         var maxRowIdx = -1
         var maxColIdx = -1
         var truncated = false
@@ -348,17 +399,30 @@ object SpreadsheetToHtmlConverter {
                 val value = extractCellValue(cellEl, sharedStrings, styles, date1904)
                 if (value.isNotEmpty()) {
                     colsInRow[colIdx] = value
+                    if (rowIdx > maxDataRow) maxDataRow = rowIdx
+                    if (colIdx > maxDataCol) maxDataCol = colIdx
                 }
                 if (rowIdx > maxRowIdx) maxRowIdx = rowIdx
                 if (colIdx > maxColIdx) maxColIdx = colIdx
             }
         }
 
+        // 防止稀疏整列/整行合并（如 A1:A1048576）导致空网格 OOM：将合并扩展严格钳制在有效数据边界 + 小幅余量内
+        val mergeRowCap = (if (maxDataRow >= 0) maxDataRow + MERGE_ROW_OVERHANG else MERGE_ROW_OVERHANG)
+            .coerceAtMost(OfficeXmlUtils.MAX_SPREADSHEET_ROWS - 1)
+        val mergeColCap = (if (maxDataCol >= 0) maxDataCol + MERGE_COL_OVERHANG else MERGE_COL_OVERHANG)
+            .coerceAtMost(OfficeXmlUtils.MAX_SPREADSHEET_COLS - 1)
+
         val rawMerges = parseRawMergeRanges(root)
         for (m in rawMerges) {
-            if (m.startRow < OfficeXmlUtils.MAX_SPREADSHEET_ROWS && m.startCol < OfficeXmlUtils.MAX_SPREADSHEET_COLS) {
-                maxRowIdx = maxOf(maxRowIdx, m.endRow.coerceAtMost(OfficeXmlUtils.MAX_SPREADSHEET_ROWS - 1))
-                maxColIdx = maxOf(maxColIdx, m.endCol.coerceAtMost(OfficeXmlUtils.MAX_SPREADSHEET_COLS - 1))
+            if (m.startRow <= mergeRowCap && m.startCol <= mergeColCap) {
+                if (m.endRow > mergeRowCap || m.endCol > mergeColCap) {
+                    truncated = true
+                }
+                maxRowIdx = maxOf(maxRowIdx, m.endRow.coerceAtMost(mergeRowCap))
+                maxColIdx = maxOf(maxColIdx, m.endCol.coerceAtMost(mergeColCap))
+            } else if (m.startRow < OfficeXmlUtils.MAX_SPREADSHEET_ROWS && m.startCol < OfficeXmlUtils.MAX_SPREADSHEET_COLS) {
+                truncated = true
             }
         }
 
@@ -366,8 +430,13 @@ object SpreadsheetToHtmlConverter {
             return SheetGrid(name, listOf(listOf("（空工作表）")), 1, emptyList(), truncated)
         }
 
-        val rowCount = (maxRowIdx + 1).coerceAtMost(OfficeXmlUtils.MAX_SPREADSHEET_ROWS)
         val colCount = (maxColIdx + 1).coerceAtMost(OfficeXmlUtils.MAX_SPREADSHEET_COLS)
+        var rowCount = (maxRowIdx + 1).coerceAtMost(OfficeXmlUtils.MAX_SPREADSHEET_ROWS)
+        val maxRowsForBudget = (remainingCellBudget / colCount.coerceAtLeast(1)).coerceAtLeast(1)
+        if (rowCount > maxRowsForBudget) {
+            rowCount = maxRowsForBudget
+            truncated = true
+        }
 
         val gridRows = MutableList(rowCount) { r ->
             val cols = rowMap[r]
@@ -395,7 +464,16 @@ object SpreadsheetToHtmlConverter {
     ): String {
         val type = OfficeXmlUtils.attr(cellEl, "t")
         val styleIdx = OfficeXmlUtils.attr(cellEl, "s")?.toIntOrNull()
-        val vText = OfficeXmlUtils.firstChildByLocalName(cellEl, "v")?.textContent.orEmpty()
+        val vEl = OfficeXmlUtils.firstChildByLocalName(cellEl, "v")
+        val vText = vEl?.textContent.orEmpty()
+
+        // 当公式单元格缺少缓存结果 <v>（常见于 openpyxl / pandas 新建文件）时回退展示 "=公式文本"
+        if (vEl == null && type != "inlineStr") {
+            val formula = OfficeXmlUtils.firstChildByLocalName(cellEl, "f")?.textContent?.trim().orEmpty()
+            if (formula.isNotEmpty()) {
+                return "=" + formula.removePrefix("=")
+            }
+        }
 
         return when (type) {
             "s" -> {
@@ -410,7 +488,10 @@ object SpreadsheetToHtmlConverter {
             "str", "e" -> vText
             else -> {
                 val trimmed = vText.trim()
-                if (trimmed.isEmpty()) return ""
+                if (trimmed.isEmpty()) {
+                    val formula = OfficeXmlUtils.firstChildByLocalName(cellEl, "f")?.textContent?.trim().orEmpty()
+                    return if (formula.isNotEmpty()) "=" + formula.removePrefix("=") else ""
+                }
                 val num = trimmed.toDoubleOrNull() ?: return vText
                 if (styles.isDateStyle(styleIdx)) {
                     formatExcelSerialDate(num, date1904)
@@ -441,31 +522,57 @@ object SpreadsheetToHtmlConverter {
         grid: SheetGrid,
         out: StringBuilder,
         preserveLineBreaks: Boolean = false,
-    ) {
-        val spanMap = mutableMapOf<Pair<Int, Int>, Pair<Int, Int>>()
-        val covered = HashSet<Pair<Int, Int>>()
+        showRowNumbers: Boolean = false,
+        maxOutputChars: Int = MAX_WORKBOOK_HTML_CHARS,
+    ): Boolean {
+        val rowCount = grid.rows.size
+        val colCount = grid.colCount
+        val spanMap = HashMap<Long, Pair<Int, Int>>(grid.merges.size * 2)
+        val covered = BooleanArray(rowCount * colCount)
 
         for (m in grid.merges) {
             val rowSpan = m.endRow - m.startRow + 1
             val colSpan = m.endCol - m.startCol + 1
-            spanMap[m.startRow to m.startCol] = rowSpan to colSpan
+            val originKey = (m.startRow.toLong() shl 32) or (m.startCol.toLong() and 0xFFFFFFFFL)
+            spanMap[originKey] = rowSpan to colSpan
             for (r in m.startRow..m.endRow) {
+                val rowBase = r * colCount
                 for (c in m.startCol..m.endCol) {
                     if (r != m.startRow || c != m.startCol) {
-                        covered.add(r to c)
+                        covered[rowBase + c] = true
                     }
                 }
             }
         }
 
+        val headerRowSpansDown = grid.merges.any { it.startRow == 0 && it.endRow > 0 }
+        val useThead = rowCount > 0 && !headerRowSpansDown
+        var htmlCapped = false
+
         out.append("<div class=\"table-wrap\"><table class=\"sheet-table\">\n")
-        grid.rows.forEachIndexed { rIdx, row ->
+        if (useThead) out.append("<thead>\n")
+        else out.append("<tbody>\n")
+
+        for (rIdx in 0 until rowCount) {
+            if (rIdx > 0 && out.length >= maxOutputChars) {
+                htmlCapped = true
+                break
+            }
+            if (useThead && rIdx == 1) {
+                out.append("</thead>\n<tbody>\n")
+            }
+            val row = grid.rows[rIdx]
             val isHeader = rIdx == 0
             out.append(if (isHeader) "<tr class=\"sticky-head\">" else "<tr>")
-            for (cIdx in 0 until grid.colCount) {
-                if ((rIdx to cIdx) in covered) continue
+            if (showRowNumbers) {
+                out.append("<th class=\"row-num\">").append(if (isHeader) "#" else (rIdx + 1).toString()).append("</th>")
+            }
+            val rowBase = rIdx * colCount
+            for (cIdx in 0 until colCount) {
+                if (covered[rowBase + cIdx]) continue
                 val tag = if (isHeader) "th" else "td"
-                val span = spanMap[rIdx to cIdx]
+                val key = (rIdx.toLong() shl 32) or (cIdx.toLong() and 0xFFFFFFFFL)
+                val span = spanMap[key]
                 out.append("<").append(tag)
                 if (span != null) {
                     if (span.first > 1) out.append(" rowspan=\"").append(span.first).append("\"")
@@ -479,7 +586,14 @@ object SpreadsheetToHtmlConverter {
             }
             out.append("</tr>\n")
         }
+
+        if (useThead && rowCount == 1) {
+            out.append("</thead>\n")
+        } else {
+            out.append("</tbody>\n")
+        }
         out.append("</table></div>\n")
+        return htmlCapped
     }
 
     private fun parseCellRef(ref: String): Pair<Int, Int>? {
@@ -725,17 +839,19 @@ object SpreadsheetToHtmlConverter {
     }
 
     private fun spreadsheetCss(): String = """
-body { padding-bottom: 24px; }
-.sheet-tabs {
+body { padding-bottom: 16px; }
+.sheet-bar {
   position: sticky;
   top: 0;
-  z-index: 20;
+  z-index: 25;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.sheet-tabs {
   display: flex;
   gap: 6px;
   overflow-x: auto;
-  padding: 8px 12px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  padding: 8px 12px 6px;
   -webkit-overflow-scrolling: touch;
 }
 .sheet-tab {
@@ -743,9 +859,9 @@ body { padding-bottom: 24px; }
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  padding: 6px 12px;
+  padding: 5px 12px;
   border-radius: 999px;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
 }
@@ -754,16 +870,61 @@ body { padding-bottom: 24px; }
   border-color: var(--accent);
   color: #FFFFFF;
 }
+.sheet-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px 8px;
+}
+.sheet-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 5px 10px;
+  font-size: 13px;
+  outline: none;
+}
+.sheet-search-input:focus { border-color: var(--accent); }
+.sheet-search-count {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 .sheet-panel { padding: 8px 10px; }
 .sheet-panel .table-wrap { margin: 0; overflow-x: auto; }
+.sheet-panel.xlsx-panel .table-wrap {
+  max-height: calc(100vh - 110px);
+  overflow: auto;
+}
 .sheet-table { width: max-content; min-width: 100%; }
-.sheet-table tr.sticky-head th {
+.sheet-table thead th, .sheet-table tr.sticky-head th {
   position: sticky;
   top: 0;
   z-index: 10;
   background: var(--tbl-head);
 }
+.sheet-table th.row-num {
+  position: sticky;
+  left: 0;
+  z-index: 6;
+  background: var(--tbl-head);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  min-width: 34px;
+  width: 34px;
+  user-select: none;
+}
+.sheet-table tr.sticky-head th.row-num { z-index: 15; }
 .sheet-table tr:nth-child(even) td { background: var(--tbl-stripe); }
+.sheet-table td.cell-hit, .sheet-table th.cell-hit {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .sheet-table td.pre-cell, .sheet-table th.pre-cell { white-space: pre-wrap; max-width: 320px; }
 """.trimIndent()
 
@@ -771,15 +932,49 @@ body { padding-bottom: 24px; }
 (function() {
   var tabs = document.querySelectorAll('.sheet-tab');
   var panels = document.querySelectorAll('.sheet-panel');
+  var searchInput = document.querySelector('.sheet-search-input');
+  var searchCount = document.querySelector('.sheet-search-count');
+  var activeSheet = '0';
+
+  function applyFilter() {
+    if (!searchInput) return;
+    var q = (searchInput.value || '').trim().toLowerCase();
+    var panel = document.querySelector('.sheet-panel[data-sheet="' + activeSheet + '"]');
+    if (!panel) return;
+    var rows = panel.querySelectorAll('tbody tr');
+    var hits = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var tr = rows[i];
+      if (tr.classList.contains('sticky-head')) continue;
+      var cells = tr.querySelectorAll('td');
+      var rowHit = !q;
+      for (var j = 0; j < cells.length; j++) {
+        var td = cells[j];
+        var matched = q && (td.textContent || '').toLowerCase().indexOf(q) !== -1;
+        td.classList.toggle('cell-hit', !!matched);
+        if (matched) { rowHit = true; hits++; }
+      }
+      tr.style.display = rowHit ? '' : 'none';
+    }
+    if (searchCount) {
+      searchCount.textContent = q ? (hits + ' 处命中') : '';
+    }
+  }
+
   tabs.forEach(function(tab) {
     tab.addEventListener('click', function() {
-      var target = tab.getAttribute('data-sheet');
+      activeSheet = tab.getAttribute('data-sheet') || '0';
       tabs.forEach(function(t) { t.classList.toggle('active', t === tab); });
       panels.forEach(function(p) {
-        p.style.display = (p.getAttribute('data-sheet') === target) ? '' : 'none';
+        p.style.display = (p.getAttribute('data-sheet') === activeSheet) ? '' : 'none';
       });
+      applyFilter();
     });
   });
+
+  if (searchInput) {
+    searchInput.addEventListener('input', applyFilter);
+  }
 })();
 """.trimIndent()
 }

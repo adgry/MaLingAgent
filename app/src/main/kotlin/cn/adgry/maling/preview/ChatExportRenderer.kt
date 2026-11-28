@@ -1004,34 +1004,39 @@ object ChatExportRenderer {
         val suffix = "${System.currentTimeMillis() % 100_000L}_card"
         val fileName = sanitizeExportFileName(rawTitle = title, ext = "png", suffix = suffix)
         val resolver = context.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MaLing")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return@runCatching "工作区/${saveShareCardToWorkspace(fallbackWsDir, bitmap, title).getOrThrow()}"
-        var committed = false
-        try {
-            val outStream = resolver.openOutputStream(uri)
-                ?: throw IOException("无法打开相册写入流")
-            outStream.use { os ->
-                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, os)) {
-                    throw IOException("PNG 压缩失败")
+        return runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MaLing")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("无法创建相册条目")
+            var committed = false
+            try {
+                val outStream = resolver.openOutputStream(uri)
+                    ?: throw IOException("无法打开相册写入流")
+                outStream.use { os ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, os)) {
+                        throw IOException("PNG 压缩失败")
+                    }
+                    os.flush()
                 }
-                os.flush()
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+                committed = true
+                "相册/Pictures/MaLing/$fileName"
+            } finally {
+                if (!committed) {
+                    runCatching { resolver.delete(uri, null, null) }
+                }
             }
-            val doneValues = ContentValues().apply {
-                put(MediaStore.Images.Media.IS_PENDING, 0)
-            }
-            resolver.update(uri, doneValues, null, null)
-            committed = true
-            "相册/Pictures/MaLing/$fileName"
-        } finally {
-            if (!committed) {
-                runCatching { resolver.delete(uri, null, null) }
-            }
+        }.recoverCatching {
+            val rel = saveShareCardToWorkspace(fallbackWsDir, bitmap, title).getOrThrow()
+            "工作区/$rel"
         }
     }
 

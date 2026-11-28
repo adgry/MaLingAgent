@@ -74,7 +74,10 @@ object ArtifactExtractor {
     private val CLASS_ATTR_REGEX = Regex("(?is)\\bclass\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
     private val NONCE_ATTR_REGEX = Regex("(?is)\\bnonce\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)")
     private val HEAD_OPEN_REGEX = Regex("(?is)<head\\b[^>]*>")
+    private val HEAD_CLOSE_REGEX = Regex("(?is)</head\\s*>")
+    private val BODY_CLOSE_REGEX = Regex("(?is)</body\\s*>")
     private val HTML_OPEN_REGEX = Regex("(?is)<html\\b[^>]*>")
+    private val VIEWPORT_META_REGEX = Regex("(?is)<meta\\b[^>]*\\bname\\s*=\\s*['\"]?\\s*viewport\\b[^>]*>")
     private val HTML_ENTITY_DEC_REGEX = Regex("&#(\\d+);?")
     private val HTML_ENTITY_HEX_REGEX = Regex("&#[xX]([0-9a-fA-F]+);?")
     private val DANGEROUS_URI_SCHEME_REGEX = Regex(
@@ -190,7 +193,7 @@ object ArtifactExtractor {
     /**
      * 为任意 [ChatArtifact] 构建 100% 离线自包含、每次渲染独立 128-bit `'nonce-...'` CSP（严格无内联放行、零外链 CDN）的 HTML 文档。
      */
-    fun buildPreviewHtml(artifact: ChatArtifact, isDark: Boolean): String = when (artifact.kind) {
+    fun buildPreviewHtml(artifact: ChatArtifact, isDark: Boolean, amoled: Boolean = false): String = when (artifact.kind) {
         ArtifactKind.SVG -> DiagramPreviewRenderer.renderSvgHtml(
             rawSvg = artifact.content,
             darkTheme = isDark,
@@ -201,9 +204,9 @@ object ArtifactExtractor {
             darkTheme = isDark,
             title = artifact.title,
         )
-        ArtifactKind.HTML -> buildOfflineHtmlArtifact(artifact.content, artifact.title, isDark)
-        ArtifactKind.MARKDOWN -> buildOfflineMarkdownHtml(artifact.content, artifact.title, isDark)
-        ArtifactKind.CODE -> buildOfflineCodeHtml(artifact.content, artifact.title, artifact.language, isDark)
+        ArtifactKind.HTML -> buildOfflineHtmlArtifact(artifact.content, artifact.title, isDark, amoled)
+        ArtifactKind.MARKDOWN -> buildOfflineMarkdownHtml(artifact.content, artifact.title, isDark, amoled)
+        ArtifactKind.CODE -> buildOfflineCodeHtml(artifact.content, artifact.title, artifact.language, isDark, amoled)
     }
 
     /**
@@ -490,7 +493,12 @@ object ArtifactExtractor {
         return DANGEROUS_URI_SCHEME_REGEX.containsMatchIn(decoded)
     }
 
-    private fun buildOfflineHtmlArtifact(rawHtml: String, title: String, isDark: Boolean): String {
+    private fun buildOfflineHtmlArtifact(
+        rawHtml: String,
+        title: String,
+        isDark: Boolean,
+        amoled: Boolean = false,
+    ): String {
         val nonce = generateCspNonce()
         var doc = rawHtml.replace('\u0000', ' ')
 
@@ -591,8 +599,23 @@ object ArtifactExtractor {
             }
         }
 
+        val useAmoled = isDark && amoled
+        val bg = when {
+            useAmoled -> "#000000"
+            isDark -> "#262624"
+            else -> "#FAF9F5"
+        }
+        val fg = if (isDark) "#ECEBE6" else "#141413"
+
         val cspMeta =
             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'nonce-$nonce'; style-src 'nonce-$nonce'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';\">"
+        val viewportMeta = if (VIEWPORT_META_REGEX.containsMatchIn(doc)) {
+            ""
+        } else {
+            "\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
+        }
+        // 零特异性兜底：仅在作者未声明 html/body 背景与文字颜色时提供 Claude 主题默认色，绝不覆盖作者样式
+        val fallbackThemeStyle = "\n<style nonce=\"$nonce\">:where(html, body) { background: $bg; color: $fg; }</style>"
         val hoistedStyleTag = if (hoistedRules.isNotEmpty()) {
             "\n<style nonce=\"$nonce\">\n$hoistedRules</style>"
         } else {
@@ -601,31 +624,65 @@ object ArtifactExtractor {
 
         val headMatch = HEAD_OPEN_REGEX.find(doc)
         var assembled = when {
-            headMatch != null -> doc.replaceRange(
-                headMatch.range,
-                "${headMatch.value}\n<meta charset=\"utf-8\">\n$cspMeta$hoistedStyleTag",
-            )
+            headMatch != null -> {
+                val withHeadTop = doc.replaceRange(
+                    headMatch.range,
+                    "${headMatch.value}\n<meta charset=\"utf-8\">$viewportMeta\n$cspMeta$fallbackThemeStyle",
+                )
+                if (hoistedStyleTag.isEmpty()) {
+                    withHeadTop
+                } else {
+                    val headCloseMatch = HEAD_CLOSE_REGEX.find(withHeadTop)
+                    if (headCloseMatch != null) {
+                        withHeadTop.replaceRange(
+                            headCloseMatch.range,
+                            "$hoistedStyleTag\n${headCloseMatch.value}",
+                        )
+                    } else {
+                        val bodyCloseMatch = BODY_CLOSE_REGEX.find(withHeadTop)
+                        if (bodyCloseMatch != null) {
+                            withHeadTop.replaceRange(
+                                bodyCloseMatch.range,
+                                "$hoistedStyleTag\n${bodyCloseMatch.value}",
+                            )
+                        } else {
+                            withHeadTop + hoistedStyleTag
+                        }
+                    }
+                }
+            }
             else -> {
                 val htmlMatch = HTML_OPEN_REGEX.find(doc)
                 if (htmlMatch != null) {
-                    doc.replaceRange(
+                    val withHead = doc.replaceRange(
                         htmlMatch.range,
-                        "${htmlMatch.value}\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">$cspMeta$hoistedStyleTag</head>",
+                        "${htmlMatch.value}\n<head><meta charset=\"utf-8\">$viewportMeta\n$cspMeta$fallbackThemeStyle</head>",
                     )
+                    if (hoistedStyleTag.isEmpty()) {
+                        withHead
+                    } else {
+                        val bodyCloseMatch = BODY_CLOSE_REGEX.find(withHead)
+                        if (bodyCloseMatch != null) {
+                            withHead.replaceRange(
+                                bodyCloseMatch.range,
+                                "$hoistedStyleTag\n${bodyCloseMatch.value}",
+                            )
+                        } else {
+                            withHead + hoistedStyleTag
+                        }
+                    }
                 } else {
-                    val bg = if (isDark) "#0D1117" else "#FFFFFF"
-                    val fg = if (isDark) "#E6EDF3" else "#0F172A"
                     """
 <!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=3,user-scalable=yes">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=3, user-scalable=yes">
 $cspMeta
 <title>${escapeHtml(title)}</title>
 <style nonce="$nonce">
   * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 14px; background: $bg; color: $fg; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif; line-height: 1.6; }
+  html, body { margin: 0; padding: 14px; background: $bg; color: $fg; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif; line-height: 1.65; }
 </style>$hoistedStyleTag
 </head>
 <body>
@@ -644,14 +701,20 @@ $doc
         return assembled
     }
 
-    private fun buildOfflineMarkdownHtml(markdown: String, title: String, isDark: Boolean): String {
+    private fun buildOfflineMarkdownHtml(
+        markdown: String,
+        title: String,
+        isDark: Boolean,
+        amoled: Boolean = false,
+    ): String {
         val nonce = generateCspNonce()
-        val bg = if (isDark) "#0B0E14" else "#FFFFFF"
-        val surface = if (isDark) "#141923" else "#F8FAFC"
-        val border = if (isDark) "#2D3648" else "#CBD5E1"
-        val fg = if (isDark) "#E6EDF3" else "#0F172A"
-        val muted = if (isDark) "#94A3B8" else "#475569"
-        val accent = if (isDark) "#60A5FA" else "#2563EB"
+        val useAmoled = isDark && amoled
+        val bg = when { useAmoled -> "#000000"; isDark -> "#262624"; else -> "#FAF9F5" }
+        val surface = when { useAmoled -> "#121210"; isDark -> "#2F2E2B"; else -> "#FFFFFF" }
+        val border = when { useAmoled -> "#292826"; isDark -> "#3E3D3A"; else -> "#E5E1D6" }
+        val fg = if (isDark) "#ECEBE6" else "#141413"
+        val muted = when { useAmoled -> "#96948E"; isDark -> "#9E9C96"; else -> "#6E6A63" }
+        val accent = if (isDark) "#D97757" else "#B85635"
         val bodyHtml = renderMarkdownToSafeHtml(markdown)
 
         return """
@@ -704,13 +767,20 @@ $bodyHtml
 """.trimIndent()
     }
 
-    private fun buildOfflineCodeHtml(code: String, title: String, language: String, isDark: Boolean): String {
+    private fun buildOfflineCodeHtml(
+        code: String,
+        title: String,
+        language: String,
+        isDark: Boolean,
+        amoled: Boolean = false,
+    ): String {
         val nonce = generateCspNonce()
-        val bg = if (isDark) "#0B0E14" else "#F8FAFC"
-        val surface = if (isDark) "#141923" else "#FFFFFF"
-        val border = if (isDark) "#2D3648" else "#CBD5E1"
-        val fg = if (isDark) "#E6EDF3" else "#0F172A"
-        val muted = if (isDark) "#64748B" else "#64748B"
+        val useAmoled = isDark && amoled
+        val bg = when { useAmoled -> "#000000"; isDark -> "#262624"; else -> "#FAF9F5" }
+        val surface = when { useAmoled -> "#121210"; isDark -> "#2F2E2B"; else -> "#FFFFFF" }
+        val border = when { useAmoled -> "#292826"; isDark -> "#3E3D3A"; else -> "#E5E1D6" }
+        val fg = if (isDark) "#ECEBE6" else "#141413"
+        val muted = when { useAmoled -> "#96948E"; isDark -> "#9E9C96"; else -> "#6E6A63" }
         val lines = code.replace("\r\n", "\n").replace('\r', '\n').split('\n')
         val rows = StringBuilder(code.length + lines.size * 32)
         for (i in lines.indices) {

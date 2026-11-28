@@ -2,10 +2,8 @@ package cn.adgry.maling.util
 
 import cn.adgry.maling.BuildConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
@@ -15,9 +13,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
@@ -28,6 +28,7 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.io.RandomAccessFile
 import java.net.URI
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
+import kotlin.math.ceil
 
 /**
  * 多源并发探速竞速 + 4 路 HTTP Range 分片并发 + 持久化断点续传 + 低速自动熔断切源引擎。
@@ -48,7 +50,9 @@ internal object AppUpdateDownloader {
     internal const val DEFAULT_MIN_SPEED_BYTES_PER_SEC = 100L * 1024L    // 100 KB/s
     internal const val DEFAULT_MAX_CONSECUTIVE_CHUNK_FAILURES = 3
     internal const val DEFAULT_PROBE_TIMEOUT_MS = 5_000L
+    internal const val DEFAULT_PROBE_GRACE_WINDOW_MS = 450L              // 首个有效探速后最多等待 450ms
     internal const val DEFAULT_PROBE_RANGE_BYTES = 64L * 1024L           // 64 KiB
+    internal const val MAX_APK_BYTES = 512L * 1024L * 1024L              // 512 MiB 硬上限
     private const val DEFAULT_PROGRESS_INTERVAL_MS = 250L
     private const val STALE_CACHE_TTL_MS = 24L * 60L * 60_000L           // 24 hours
 
@@ -79,7 +83,53 @@ internal object AppUpdateDownloader {
         val ttfbMs: Long,
         val throughputBytesPerSec: Long,
         val probeSucceeded: Boolean,
-    )
+    ) {
+        fun toProbeStat(): SourceProbeStat = SourceProbeStat(
+            sourceId = source.id,
+            label = source.label,
+            ttfbMs = if (probeSucceeded) ttfbMs else -1L,
+            bytesPerSec = if (probeSucceeded) throughputBytesPerSec else 0L,
+            ok = probeSucceeded,
+        )
+    }
+
+    /** 校验探速响应 Content-Type：拦截镜像/CDN 返回的 HTML 或纯文本错误页，避免其伪装成高速源排第 1 */
+    internal fun isRejectedProbeContentType(contentType: String?, expectedSizeBytes: Long): Boolean {
+        val media = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
+        if (media.isEmpty()) return false
+        if (media.startsWith("text/html") || media == "application/xhtml+xml") return true
+        if (expectedSizeBytes > 0L && media.startsWith("text/plain")) return true
+        return false
+    }
+
+    /** 校验探速得到的总字节数：不得超过 MAX_APK_BYTES，且当 Release 已宣告 apkSizeBytes 时必须严格一致 */
+    internal fun validateProbeTotalBytes(probedTotal: Long, expectedSizeBytes: Long): Boolean {
+        if (probedTotal > MAX_APK_BYTES) return false
+        if (expectedSizeBytes > 0L && probedTotal > 0L && probedTotal != expectedSizeBytes) return false
+        return true
+    }
+
+    /** 使用 EMA 平滑速率并估算剩余下载秒数（无法计算时返回 -1L，最高钳位 24h） */
+    internal fun computeSmoothedSpeedAndEta(
+        previousEmaBytesPerSec: Double,
+        instantBytesPerSec: Long,
+        downloadedBytes: Long,
+        totalBytes: Long,
+        alpha: Double = 0.3,
+    ): Pair<Double, Long> {
+        val instant = instantBytesPerSec.coerceAtLeast(0L).toDouble()
+        val nextEma = when {
+            previousEmaBytesPerSec <= 0.0 -> instant
+            instant <= 0.0 -> previousEmaBytesPerSec * (1.0 - alpha)
+            else -> alpha * instant + (1.0 - alpha) * previousEmaBytesPerSec
+        }
+        if (totalBytes <= 0L) return nextEma to -1L
+        val remaining = (totalBytes - downloadedBytes).coerceAtLeast(0L)
+        if (remaining == 0L) return nextEma to 0L
+        if (nextEma < 1.0) return nextEma to -1L
+        val eta = ceil(remaining / nextEma).toLong().coerceIn(1L, 86_400L)
+        return nextEma to eta
+    }
 
     @Serializable
     internal data class ChunkMeta(
@@ -162,7 +212,7 @@ internal object AppUpdateDownloader {
         return Result.success(list.distinctBy { it.apkUrl })
     }
 
-    /** 并发探速竞速：对各候选源发起轻量 Range=0-65535 探测，按实测吞吐与首包延迟排序 */
+    /** 并发探速竞速：首个有效源完成后最多等待 graceWindowMs 给其余高速镜像，随即取消挂起黑洞探测并保留未完成源作尾备 */
     internal suspend fun probeAndRankSources(
         sources: List<DownloadSource>,
         client: OkHttpClient,
@@ -170,6 +220,7 @@ internal object AppUpdateDownloader {
         fallbackTotalBytes: Long = 0L,
         probeTimeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS,
         probeRangeBytes: Long = DEFAULT_PROBE_RANGE_BYTES,
+        graceWindowMs: Long = DEFAULT_PROBE_GRACE_WINDOW_MS,
     ): List<RankedSource> = withContext(Dispatchers.IO) {
         if (sources.isEmpty()) return@withContext emptyList()
 
@@ -199,10 +250,15 @@ internal object AppUpdateDownloader {
             .build()
 
         val rangeEnd = (probeRangeBytes - 1L).coerceAtLeast(0L)
-        val results = coroutineScope {
-            sources.mapIndexed { idx, source ->
-                async {
-                    idx to probeSingleSource(
+        val completedMap = ConcurrentHashMap<Int, RankedSource>()
+        val finishedCount = AtomicInteger(0)
+        val firstSuccess = CompletableDeferred<Unit>()
+        val allDone = CompletableDeferred<Unit>()
+
+        coroutineScope {
+            val jobs = sources.mapIndexed { idx, source ->
+                launch {
+                    val probed = probeSingleSource(
                         source = source,
                         probeClient = probeClient,
                         userAgentVersion = userAgentVersion,
@@ -210,8 +266,32 @@ internal object AppUpdateDownloader {
                         rangeEnd = rangeEnd,
                         maxSampleBytes = probeRangeBytes,
                     )
+                    completedMap[idx] = probed
+                    if (probed.probeSucceeded) {
+                        firstSuccess.complete(Unit)
+                    }
+                    if (finishedCount.incrementAndGet() >= sources.size) {
+                        allDone.complete(Unit)
+                    }
                 }
-            }.awaitAll()
+            }
+
+            select<Unit> {
+                allDone.onAwait {}
+                firstSuccess.onAwait {}
+            }
+
+            if (!allDone.isCompleted && graceWindowMs > 0L) {
+                withTimeoutOrNull(graceWindowMs) {
+                    allDone.await()
+                }
+            }
+
+            jobs.forEach { if (it.isActive) it.cancel() }
+        }
+
+        val results = sources.mapIndexed { idx, source ->
+            idx to (completedMap[idx] ?: failedRankedSource(source, fallbackTotalBytes))
         }
 
         if (results.none { it.second.probeSucceeded }) {
@@ -245,6 +325,9 @@ internal object AppUpdateDownloader {
         return try {
             executeCancellable(probeClient, req) { resp ->
                 val ttfbMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                if (isRejectedProbeContentType(resp.header("Content-Type"), fallbackTotalBytes)) {
+                    return@executeCancellable failedRankedSource(source, fallbackTotalBytes)
+                }
                 when (resp.code) {
                     206 -> {
                         val cr = parseContentRange(resp.header("Content-Range"))
@@ -252,6 +335,9 @@ internal object AppUpdateDownloader {
                             failedRankedSource(source, fallbackTotalBytes)
                         } else {
                             val parsedTotal = cr.total ?: fallbackTotalBytes
+                            if (!validateProbeTotalBytes(parsedTotal, fallbackTotalBytes)) {
+                                return@executeCancellable failedRankedSource(source, fallbackTotalBytes)
+                            }
                             val bytesRead = readUpTo(resp, maxSampleBytes)
                             if (bytesRead <= 0L) {
                                 failedRankedSource(source, fallbackTotalBytes)
@@ -272,6 +358,9 @@ internal object AppUpdateDownloader {
 
                     200 -> {
                         val bodyLen = resp.body?.contentLength()?.takeIf { it > 0L } ?: fallbackTotalBytes
+                        if (!validateProbeTotalBytes(bodyLen, fallbackTotalBytes)) {
+                            return@executeCancellable failedRankedSource(source, fallbackTotalBytes)
+                        }
                         val bytesRead = readUpTo(resp, maxSampleBytes)
                         if (bytesRead <= 0L) {
                             failedRankedSource(source, fallbackTotalBytes)
@@ -324,7 +413,7 @@ internal object AppUpdateDownloader {
         return total
     }
 
-    /** 主下载入口：多源探速竞速 -> 4 路分片断点续传（或单流平滑降级） -> SHA-256 校验 -> 原子重命名 */
+    /** 主下载入口：多源探速竞速 -> 4 路分片断点续传（或单流平滑降级） -> SHA-256 与签名校验 -> 原子重命名 */
     internal suspend fun downloadApkWithSources(
         updatesDir: File,
         info: AppUpdate.ReleaseInfo,
@@ -340,6 +429,7 @@ internal object AppUpdateDownloader {
         probeTimeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS,
         progressIntervalMs: Long = DEFAULT_PROGRESS_INTERVAL_MS,
         nowMs: Long = System.currentTimeMillis(),
+        apkSignatureVerifier: ((File) -> Result<Unit>)? = null,
         onProgress: suspend (AppUpdate.DownloadProgress) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         if (candidateSources.isEmpty()) {
@@ -412,9 +502,15 @@ internal object AppUpdateDownloader {
                 )
             }
 
+            val probeStats = rankedSources.map { it.toProbeStat() }
             val effectiveTotalBytes = rankedSources.firstOrNull { it.supportsRange && it.totalBytes > 0L }?.totalBytes
                 ?: rankedSources.firstOrNull { it.totalBytes > 0L }?.totalBytes
                 ?: info.apkSizeBytes
+            if (effectiveTotalBytes > MAX_APK_BYTES) {
+                return@withContext Result.failure(
+                    SecurityException("安装包体积异常（超过 ${MAX_APK_BYTES / (1024L * 1024L)}MB 安全上限），已拒绝下载"),
+                )
+            }
             val hasRangeSource = rankedSources.any { it.supportsRange }
             val useChunked = hasRangeSource && chunkSize > 0L && effectiveTotalBytes >= chunkSize
 
@@ -426,6 +522,16 @@ internal object AppUpdateDownloader {
                 usedChunkedMode: Boolean,
                 holdsTargetMutex: Boolean,
             ): File {
+                fun cleanupRejectedArtifact() {
+                    runCatching { readyPartFile.delete() }
+                    runCatching { singleTempFile?.delete() }
+                    if (holdsTargetMutex && readyPartFile == partFile) {
+                        runCatching { partFile.delete() }
+                        runCatching { metaFile.delete() }
+                        runCatching { metaTmpFile.delete() }
+                    }
+                }
+
                 val shaCandidates = buildSha256Candidates(
                     officialShaUrl = info.sha256Url,
                     rankedSources = rankedSources,
@@ -442,6 +548,8 @@ internal object AppUpdateDownloader {
                             sourceLabel = activeLabel,
                             concurrency = activeConcurrency,
                             phase = "校验 SHA-256…",
+                            etaSeconds = 0L,
+                            probeStats = probeStats,
                         ),
                     )
                     val shaText = fetchSha256Text(shaCandidates, safeClient, userAgentVersion)
@@ -449,21 +557,44 @@ internal object AppUpdateDownloader {
                         ?: throw IllegalStateException("SHA-256 校验文件格式无效")
                     if (!AppUpdate.verifySha256(readyPartFile, expectedHex)) {
                         // 校验失败必须清理损坏文件与对应分片断点元数据（纯单流失败不动无关分片缓存）
-                        singleTempFile?.delete()
-                        if (holdsTargetMutex && readyPartFile == partFile) {
-                            partFile.delete()
-                            metaFile.delete()
-                            metaTmpFile.delete()
-                        }
+                        cleanupRejectedArtifact()
                         throw SecurityException("安装包 SHA-256 校验失败，已删除损坏文件")
                     }
                 }
 
-                if (destFile.exists()) destFile.delete()
+                // 强制校验 APK 包名与签名证书 SHA-256（即使缺少 .sha256 或镜像篡改也能拦截）
+                if (apkSignatureVerifier != null) {
+                    val finalSize = readyPartFile.length().takeIf { it > 0L } ?: effectiveTotalBytes
+                    onProgress(
+                        AppUpdate.DownloadProgress(
+                            percent = 99,
+                            downloadedBytes = finalSize,
+                            totalBytes = finalSize,
+                            speedBytesPerSec = 0L,
+                            sourceLabel = activeLabel,
+                            concurrency = activeConcurrency,
+                            phase = "校验安装包签名…",
+                            etaSeconds = 0L,
+                            probeStats = probeStats,
+                        ),
+                    )
+                    apkSignatureVerifier.invoke(readyPartFile).getOrElse { sigErr ->
+                        cleanupRejectedArtifact()
+                        throw if (sigErr is SecurityException) sigErr else SecurityException(
+                            sigErr.message ?: "安装包签名校验失败，已拦截并删除",
+                            sigErr,
+                        )
+                    }
+                }
+
+                // 优先直接原子重命名（POSIX rename 原子覆盖已有目标），仅在跨文件系统或平台不支持覆盖时回退删除/复制
                 if (!readyPartFile.renameTo(destFile)) {
-                    wroteDest = true
-                    readyPartFile.copyTo(destFile, overwrite = true)
-                    readyPartFile.delete()
+                    if (destFile.exists()) destFile.delete()
+                    if (!readyPartFile.renameTo(destFile)) {
+                        wroteDest = true
+                        readyPartFile.copyTo(destFile, overwrite = true)
+                        readyPartFile.delete()
+                    }
                 }
                 if (usedChunkedMode) {
                     metaFile.delete()
@@ -493,6 +624,8 @@ internal object AppUpdateDownloader {
                         sourceLabel = activeLabel,
                         concurrency = activeConcurrency,
                         phase = "下载完成",
+                        etaSeconds = 0L,
+                        probeStats = probeStats,
                     ),
                 )
                 return destFile
@@ -503,6 +636,7 @@ internal object AppUpdateDownloader {
                 targetMutex.withLock {
                     val chunkedOutcome = downloadChunkedWithFailover(
                         rankedSources = rankedSources,
+                        probeStats = probeStats,
                         info = info,
                         safeName = safeName,
                         partFile = partFile,
@@ -526,6 +660,7 @@ internal object AppUpdateDownloader {
                         singleTempFile = temp
                         val singleRes = downloadSingleStreamWithFailover(
                             rankedSources = chunkedOutcome.fallbackSingleSources,
+                            probeStats = probeStats,
                             targetFile = temp,
                             fallbackSize = effectiveTotalBytes,
                             client = safeClient,
@@ -560,6 +695,7 @@ internal object AppUpdateDownloader {
                 singleTempFile = temp
                 val singleRes = downloadSingleStreamWithFailover(
                     rankedSources = rankedSources,
+                    probeStats = probeStats,
                     targetFile = temp,
                     fallbackSize = effectiveTotalBytes,
                     client = safeClient,
@@ -570,14 +706,17 @@ internal object AppUpdateDownloader {
                     progressIntervalMs = progressIntervalMs,
                     onProgress = onProgress,
                 )
-                verifyAndCommit(
-                    readyPartFile = temp,
-                    activeSourceId = singleRes.id,
-                    activeLabel = singleRes.label,
-                    activeConcurrency = 1,
-                    usedChunkedMode = false,
-                    holdsTargetMutex = false,
-                )
+                // 单流提交同样在 targetMutex 保护下执行，防止与前一次在途分片清理发生竞态
+                targetMutex.withLock {
+                    verifyAndCommit(
+                        readyPartFile = temp,
+                        activeSourceId = singleRes.id,
+                        activeLabel = singleRes.label,
+                        activeConcurrency = 1,
+                        usedChunkedMode = false,
+                        holdsTargetMutex = true,
+                    )
+                }
             }
             Result.success(committed)
         } catch (e: CancellationException) {
@@ -610,6 +749,7 @@ internal object AppUpdateDownloader {
 
     private suspend fun downloadChunkedWithFailover(
         rankedSources: List<RankedSource>,
+        probeStats: List<SourceProbeStat>,
         info: AppUpdate.ReleaseInfo,
         safeName: String,
         partFile: File,
@@ -628,6 +768,9 @@ internal object AppUpdateDownloader {
         nowMs: Long,
         onProgress: suspend (AppUpdate.DownloadProgress) -> Unit,
     ): ChunkedResult {
+        if (totalBytes <= 0L || totalBytes > MAX_APK_BYTES) {
+            throw SecurityException("安装包体积超出安全上限（最大 ${MAX_APK_BYTES / (1024L * 1024L)}MB），已拒绝分配空间")
+        }
         val totalChunks = ((totalBytes + chunkSize - 1L) / chunkSize).toInt()
         val metaLock = Any()
 
@@ -700,6 +843,8 @@ internal object AppUpdateDownloader {
                     sourceLabel = ranked.source.label,
                     concurrency = effectiveConcurrency,
                     phase = "下载中",
+                    etaSeconds = -1L,
+                    probeStats = probeStats,
                 ),
             )
 
@@ -719,6 +864,7 @@ internal object AppUpdateDownloader {
                             totalBytes = totalBytes,
                             sourceLabel = ranked.source.label,
                             concurrency = effectiveConcurrency,
+                            probeStats = probeStats,
                             hasNextFallback = hasNextFallback,
                             lowSpeedWindowMs = lowSpeedWindowMs,
                             minSpeedBytesPerSec = minSpeedBytesPerSec,
@@ -895,6 +1041,7 @@ internal object AppUpdateDownloader {
 
     private suspend fun downloadSingleStreamWithFailover(
         rankedSources: List<RankedSource>,
+        probeStats: List<SourceProbeStat>,
         targetFile: File,
         fallbackSize: Long,
         client: OkHttpClient,
@@ -927,6 +1074,8 @@ internal object AppUpdateDownloader {
                     sourceLabel = ranked.source.label,
                     concurrency = 1,
                     phase = "下载中",
+                    etaSeconds = -1L,
+                    probeStats = probeStats,
                 ),
             )
 
@@ -939,6 +1088,7 @@ internal object AppUpdateDownloader {
                             totalBytesProvider = { knownTotal.get() },
                             sourceLabel = ranked.source.label,
                             concurrency = 1,
+                            probeStats = probeStats,
                             hasNextFallback = hasNextFallback,
                             lowSpeedWindowMs = lowSpeedWindowMs,
                             minSpeedBytesPerSec = minSpeedBytesPerSec,
@@ -966,8 +1116,14 @@ internal object AppUpdateDownloader {
                             if (!resp.isSuccessful) {
                                 throw IOException("安装包下载失败（HTTP ${resp.code}）")
                             }
+                            if (isRejectedProbeContentType(resp.header("Content-Type"), totalExpected)) {
+                                throw IOException("下载源返回了异常网页而非安装包，尝试备用源")
+                            }
                             val body = resp.body ?: throw IOException("安装包响应为空")
                             val contentLen = body.contentLength().takeIf { it > 0L } ?: totalExpected
+                            if (contentLen > MAX_APK_BYTES) {
+                                throw SecurityException("安装包体积超过 ${MAX_APK_BYTES / (1024L * 1024L)}MB 安全上限，已中止下载")
+                            }
                             if (contentLen > 0L) knownTotal.set(contentLen)
                             body.byteStream().use { input ->
                                 targetFile.outputStream().buffered(bufferSize).use { output ->
@@ -976,8 +1132,11 @@ internal object AppUpdateDownloader {
                                         coroutineContext.ensureActive()
                                         val n = input.read(buf)
                                         if (n < 0) break
+                                        val nextTotal = downloadedBytes.addAndGet(n.toLong())
+                                        if (nextTotal > MAX_APK_BYTES) {
+                                            throw SecurityException("安装包体积超过 ${MAX_APK_BYTES / (1024L * 1024L)}MB 安全上限，已中止下载")
+                                        }
                                         output.write(buf, 0, n)
-                                        downloadedBytes.addAndGet(n.toLong())
                                         speedBytesCounter.addAndGet(n.toLong())
                                     }
                                 }
@@ -997,6 +1156,9 @@ internal object AppUpdateDownloader {
                     continue
                 }
                 throw ce
+            } catch (se: SecurityException) {
+                targetFile.delete()
+                throw se
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
                 lastError = e
@@ -1014,6 +1176,7 @@ internal object AppUpdateDownloader {
         totalBytesProvider: () -> Long = { totalBytes },
         sourceLabel: String,
         concurrency: Int,
+        probeStats: List<SourceProbeStat> = emptyList(),
         hasNextFallback: Boolean,
         lowSpeedWindowMs: Long,
         minSpeedBytesPerSec: Long,
@@ -1031,6 +1194,7 @@ internal object AppUpdateDownloader {
         var lastReportMs = startMs
         var lastReportedPct = -1
         var maxDownloadedBytes = 0L
+        var emaSpeed = 0.0
 
         while (coroutineContext.isActive) {
             delay(tickMs)
@@ -1073,15 +1237,25 @@ internal object AppUpdateDownloader {
             if ((now - lastReportMs) >= progressIntervalMs || pct != lastReportedPct) {
                 lastReportMs = now
                 lastReportedPct = pct
+                val instantSpeed = speedOver(uiWindowMs)
+                val (nextEma, etaSec) = computeSmoothedSpeedAndEta(
+                    previousEmaBytesPerSec = emaSpeed,
+                    instantBytesPerSec = instantSpeed,
+                    downloadedBytes = dl,
+                    totalBytes = currentTotal,
+                )
+                emaSpeed = nextEma
                 onProgress(
                     AppUpdate.DownloadProgress(
                         percent = pct,
                         downloadedBytes = dl,
                         totalBytes = currentTotal,
-                        speedBytesPerSec = speedOver(uiWindowMs),
+                        speedBytesPerSec = emaSpeed.toLong().coerceAtLeast(0L),
                         sourceLabel = sourceLabel,
                         concurrency = concurrency,
                         phase = "下载中",
+                        etaSeconds = etaSec,
+                        probeStats = probeStats,
                     ),
                 )
             }
