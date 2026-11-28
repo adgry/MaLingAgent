@@ -1,5 +1,6 @@
 package cn.adgry.maling.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
@@ -69,6 +71,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -91,7 +94,7 @@ import java.util.Locale
  *
  * 通过 [folderOf] 与 [tagsOf] 回调解耦，在 `Models.kt` 尚未新增 `folder`/`tags` 字段前即可独立编译与单测。
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun SessionDrawerContent(
     sessions: List<ChatSession>,
@@ -99,6 +102,15 @@ fun SessionDrawerContent(
     draftSessionIds: Set<String> = emptySet(),
     folderOf: (ChatSession) -> String = { "" },
     tagsOf: (ChatSession) -> List<String> = { emptyList() },
+    query: String? = null,
+    onQueryChange: ((String) -> Unit)? = null,
+    activeFolder: String? = null,
+    onActiveFolderChange: ((String?) -> Unit)? = null,
+    activeTag: String? = null,
+    onActiveTagChange: ((String?) -> Unit)? = null,
+    pinnedOnly: Boolean? = null,
+    onPinnedOnlyChange: ((Boolean) -> Unit)? = null,
+    batchExportBusy: Boolean = false,
     onNewSession: () -> Unit,
     onSelectSession: (ChatSession) -> Unit,
     onOpenUniversalSearch: (() -> Unit)? = null,
@@ -116,16 +128,58 @@ fun SessionDrawerContent(
 ) {
     val view = LocalView.current
 
-    var query by remember { mutableStateOf("") }
-    var pinnedOnly by remember { mutableStateOf(false) }
-    var activeFolder by remember { mutableStateOf<String?>(null) }
-    var activeTag by remember { mutableStateOf<String?>(null) }
+    var localQuery by remember { mutableStateOf("") }
+    var localPinnedOnly by remember { mutableStateOf(false) }
+    var localActiveFolder by remember { mutableStateOf<String?>(null) }
+    var localActiveTag by remember { mutableStateOf<String?>(null) }
+
+    val effectiveQuery = if (onQueryChange != null) (query ?: "") else localQuery
+    val effectivePinnedOnly = if (onPinnedOnlyChange != null) (pinnedOnly ?: false) else localPinnedOnly
+    val effectiveFolder = if (onActiveFolderChange != null) activeFolder else localActiveFolder
+    val effectiveTag = if (onActiveTagChange != null) activeTag else localActiveTag
+
+    fun updateQuery(next: String) {
+        if (onQueryChange != null) onQueryChange(next) else localQuery = next
+    }
+    fun updatePinnedOnly(next: Boolean) {
+        if (onPinnedOnlyChange != null) onPinnedOnlyChange(next) else localPinnedOnly = next
+    }
+    fun updateActiveFolder(next: String?) {
+        if (onActiveFolderChange != null) onActiveFolderChange(next) else localActiveFolder = next
+    }
+    fun updateActiveTag(next: String?) {
+        if (onActiveTagChange != null) onActiveTagChange(next) else localActiveTag = next
+    }
 
     var batchMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var editingMetaSession by remember { mutableStateOf<ChatSession?>(null) }
     var showBatchMoveDialog by remember { mutableStateOf(false) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var pendingExportExit by remember { mutableStateOf(false) }
+    var sawExportBusy by remember { mutableStateOf(false) }
+
+    // 批量模式下优先拦截返回键退出批量选择，而非直接关闭整个抽屉
+    BackHandler(enabled = batchMode && !batchExportBusy) {
+        batchMode = false
+        selectedIds = emptySet()
+    }
+
+    // 批量导出 ZIP 完成后自动退出批量模式并清空选择
+    LaunchedEffect(batchExportBusy, pendingExportExit) {
+        if (!pendingExportExit) {
+            sawExportBusy = false
+            return@LaunchedEffect
+        }
+        if (batchExportBusy) {
+            sawExportBusy = true
+        } else if (sawExportBusy) {
+            pendingExportExit = false
+            sawExportBusy = false
+            batchMode = false
+            selectedIds = emptySet()
+        }
+    }
 
     val availableFolders = remember(sessions, folderOf) {
         BatchExportHelper.collectDistinctFolders(sessions, folderOf)
@@ -135,26 +189,26 @@ fun SessionDrawerContent(
     }
 
     // 清理已不存在的选中 ID 或筛选条件
-    LaunchedEffect(sessions) {
+    LaunchedEffect(sessions, availableFolders, availableTags) {
         val validIds = sessions.mapTo(HashSet()) { it.id }
         if (selectedIds.any { it !in validIds }) {
             selectedIds = selectedIds.filterTo(LinkedHashSet()) { it in validIds }
         }
-        if (activeFolder != null && availableFolders.none { it.equals(activeFolder, ignoreCase = true) }) {
-            activeFolder = null
+        if (effectiveFolder != null && availableFolders.none { it.equals(effectiveFolder, ignoreCase = true) }) {
+            updateActiveFolder(null)
         }
-        if (activeTag != null && availableTags.none { it.equals(activeTag, ignoreCase = true) }) {
-            activeTag = null
+        if (effectiveTag != null && availableTags.none { it.equals(effectiveTag, ignoreCase = true) }) {
+            updateActiveTag(null)
         }
     }
 
-    val filteredSessions = remember(sessions, query, activeFolder, activeTag, pinnedOnly, folderOf, tagsOf) {
+    val filteredSessions = remember(sessions, effectiveQuery, effectiveFolder, effectiveTag, effectivePinnedOnly, folderOf, tagsOf) {
         BatchExportHelper.filterSessions(
             sessions = sessions,
-            query = query,
-            folderFilter = activeFolder,
-            tagFilter = activeTag,
-            pinnedOnly = pinnedOnly,
+            query = effectiveQuery,
+            folderFilter = effectiveFolder,
+            tagFilter = effectiveTag,
+            pinnedOnly = effectivePinnedOnly,
             folderOf = folderOf,
             tagsOf = tagsOf,
         )
@@ -205,6 +259,7 @@ fun SessionDrawerContent(
                             batchMode = false
                             selectedIds = emptySet()
                         },
+                        enabled = !batchExportBusy,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     ) {
                         Text("完成", style = MaterialTheme.typography.labelMedium)
@@ -241,14 +296,21 @@ fun SessionDrawerContent(
 
         // 2. 会话搜索框
         OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            placeholder = { Text("搜索会话标题、分组、标签或消息…", style = MaterialTheme.typography.bodySmall) },
+            value = effectiveQuery,
+            onValueChange = { updateQuery(it) },
+            placeholder = {
+                Text(
+                    text = "搜索会话、分组或标签…",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
             singleLine = true,
             leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
             trailingIcon = {
-                if (query.isNotEmpty()) {
-                    IconButton(onClick = { query = "" }, modifier = Modifier.size(28.dp)) {
+                if (effectiveQuery.isNotEmpty()) {
+                    IconButton(onClick = { updateQuery("") }, modifier = Modifier.size(28.dp)) {
                         Icon(Icons.Filled.Close, "清空搜索", Modifier.size(16.dp))
                     }
                 }
@@ -267,22 +329,22 @@ fun SessionDrawerContent(
             contentPadding = PaddingValues(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            val isAll = !pinnedOnly && activeFolder == null && activeTag == null
+            val isAll = !effectivePinnedOnly && effectiveFolder == null && effectiveTag == null
             item(key = "chip-all") {
                 FilterChip(
                     selected = isAll,
                     onClick = {
-                        pinnedOnly = false
-                        activeFolder = null
-                        activeTag = null
+                        updatePinnedOnly(false)
+                        updateActiveFolder(null)
+                        updateActiveTag(null)
                     },
                     label = { Text("全部", style = MaterialTheme.typography.labelSmall) },
                 )
             }
             item(key = "chip-pinned") {
                 FilterChip(
-                    selected = pinnedOnly,
-                    onClick = { pinnedOnly = !pinnedOnly },
+                    selected = effectivePinnedOnly,
+                    onClick = { updatePinnedOnly(!effectivePinnedOnly) },
                     leadingIcon = {
                         Icon(Icons.Filled.PushPin, contentDescription = null, modifier = Modifier.size(14.dp))
                     },
@@ -290,10 +352,10 @@ fun SessionDrawerContent(
                 )
             }
             items(availableFolders, key = { "folder:$it" }) { folder ->
-                val isSelected = activeFolder?.equals(folder, ignoreCase = true) == true
+                val isSelected = effectiveFolder?.equals(folder, ignoreCase = true) == true
                 FilterChip(
                     selected = isSelected,
-                    onClick = { activeFolder = if (isSelected) null else folder },
+                    onClick = { updateActiveFolder(if (isSelected) null else folder) },
                     leadingIcon = {
                         Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(14.dp))
                     },
@@ -308,10 +370,10 @@ fun SessionDrawerContent(
                 )
             }
             items(availableTags, key = { "tag:$it" }) { tag ->
-                val isSelected = activeTag?.equals(tag, ignoreCase = true) == true
+                val isSelected = effectiveTag?.equals(tag, ignoreCase = true) == true
                 FilterChip(
                     selected = isSelected,
-                    onClick = { activeTag = if (isSelected) null else tag },
+                    onClick = { updateActiveTag(if (isSelected) null else tag) },
                     label = {
                         Text(
                             text = "#$tag",
@@ -354,8 +416,8 @@ fun SessionDrawerContent(
                 item(key = "drawer-empty") {
                     Text(
                         text = when {
-                            query.isNotBlank() -> "未找到匹配「$query」的会话"
-                            pinnedOnly || activeFolder != null || activeTag != null -> "当前筛选条件下暂无会话"
+                            effectiveQuery.isNotBlank() -> "未找到匹配「$effectiveQuery」的会话"
+                            effectivePinnedOnly || effectiveFolder != null || effectiveTag != null -> "当前筛选条件下暂无会话"
                             else -> "暂无历史会话"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -476,9 +538,9 @@ fun SessionDrawerContent(
                                     }
                                     if (folder.isNotEmpty() || tags.isNotEmpty()) {
                                         Spacer(Modifier.height(3.dp))
-                                        Row(
+                                        FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
                                             if (folder.isNotEmpty()) {
                                                 Surface(
@@ -658,56 +720,41 @@ fun SessionDrawerContent(
                     ) {
                         val hasSelection = selectedIds.isNotEmpty()
                         if (onBatchMoveFolder != null) {
-                            TextButton(
+                            DrawerBatchActionButton(
+                                icon = Icons.Filled.DriveFileMove,
+                                label = "移动分组",
+                                enabled = hasSelection && !batchExportBusy,
+                                tint = MaterialTheme.colorScheme.primary,
                                 onClick = { showBatchMoveDialog = true },
-                                enabled = hasSelection,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                                 modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(Icons.Filled.DriveFileMove, null, Modifier.size(15.dp))
-                                Spacer(Modifier.width(3.dp))
-                                Text("移动分组", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            )
                         }
                         if (onBatchExportZip != null) {
-                            TextButton(
+                            DrawerBatchActionButton(
+                                icon = Icons.Filled.Archive,
+                                label = if (batchExportBusy) "导出中…" else "导出 ZIP",
+                                enabled = hasSelection && !batchExportBusy,
+                                busy = batchExportBusy,
+                                tint = MaterialTheme.colorScheme.primary,
                                 onClick = {
                                     val snapshot = selectedSessionList
                                     if (snapshot.isNotEmpty()) {
+                                        pendingExportExit = true
                                         onBatchExportZip(snapshot)
                                     }
                                 },
-                                enabled = hasSelection,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                                 modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(Icons.Filled.Archive, null, Modifier.size(15.dp))
-                                Spacer(Modifier.width(3.dp))
-                                Text("导出 ZIP", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            )
                         }
                         if (onBatchDelete != null) {
-                            TextButton(
+                            DrawerBatchActionButton(
+                                icon = Icons.Filled.Delete,
+                                label = "批量删除",
+                                enabled = hasSelection && !batchExportBusy,
+                                tint = MaterialTheme.colorScheme.error,
                                 onClick = { showBatchDeleteConfirm = true },
-                                enabled = hasSelection,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                                 modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Delete,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp),
-                                    tint = if (hasSelection) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.width(3.dp))
-                                Text(
-                                    text = "批量删除",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (hasSelection) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                            )
                         }
                     }
                 }
@@ -947,6 +994,49 @@ private fun BatchMoveFolderDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
+}
+
+@Composable
+private fun DrawerBatchActionButton(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    tint: Color,
+    busy: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val activeColor = if (enabled || busy) tint else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+    ) {
+        if (busy) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = tint,
+            )
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = activeColor,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = activeColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 private fun formatDrawerRelativeTime(ts: Long): String {

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -42,7 +43,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -52,6 +55,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -86,9 +90,9 @@ private val SearchMono = FontFamily.Monospace
 
 /**
  * W6-2 全屏 Material 3 Spotlight 全局搜索模态框（高对比 Light / Dark / AMOLED + 系统栏图标自适应）：
- * - 自动聚焦输入框并支持 180ms 防抖异步跨源搜索（全部对话消息 + 长期记忆库 + 工作区文件/文本内容）；
- * - 提供 `全部 / 对话 / 记忆 / 工作区` 范围 FilterChip 与粗体关键词高亮片段；
- * - 单击任意命中项直接瞬跳至对应消息、记忆条目或工作区文件预览。
+ * - 自动聚焦输入框并拉起输入法，支持 180ms 防抖与 IME 搜索键即时触发（全部 I/O 在 `Dispatchers.IO`）；
+ * - 提供 `全部 / 对话 / 记忆 / 工作区` 范围 FilterChip 与 `remember` 缓存的粗体关键词高亮片段；
+ * - 单击任意命中项直接瞬跳至对应消息、记忆条目或工作区文件/目录。
  */
 @Composable
 fun UniversalSearchDialog(
@@ -97,7 +101,7 @@ fun UniversalSearchDialog(
     workspaceRoot: File?,
     onJumpMessage: (sessionId: String, messageId: String?) -> Unit,
     onJumpMemory: (key: String) -> Unit,
-    onOpenFile: (relPath: String) -> Unit,
+    onOpenFile: (relPath: String, isDir: Boolean) -> Unit,
     onDismiss: () -> Unit,
     initialQuery: String = "",
     initialScope: SearchScope = SearchScope.ALL,
@@ -107,26 +111,42 @@ fun UniversalSearchDialog(
     var scope by remember { mutableStateOf(initialScope) }
     var isSearching by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf(UniversalSearchResult(query = "")) }
+    var immediateTrigger by remember { mutableIntStateOf(0) }
+    var lastProcessedTrigger by remember { mutableIntStateOf(0) }
 
     val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val hasWorkspace by produceState(initialValue = false, workspaceRoot) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { workspaceRoot?.isDirectory == true }.getOrDefault(false)
+        }
+    }
 
     LaunchedEffect(Unit) {
         delay(80L)
-        runCatching { focusRequester.requestFocus() }
+        runCatching {
+            focusRequester.requestFocus()
+            keyboardController?.show()
+        }
     }
 
-    // 防抖异步全局检索：输入变化时自动取消上一轮搜索协程
-    LaunchedEffect(query, scope, sessions, memories, workspaceRoot) {
+    // 防抖异步全局检索：全部跨源扫描（含工作区磁盘遍历）在 Dispatchers.IO 执行，输入变化时自动取消上一轮
+    LaunchedEffect(query, scope, sessions, memories, workspaceRoot, immediateTrigger) {
         val q = query.trim()
+        val isImmediate = immediateTrigger != lastProcessedTrigger
+        lastProcessedTrigger = immediateTrigger
         if (q.isEmpty()) {
             isSearching = false
             result = UniversalSearchResult(query = "")
             return@LaunchedEffect
         }
         isSearching = true
-        delay(180L)
+        if (!isImmediate) {
+            delay(180L)
+        }
         try {
-            val searched = withContext(Dispatchers.Default) {
+            val searched = withContext(Dispatchers.IO) {
                 UniversalSearchEngine.search(
                     query = q,
                     sessions = sessions,
@@ -215,7 +235,12 @@ fun UniversalSearchDialog(
                             }
                         },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { /* live search active */ }),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                immediateTrigger++
+                                keyboardController?.hide()
+                            },
+                        ),
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .weight(1f)
@@ -285,7 +310,7 @@ fun UniversalSearchDialog(
                         SearchGuideEmptyState(
                             sessionCount = sessions.size,
                             memoryCount = memories.size,
-                            hasWorkspace = workspaceRoot?.isDirectory == true,
+                            hasWorkspace = hasWorkspace,
                         )
                     }
                     !isSearching && result.isEmpty -> {
@@ -331,16 +356,19 @@ fun UniversalSearchDialog(
                                 item(key = "hdr_messages") {
                                     SearchSectionHeader("对话消息", result.messageHits.size)
                                 }
-                                items(
+                                itemsIndexed(
                                     items = result.messageHits,
-                                    key = { "msg_${it.sessionId}_${it.messageId ?: "title"}_${it.timestamp}" },
-                                ) { hit ->
+                                    key = { idx, hit -> "msg_${idx}_${hit.sessionId}_${hit.messageId ?: "title"}" },
+                                ) { _, hit ->
                                     MessageHitCard(
                                         hit = hit,
                                         query = result.query,
                                         highlightBg = highlightBg,
                                         highlightFg = highlightFg,
-                                        onClick = { onJumpMessage(hit.sessionId, hit.messageId) },
+                                        onClick = {
+                                            keyboardController?.hide()
+                                            onJumpMessage(hit.sessionId, hit.messageId)
+                                        },
                                     )
                                 }
                             }
@@ -358,7 +386,10 @@ fun UniversalSearchDialog(
                                         query = result.query,
                                         highlightBg = highlightBg,
                                         highlightFg = highlightFg,
-                                        onClick = { onJumpMemory(hit.key) },
+                                        onClick = {
+                                            keyboardController?.hide()
+                                            onJumpMemory(hit.key)
+                                        },
                                     )
                                 }
                             }
@@ -376,7 +407,10 @@ fun UniversalSearchDialog(
                                         query = result.query,
                                         highlightBg = highlightBg,
                                         highlightFg = highlightFg,
-                                        onClick = { onOpenFile(hit.relativePath) },
+                                        onClick = {
+                                            keyboardController?.hide()
+                                            onOpenFile(hit.relativePath, hit.isDir)
+                                        },
                                     )
                                 }
                             }
@@ -444,6 +478,12 @@ private fun MessageHitCard(
         "tool" -> Icons.Filled.Build
         else -> Icons.Filled.History
     }
+    val highlightedTitle = remember(hit.sessionTitle, query, highlightBg, highlightFg) {
+        buildHighlightedText(hit.sessionTitle, query, highlightBg, highlightFg)
+    }
+    val highlightedSnippet = remember(hit.snippet, query, highlightBg, highlightFg) {
+        buildHighlightedText(hit.snippet, query, highlightBg, highlightFg)
+    }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -469,7 +509,7 @@ private fun MessageHitCard(
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
-                    text = buildHighlightedText(hit.sessionTitle, query, highlightBg, highlightFg),
+                    text = highlightedTitle,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -498,7 +538,7 @@ private fun MessageHitCard(
                 }
             }
             Text(
-                text = buildHighlightedText(hit.snippet, query, highlightBg, highlightFg),
+                text = highlightedSnippet,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
@@ -516,6 +556,13 @@ private fun MemoryHitCard(
     highlightFg: Color,
     onClick: () -> Unit,
 ) {
+    val highlightedKey = remember(hit.key, query, highlightBg, highlightFg) {
+        buildHighlightedText(hit.key, query, highlightBg, highlightFg)
+    }
+    val highlightedSnippet = remember(hit.snippet, query, highlightBg, highlightFg) {
+        buildHighlightedText(hit.snippet, query, highlightBg, highlightFg)
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(12.dp),
@@ -540,7 +587,7 @@ private fun MemoryHitCard(
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    text = buildHighlightedText(hit.key, query, highlightBg, highlightFg),
+                    text = highlightedKey,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -556,7 +603,7 @@ private fun MemoryHitCard(
                 )
             }
             Text(
-                text = buildHighlightedText(hit.snippet, query, highlightBg, highlightFg),
+                text = highlightedSnippet,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
@@ -574,6 +621,13 @@ private fun WorkspaceHitCard(
     highlightFg: Color,
     onClick: () -> Unit,
 ) {
+    val highlightedName = remember(hit.name, query, highlightBg, highlightFg) {
+        buildHighlightedText(hit.name, query, highlightBg, highlightFg)
+    }
+    val highlightedSnippet = remember(hit.snippet, query, highlightBg, highlightFg) {
+        buildHighlightedText(hit.snippet, query, highlightBg, highlightFg)
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(12.dp),
@@ -598,7 +652,7 @@ private fun WorkspaceHitCard(
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    text = buildHighlightedText(hit.name, query, highlightBg, highlightFg),
+                    text = highlightedName,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -627,7 +681,7 @@ private fun WorkspaceHitCard(
                 }
             }
             Text(
-                text = buildHighlightedText(hit.snippet, query, highlightBg, highlightFg),
+                text = highlightedSnippet,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,

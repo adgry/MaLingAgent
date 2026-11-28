@@ -106,6 +106,7 @@ fun MemoryVaultScreen(
     var editingEntry by remember { mutableStateOf<MemoryEntry?>(null) }
     var renamingEntry by remember { mutableStateOf<MemoryEntry?>(null) }
     var deletingEntry by remember { mutableStateOf<MemoryEntry?>(null) }
+    val pendingMemoryKey by vm.pendingMemoryKey.collectAsState()
 
     LaunchedEffect(refreshTick) {
         loading = true
@@ -116,6 +117,18 @@ fun MemoryVaultScreen(
         allEntries = loaded
         totalBytes = bytes
         loading = false
+    }
+
+    // W6-2 / #103 P2 #12：响应全局搜索跳转到指定记忆条目（预填搜索框并在加载完成后自动定位打开）
+    LaunchedEffect(pendingMemoryKey, loading, allEntries) {
+        val targetKey = pendingMemoryKey?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
+        searchQuery = targetKey
+        if (!loading) {
+            allEntries.firstOrNull { it.key.equals(targetKey, ignoreCase = true) }?.let { match ->
+                editingEntry = match
+            }
+            vm.pendingMemoryKey.value = null
+        }
     }
 
     val filteredEntries = remember(allEntries, searchQuery) {

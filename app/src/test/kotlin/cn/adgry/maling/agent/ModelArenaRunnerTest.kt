@@ -5,6 +5,7 @@ import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.ProviderType
+import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.provider.StreamEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -24,18 +25,18 @@ class ModelArenaRunnerTest {
 
     private val providerA = ProviderConfig(
         id = "prov-a",
-        name = "Sub2API",
+        name = "ProviderA",
         type = ProviderType.OPENAI_COMPAT,
         baseUrl = "https://example.invalid/v1",
     )
     private val providerB = ProviderConfig(
         id = "prov-b",
-        name = "OpenRouter",
+        name = "ProviderB",
         type = ProviderType.OPENAI_COMPAT,
         baseUrl = "https://example.invalid/v1",
     )
-    private val slotA = ArenaSlotConfig(providerA, "deepseek-v4-1-flash-1017")
-    private val slotB = ArenaSlotConfig(providerB, "gpt-6-luna")
+    private val slotA = ArenaSlotConfig(providerA, "model-a")
+    private val slotB = ArenaSlotConfig(providerB, "model-b")
 
     @Test
     fun compareStreamsTwoModelsConcurrentlyAndCapturesMetrics() = runBlocking {
@@ -46,18 +47,16 @@ class ModelArenaRunnerTest {
 
         val runner = ModelArenaRunner(
             streamProvider = { slot, _, turns, _, _, onEvent ->
-                // 确认两条槽位都收到了相同的出站上下文（包含用户提问）
                 assertEquals("对比一下 Kotlin 与 Rust", turns.last().content)
                 synchronized(lock) {
                     startedCount++
                     if (startedCount == 2) bothStarted.complete(Unit)
                 }
-                // 只有真正并发运行时，两个槽位才能彼此放行
                 bothStarted.await()
                 if (slot.modelId == slotA.modelId) {
                     clock.addAndGet(120L)
                     onEvent(StreamEvent.Reasoning("先对比内存安全"))
-                    onEvent(StreamEvent.Delta("DeepSeek: "))
+                    onEvent(StreamEvent.Delta("ModelA: "))
                     delay(10L)
                     clock.addAndGet(200L)
                     onEvent(StreamEvent.Delta("Kotlin 适合 Android。"))
@@ -65,7 +64,7 @@ class ModelArenaRunnerTest {
                     onEvent(StreamEvent.Done("stop"))
                 } else {
                     clock.addAndGet(150L)
-                    onEvent(StreamEvent.Delta("GPT-6: "))
+                    onEvent(StreamEvent.Delta("ModelB: "))
                     delay(10L)
                     clock.addAndGet(250L)
                     onEvent(StreamEvent.Delta("Rust 零成本抽象。"))
@@ -91,7 +90,7 @@ class ModelArenaRunnerTest {
         val resB = finalState.slots[1]
 
         assertEquals(ArenaSlotStatus.DONE, resA.status)
-        assertEquals("DeepSeek: Kotlin 适合 Android。", resA.content)
+        assertEquals("ModelA: Kotlin 适合 Android。", resA.content)
         assertEquals("先对比内存安全", resA.thinking)
         assertEquals(500L, resA.inputTokens)
         assertEquals(80L, resA.outputTokens)
@@ -100,12 +99,11 @@ class ModelArenaRunnerTest {
         assertNull(resA.error)
 
         assertEquals(ArenaSlotStatus.DONE, resB.status)
-        assertEquals("GPT-6: Rust 零成本抽象。", resB.content)
+        assertEquals("ModelB: Rust 零成本抽象。", resB.content)
         assertEquals(510L, resB.inputTokens)
         assertEquals(95L, resB.outputTokens)
         assertNull(resB.error)
 
-        // 验证采纳与分支保留另一条助手消息转换
         val adopted = ModelArenaRunner.toAdoptedMessage(resA, messageId = "m-win", timestamp = 9_999L)
         assertEquals("assistant", adopted.role)
         assertEquals(resA.content, adopted.content)
@@ -214,17 +212,116 @@ class ModelArenaRunnerTest {
     }
 
     @Test
-    fun buildArenaTurnsRespectsContextBoundaryMsgId() {
+    fun activeRunIdFencePreventsCancelledRunFromResurrectingClearedOrRestartedState() = runBlocking {
+        val run1Ready = CompletableDeferred<Unit>()
+        val runner = ModelArenaRunner(
+            streamProvider = { _, _, turns, _, _, onEvent ->
+                if (turns.last().content == "第一轮") {
+                    onEvent(StreamEvent.Delta("第一轮残余"))
+                    run1Ready.complete(Unit)
+                    delay(10_000L)
+                } else {
+                    delay(15L)
+                    onEvent(StreamEvent.Delta("第二轮新回复"))
+                    onEvent(StreamEvent.Done("stop"))
+                }
+            },
+            throttleMs = 0L,
+        )
+
+        // 1. 取消并 clear()：被取消的旧任务绝不能在 catch(CancellationException) 中复活 _state
+        val job1 = launch {
+            runner.compare(
+                session = ChatSession(id = "s-fence"),
+                prompt = "第一轮",
+                slots = listOf(slotA, slotB),
+                settings = AppSettings(),
+            )
+        }
+        run1Ready.await()
+        job1.cancel()
+        runner.clear()
+        job1.join()
+        assertNull("Cleared arena state must stay null after cancelled run unwinds", runner.state.value)
+
+        // 2. 启动旧任务后立即取消并启动新任务：新任务状态绝不被旧任务覆盖
+        val run1AgainReady = CompletableDeferred<Unit>()
+        val runner2 = ModelArenaRunner(
+            streamProvider = { _, _, turns, _, _, onEvent ->
+                if (turns.last().content == "旧任务") {
+                    onEvent(StreamEvent.Delta("旧输出"))
+                    run1AgainReady.complete(Unit)
+                    delay(10_000L)
+                } else {
+                    delay(10L)
+                    onEvent(StreamEvent.Delta("新输出"))
+                    onEvent(StreamEvent.Done("stop"))
+                }
+            },
+            throttleMs = 0L,
+        )
+        val oldJob = launch {
+            runner2.compare(ChatSession(id = "s-r"), "旧任务", listOf(slotA, slotB), AppSettings())
+        }
+        run1AgainReady.await()
+        oldJob.cancel()
+        val newFinal = runner2.compare(ChatSession(id = "s-r"), "新任务", listOf(slotA, slotB), AppSettings())
+        oldJob.join()
+
+        assertEquals("新任务", runner2.state.value?.prompt)
+        assertEquals("新输出", runner2.state.value?.slots?.first()?.content)
+        assertEquals(ArenaSlotStatus.DONE, newFinal.slots.first().status)
+    }
+
+    @Test
+    fun pinnedFilesSectionInjectedEvenWhenAutoInjectMemoryIsFalse() = runBlocking {
+        var capturedSystemPrompt = ""
+        val runner = ModelArenaRunner(
+            streamProvider = { _, sysPrompt, _, _, _, onEvent ->
+                capturedSystemPrompt = sysPrompt
+                onEvent(StreamEvent.Delta("ok"))
+                onEvent(StreamEvent.Done("stop"))
+            },
+            throttleMs = 0L,
+        )
+
+        runner.compare(
+            session = ChatSession(id = "s-pin"),
+            prompt = "检查架构文档",
+            slots = listOf(slotA),
+            settings = AppSettings(autoInjectMemory = false),
+            memoryText = "\n\n【长期记忆】不应被注入的记忆",
+            pinnedFilesSection = "\n\n【固定工作区文件】\n### SPEC.md\n核心协议定义",
+        )
+
+        assertTrue("Pinned files must be injected even when autoInjectMemory=false", capturedSystemPrompt.contains("核心协议定义"))
+        assertFalse("Memory must stay excluded when autoInjectMemory=false", capturedSystemPrompt.contains("不应被注入的记忆"))
+    }
+
+    @Test
+    fun buildArenaTurnsSkipsExcludedMessagesFlattensToolsAndMaintainsAlternation() {
         val session = ChatSession(
-            id = "s-bound",
-            contextBoundaryMsgId = "a1",
+            id = "s-proto",
+            contextBoundaryMsgId = "a0",
             messages = listOf(
-                Message(id = "u1", role = "user", content = "分割线前的旧问题"),
-                Message(id = "a1", role = "assistant", content = "分割线前的旧回答"),
-                Message(id = "u2", role = "user", content = "分割线后的新问题"),
-                Message(id = "a2", role = "assistant", content = "分割线后的新回答"),
+                Message(id = "u0", role = "user", content = "分割线前旧问题"),
+                Message(id = "a0", role = "assistant", content = "分割线前旧回答"),
+                Message(id = "u1", role = "user", content = "读取配置文件"),
+                Message(
+                    id = "a1",
+                    role = "assistant",
+                    content = "我来读取",
+                    toolCalls = listOf(ToolCall(id = "tc1", name = "fs_read", argsJson = """{"path":"app.toml"}""")),
+                ),
+                Message(id = "t1", role = "tool", toolCallId = "tc1", toolName = "fs_read", toolResult = "port = 8080"),
+                Message(id = "a2", role = "assistant", content = "端口是 8080。"),
+                Message(id = "u_excl", role = "user", content = "被排除的噪声提问", excludedFromContext = true),
+                Message(id = "a_excl", role = "assistant", content = "被排除的噪声回答", excludedFromContext = true),
+                Message(id = "u2", role = "user", content = "只保留这句提问"),
+                Message(id = "a_excl2", role = "assistant", content = "被排除的中间回答", excludedFromContext = true),
             ),
         )
+
         val turns = ModelArenaRunner.buildArenaTurns(
             session = session,
             prompt = "最新对比提问",
@@ -232,10 +329,52 @@ class ModelArenaRunnerTest {
             appendPromptTurn = true,
         )
 
-        val contents = turns.map { it.content }
-        assertFalse(contents.any { it.contains("分割线前") })
-        assertTrue(contents.contains("分割线后的新问题"))
-        assertTrue(contents.contains("分割线后的新回答"))
-        assertEquals("最新对比提问", turns.last().content)
+        assertEquals("system", turns.first().role)
+        assertTrue("Arena turns must contain zero raw tool roles", turns.none { it.role == "tool" })
+        assertTrue("Arena turns must contain zero raw toolCalls", turns.all { it.toolCalls.isEmpty() })
+
+        val convTurns = turns.drop(1)
+        // 验证严格 role 交替（无相邻同角色轮次）
+        for (i in 1 until convTurns.size) {
+            assertTrue(
+                "Adjacent turns must alternate role, got ${convTurns[i - 1].role} -> ${convTurns[i].role}",
+                convTurns[i - 1].role != convTurns[i].role,
+            )
+        }
+
+        val allContent = convTurns.joinToString("\n") { it.content }
+        assertFalse(allContent.contains("分割线前"))
+        assertFalse(allContent.contains("被排除的噪声"))
+        assertFalse(allContent.contains("被排除的中间回答"))
+        assertTrue(allContent.contains("[历史工具调用: fs_read"))
+        assertTrue(allContent.contains("[历史工具结果 fs_read]: port = 8080"))
+        assertTrue(allContent.contains("端口是 8080。"))
+        assertTrue(convTurns.last().content.contains("最新对比提问"))
+    }
+
+    @Test
+    fun runSingleSlotUsesMergeUsageInsteadOfDoubleCountingCumulativeChunks() = runBlocking {
+        val runner = ModelArenaRunner(
+            streamProvider = { _, _, _, _, _, onEvent ->
+                onEvent(StreamEvent.Delta("hello "))
+                onEvent(StreamEvent.Usage(inputTokens = 1_000L, outputTokens = 10L, cachedTokens = 800L))
+                onEvent(StreamEvent.Delta("world"))
+                onEvent(StreamEvent.Usage(inputTokens = 1_000L, outputTokens = 35L, cachedTokens = 800L))
+                onEvent(StreamEvent.Done("stop"))
+            },
+            throttleMs = 0L,
+        )
+
+        val state = runner.compare(
+            session = ChatSession(id = "s-usage"),
+            prompt = "test",
+            slots = listOf(slotA),
+            settings = AppSettings(),
+        )
+
+        val slot = state.slots.single()
+        assertEquals(1_000L, slot.inputTokens)
+        assertEquals(35L, slot.outputTokens)
+        assertEquals(800L, slot.cachedTokens)
     }
 }

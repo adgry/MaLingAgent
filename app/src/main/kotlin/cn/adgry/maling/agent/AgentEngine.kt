@@ -374,15 +374,8 @@ class AgentEngine(
                     }
                 }
                 val sanitizedGroups = groupTurnAtomsWithPins(rawConvTurns, rawPinnedConvIndices)
-                val sanitizedConv = mutableListOf<ChatTurn>()
-                val sanitizedPinnedIndices = HashSet<Int>()
-                sanitizedGroups.forEach { (grp, isPinned) ->
-                    val baseIdx = sanitizedConv.size
-                    sanitizedConv.addAll(grp)
-                    if (isPinned) {
-                        for (k in grp.indices) sanitizedPinnedIndices.add(baseIdx + k)
-                    }
-                }
+                // #102 P1 #7：excludedFromContext 可能造成相邻同角色轮次（如 user/user），先做角色交替归一化再送入模型
+                val (sanitizedConv, sanitizedPinnedIndices) = normalizeGroupsWithPins(sanitizedGroups)
                 var turns: List<ChatTurn> = listOf(ChatTurn("system", systemPrompt)) + sanitizedConv
 
                 // 自动压缩：按会话上下文档位（覆盖或模型上限）的 65% 触发，绝不拆散 assistant(toolCalls)+tool 对且豁免钉选消息
@@ -1279,6 +1272,36 @@ class AgentEngine(
         }
 
         /**
+         * #102 P1 #7：展开原子组并在存在相邻同角色（如因 excludedFromContext 过滤产生 user/user 或 assistant/assistant）
+         * 或 tool->user 边界时补齐最小交替桥接，同时保持各钉选轮次在展开列表中的精确索引对齐。
+         */
+        internal fun normalizeGroupsWithPins(
+            groups: List<Pair<List<ChatTurn>, Boolean>>,
+        ): Pair<List<ChatTurn>, Set<Int>> {
+            val out = mutableListOf<ChatTurn>()
+            val pinnedIndices = HashSet<Int>()
+            for ((grp, isPinned) in groups) {
+                if (grp.isEmpty()) continue
+                val prevRole = out.lastOrNull()?.role
+                val nextRole = grp.first().role
+                when {
+                    prevRole == "user" && nextRole == "user" ->
+                        out.add(ChatTurn("assistant", "（前文已记录）"))
+                    prevRole == "assistant" && nextRole == "assistant" ->
+                        out.add(ChatTurn("user", "（继续）"))
+                    prevRole == "tool" && nextRole == "user" ->
+                        out.add(ChatTurn("assistant", "（已处理前文工具结果）"))
+                }
+                val baseIdx = out.size
+                out.addAll(grp)
+                if (isPinned) {
+                    for (k in grp.indices) pinnedIndices.add(baseIdx + k)
+                }
+            }
+            return out to pinnedIndices
+        }
+
+        /**
          * 安全自动压缩：仅在原子组边界切分，绝不将 assistant(toolCalls) 与其 tool 结果拆开，
          * 且豁免 [pinnedConvTurnIndices] 标记的钉选消息组不被压缩丢弃。
          * 失败工具输出（ERROR 开头）会在摘要中重点保留。
@@ -1347,16 +1370,33 @@ class AgentEngine(
 
         /**
          * 面向 ChatSession.messages 的安全压缩（供 /compact 与手动压缩按钮调用）：
-         * 保留所有 system 消息，按原子组保留头部、尾部及所有 pinnedInContext == true 的钉选组，
-         * 不拆散工具调用对，返回 (保留消息列表, 压缩摘要)。
+         * - 遵守 [contextBoundaryMsgId]：完整保留分割线及之前所有消息，绝不丢失分割线导致旧上下文回流；
+         * - 保留所有 system 消息与 pinnedInContext == true 钉选原子组，绝不拆散工具调用对；
+         * - 生成摘要时严格跳过 excludedFromContext == true 的消息（及其配对工具组），防止已排除内容经摘要永久泄露。
          */
         internal fun compactMessagesSafe(
             messages: List<Message>,
             keepHeadGroups: Int = 2,
             keepTailGroups: Int = 4,
+            contextBoundaryMsgId: String? = null,
         ): Pair<List<Message>, String>? {
-            val systemMsgs = messages.filter { it.role == "system" }
-            val convMsgs = messages.filter { it.role != "system" }
+            val boundaryIdx = if (!contextBoundaryMsgId.isNullOrBlank()) {
+                messages.indexOfFirst { it.id == contextBoundaryMsgId }
+            } else {
+                -1
+            }
+            val preservedPrefix: List<Message>
+            val targetRange: List<Message>
+            if (boundaryIdx >= 0) {
+                preservedPrefix = messages.subList(0, boundaryIdx + 1)
+                targetRange = messages.subList(boundaryIdx + 1, messages.size)
+            } else {
+                preservedPrefix = emptyList()
+                targetRange = messages
+            }
+
+            val systemMsgs = targetRange.filter { it.role == "system" }
+            val convMsgs = targetRange.filter { it.role != "system" }
             val groups = mutableListOf<List<Message>>()
             var i = 0
             while (i < convMsgs.size) {
@@ -1387,22 +1427,30 @@ class AgentEngine(
             val tail = groups.takeLast(keepTailGroups).flatten()
             val middleGroups = groups.subList(keepHeadGroups, groups.size - keepTailGroups)
             val pinnedMiddle = middleGroups.filter { grp -> grp.any { it.pinnedInContext } }.flatten()
-            val dropped = middleGroups.filterNot { grp -> grp.any { it.pinnedInContext } }.flatten()
-            if (dropped.isEmpty()) return null
-            val summary = buildString {
-                append("（前文摘要：较早对话已压缩）\n")
-                dropped.forEach { m ->
-                    when (m.role) {
-                        "user" -> append("[用户] ").append(m.content.take(120)).append("\n")
-                        "assistant" -> {
-                            if (m.content.isNotBlank()) append("[AI] ").append(m.content.take(150)).append("\n")
-                            if (m.toolCalls.isNotEmpty()) append("[AI调用工具] ").append(m.toolCalls.joinToString(",") { it.name }).append("\n")
+            val droppedGroups = middleGroups.filterNot { grp -> grp.any { it.pinnedInContext } }
+            if (droppedGroups.isEmpty()) return null
+            // 已排除出上下文的消息及其配对工具组不写入 summary，防止永久泄露进系统提示词
+            val summarizableDropped = droppedGroups
+                .filterNot { grp -> grp.any { it.excludedFromContext } }
+                .flatten()
+            val summary = if (summarizableDropped.isEmpty()) {
+                ""
+            } else {
+                buildString {
+                    append("（前文摘要：较早对话已压缩）\n")
+                    summarizableDropped.forEach { m ->
+                        when (m.role) {
+                            "user" -> append("[用户] ").append(m.content.take(120)).append("\n")
+                            "assistant" -> {
+                                if (m.content.isNotBlank()) append("[AI] ").append(m.content.take(150)).append("\n")
+                                if (m.toolCalls.isNotEmpty()) append("[AI调用工具] ").append(m.toolCalls.joinToString(",") { it.name }).append("\n")
+                            }
+                            "tool" -> append("[工具 ").append(m.toolName ?: "").append("] ").append((m.toolResult ?: "").take(80)).append("\n")
                         }
-                        "tool" -> append("[工具 ").append(m.toolName ?: "").append("] ").append((m.toolResult ?: "").take(80)).append("\n")
                     }
                 }
             }
-            return (systemMsgs + head + pinnedMiddle + tail) to summary
+            return (preservedPrefix + systemMsgs + head + pinnedMiddle + tail) to summary
         }
     }
 }

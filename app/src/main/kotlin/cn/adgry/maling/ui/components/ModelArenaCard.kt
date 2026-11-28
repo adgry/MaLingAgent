@@ -43,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,13 +71,15 @@ import java.util.Locale
 
 private val ArenaMono = FontFamily.Monospace
 private val ARENA_WIDE_BREAKPOINT = 840.dp
+private val ARENA_HEADER_WS_RX = Regex("\\s+")
+private const val ARENA_AUTO_FOLLOW_THRESHOLD_PX = 96
 
 /**
  * W6-1 双模型同屏对比卡片（响应式 Material 3，高对比 Light / Dark / AMOLED）：
  * - 竖屏（`< 840dp`）：顶部双 Tab 快速切换（显示模型名 + 实时状态点 + 耗时），单手高效阅读；
- * - 宽屏 / 横屏 / 平板（`>= 840dp`）：真双栏并排同屏对比；
+ * - 宽屏 / 横屏 / 平板（`>= 840dp`）：真双栏并排同屏对比，内嵌滚动区流式输出时自动跟随底部；
  * - 支持可折叠思考过程、`MixedMarkdownLatex` 富文本渲染、TTFT / tok/s / 估算费用指标、
- *   「采纳此回复」「采纳并分支保留另一条」「停止对比」「关闭」。
+ *   「采纳此回复」「采纳并分支保留另一条」（对端生成中安全禁用防截断）、「停止对比」「关闭」。
  */
 @Composable
 fun ModelArenaCard(
@@ -90,6 +93,9 @@ fun ModelArenaCard(
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     var selectedTab by rememberSaveable(state.sessionId, state.prompt) { mutableIntStateOf(0) }
     val safeSelected = selectedTab.coerceIn(0, (state.slots.size - 1).coerceAtLeast(0))
+    val headerPrompt = remember(state.prompt) {
+        state.prompt.trim().replace(ARENA_HEADER_WS_RX, " ")
+    }
 
     val mdTheme = MarkdownRendererTheme(
         primary = MaterialTheme.colorScheme.primary,
@@ -113,7 +119,7 @@ fun ModelArenaCard(
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // 顶栏：双模型对比标识 + 停止 / 关闭
+                // 顶栏：双模型对比标识 + 单行省略提示词 + 停止 / 关闭
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -139,12 +145,14 @@ fun ModelArenaCard(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
 
                     Text(
-                        text = state.prompt.trim().replace('\n', ' '),
+                        text = headerPrompt,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -164,7 +172,7 @@ fun ModelArenaCard(
                                 modifier = Modifier.size(14.dp),
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text("停止对比", style = MaterialTheme.typography.labelSmall)
+                            Text("停止对比", style = MaterialTheme.typography.labelSmall, maxLines = 1)
                         }
                     } else {
                         IconButton(
@@ -199,15 +207,18 @@ fun ModelArenaCard(
                                 verticalAlignment = Alignment.Top,
                             ) {
                                 state.slots.forEachIndexed { idx, slot ->
-                                    val hasOtherContent = state.slots.withIndex().any { (i, s) ->
-                                        i != idx && s.content.isNotBlank()
+                                    val otherRunning = state.slots.withIndex().any { (i, s) ->
+                                        i != idx && s.status == ArenaSlotStatus.RUNNING
+                                    }
+                                    val otherFinishedContent = state.slots.withIndex().any { (i, s) ->
+                                        i != idx && s.status != ArenaSlotStatus.RUNNING && s.content.isNotBlank()
                                     }
                                     ArenaSlotPane(
                                         slot = slot,
                                         slotLabel = slotBadgeLetter(idx),
                                         isDark = isDark,
-                                        isComparisonRunning = state.isRunning,
-                                        canForkOther = hasOtherContent,
+                                        isOtherSlotRunning = otherRunning,
+                                        canForkOther = otherFinishedContent && !state.isRunning,
                                         scrollableBody = true,
                                         onAdopt = { onAdopt(idx) },
                                         onAdoptAndFork = { onAdoptAndFork(idx) },
@@ -237,15 +248,18 @@ fun ModelArenaCard(
                                     }
                                 }
                                 val activeSlot = state.slots[safeSelected]
-                                val hasOtherContent = state.slots.withIndex().any { (i, s) ->
-                                    i != safeSelected && s.content.isNotBlank()
+                                val otherRunning = state.slots.withIndex().any { (i, s) ->
+                                    i != safeSelected && s.status == ArenaSlotStatus.RUNNING
+                                }
+                                val otherFinishedContent = state.slots.withIndex().any { (i, s) ->
+                                    i != safeSelected && s.status != ArenaSlotStatus.RUNNING && s.content.isNotBlank()
                                 }
                                 ArenaSlotPane(
                                     slot = activeSlot,
                                     slotLabel = slotBadgeLetter(safeSelected),
                                     isDark = isDark,
-                                    isComparisonRunning = state.isRunning,
-                                    canForkOther = hasOtherContent,
+                                    isOtherSlotRunning = otherRunning,
+                                    canForkOther = otherFinishedContent && !state.isRunning,
                                     scrollableBody = false,
                                     onAdopt = { onAdopt(safeSelected) },
                                     onAdoptAndFork = { onAdoptAndFork(safeSelected) },
@@ -331,7 +345,7 @@ private fun ArenaSlotPane(
     slot: ArenaSlotResult,
     slotLabel: String,
     isDark: Boolean,
-    isComparisonRunning: Boolean,
+    isOtherSlotRunning: Boolean,
     canForkOther: Boolean,
     scrollableBody: Boolean,
     onAdopt: () -> Unit,
@@ -342,6 +356,22 @@ private fun ArenaSlotPane(
 
     val costUsd = remember(slot.modelId, slot.inputTokens, slot.cachedTokens, slot.outputTokens) {
         ModelPricing.estimateCostUsd(slot.modelId, slot.inputTokens, slot.cachedTokens, slot.outputTokens)
+    }
+
+    // 宽屏双栏独立滚动时：若用户在底部附近，流式输出自动追踪最新正文尾部
+    val innerScrollState = rememberScrollState()
+    val isSlotStreaming = slot.status == ArenaSlotStatus.RUNNING
+    var autoFollow by remember(slot.providerId, slot.modelId) { mutableStateOf(true) }
+
+    LaunchedEffect(scrollableBody, innerScrollState.isScrollInProgress, innerScrollState.value, innerScrollState.maxValue) {
+        if (scrollableBody && innerScrollState.isScrollInProgress) {
+            autoFollow = (innerScrollState.maxValue - innerScrollState.value) <= ARENA_AUTO_FOLLOW_THRESHOLD_PX
+        }
+    }
+    LaunchedEffect(scrollableBody, isSlotStreaming, autoFollow, slot.content.length, slot.thinking.length, innerScrollState.maxValue) {
+        if (scrollableBody && isSlotStreaming && autoFollow && innerScrollState.maxValue > 0) {
+            innerScrollState.scrollTo(innerScrollState.maxValue)
+        }
     }
 
     Surface(
@@ -417,12 +447,12 @@ private fun ArenaSlotPane(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
-            // 正文与可折叠思考区（双栏并排时独立滚动，竖屏自然展开）
+            // 正文与可折叠思考区（双栏并排时独立滚动并自动跟随流式尾部，竖屏自然展开）
             val bodyModifier = if (scrollableBody) {
                 Modifier
                     .fillMaxWidth()
                     .heightIn(min = 120.dp, max = 460.dp)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(innerScrollState)
             } else {
                 Modifier.fillMaxWidth()
             }
@@ -454,7 +484,7 @@ private fun ArenaSlotPane(
                                     modifier = Modifier.size(15.dp),
                                 )
                                 Text(
-                                    text = if (slot.status == ArenaSlotStatus.RUNNING && slot.content.isBlank()) {
+                                    text = if (isSlotStreaming && slot.content.isBlank()) {
                                         "思考中…（${slot.thinking.length} 字）"
                                     } else {
                                         "思考过程（${slot.thinking.length} 字）"
@@ -490,11 +520,11 @@ private fun ArenaSlotPane(
                         MixedMarkdownLatex(
                             text = slot.content,
                             textColor = MaterialTheme.colorScheme.onSurface,
-                            isStreaming = slot.status == ArenaSlotStatus.RUNNING,
+                            isStreaming = isSlotStreaming,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    slot.status == ArenaSlotStatus.RUNNING -> {
+                    isSlotStreaming -> {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -556,8 +586,8 @@ private fun ArenaSlotPane(
                 }
             }
 
-            // 采纳操作按钮栏（单槽完成后即允许采纳；双槽均有内容时提供分支保留另一条）
-            val canAdopt = slot.status != ArenaSlotStatus.RUNNING && slot.content.isNotBlank()
+            // 采纳操作按钮栏（对端仍在生成时禁用「采纳并分支保留另一条」，避免静默截断对端内容）
+            val canAdopt = !isSlotStreaming && slot.content.isNotBlank()
             if (canAdopt) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                 FlowRow(
@@ -567,7 +597,6 @@ private fun ArenaSlotPane(
                 ) {
                     Button(
                         onClick = onAdopt,
-                        enabled = !isComparisonRunning || slot.status != ArenaSlotStatus.RUNNING,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
                         Icon(
@@ -578,7 +607,15 @@ private fun ArenaSlotPane(
                         Spacer(Modifier.width(4.dp))
                         Text("采纳此回复", style = MaterialTheme.typography.labelMedium)
                     }
-                    if (canForkOther) {
+                    if (isOtherSlotRunning) {
+                        OutlinedButton(
+                            onClick = {},
+                            enabled = false,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("另一模型生成中…", style = MaterialTheme.typography.labelMedium)
+                        }
+                    } else if (canForkOther) {
                         OutlinedButton(
                             onClick = onAdoptAndFork,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

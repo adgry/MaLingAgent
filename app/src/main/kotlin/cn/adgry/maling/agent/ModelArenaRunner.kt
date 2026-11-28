@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /** 单个对比槽位的模型配置 */
 data class ArenaSlotConfig(
@@ -69,8 +70,9 @@ typealias ArenaStreamProvider = suspend (
 /**
  * W6-1 双模型同屏对比执行引擎：
  * - 通过 `supervisorScope` + `async` 并发流式请求多个 `(provider, modelId)` 槽位；
- * - 强制禁用工具调用（`tools = emptyList()`），杜绝双模型并发写工作区文件竞态；
+ * - 强制禁用工具调用（`tools = emptyList()`），并将历史工具轮次扁平化为纯文本摘要，杜绝 HTTP 400 与并发写盘竞态；
  * - 单槽报错完全隔离，另一槽继续正常流式完成；
+ * - 通过单调递增 `activeRunId` 护栏彻底隔离取消/清空/重开竞态，防止旧任务复活已关闭或已采纳的对比面板；
  * - 节流合并状态推送（默认 80ms），取消时保留所有已流出正文/思考并明确重新抛出 `CancellationException`。
  */
 class ModelArenaRunner(
@@ -78,12 +80,18 @@ class ModelArenaRunner(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val throttleMs: Long = 80L,
 ) {
+    private val activeRunId = AtomicLong(0L)
+    private val publishLock = Any()
+
     private val _state = MutableStateFlow<ArenaComparisonState?>(null)
     val state: StateFlow<ArenaComparisonState?> = _state.asStateFlow()
 
-    /** 清空当前对比面板状态 */
+    /** 清空当前对比面板状态，并递增运行代数防止在途取消回调回写复活旧状态 */
     fun clear() {
-        _state.value = null
+        synchronized(publishLock) {
+            activeRunId.incrementAndGet()
+            _state.value = null
+        }
     }
 
     /**
@@ -94,7 +102,8 @@ class ModelArenaRunner(
      * @param slots 待对比的模型配置列表（通常为 2 个）
      * @param settings 应用设置（全局代理、默认系统提示词、安全边界、记忆开关）
      * @param systemPromptOverride 可选显式系统提示词覆盖（null 时按会话 > 全局 > 内置默认解析）
-     * @param memoryText 可选自动注入记忆文本
+     * @param memoryText 可选自动注入记忆文本（受 settings.autoInjectMemory 控制）
+     * @param pinnedFilesSection 可选固定工作区文件注入文本（独立于 autoInjectMemory 开关）
      * @param appendPromptTurn 是否将 [prompt] 追加为末尾 user 轮次（若调用方尚未写入 `session.messages` 则传 true）
      * @param onState 每次节流/里程碑状态刷新回调
      */
@@ -105,9 +114,12 @@ class ModelArenaRunner(
         settings: AppSettings,
         systemPromptOverride: String? = null,
         memoryText: String = "",
+        pinnedFilesSection: String = "",
         appendPromptTurn: Boolean = true,
         onState: (ArenaComparisonState) -> Unit = {},
     ): ArenaComparisonState {
+        val myRunId = synchronized(publishLock) { activeRunId.incrementAndGet() }
+
         if (slots.isEmpty()) {
             val empty = ArenaComparisonState(
                 sessionId = session.id,
@@ -115,8 +127,15 @@ class ModelArenaRunner(
                 slots = emptyList(),
                 isRunning = false,
             )
-            _state.value = empty
-            onState(empty)
+            val published = synchronized(publishLock) {
+                if (activeRunId.get() == myRunId) {
+                    _state.value = empty
+                    true
+                } else {
+                    false
+                }
+            }
+            if (published) onState(empty)
             return empty
         }
 
@@ -125,6 +144,7 @@ class ModelArenaRunner(
             settings = settings,
             systemPromptOverride = systemPromptOverride,
             memoryText = memoryText,
+            pinnedFilesSection = pinnedFilesSection,
         )
         val turns = buildArenaTurns(
             session = session,
@@ -145,22 +165,29 @@ class ModelArenaRunner(
         var lastEmitMs = Long.MIN_VALUE
 
         fun emitSnapshot(force: Boolean, forceRunning: Boolean? = null): ArenaComparisonState? {
-            val snap = synchronized(stateLock) {
-                val now = nowMs()
-                if (!force && throttleMs > 0L && lastEmitMs != Long.MIN_VALUE && (now - lastEmitMs) < throttleMs) {
-                    return@synchronized null
+            if (activeRunId.get() != myRunId) return null
+            val snap = synchronized(publishLock) {
+                if (activeRunId.get() != myRunId) return@synchronized null
+                val candidate = synchronized(stateLock) {
+                    val now = nowMs()
+                    if (!force && throttleMs > 0L && lastEmitMs != Long.MIN_VALUE && (now - lastEmitMs) < throttleMs) {
+                        return@synchronized null
+                    }
+                    lastEmitMs = now
+                    val running = forceRunning ?: slotResults.any { it.status == ArenaSlotStatus.RUNNING }
+                    ArenaComparisonState(
+                        sessionId = session.id,
+                        prompt = prompt,
+                        slots = slotResults.toList(),
+                        isRunning = running,
+                    )
                 }
-                lastEmitMs = now
-                val running = forceRunning ?: slotResults.any { it.status == ArenaSlotStatus.RUNNING }
-                ArenaComparisonState(
-                    sessionId = session.id,
-                    prompt = prompt,
-                    slots = slotResults.toList(),
-                    isRunning = running,
-                )
+                if (candidate != null) {
+                    _state.value = candidate
+                }
+                candidate
             }
             if (snap != null) {
-                _state.value = snap
                 onState(snap)
             }
             return snap
@@ -231,9 +258,17 @@ class ModelArenaRunner(
             streamProvider(slot, systemPrompt, turns, settings, session) { ev ->
                 when (ev) {
                     is StreamEvent.Usage -> {
-                        inTok += ev.inputTokens
-                        outTok += ev.outputTokens
-                        cacheTok += ev.cachedTokens
+                        val merged = AgentEngine.mergeUsage(
+                            curIn = inTok,
+                            curOut = outTok,
+                            curCached = cacheTok,
+                            evIn = ev.inputTokens,
+                            evOut = ev.outputTokens,
+                            evCached = ev.cachedTokens,
+                        )
+                        inTok = merged.first
+                        outTok = merged.second
+                        cacheTok = merged.third
                     }
                     is StreamEvent.Delta -> {
                         if (ev.text.isNotEmpty()) {
@@ -321,6 +356,9 @@ class ModelArenaRunner(
     }
 
     companion object {
+        private const val MAX_FLATTENED_TOOL_ARGS = 120
+        private const val MAX_FLATTENED_TOOL_RESULT = 600
+
         /** 默认网络流式实现：经由 ProviderGateway 走代理与自定义 Header，禁用工具，0-token 400 自动降级 reasoning */
         val defaultStreamProvider: ArenaStreamProvider = { slot, systemPrompt, turns, settings, session, onEvent ->
             withContext(Dispatchers.IO) {
@@ -372,12 +410,13 @@ class ModelArenaRunner(
             }
         }
 
-        /** 组装对比模式系统提示词（沿用 AgentEngine 规则，纯聊天不注入联网工具指引） */
+        /** 组装对比模式系统提示词（沿用 AgentEngine 规则，固定工作区文件独立于自动记忆开关） */
         fun buildArenaSystemPrompt(
             session: ChatSession,
             settings: AppSettings,
             systemPromptOverride: String? = null,
             memoryText: String = "",
+            pinnedFilesSection: String = "",
         ): String {
             val basePrompt = systemPromptOverride?.takeIf { it.isNotBlank() }
                 ?: session.systemPrompt?.takeIf { it.isNotBlank() }
@@ -396,61 +435,81 @@ class ModelArenaRunner(
                 sessionSummary = session.summary,
                 webSearch = false,
                 safetyBoundary = settings.safetyBoundary,
+                pinnedFilesSection = pinnedFilesSection,
             )
         }
 
-        /** 构造出站历史轮次（尊重 `contextBoundaryMsgId` 与 `AgentEngine.sanitizeTurns`） */
+        /**
+         * 构造对比模式出站轮次：
+         * - 严格通过 `AgentEngine.filterActiveContextMessages` 过滤分割线前与 `excludedFromContext` 消息；
+         * - 因对比模式固定 `tools = emptyList()`，将历史 `assistant.toolCalls` 与 `role == "tool"` 扁平化为纯文本摘要，
+         *   并合并相邻同角色消息以保持严格的 `user / assistant` 交替协议，彻底避免 Anthropic / OpenAI-compat HTTP 400。
+         */
         fun buildArenaTurns(
             session: ChatSession,
             prompt: String,
             systemPrompt: String,
             appendPromptTurn: Boolean = true,
         ): List<ChatTurn> {
-            val visible = AgentEngine.filterMessagesByContextBoundary(
+            val activeMessages = AgentEngine.filterActiveContextMessages(
                 session.messages,
                 session.contextBoundaryMsgId,
             )
-            val rawTurns = buildList {
-                add(ChatTurn("system", systemPrompt))
-                visible.forEach { m ->
-                    when (m.role) {
-                        "user" -> {
-                            val body = m.llmContent ?: m.content
-                            if (body.isNotBlank()) add(ChatTurn("user", body))
-                        }
-                        "assistant" -> {
-                            if (m.content.isNotBlank() || m.toolCalls.isNotEmpty()) {
-                                add(
-                                    ChatTurn(
-                                        role = "assistant",
-                                        content = m.content,
-                                        toolCalls = m.toolCalls,
-                                        thinking = m.thinking,
-                                        thinkingSignature = m.thinkingSignature,
-                                    ),
-                                )
+            val result = ArrayList<ChatTurn>(activeMessages.size + 2)
+            result.add(ChatTurn("system", systemPrompt))
+
+            fun appendPlainTurn(role: String, rawText: String) {
+                val clean = rawText.trim()
+                if (clean.isEmpty()) return
+                val last = result.lastOrNull()
+                if (last != null && last.role == role) {
+                    result[result.lastIndex] = last.copy(content = "${last.content}\n\n$clean")
+                } else {
+                    result.add(ChatTurn(role = role, content = clean))
+                }
+            }
+
+            for (m in activeMessages) {
+                when (m.role) {
+                    "user" -> {
+                        val body = m.llmContent ?: m.content
+                        appendPlainTurn("user", body)
+                    }
+                    "assistant" -> {
+                        val text = buildString {
+                            if (m.content.isNotBlank()) append(m.content.trim())
+                            if (m.toolCalls.isNotEmpty()) {
+                                val callSummary = m.toolCalls.joinToString("，") { tc ->
+                                    val argsBrief = tc.argsJson.trim()
+                                        .takeIf { it.isNotEmpty() && it != "{}" }
+                                        ?.take(MAX_FLATTENED_TOOL_ARGS)
+                                    if (argsBrief != null) "${tc.name}($argsBrief)" else tc.name
+                                }
+                                if (isNotEmpty()) append('\n')
+                                append("[历史工具调用: ").append(callSummary).append(']')
                             }
                         }
-                        "tool" -> {
-                            if (m.toolCallId != null) {
-                                add(
-                                    ChatTurn(
-                                        role = "tool",
-                                        content = m.toolResult ?: "(空)",
-                                        toolCallId = m.toolCallId,
-                                        name = m.toolName,
-                                    ),
-                                )
-                            }
+                        appendPlainTurn("assistant", text)
+                    }
+                    "tool" -> {
+                        // 仅当存在前置 assistant 轮次时归并工具结果摘要，丢弃孤立 tool 消息防协议错误
+                        if (result.lastOrNull()?.role == "assistant") {
+                            val name = m.toolName?.takeIf { it.isNotBlank() } ?: "tool"
+                            val preview = m.toolResult.orEmpty().trim()
+                                .take(MAX_FLATTENED_TOOL_RESULT)
+                                .ifBlank { "(空)" }
+                            appendPlainTurn("assistant", "[历史工具结果 $name]: $preview")
                         }
                     }
                 }
-                val cleanPrompt = prompt.trim()
-                if (appendPromptTurn && cleanPrompt.isNotEmpty()) {
-                    add(ChatTurn("user", cleanPrompt))
-                }
             }
-            return AgentEngine.sanitizeTurns(rawTurns)
+
+            val cleanPrompt = prompt.trim()
+            if (appendPromptTurn && cleanPrompt.isNotEmpty()) {
+                appendPlainTurn("user", cleanPrompt)
+            }
+
+            return result
         }
 
         /** 将选中的对比槽位结果转为可落盘的正式 assistant [Message] */

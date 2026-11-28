@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.TextUtils
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolStatus
@@ -44,6 +45,8 @@ object ChatExportRenderer {
 
     const val DEFAULT_SHARE_CARD_WIDTH_PX = 1080
     const val DEFAULT_SHARE_CARD_MAX_HEIGHT_PX = 8000
+    const val MAX_SHARE_CARD_BODY_CHARS = 20_000
+    const val MAX_QUOTE_DEPTH = 16
     const val OVERFLOW_FOOTER_TEXT = "…内容过长已截断，完整内容请导出 HTML/PDF"
     private const val SHARE_DIR_NAME = "preview_share"
 
@@ -84,8 +87,16 @@ object ChatExportRenderer {
         return sb.toString()
     }
 
-    /** Produces a safe filename inside `preview_share/` free of traversal or control characters. */
-    fun sanitizeExportFileName(rawTitle: String, ext: String): String {
+    /**
+     * Produces a safe filename inside `preview_share/` free of traversal or control characters.
+     * Optional [suffix] (e.g. session ID / timestamp) is sanitized and appended AFTER truncating
+     * the title stem to 36 chars so long titles never collide or overwrite active shared files.
+     */
+    fun sanitizeExportFileName(
+        rawTitle: String,
+        ext: String,
+        suffix: String = "",
+    ): String {
         val cleanExt = ext.trim().trimStart('.').replace(Regex("[^A-Za-z0-9]"), "").ifBlank { "txt" }.take(12)
         val leaf = rawTitle.trim()
             .substringAfterLast('/')
@@ -97,15 +108,24 @@ object ChatExportRenderer {
             .trim('_', '-')
             .take(36)
             .ifBlank { "maling_export" }
-        return "$stem.$cleanExt"
+        val cleanSuffix = suffix.trim()
+            .replace(Regex("[^A-Za-z0-9_-]"), "")
+            .trim('_', '-')
+            .take(24)
+        return if (cleanSuffix.isNotEmpty()) {
+            "${stem}_${cleanSuffix}.$cleanExt"
+        } else {
+            "$stem.$cleanExt"
+        }
     }
 
     /**
      * Converts Markdown text to strict-escaped, zero-script, offline-safe HTML.
-     * Supports fenced code blocks, headings, GFM tables, lists/checklists, blockquotes,
-     * horizontal rules, inline code, bold/italic/strikethrough, and scheme-filtered links.
+     * Supports fenced code blocks, headings, GFM tables, lists/checklists, blockquotes
+     * (recursion capped at [MAX_QUOTE_DEPTH]), horizontal rules, inline code,
+     * bold/italic/strikethrough, and scheme-filtered links.
      */
-    fun markdownToSafeHtml(rawMarkdown: String): String {
+    fun markdownToSafeHtml(rawMarkdown: String, depth: Int = 0): String {
         if (rawMarkdown.isBlank()) return ""
         val lines = rawMarkdown.replace("\r\n", "\n").replace('\r', '\n').split('\n')
         val out = StringBuilder(rawMarkdown.length + 128)
@@ -190,14 +210,22 @@ object ChatExportRenderer {
                 continue
             }
 
-            // 5. Blockquote
+            // 5. Blockquote (capped at MAX_QUOTE_DEPTH to prevent StackOverflowError on hostile `>>>>...`)
             if (trimmed.startsWith(">")) {
                 val quoteLines = mutableListOf<String>()
                 while (i < lines.size && lines[i].trim().startsWith(">")) {
                     quoteLines.add(lines[i].trim().removePrefix(">").removePrefix(" "))
                     i++
                 }
-                out.append("<blockquote>").append(markdownToSafeHtml(quoteLines.joinToString("\n"))).append("</blockquote>\n")
+                if (depth >= MAX_QUOTE_DEPTH) {
+                    out.append("<p>")
+                        .append(quoteLines.joinToString("<br />") { renderInlineSafeHtml(it) })
+                        .append("</p>\n")
+                } else {
+                    out.append("<blockquote>")
+                        .append(markdownToSafeHtml(quoteLines.joinToString("\n"), depth + 1))
+                        .append("</blockquote>\n")
+                }
                 continue
             }
 
@@ -576,19 +604,15 @@ object ChatExportRenderer {
             model?.takeIf { it.isNotBlank() }?.let { add(it) }
             add(formatExportTimestamp(System.currentTimeMillis()))
         }.joinToString(" · ")
-        val cleanBody = stripMarkdownForCard(content).ifBlank { "（无文本内容）" }
+        val rawCleanBody = stripMarkdownForCard(content).ifBlank { "（无文本内容）" }
+        val wasCharCapped = rawCleanBody.length > MAX_SHARE_CARD_BODY_CHARS
+        val cleanBody = if (wasCharCapped) rawCleanBody.take(MAX_SHARE_CARD_BODY_CHARS) else rawCleanBody
 
         val titleLayout = StaticLayout.Builder
             .obtain(displayTitle, 0, displayTitle.length, titlePaint, innerWidth)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .setLineSpacing(6f * scale, 1.15f)
             .setMaxLines(3)
-            .build()
-
-        val bodyLayout = StaticLayout.Builder
-            .obtain(cleanBody, 0, cleanBody.length, bodyPaint, innerWidth)
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(10f * scale, 1.25f)
             .build()
 
         val accentBarH = (8f * scale).roundToIntCompat()
@@ -602,8 +626,22 @@ object ChatExportRenderer {
             (32f * scale).roundToIntCompat() + gapMd + 2 + gapMd
         val bottomChromeHeight = gapMd + 2 + gapSm + footerH + cardPad
 
+        val maxPossibleBodyH = (safeMaxH - outerPad * 2 - headerHeight - bottomChromeHeight)
+            .coerceAtLeast((120f * scale).roundToIntCompat())
+        val approxLineH = (bodyPaint.fontSpacing * 1.25f + 10f * scale).coerceAtLeast(16f * scale)
+        val maxTextLines = (ceil(maxPossibleBodyH / approxLineH).toInt() + 4).coerceIn(8, 300)
+
+        val bodyLayout = StaticLayout.Builder
+            .obtain(cleanBody, 0, cleanBody.length, bodyPaint, innerWidth)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(10f * scale, 1.25f)
+            .setMaxLines(maxTextLines)
+            .build()
+
+        val wasLineCapped = bodyLayout.lineCount >= maxTextLines &&
+            bodyLayout.getLineEnd(bodyLayout.lineCount - 1) < cleanBody.length
         val naturalTotalH = outerPad * 2 + headerHeight + bodyLayout.height + bottomChromeHeight
-        val isTruncated = naturalTotalH > safeMaxH
+        val isTruncated = wasCharCapped || wasLineCapped || naturalTotalH > safeMaxH
 
         val maxBodyH = if (isTruncated) {
             (safeMaxH - outerPad * 2 - headerHeight - bottomChromeHeight - gapSm - overflowBannerH)
@@ -613,7 +651,7 @@ object ChatExportRenderer {
         }
 
         var visibleBodyH = bodyLayout.height
-        if (isTruncated) {
+        if (isTruncated && bodyLayout.height > maxBodyH) {
             var lastFitLine = 0
             for (lineIdx in 0 until bodyLayout.lineCount) {
                 if (bodyLayout.getLineBottom(lineIdx) <= maxBodyH) {
@@ -665,7 +703,13 @@ object ChatExportRenderer {
         var cursorY = outerPad + accentBarH + cardPad
 
         // Brand row
-        canvas.drawText(AppConfig.APP_NAME, contentLeft, cursorY + brandPaint.textSize, brandPaint)
+        val ellipsizedBrand = TextUtils.ellipsize(
+            AppConfig.APP_NAME,
+            brandPaint,
+            innerWidth.toFloat(),
+            TextUtils.TruncateAt.END,
+        ).toString()
+        canvas.drawText(ellipsizedBrand, contentLeft, cursorY + brandPaint.textSize, brandPaint)
         cursorY += brandRowH + gapSm
 
         // Title
@@ -675,8 +719,14 @@ object ChatExportRenderer {
         canvas.restore()
         cursorY += titleLayout.height + gapSm
 
-        // Meta row
-        canvas.drawText(metaText, contentLeft, cursorY + metaPaint.textSize, metaPaint)
+        // Meta row (ellipsized to innerWidth so long model names never overflow right edge)
+        val ellipsizedMeta = TextUtils.ellipsize(
+            metaText,
+            metaPaint,
+            innerWidth.toFloat(),
+            TextUtils.TruncateAt.END,
+        ).toString()
+        canvas.drawText(ellipsizedMeta, contentLeft, cursorY + metaPaint.textSize, metaPaint)
         cursorY += (32f * scale).roundToIntCompat() + gapMd
 
         // Header divider
@@ -704,7 +754,14 @@ object ChatExportRenderer {
             fillPaint.color = overflowBg
             canvas.drawRoundRect(bannerRect, 16f * scale, 16f * scale, fillPaint)
             val textY = bannerRect.centerY() - (overflowPaint.descent() + overflowPaint.ascent()) / 2f
-            canvas.drawText(OVERFLOW_FOOTER_TEXT, contentLeft + 24f * scale, textY, overflowPaint)
+            val overflowAvailW = (innerWidth - 48f * scale).coerceAtLeast(80f)
+            val ellipsizedOverflow = TextUtils.ellipsize(
+                OVERFLOW_FOOTER_TEXT,
+                overflowPaint,
+                overflowAvailW,
+                TextUtils.TruncateAt.END,
+            ).toString()
+            canvas.drawText(ellipsizedOverflow, contentLeft + 24f * scale, textY, overflowPaint)
             cursorY += overflowBannerH
         }
 
@@ -714,14 +771,20 @@ object ChatExportRenderer {
         canvas.drawRect(contentLeft, cursorY.toFloat(), contentLeft + innerWidth, cursorY + 2f, fillPaint)
         cursorY += 2 + gapSm
         val footerLabel = "由 ${AppConfig.APP_NAME} 本地生成 · 离线长图卡片"
-        canvas.drawText(footerLabel, contentLeft, cursorY + metaPaint.textSize, metaPaint)
+        val ellipsizedFooter = TextUtils.ellipsize(
+            footerLabel,
+            metaPaint,
+            innerWidth.toFloat(),
+            TextUtils.TruncateAt.END,
+        ).toString()
+        canvas.drawText(ellipsizedFooter, contentLeft, cursorY + metaPaint.textSize, metaPaint)
 
         canvas.restore()
         return bitmap
     }
 
     /**
-     * Renders and compresses a PNG share card into `cacheDir/preview_share/`,
+     * Renders and compresses a PNG share card atomically into `cacheDir/preview_share/`,
      * recycling the temporary [Bitmap] safely in `finally`.
      */
     fun saveShareCardPng(
@@ -734,8 +797,10 @@ object ChatExportRenderer {
         maxHeightPx: Int = DEFAULT_SHARE_CARD_MAX_HEIGHT_PX,
     ): File {
         val shareDir = File(context.cacheDir, SHARE_DIR_NAME).apply { mkdirs() }
-        val fileName = sanitizeExportFileName("card_${title}_${System.currentTimeMillis() % 100000L}", "png")
+        val suffix = "${System.currentTimeMillis() % 1_000_000L}_${System.nanoTime() % 10_000L}"
+        val fileName = sanitizeExportFileName("card_$title", "png", suffix = suffix)
         val outFile = File(shareDir, fileName)
+        val tmpFile = File(shareDir, ".$fileName.tmp")
 
         var bitmap: Bitmap? = null
         var succeeded = false
@@ -748,11 +813,18 @@ object ChatExportRenderer {
                 widthPx = widthPx,
                 maxHeightPx = maxHeightPx,
             )
-            FileOutputStream(outFile).use { fos ->
+            FileOutputStream(tmpFile).use { fos ->
                 if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
                     throw IOException("PNG 压缩失败")
                 }
                 fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                if (outFile.exists()) outFile.delete()
+                if (!tmpFile.renameTo(outFile)) {
+                    throw IOException("保存长图文件失败")
+                }
             }
             succeeded = true
             return outFile
@@ -760,8 +832,9 @@ object ChatExportRenderer {
             if (bitmap != null && !bitmap.isRecycled) {
                 bitmap.recycle()
             }
-            if (!succeeded && outFile.exists()) {
-                runCatching { outFile.delete() }
+            if (!succeeded) {
+                if (tmpFile.exists()) runCatching { tmpFile.delete() }
+                if (outFile.exists()) runCatching { outFile.delete() }
             }
         }
     }
@@ -929,12 +1002,13 @@ object ChatExportRenderer {
             .banner-label { font-size: 12px; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
             .msg-card {
               background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-              padding: 16px 18px; margin-bottom: 14px; break-inside: avoid;
+              padding: 16px 18px; margin-bottom: 14px;
             }
             .msg-user { background: var(--user-card); }
             .msg-head {
               display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
               border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 10px;
+              break-after: avoid;
             }
             .msg-role { font-weight: 700; font-size: 13.5px; color: var(--accent); }
             .msg-meta { font-size: 11.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -999,8 +1073,21 @@ object ChatExportRenderer {
             .empty-state { text-align: center; padding: 36px 12px; color: var(--muted); }
             .doc-footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 22px; }
             @media print {
+              :root {
+                --bg: #FFFFFF;
+                --card: #FFFFFF;
+                --user-card: #EEF2FF;
+                --text: #111827;
+                --muted: #4B5563;
+                --border: #E5E7EB;
+                --accent: #1D4ED8;
+                --code-bg: #F8FAFC;
+                --quote-bg: #F9FAFB;
+              }
               body { background: #FFFFFF; color: #111827; padding: 0; font-size: 11pt; }
-              .doc-header, .msg-card, .summary-banner { box-shadow: none; break-inside: avoid; }
+              .doc-header, .summary-banner { box-shadow: none; break-inside: avoid; }
+              .msg-card { box-shadow: none; }
+              .msg-head { break-after: avoid; }
               .page { max-width: none; }
             }
         """.trimIndent()

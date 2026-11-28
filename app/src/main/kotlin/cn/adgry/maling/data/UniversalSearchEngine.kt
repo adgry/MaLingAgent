@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -64,9 +65,10 @@ data class UniversalSearchResult(
 
 /**
  * W6-2 纯 JVM 协作可取消全局搜索引擎：
- * - 统一扫描全部会话（标题 + 逐条消息 content / thinking / toolName，精确返回 sessionId + messageId）、
- *   长期记忆条目与工作区文件（文件名 + 可选 <=256KB UTF-8 文本内容 grep）；
- * - 严格防护：不跟随符号链接、canonical 路径防工作区逃逸、跳过二进制文件与 >256KB 大文件内容扫描、
+ * - 统一扫描全部会话（标题 + 逐条可见消息 content / thinking / toolName，跳过不可见 `system` 消息，
+ *   并将 `tool` 命中解析到父级 `assistant` 消息 ID 以确保点击直达可见卡片）、长期记忆与工作区文件；
+ * - 严格防护：跳过 `.git` / `node_modules` / `.gradle` / `build` / `.venv` 与隐藏目录、不跟随符号链接、
+ *   canonical 路径防工作区逃逸、有界流式读取防 TOCTOU OOM、跳过二进制与 >256KB 大文件内容扫描、
  *   全程 `ensureActive()` 协作取消并显式重抛 `CancellationException`；
  * - 相关性排序并默认按 `30 / 20 / 30` 上限截断，确保千条历史与复杂工作区毫秒级响应。
  */
@@ -80,6 +82,10 @@ object UniversalSearchEngine {
     const val MAX_FILES_SCANNED = 2_000
 
     private val WHITESPACE_RX = Regex("\\s+")
+
+    private val SKIPPED_DIR_NAMES = setOf(
+        ".git", "node_modules", ".gradle", "build", ".venv", "__pycache__", ".idea", ".cache",
+    )
 
     private val BINARY_EXTENSIONS = setOf(
         "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "heic", "heif", "avif",
@@ -113,36 +119,77 @@ object UniversalSearchEngine {
         return result
     }
 
-    /** 围绕首个命中词提取单行可读预览窗口（保留原始大小写与 snake_case，中英通用） */
+    /**
+     * 围绕首个命中词提取单行可读预览窗口（保留原始大小写与 snake_case，中英通用）。
+     * 先在原文上定位命中索引并截取有界局部窗口，再对局部窗口做空白归一化，避免大文本全量正则拷贝。
+     */
     fun extractSnippet(text: String, query: String, radiusChars: Int = 44): String {
-        val cleaned = text.replace(WHITESPACE_RX, " ").trim()
-        if (cleaned.isEmpty()) return ""
+        if (text.isBlank()) return ""
+        val safeRadius = radiusChars.coerceAtLeast(12)
         val q = query.trim()
         if (q.isEmpty()) {
-            return if (cleaned.length > radiusChars * 2) cleaned.take(radiusChars * 2) + "…" else cleaned
+            val headLimit = (safeRadius * 4).coerceAtMost(text.length)
+            val cleanedHead = text.substring(0, headLimit).replace(WHITESPACE_RX, " ").trim()
+            val maxLen = safeRadius * 2
+            return if (cleanedHead.length > maxLen) {
+                cleanedHead.take(maxLen) + "…"
+            } else if (headLimit < text.length) {
+                "$cleanedHead…"
+            } else {
+                cleanedHead
+            }
         }
+
         val terms = tokenizeQuery(q)
-        var matchIdx = cleaned.indexOf(q, ignoreCase = true)
+        var rawMatchIdx = text.indexOf(q, ignoreCase = true)
+        var rawMatchLen = q.length
+        if (rawMatchIdx < 0) {
+            for (term in terms) {
+                val idx = text.indexOf(term, ignoreCase = true)
+                if (idx >= 0 && (rawMatchIdx < 0 || idx < rawMatchIdx)) {
+                    rawMatchIdx = idx
+                    rawMatchLen = term.length
+                }
+            }
+        }
+        if (rawMatchIdx < 0) {
+            val headLimit = (safeRadius * 4).coerceAtMost(text.length)
+            val cleanedHead = text.substring(0, headLimit).replace(WHITESPACE_RX, " ").trim()
+            val maxLen = safeRadius * 2
+            return if (cleanedHead.length > maxLen) {
+                cleanedHead.take(maxLen) + "…"
+            } else if (headLimit < text.length) {
+                "$cleanedHead…"
+            } else {
+                cleanedHead
+            }
+        }
+
+        val localMargin = safeRadius * 3
+        val rawStart = (rawMatchIdx - localMargin).coerceAtLeast(0)
+        val rawEnd = (rawMatchIdx + rawMatchLen + localMargin).coerceAtMost(text.length)
+        val cleanedWindow = text.substring(rawStart, rawEnd).replace(WHITESPACE_RX, " ").trim()
+        if (cleanedWindow.isEmpty()) return ""
+
+        var matchIdx = cleanedWindow.indexOf(q, ignoreCase = true)
         var matchLen = q.length
         if (matchIdx < 0) {
             for (term in terms) {
-                val idx = cleaned.indexOf(term, ignoreCase = true)
+                val idx = cleanedWindow.indexOf(term, ignoreCase = true)
                 if (idx >= 0 && (matchIdx < 0 || idx < matchIdx)) {
                     matchIdx = idx
                     matchLen = term.length
                 }
             }
         }
-        if (matchIdx < 0) {
-            return if (cleaned.length > radiusChars * 2) cleaned.take(radiusChars * 2) + "…" else cleaned
-        }
-        val safeRadius = radiusChars.coerceAtLeast(12)
+        if (matchIdx < 0) matchIdx = 0
+
         val start = (matchIdx - safeRadius).coerceAtLeast(0)
-        val end = (matchIdx + matchLen + safeRadius).coerceAtMost(cleaned.length)
+        val end = (matchIdx + matchLen + safeRadius).coerceAtMost(cleanedWindow.length)
         return buildString {
-            if (start > 0) append("…")
-            append(cleaned, start, end)
-            if (end < cleaned.length) append("…")
+            if (rawStart > 0 || start > 0) append("…")
+            append(cleanedWindow, start, end)
+            if (rawEnd < text.length || end < cleanedWindow.length) append("…")
         }
     }
 
@@ -217,8 +264,23 @@ object UniversalSearchEngine {
             val titleScore = scoreField(title, query, terms, exactBonus = 135, phraseBonus = 100, termsBonus = 65)
             var matchedAnyMsgInSession = false
 
+            // 预建 toolCallId -> 父级 assistant 消息 ID 映射，确保点击 tool 命中项可滚动到可见卡片
+            val toolCallParentAssistantId = HashMap<String, String>()
+            for (m in session.messages) {
+                if (m.role == "assistant" && m.toolCalls.isNotEmpty()) {
+                    for (tc in m.toolCalls) {
+                        toolCallParentAssistantId.putIfAbsent(tc.id, m.id)
+                    }
+                }
+            }
+
+            var lastAssistantId: String? = null
             for (msg in session.messages) {
                 ctx.ensureActive()
+                // ChatScreen 不渲染 system 消息，跳过以防出现无法定位的幽灵命中项
+                if (msg.role == "system") continue
+                if (msg.role == "assistant") lastAssistantId = msg.id
+
                 val contentScore = scoreField(msg.content, query, terms, exactBonus = 95, phraseBonus = 75, termsBonus = 45)
                 val thinkingScore = if (!msg.thinking.isNullOrBlank()) {
                     scoreField(msg.thinking, query, terms, exactBonus = 65, phraseBonus = 50, termsBonus = 30)
@@ -245,10 +307,15 @@ object UniversalSearchEngine {
                         toolScore >= thinkingScore -> "[工具] "
                         else -> "[思考] "
                     }
+                    val resolvedMessageId = if (msg.role == "tool") {
+                        msg.toolCallId?.let { toolCallParentAssistantId[it] } ?: lastAssistantId
+                    } else {
+                        msg.id
+                    }
                     hits.add(
                         MessageSearchHit(
                             sessionId = session.id,
-                            messageId = msg.id,
+                            messageId = resolvedMessageId,
                             sessionTitle = title,
                             role = msg.role,
                             snippet = snippetPrefix + extractSnippet(snippetSource, query),
@@ -260,8 +327,9 @@ object UniversalSearchEngine {
             }
 
             if (titleScore > 0 && !matchedAnyMsgInSession) {
+                val lastVisible = session.messages.lastOrNull { it.role != "system" && it.role != "tool" }
                 val fallbackPreview = session.messages
-                    .lastOrNull { it.role != "system" && it.content.isNotBlank() }
+                    .lastOrNull { it.role != "system" && it.role != "tool" && it.content.isNotBlank() }
                     ?.content
                     ?.let { extractSnippet(it, query) }
                     ?.takeIf { it.isNotBlank() }
@@ -269,7 +337,7 @@ object UniversalSearchEngine {
                 hits.add(
                     MessageSearchHit(
                         sessionId = session.id,
-                        messageId = session.messages.lastOrNull { it.role != "system" }?.id,
+                        messageId = lastVisible?.id,
                         sessionTitle = title,
                         role = "session",
                         snippet = fallbackPreview,
@@ -363,6 +431,12 @@ object UniversalSearchEngine {
                             return FileVisitResult.SKIP_SUBTREE
                         }
                         val dirFile = dir.toFile()
+                        if (dir != rootPath) {
+                            val dirName = dirFile.name
+                            if (dirName.startsWith(".") || dirName.lowercase() in SKIPPED_DIR_NAMES) {
+                                return FileVisitResult.SKIP_SUBTREE
+                            }
+                        }
                         val dirCanon = runCatching { dirFile.canonicalFile }.getOrNull()
                             ?: return FileVisitResult.SKIP_SUBTREE
                         if (dir != rootPath && !dirCanon.path.startsWith(rootPrefix)) {
@@ -514,18 +588,34 @@ object UniversalSearchEngine {
     }
 
     /**
-     * 安全读取 `<= MAX_CONTENT_GREP_BYTES` 的 UTF-8 文本文件；
-     * 含 NUL 字节、过多控制字符或非法 UTF-8 序列的二进制文件一律返回 null。
+     * 通过有界 `InputStream`（最多读取 `MAX_CONTENT_GREP_BYTES + 1` 字节）安全读取 UTF-8 文本文件，
+     * 防止大文件并发写入导致的 TOCTOU OOM；含 NUL 字节、过多控制字符或非法 UTF-8 序列的一律返回 null。
      */
     internal fun readUtf8TextIfNotBinary(file: File): String? = runCatching {
+        val maxBytes = MAX_CONTENT_GREP_BYTES.toInt()
         val len = file.length()
         if (len <= 0L || len > MAX_CONTENT_GREP_BYTES) return null
-        val bytes = file.readBytes()
-        if (bytes.isEmpty() || bytes.size > MAX_CONTENT_GREP_BYTES) return null
-        // 只要存在 NUL 字节即判定为二进制文件，绝不作为文本 grep
-        for (b in bytes) {
-            if (b == 0.toByte()) return null
+
+        val out = ByteArrayOutputStream(minOf(len.toInt(), 16_384).coerceAtLeast(256))
+        val buf = ByteArray(8_192)
+        var total = 0
+        file.inputStream().buffered().use { input ->
+            while (true) {
+                val toRead = minOf(buf.size, (maxBytes + 1) - total)
+                if (toRead <= 0) break
+                val n = input.read(buf, 0, toRead)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) return null
+                for (i in 0 until n) {
+                    if (buf[i] == 0.toByte()) return null
+                }
+                out.write(buf, 0, n)
+            }
         }
+        if (total <= 0) return null
+
+        val bytes = out.toByteArray()
         val ext = file.extension.lowercase()
         val isKnownText = ext in KNOWN_TEXT_EXTENSIONS
         val decoder = Charsets.UTF_8.newDecoder()

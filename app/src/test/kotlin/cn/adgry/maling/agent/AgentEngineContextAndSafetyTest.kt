@@ -363,4 +363,83 @@ class AgentEngineContextAndSafetyTest {
         )
         assertTrue(fullPrompt.contains("v2-fresh-content"))
     }
+
+    // ============ Wave 7: #102 P1 #7 Alternation After Exclusion & Boundary-Safe Compaction ============
+
+    @Test
+    fun normalizeGroupsWithPinsFixesAdjacentSameRoleTurnsAfterExclusion() {
+        val msgs = listOf(
+            Message("u1", "user", "q1"),
+            Message("a1", "assistant", "excluded reply", excludedFromContext = true),
+            Message("u2", "user", "q2 pinned", pinnedInContext = true),
+            Message("a2", "assistant", "reply 2"),
+            Message("u3", "user", "q3"),
+            Message("a3", "assistant", "", toolCalls = listOf(ToolCall("tc1", "fs_read", "{}"))),
+            Message("t3", "tool", toolCallId = "tc1", toolName = "fs_read", toolResult = "ok"),
+            Message("a4", "assistant", "excluded post-tool reply", excludedFromContext = true),
+            Message("u4", "user", "q4"),
+        )
+        val active = AgentEngine.filterActiveContextMessages(msgs, boundaryMsgId = null)
+        val rawConv = mutableListOf<ChatTurn>()
+        val rawPins = HashSet<Int>()
+        active.forEach { m ->
+            when (m.role) {
+                "user" -> {
+                    if (m.pinnedInContext) rawPins.add(rawConv.size)
+                    rawConv.add(ChatTurn("user", m.content))
+                }
+                "assistant" -> {
+                    if (m.pinnedInContext) rawPins.add(rawConv.size)
+                    rawConv.add(ChatTurn("assistant", m.content, m.toolCalls))
+                }
+                "tool" -> rawConv.add(ChatTurn("tool", m.toolResult ?: "", toolCallId = m.toolCallId, name = m.toolName))
+            }
+        }
+        val groups = AgentEngine.groupTurnAtomsWithPins(rawConv, rawPins)
+        val (normalized, pinnedIndices) = AgentEngine.normalizeGroupsWithPins(groups)
+
+        assertValidToolPairing(normalized)
+        for (i in 1 until normalized.size) {
+            val prev = normalized[i - 1].role
+            val curr = normalized[i].role
+            assertFalse("Adjacent same role $prev -> $curr at $i: $normalized", prev == curr && prev != "tool")
+            assertFalse("Direct tool -> user at $i: $normalized", prev == "tool" && curr == "user")
+        }
+        assertEquals(1, pinnedIndices.size)
+        assertEquals("q2 pinned", normalized[pinnedIndices.single()].content)
+    }
+
+    @Test
+    fun compactMessagesSafePreservesContextBoundaryAndSkipsExcludedFromSummary() {
+        val msgs = listOf(
+            Message("oldU", "user", "ancient pre-boundary question"),
+            Message("oldA", "assistant", "boundary anchor message"),
+            Message("u1", "user", "post head question"),
+            Message("u2", "user", "normal middle to summarize"),
+            Message("uEx", "user", "SENSITIVE_EXCLUDED_PROMPT", excludedFromContext = true),
+            Message("aEx", "assistant", "", toolCalls = listOf(ToolCall("tcEx", "fs_read", "{}")), excludedFromContext = true),
+            Message("tEx", "tool", toolCallId = "tcEx", toolName = "fs_read", toolResult = "SENSITIVE_EXCLUDED_TOOL_RESULT"),
+            Message("u3", "user", "tail question"),
+            Message("a3", "assistant", "tail answer"),
+        )
+        val res = AgentEngine.compactMessagesSafe(
+            messages = msgs,
+            keepHeadGroups = 1,
+            keepTailGroups = 2,
+            contextBoundaryMsgId = "oldA",
+        )
+        assertNotNull(res)
+        val (kept, summary) = res!!
+        val keptIds = kept.map { it.id }
+        // 分割线及分割线之前的消息必须原样保留，不能丢失 boundary 导致旧上下文回流
+        assertTrue("Pre-boundary message oldU must stay intact", "oldU" in keptIds)
+        assertTrue("Boundary anchor oldA must stay intact", "oldA" in keptIds)
+        assertTrue("Post-boundary head u1 must stay intact", "u1" in keptIds)
+        assertTrue("Post-boundary tail must stay intact", "u3" in keptIds && "a3" in keptIds)
+        assertFalse("Dropped middle u2 should be compacted", "u2" in keptIds)
+        // 普通压缩内容写入摘要，而被排除出上下文的消息/工具输出绝不泄露进摘要
+        assertTrue(summary.contains("normal middle to summarize"))
+        assertFalse("Excluded user message must never leak into summary", summary.contains("SENSITIVE_EXCLUDED_PROMPT"))
+        assertFalse("Excluded tool output must never leak into summary", summary.contains("SENSITIVE_EXCLUDED_TOOL_RESULT"))
+    }
 }

@@ -97,6 +97,14 @@ class PromptVariableEngineTest {
             "[2026-11-28 09:05 gpt-6-luna] 用Rust按专业说明字面量 {{date}} 占位符（重复：专业）",
             renderedOverride,
         )
+
+        // Explicit empty string clears a variable with defaultValue instead of snapping back
+        val renderedCleared = PromptVariableEngine.render(
+            template = "语言=[{{语言=Kotlin}}] 主题=[{{主题}}]",
+            values = mapOf("语言" to "", "主题" to "测试"),
+            macros = macros,
+        )
+        assertEquals("语言=[] 主题=[测试]", renderedCleared)
     }
 
     @Test
@@ -105,6 +113,8 @@ class PromptVariableEngineTest {
         assertEquals(6, recipes.size)
         assertEquals(6, recipes.map { it.id }.toSet().size)
         assertEquals(1, recipes.count { it.launchArena })
+        assertEquals("单文件 HTML 可视化原型", recipes.first { it.id == "interactive_web" }.subtitle)
+        assertEquals("排查安全漏洞与性能瓶颈", recipes.first { it.id == "code_review" }.subtitle)
 
         val fixedClock = Clock.fixed(Instant.parse("2026-11-28T10:00:00Z"), ZoneId.of("Asia/Shanghai"))
         val macros = PromptVariableEngine.buildDefaultMacros("deepseek-v4-1-flash-1017", "/ws", fixedClock)

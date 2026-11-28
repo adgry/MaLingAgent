@@ -232,9 +232,9 @@ object BatchExportHelper {
                     writeZipTextEntry(zos, "manifest.txt", manifestLines.joinToString("\n") + "\n")
                     zos.finish()
                     zos.flush()
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
                 }
-                fos.flush()
-                runCatching { fos.fd.sync() }
             }
 
             if (!tmp.renameTo(target)) {

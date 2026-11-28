@@ -1,6 +1,8 @@
 package cn.adgry.maling.ui.components
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.os.CancellationSignal
 import android.os.Handler
@@ -10,6 +12,8 @@ import android.print.PageRange
 import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
 import android.print.PrintManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -73,19 +77,37 @@ import cn.adgry.maling.preview.ExportHtmlTheme
 import cn.adgry.maling.util.AppConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val EXPORT_SHARE_DIR = "preview_share"
+private const val PDF_LOAD_TIMEOUT_MS = 15_000L
+
+private class PendingPdfPrintSession(
+    val webView: WebView,
+    val completed: AtomicBoolean = AtomicBoolean(false),
+    var timeoutJob: Job? = null,
+) {
+    fun abortAndDestroy() {
+        completed.set(true)
+        timeoutJob?.cancel()
+        timeoutJob = null
+        destroyOffscreenWebView(webView)
+    }
+}
 
 /**
- * Wave 6A 多格式导出与打印弹窗（支持整场会话或单条消息）：
- * - 原生 PDF 打印（离线 `WebView` + `PrintManager`，零网络加载、零第三方 PDF SDK）
- * - 独立精美 HTML（离线单文件，通过 `FileProvider` 分享）
- * - 高清长图卡片 PNG（`StaticLayout` 限高防 OOM，通过 `FileProvider` 分享）
+ * Wave 6A/7 多格式导出与打印弹窗（支持整场会话或单条消息）：
+ * - 原生 PDF 打印（离线 `WebView` + `PrintManager`，零网络加载、零第三方 PDF SDK、安全 Activity/生命周期防线）
+ * - 独立精美 HTML（离线单文件，原子落盘 + `FileProvider` 分享）
+ * - 高清长图卡片 PNG（`StaticLayout` 限高防 OOM，原子落盘 + `FileProvider` 分享）
  * - Markdown / JSON 原文导出
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -107,12 +129,12 @@ fun ChatExportSheet(
     }
     var busyFormat by remember { mutableStateOf<String?>(null) }
 
-    // Track an offscreen print WebView if user cancels before PrintManager hands it off
-    var pendingPrintWebView by remember { mutableStateOf<WebView?>(null) }
+    // Track offscreen PDF WebView + completion latch + timeout so dispose/error never leaks or touches destroyed WebView
+    var pendingPdfSession by remember { mutableStateOf<PendingPdfPrintSession?>(null) }
     DisposableEffect(Unit) {
         onDispose {
-            pendingPrintWebView?.let { destroyOffscreenWebView(it) }
-            pendingPrintWebView = null
+            pendingPdfSession?.abortAndDestroy()
+            pendingPdfSession = null
         }
     }
 
@@ -142,9 +164,21 @@ fun ChatExportSheet(
 
     fun exportNativePdf() {
         if (busyFormat != null) return
+        val initialHost = context.findHostActivity()
+        if (initialHost == null || initialHost.isFinishing || initialHost.isDestroyed) {
+            notify("当前页面已关闭，无法启动系统 PDF 打印")
+            return
+        }
+        val printManager = initialHost.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+        if (printManager == null) {
+            notify("当前设备不支持系统 PDF 打印服务")
+            return
+        }
+
         busyFormat = "pdf"
         val opts = currentOptions()
         scope.launch {
+            var createdSession: PendingPdfPrintSession? = null
             try {
                 val html = withContext(Dispatchers.IO) {
                     if (singleMessage != null) {
@@ -153,68 +187,119 @@ fun ChatExportSheet(
                         ChatExportRenderer.renderSessionHtml(session, opts)
                     }
                 }
-                val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
-                if (printManager == null) {
+                val liveHost = context.findHostActivity()
+                if (liveHost == null || liveHost.isFinishing || liveHost.isDestroyed) {
                     busyFormat = null
-                    notify("当前设备不支持系统 PDF 打印服务")
                     return@launch
                 }
-                val jobName = ChatExportRenderer.sanitizeExportFileName(displayTitle, "pdf")
-                    .removeSuffix(".pdf")
-                val launched = AtomicBoolean(false)
-                val webView = WebView(context).apply {
-                    settings.apply {
-                        blockNetworkLoads = true
-                        allowFileAccess = false
-                        allowContentAccess = false
-                        javaScriptEnabled = false
-                        domStorageEnabled = false
-                        @Suppress("DEPRECATION")
-                        allowFileAccessFromFileURLs = false
-                        @Suppress("DEPRECATION")
-                        allowUniversalAccessFromFileURLs = false
+                val jobName = ChatExportRenderer.sanitizeExportFileName(
+                    rawTitle = displayTitle,
+                    ext = "pdf",
+                    suffix = session.id.take(6),
+                ).removeSuffix(".pdf")
+
+                val webView = WebView(liveHost)
+                val pdfSession = PendingPdfPrintSession(webView = webView)
+                createdSession = pdfSession
+
+                fun finishWithError(view: WebView?, message: String) {
+                    if (!pdfSession.completed.compareAndSet(false, true)) return
+                    pdfSession.timeoutJob?.cancel()
+                    pdfSession.timeoutJob = null
+                    if (pendingPdfSession === pdfSession) pendingPdfSession = null
+                    busyFormat = null
+                    destroyOffscreenWebView(view ?: webView)
+                    notify(message)
+                }
+
+                webView.settings.apply {
+                    blockNetworkLoads = true
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    javaScriptEnabled = false
+                    domStorageEnabled = false
+                    @Suppress("DEPRECATION")
+                    allowFileAccessFromFileURLs = false
+                    @Suppress("DEPRECATION")
+                    allowUniversalAccessFromFileURLs = false
+                }
+                webView.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse = WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        403,
+                        "Forbidden",
+                        emptyMap(),
+                        ByteArrayInputStream(ByteArray(0)),
+                    )
+
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): Boolean = true
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?,
+                    ) {
+                        if (request == null || request.isForMainFrame) {
+                            finishWithError(view, "PDF 页面加载失败：${error?.description ?: "未知错误"}")
+                        }
                     }
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                        ): WebResourceResponse = WebResourceResponse(
-                            "text/plain",
-                            "UTF-8",
-                            403,
-                            "Forbidden",
-                            emptyMap(),
-                            ByteArrayInputStream(ByteArray(0)),
-                        )
 
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                        ): Boolean = true
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: RenderProcessGoneDetail?,
+                    ): Boolean {
+                        finishWithError(view, "PDF 渲染进程异常退出，请重试")
+                        return true
+                    }
 
-                        override fun onPageFinished(view: WebView, url: String?) {
-                            if (!launched.compareAndSet(false, true)) return
-                            pendingPrintWebView = null
-                            busyFormat = null
-                            runCatching {
-                                val rawAdapter = view.createPrintDocumentAdapter(jobName)
-                                val lifecycleAdapter = CleanupPrintAdapter(rawAdapter, view)
-                                val attrs = PrintAttributes.Builder()
-                                    .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
-                                    .build()
-                                printManager.print(jobName, lifecycleAdapter, attrs)
-                            }.onFailure { err ->
-                                destroyOffscreenWebView(view)
-                                notify("拉起系统打印失败：${err.message ?: "未知错误"}")
-                            }
+                    override fun onPageFinished(view: WebView, url: String?) {
+                        if (!pdfSession.completed.compareAndSet(false, true)) return
+                        pdfSession.timeoutJob?.cancel()
+                        pdfSession.timeoutJob = null
+                        if (pendingPdfSession === pdfSession) pendingPdfSession = null
+                        busyFormat = null
+
+                        val currentActivity = context.findHostActivity()
+                        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+                            destroyOffscreenWebView(view)
+                            return
+                        }
+                        runCatching {
+                            val rawAdapter = view.createPrintDocumentAdapter(jobName)
+                            val lifecycleAdapter = CleanupPrintAdapter(rawAdapter, view)
+                            val attrs = PrintAttributes.Builder()
+                                .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                                .build()
+                            printManager.print(jobName, lifecycleAdapter, attrs)
+                        }.onFailure { err ->
+                            destroyOffscreenWebView(view)
+                            notify("拉起系统打印失败：${err.message ?: "未知错误"}")
                         }
                     }
                 }
-                pendingPrintWebView = webView
+
+                pendingPdfSession?.abortAndDestroy()
+                pendingPdfSession = pdfSession
+                pdfSession.timeoutJob = scope.launch {
+                    delay(PDF_LOAD_TIMEOUT_MS)
+                    finishWithError(webView, "PDF 排版超时，请重试或改用独立 HTML 导出")
+                }
                 webView.loadDataWithBaseURL("about:blank", html, "text/html", "UTF-8", null)
             } catch (ce: CancellationException) {
+                createdSession?.abortAndDestroy()
+                if (pendingPdfSession === createdSession) pendingPdfSession = null
+                busyFormat = null
                 throw ce
             } catch (err: Throwable) {
+                createdSession?.abortAndDestroy()
+                if (pendingPdfSession === createdSession) pendingPdfSession = null
                 busyFormat = null
                 notify("生成 PDF 失败：${err.message ?: "未知错误"}")
             }
@@ -234,11 +319,9 @@ fun ChatExportSheet(
                         ChatExportRenderer.renderSessionHtml(session, opts)
                     }
                     val shareDir = File(context.cacheDir, EXPORT_SHARE_DIR).apply { mkdirs() }
-                    val fileName = ChatExportRenderer.sanitizeExportFileName(
-                        "${displayTitle}_${session.id.take(6)}",
-                        "html",
-                    )
-                    File(shareDir, fileName).apply { writeText(html, Charsets.UTF_8) }
+                    val suffix = "${session.id.take(6)}_${System.currentTimeMillis() % 100_000L}"
+                    val fileName = ChatExportRenderer.sanitizeExportFileName(displayTitle, "html", suffix = suffix)
+                    writeUtf8Atomically(File(shareDir, fileName), html)
                 }
                 shareFileViaProvider(
                     context = context,
@@ -320,11 +403,9 @@ fun ChatExportSheet(
                     }
                     val ext = if (asJson) "json" else "md"
                     val shareDir = File(context.cacheDir, EXPORT_SHARE_DIR).apply { mkdirs() }
-                    val fileName = ChatExportRenderer.sanitizeExportFileName(
-                        "${displayTitle}_${session.id.take(6)}",
-                        ext,
-                    )
-                    val f = File(shareDir, fileName).apply { writeText(text, Charsets.UTF_8) }
+                    val suffix = "${session.id.take(6)}_${System.currentTimeMillis() % 100_000L}"
+                    val fileName = ChatExportRenderer.sanitizeExportFileName(displayTitle, ext, suffix = suffix)
+                    val f = writeUtf8Atomically(File(shareDir, fileName), text)
                     f to text
                 }
                 shareFileViaProvider(
@@ -345,7 +426,7 @@ fun ChatExportSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(onDismissRequest = { if (busyFormat == null) onDismiss() }) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -597,6 +678,37 @@ private fun ExportActionCard(
     }
 }
 
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext?.findHostActivity()
+    else -> null
+}
+
+private fun writeUtf8Atomically(target: File, content: String): File {
+    val parent = target.parentFile?.apply { mkdirs() }
+    val tmp = File(parent, ".${target.name}.${System.nanoTime()}.tmp")
+    var moved = false
+    try {
+        FileOutputStream(tmp).use { fos ->
+            fos.write(content.toByteArray(Charsets.UTF_8))
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmp.renameTo(target)) {
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                throw IOException("无法保存导出文件：${target.name}")
+            }
+        }
+        moved = true
+        return target
+    } finally {
+        if (!moved && tmp.exists()) {
+            runCatching { tmp.delete() }
+        }
+    }
+}
+
 private fun shareFileViaProvider(
     context: Context,
     file: File,
@@ -666,6 +778,7 @@ private class CleanupPrintAdapter(
 
 private fun destroyOffscreenWebView(webView: WebView) {
     runCatching {
+        webView.webViewClient = WebViewClient()
         webView.stopLoading()
         webView.loadUrl("about:blank")
         webView.clearHistory()

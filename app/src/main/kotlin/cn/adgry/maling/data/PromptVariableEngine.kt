@@ -49,7 +49,7 @@ object PromptVariableEngine {
         StarterRecipe(
             id = "interactive_web",
             title = "制作交互网页",
-            subtitle = "单文件 HTML 可视化与高保真原型",
+            subtitle = "单文件 HTML 可视化原型",
             promptTemplate = "请在工作区制作一个单文件可离线运行的交互式 HTML 页面，主题是「{{主题}}」，视觉风格采用{{风格:极简现代|数据大屏|温暖纸感}}，支持手机端自适应布局并在完成后告诉我文件路径。",
             iconKey = "web",
             launchArena = false,
@@ -81,7 +81,7 @@ object PromptVariableEngine {
         StarterRecipe(
             id = "code_review",
             title = "代码审查与重构",
-            subtitle = "排查安全漏洞、边界缺陷与性能瓶颈",
+            subtitle = "排查安全漏洞与性能瓶颈",
             promptTemplate = "请审查工作区中的「{{审查范围=核心源码目录}}」，重点关注{{关注重点:全面审计|并发与安全|性能优化}}，按严重程度列出问题、文件行号及可落地的修复建议。",
             iconKey = "review",
             launchArena = false,
@@ -160,8 +160,11 @@ object PromptVariableEngine {
 
     /**
      * Renders [template] in a single pass so user-supplied values containing `{{...}}` are never
-     * re-expanded. Built-in macros read from [macros]; user variables resolve from [values] with
-     * automatic fallback to parsed default values / first choice option.
+     * re-expanded. Built-in macros read from [macros]; user variables resolve from [values]:
+     * - If [values] explicitly contains the variable key (including `""` when a user clears an input),
+     *   that exact value is used verbatim.
+     * - If the variable key is absent from [values], it falls back to the parsed `defaultValue` or
+     *   first choice option.
      */
     fun render(
         template: String,
@@ -182,12 +185,10 @@ object PromptVariableEngine {
             } else {
                 val spec = parsed.spec ?: return@replace match.value
                 val canonical = specsByName[spec.name] ?: spec
-                val supplied = values[spec.name]
-                when {
-                    !supplied.isNullOrBlank() -> supplied
-                    canonical.defaultValue.isNotEmpty() -> canonical.defaultValue
-                    canonical.options.isNotEmpty() -> canonical.options.first()
-                    else -> ""
+                if (values.containsKey(spec.name)) {
+                    values[spec.name].orEmpty()
+                } else {
+                    canonical.defaultValue.ifEmpty { canonical.options.firstOrNull().orEmpty() }
                 }
             }
         }

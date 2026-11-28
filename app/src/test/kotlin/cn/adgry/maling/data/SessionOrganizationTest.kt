@@ -238,7 +238,7 @@ class SessionOrganizationTest {
                 assertFalse(j1Name.contains(".."))
             }
 
-            // Re-exporting over an existing ZIP atomically overwrites cleanly
+            // Re-exporting over an existing ZIP atomically overwrites cleanly (with open-FD fsync & zero temp leftovers)
             val res2 = BatchExportHelper.exportSessionsToZip(
                 sessions = listOf(s2),
                 destZip = destZip,
@@ -246,10 +246,17 @@ class SessionOrganizationTest {
                 jsonOf = { """{"ok":true}""" },
             )
             assertTrue(res2.isSuccess)
+            val postOverwriteLeftovers = destZip.parentFile!!.listFiles { f -> f.name.endsWith(".tmp") || f.name.endsWith(".bak") }
+                ?: emptyArray()
+            assertEquals(0, postOverwriteLeftovers.size)
             ZipFile(destZip).use { zf ->
                 assertEquals(3, zf.size())
                 val updatedMd = zf.getInputStream(zf.getEntry("markdown/项目规划.md")).readBytes().toString(StandardCharsets.UTF_8)
+                val updatedJson = zf.getInputStream(zf.getEntry("json/项目规划.json")).readBytes().toString(StandardCharsets.UTF_8)
+                val manifest = zf.getInputStream(zf.getEntry("manifest.txt")).readBytes().toString(StandardCharsets.UTF_8)
                 assertEquals("# updated", updatedMd)
+                assertEquals("""{"ok":true}""", updatedJson)
+                assertTrue("Manifest must reflect exported session count", manifest.contains("Count: 1"))
             }
         } finally {
             tmpDir.deleteRecursively()

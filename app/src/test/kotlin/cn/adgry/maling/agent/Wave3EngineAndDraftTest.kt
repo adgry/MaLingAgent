@@ -3,6 +3,7 @@ package cn.adgry.maling.agent
 import cn.adgry.maling.AgentFailureInfo
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.DraftRepo
 import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.data.Message
@@ -477,5 +478,36 @@ class Wave3EngineAndDraftTest {
         assertEquals(-1, AppViewModel.resolveRegenerateUserIndex(normalConv, "missing"))
         val assistantFirst = listOf(Message(id = "first", role = "assistant", content = "开场白"))
         assertEquals(-1, AppViewModel.resolveRegenerateUserIndex(assistantFirst, "first"))
+    }
+
+    // ============ Wave 7: #102 P2 #11 Repeated ./ Normalization & #105 P1 Cold-Launch Shortcut Guard ============
+
+    @Test
+    fun normalizePinnedWorkspaceRelPathStripsRepeatedDotSlashAndBlocksEscapes() {
+        val outside = tmp.newFolder("w7_outside")
+        File(outside, "secret.txt").writeText("secret")
+        val ws = tmp.newFolder("w7_ws")
+        val docs = File(ws, "docs").apply { mkdirs() }
+        File(docs, "spec.md").writeText("hello")
+        File(ws, ".env").writeText("KEY=1")
+
+        assertEquals("docs/spec.md", AppViewModel.stripRepeatedDotSlash("././docs/spec.md"))
+        assertEquals("docs/spec.md", AppViewModel.stripRepeatedDotSlash(".\\.\\docs\\spec.md"))
+        assertEquals("docs/spec.md", AppViewModel.normalizePinnedWorkspaceRelPath("././docs/spec.md", ws))
+        assertNull(AppViewModel.normalizePinnedWorkspaceRelPath("././../w7_outside/secret.txt", ws))
+        assertNull(AppViewModel.normalizePinnedWorkspaceRelPath(".env", ws))
+        assertNull(AppViewModel.normalizePinnedWorkspaceRelPath("nonexistent.md", ws))
+    }
+
+    @Test
+    fun shouldAutoSelectFirstLoadedSessionRespectsExplicitNewChatShortcut() {
+        val loaded = listOf(ChatSession(id = "old-1", title = "历史会话"))
+        val blank = ChatSession(id = "new-1", title = "新会话")
+
+        assertTrue(AppViewModel.shouldAutoSelectFirstLoadedSession(curActive = null, loaded = loaded, explicitNewChatRequested = false))
+        assertFalse(AppViewModel.shouldAutoSelectFirstLoadedSession(curActive = null, loaded = loaded, explicitNewChatRequested = true))
+        assertFalse(AppViewModel.shouldAutoSelectFirstLoadedSession(curActive = blank, loaded = loaded, explicitNewChatRequested = true))
+        assertFalse(AppViewModel.shouldAutoSelectFirstLoadedSession(curActive = loaded.first(), loaded = loaded, explicitNewChatRequested = false))
+        assertFalse(AppViewModel.shouldAutoSelectFirstLoadedSession(curActive = null, loaded = emptyList(), explicitNewChatRequested = false))
     }
 }

@@ -186,4 +186,59 @@ class ChatExportRendererTest {
         assertEquals("maling_export.png", ChatExportRenderer.sanitizeExportFileName("   /\\..  ", ".png"))
         assertEquals("项目复盘_v2.md", ChatExportRenderer.sanitizeExportFileName("项目复盘: v2?", "md"))
     }
+
+    @Test
+    fun deeplyNestedBlockquotesAreCappedAndNeverStackOverflow() {
+        val hostile = ">".repeat(3000) + " deep <script>alert(1)</script>"
+        val html = ChatExportRenderer.markdownToSafeHtml(hostile)
+
+        val quoteOpenCount = Regex("<blockquote>").findAll(html).count()
+        assertEquals(ChatExportRenderer.MAX_QUOTE_DEPTH, quoteOpenCount)
+        assertTrue(html.contains("deep &lt;script&gt;alert(1)&lt;/script&gt;"))
+        assertFalse(html.contains("<script", ignoreCase = true))
+    }
+
+    @Test
+    fun darkThemePrintMediaQueryResetsLightCssVariablesAndAllowsCardPagination() {
+        val session = ChatSession(
+            id = "sess-dark-print",
+            title = "暗夜主题打印回归测试",
+            messages = listOf(
+                Message(id = "u1", role = "user", content = "请输出多页分析"),
+                Message(id = "a1", role = "assistant", content = "段落\n\n".repeat(40)),
+            ),
+        )
+        val html = ChatExportRenderer.renderSessionHtml(
+            session = session,
+            options = ChatExportOptions(theme = ExportHtmlTheme.DARK),
+        )
+
+        val printIdx = html.indexOf("@media print")
+        assertTrue("HTML must contain @media print block", printIdx >= 0)
+        val printBlock = html.substring(printIdx)
+        assertTrue("Print block must reset --bg to light", printBlock.contains("--bg: #FFFFFF"))
+        assertTrue("Print block must reset --card to light", printBlock.contains("--card: #FFFFFF"))
+        assertTrue("Print block must reset --user-card to light", printBlock.contains("--user-card: #EEF2FF"))
+        assertTrue("Print block must reset --text to dark ink", printBlock.contains("--text: #111827"))
+        assertTrue("Print block must reset --code-bg to light", printBlock.contains("--code-bg: #F8FAFC"))
+
+        val msgCardRule = Regex("\\.msg-card\\s*\\{[^}]*}").find(html)?.value.orEmpty()
+        assertFalse("Long .msg-card must NOT set break-inside: avoid", msgCardRule.contains("break-inside"))
+    }
+
+    @Test
+    fun sanitizeExportFileNamePreservesSuffixAfterLongTitleTruncation() {
+        val longTitle = "这是一个非常非常非常非常非常非常非常非常长的会话标题用来验证后缀不会截断冲突"
+        val fileA = ChatExportRenderer.sanitizeExportFileName(longTitle, "html", suffix = "sess01_12345")
+        val fileB = ChatExportRenderer.sanitizeExportFileName(longTitle, "html", suffix = "sess02_67890")
+
+        assertTrue("File A must keep suffix: $fileA", fileA.endsWith("_sess01_12345.html"))
+        assertTrue("File B must keep suffix: $fileB", fileB.endsWith("_sess02_67890.html"))
+        assertFalse("Long titles with distinct suffixes must not collide", fileA == fileB)
+
+        val safeSuffix = ChatExportRenderer.sanitizeExportFileName("report", "png", suffix = "../evil/99")
+        assertFalse(safeSuffix.contains(".."))
+        assertFalse(safeSuffix.contains("/"))
+        assertTrue(safeSuffix.endsWith(".png"))
+    }
 }

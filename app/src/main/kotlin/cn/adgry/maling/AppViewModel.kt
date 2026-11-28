@@ -88,8 +88,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _sessions = MutableStateFlow<List<ChatSession>>(emptyList())
     val sessions: StateFlow<List<ChatSession>> = _sessions
     fun reloadSessions() {
+        val refreshToken = sessionsRefreshGen.incrementAndGet()
         viewModelScope.launch(Dispatchers.IO) {
-            _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
+            val diskList = runCatching { sessionRepo.list() }.getOrDefault(emptyList())
+            applyDiskSessionsIfFresh(refreshToken, diskList)
         }
     }
 
@@ -118,23 +120,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val arenaState: StateFlow<ArenaComparisonState?> = arenaRunner.state
     @Volatile private var arenaJob: Job? = null
 
-    // W6-2 全局搜索跨会话跳转定位消息 ID（由 ChatScreen 消费后清零）
+    // W6-2 / #103 P1 #4 & P2 #12：全局搜索跨会话消息定位（sessionId to messageId）与记忆定位键
+    val pendingScrollTarget = MutableStateFlow<Pair<String, String>?>(null)
     val pendingScrollMessageId = MutableStateFlow<String?>(null)
+    val pendingMemoryKey = MutableStateFlow<String?>(null)
 
     @Volatile var runningJob: Job? = null
     @Volatile private var runningSessionId: String? = null
     val isRunning = MutableStateFlow(false)
 
-    // 会话写盘代数、删除集与打开顺序令牌（防消息/已删会话复活及乱序异步切换覆写）
+    // 会话写盘代数、删除集、刷新代数与打开顺序令牌（防消息/已删会话复活、Undo 竞态及冷启动新会话被覆盖）
     private val sessionGen = ConcurrentHashMap<String, Long>()
     private val deletedSessions = ConcurrentHashMap.newKeySet<String>()
     private val sessionSaveLocks = ConcurrentHashMap<String, Mutex>()
+    private val sessionsRefreshGen = AtomicLong(0L)
     private val initialSessionsLoaded = AtomicBoolean(false)
-    @Volatile private var bootstrapBlankSessionId: String? = null
+    @Volatile private var explicitNewChatRequested: Boolean = false
     private val openSessionSeq = AtomicLong(0L)
 
     private fun bumpGen(id: String): Long = sessionGen.merge(id, 1L, Long::plus) ?: 1L
     private fun saveLockFor(id: String): Mutex = sessionSaveLocks.computeIfAbsent(id) { Mutex() }
+
+    private fun applyDiskSessionsIfFresh(refreshToken: Long, diskList: List<ChatSession>) {
+        if (sessionsRefreshGen.get() != refreshToken) return
+        _sessions.value = sortSessions(diskList.filterNot { deletedSessions.contains(it.id) })
+    }
+
+    private fun latestSessionMeta(id: String): ChatSession? =
+        _activeSession.value?.takeIf { it.id == id }
+            ?: _sessions.value.firstOrNull { it.id == id }
 
     private fun sortSessions(list: List<ChatSession>): List<ChatSession> =
         list.sortedWith(compareByDescending<ChatSession> { it.pinned }.thenByDescending { it.updatedAt })
@@ -145,10 +159,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _sessions.value = sortSessions(cur + session)
     }
 
-    // 引擎只拥有 messages；元数据（模型/上下文/开关/标题/采样参数/边界/置顶/摘要）以 UI 当前值优先
+    // 引擎只拥有 messages 文本/工具；会话级元数据与单消息钉选/排除标记以 UI 当前值优先（#102 P0 #1）
     private fun mergeMeta(base: ChatSession, from: ChatSession?): ChatSession {
         val cur = from ?: return base
+        val curById = cur.messages.associateBy { it.id }
+        val mergedMessages = base.messages.map { m ->
+            val live = curById[m.id] ?: return@map m
+            if (m.pinnedInContext == live.pinnedInContext && m.excludedFromContext == live.excludedFromContext) m
+            else m.copy(pinnedInContext = live.pinnedInContext, excludedFromContext = live.excludedFromContext)
+        }
         return base.copy(
+            messages = mergedMessages,
             contextOverride = cur.contextOverride,
             deepThink = cur.deepThink,
             webSearch = cur.webSearch,
@@ -216,33 +237,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { settingsRepo.migrateNavImmersiveIfNeeded() }
             runCatching { settingsRepo.migrateJianshangModeIfNeeded() }
         }
-        // P1 #16：首屏会话列表移至后台 IO 线程加载（避免冷启动阻塞主线程）；若 AppRoot 先创建了未动用的空白占位会话则无痛替换
+        // P1 #16 & #105 P1：首屏会话列表移至后台 IO 线程加载；若冷启动通过 shortcut.NEW_CHAT 显式请求了新会话则绝不覆写为旧会话
         viewModelScope.launch(Dispatchers.IO) {
             val loaded = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
                 .filterNot { deletedSessions.contains(it.id) }
             withContext(Dispatchers.Main.immediate) {
                 initialSessionsLoaded.set(true)
                 val curActive = _activeSession.value
-                val bootId = bootstrapBlankSessionId
-                if (loaded.isNotEmpty() && bootId != null && curActive?.id == bootId &&
-                    curActive.messages.isEmpty() && curActive.title == "新会话" &&
-                    curActive.modelId == null && !curActive.deepThink && !curActive.webSearch && !isRunning.value
-                ) {
-                    bootstrapBlankSessionId = null
-                    openSessionSeq.incrementAndGet()
-                    _sessions.value = loaded
-                    _activeSession.value = loaded.first()
+                val merged = if (curActive != null && loaded.none { it.id == curActive.id } && !deletedSessions.contains(curActive.id)) {
+                    sortSessions(loaded + curActive)
                 } else {
-                    val merged = if (curActive != null && loaded.none { it.id == curActive.id } && !deletedSessions.contains(curActive.id)) {
-                        sortSessions(loaded + curActive)
-                    } else {
-                        loaded
-                    }
-                    _sessions.value = merged
-                    if (curActive == null && loaded.isNotEmpty()) {
-                        openSessionSeq.incrementAndGet()
-                        _activeSession.value = loaded.first()
-                    }
+                    loaded
+                }
+                _sessions.value = merged
+                if (shouldAutoSelectFirstLoadedSession(curActive, loaded, explicitNewChatRequested)) {
+                    openSessionSeq.incrementAndGet()
+                    _activeSession.value = loaded.first()
                 }
             }
         }
@@ -268,7 +278,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _lastRunFailure.value = null
         }
         if (id == null) {
-            val isColdBootstrap = !initialSessionsLoaded.get() && _activeSession.value == null && _sessions.value.isEmpty()
+            explicitNewChatRequested = true
+            val isPreInitialLoad = !initialSessionsLoaded.get()
             val s = ChatSession(
                 id = UUID.randomUUID().toString(),
                 contextOverride = if (pendingContext > 0) pendingContext else 0,
@@ -276,15 +287,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (pendingContext > 0) pendingContext = 0
             deletedSessions.remove(s.id)
             bumpGen(s.id)
-            bootstrapBlankSessionId = if (isColdBootstrap) s.id else null
             _activeSession.value = s
             updateSessionsCache(s)
-            if (!isColdBootstrap) {
+            if (!isPreInitialLoad) {
                 saveSessionBg(s, refreshList = true)
             }
             return
         }
-        bootstrapBlankSessionId = null
+        explicitNewChatRequested = false
         deletedSessions.remove(id)
         val cached = _sessions.value.firstOrNull { it.id == id }
         if (cached != null) {
@@ -355,6 +365,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun send(text: String) {
         val display = text.trim()
         if (display.isEmpty() || isRunning.value) return
+        stopArena()
         val active = _activeSession.value
         val hasProvider = latestSettings.providers.any { it.enabled && (it.enabledModels.isNotEmpty() || !active?.modelId.isNullOrBlank()) }
         if (!hasProvider) {
@@ -376,7 +387,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             title = if (session.title == "新会话") deriveAutoSessionTitle(display) else session.title,
             updatedAt = System.currentTimeMillis(),
         )
-        bootstrapBlankSessionId = null
         deletedSessions.remove(updated.id)
         _lastRunFailure.value = null
         _activeSession.value = updated
@@ -460,7 +470,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                 if (genClean) {
-                    val base = mergeMeta(session, _activeSession.value?.takeIf { it.id == session.id })
+                    val base = mergeMeta(session, latestSessionMeta(session.id))
                     val updated = base.copy(messages = base.messages + reply, updatedAt = System.currentTimeMillis())
                     if (_activeSession.value?.id == updated.id) _activeSession.value = updated
                     updateSessionsCache(updated)
@@ -486,6 +496,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun resendFrom(msgId: String) {
         val s = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，稍后重发"; return }
+        stopArena()
         val idx = s.messages.indexOfFirst { it.id == msgId && it.role == "user" }
         if (idx < 0) return
         val kept = s.messages.take(idx + 1)
@@ -544,6 +555,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = newContent.trim()
         if (trimmed.isEmpty()) return
         if (isRunning.value) { toast.value = "回复进行中，稍后重发"; return }
+        stopArena()
         val idx = s.messages.indexOfFirst { it.id == msgId && it.role == "user" }
         if (idx < 0) return
         val edited = s.messages[idx].copy(
@@ -581,7 +593,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             pinned = false,
             contextBoundaryMsgId = cur.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
         )
-        bootstrapBlankSessionId = null
+        explicitNewChatRequested = false
         openSessionSeq.incrementAndGet()
         deletedSessions.remove(forked.id)
         bumpGen(forked.id)
@@ -595,6 +607,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun regenerateWithModel(msgId: String, providerId: String, modelId: String) {
         val s = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，稍后重试"; return }
+        stopArena()
         val userIdx = resolveRegenerateUserIndex(s.messages, msgId)
         if (userIdx < 0) { toast.value = "前面没有可重发的提问"; return }
         val kept = s.messages.take(userIdx + 1)
@@ -625,6 +638,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             toast.value = "回复进行中，请稍候"
             return
         }
+        stopArena()
         _lastRunFailure.value = null
         val hasProvider = latestSettings.providers.any { it.enabled && (it.enabledModels.isNotEmpty() || !cur.modelId.isNullOrBlank()) }
         if (!hasProvider) {
@@ -680,7 +694,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 恢复备份或全量刷新后重载会话、插件、角色卡与检查点数据 */
     fun reloadAllData() {
         viewModelScope.launch {
-            bootstrapBlankSessionId = null
+            explicitNewChatRequested = false
+            sessionsRefreshGen.incrementAndGet()
             openSessionSeq.incrementAndGet()
             val preIds = buildSet {
                 addAll(sessionGen.keys)
@@ -742,7 +757,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             )
                             val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                             if (genClean && _activeSession.value?.id == session.id) {
-                                _activeSession.value = mergeMeta(finalSession, _activeSession.value)
+                                _activeSession.value = mergeMeta(finalSession, latestSessionMeta(session.id))
                             }
                         }
                     }
@@ -775,7 +790,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     },
                     onCheckpointCaptured = { refreshCheckpoints() },
                 ) { s ->
-                    val merged = mergeMeta(s, _activeSession.value?.takeIf { it.id == s.id })
+                    val merged = mergeMeta(s, latestSessionMeta(s.id))
                     finalSession = merged
                     val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                     val stillActive = _activeSession.value?.id == session.id
@@ -839,7 +854,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                 if (genClean) {
-                    finalSession = mergeMeta(finalSession, _activeSession.value?.takeIf { it.id == finalSession.id })
+                    finalSession = mergeMeta(finalSession, latestSessionMeta(finalSession.id))
                     if (wasCancelled) {
                         // P1-A：用户主动停止——保留部分文本时激活「继续生成」恢复条；首 token 前停止移除空壳但仍激活「重试本轮」恢复条
                         val last = finalSession.messages.lastOrNull()
@@ -978,20 +993,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             contextOverride = if (pendingContext > 0) pendingContext else 0,
         ).also {
             if (pendingContext > 0) pendingContext = 0
-            bootstrapBlankSessionId = null
             deletedSessions.remove(it.id)
             bumpGen(it.id)
             _activeSession.value = it
             updateSessionsCache(it)
             saveSessionBg(it)
         }
-        bootstrapBlankSessionId = null
         viewModelScope.launch(Dispatchers.IO) { runCatching { draftRepo.clear(session.id) } }
 
         lateinit var myArenaJob: Job
         myArenaJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val extraContext = withContext(Dispatchers.IO) {
+                val (memText, pinnedSection) = withContext(Dispatchers.IO) {
                     val mem = if (latestSettings.autoInjectMemory) {
                         runCatching {
                             AgentEngine.loadMemoryContext(
@@ -1005,17 +1018,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             AgentEngine.loadPinnedWorkspaceFiles(workspaceRepo.root, session.pinnedWorkspaceFiles)
                         }.getOrDefault("")
                     } else ""
-                    buildString {
-                        if (mem.isNotBlank()) append(mem)
-                        if (pinned.isNotBlank()) append(pinned)
-                    }
+                    mem to pinned
                 }
                 arenaRunner.compare(
                     session = session,
                     prompt = cleanPrompt,
                     slots = listOf(slotA, slotB),
                     settings = latestSettings,
-                    memoryText = extraContext,
+                    memoryText = memText,
+                    pinnedFilesSection = pinnedSection,
                     appendPromptTurn = true,
                 )
             } catch (e: CancellationException) {
@@ -1036,6 +1047,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val job = arenaJob
         arenaJob = null
         job?.cancel()
+    }
+
+    /** #102 P0 #2：停止在途双模型对比并立即失效旧 runId 清空面板，避免被取消的协程复活卡片 */
+    fun clearArena() {
+        stopArena()
+        arenaRunner.clear()
     }
 
     fun adoptArenaSlot(index: Int, forkOther: Boolean = false) {
@@ -1076,7 +1093,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             messages = baseSession.messages + extraUser + adoptedMsg,
             updatedAt = now + 1,
         )
-        bootstrapBlankSessionId = null
         deletedSessions.remove(updated.id)
         bumpGen(updated.id)
         if (_activeSession.value?.id == updated.id) {
@@ -1086,9 +1102,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(updated)
 
         val shortChosen = chosen.modelId.substringAfterLast('/')
-        if (forkOther && state.slots.size >= 2) {
-            val otherIndex = if (index == 0) 1 else 0
-            val otherSlot = state.slots[otherIndex]
+        val otherSlot = if (forkOther && state.slots.size >= 2) {
+            state.slots[if (index == 0) 1 else 0].takeIf { it.content.isNotBlank() }
+        } else {
+            null
+        }
+        if (otherSlot != null) {
             val forked = ModelArenaRunner.buildForkedSessionWithSlot(
                 baseSession = baseSession.copy(title = nextTitle),
                 prompt = state.prompt,
@@ -1101,22 +1120,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             saveSessionBg(forked, refreshList = true)
             toast.value = "已采纳 $shortChosen，并将另一条回复保存为分支"
         } else {
-            toast.value = "已采纳 $shortChosen 的回复"
+            toast.value = if (forkOther) "已采纳 $shortChosen 的回复（另一槽位无有效内容，未建分支）" else "已采纳 $shortChosen 的回复"
         }
-        arenaRunner.clear()
+        clearArena()
     }
 
     /** 串行化异步落盘（按 sessionId 互斥锁防并发撕裂，校验代数与删除标记防已删会话复活） */
     private fun saveSessionBg(s: ChatSession, refreshList: Boolean = false) {
         val expectedGen = sessionGen[s.id] ?: 0L
+        val refreshToken = if (refreshList) sessionsRefreshGen.incrementAndGet() else 0L
         viewModelScope.launch(Dispatchers.IO) {
             saveLockFor(s.id).withLock {
                 if (deletedSessions.contains(s.id)) return@withLock
                 if ((sessionGen[s.id] ?: 0L) != expectedGen) return@withLock
                 runCatching { sessionRepo.save(s) }
             }
-            if (refreshList) {
-                _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
+            if (refreshList && sessionsRefreshGen.get() == refreshToken) {
+                val diskList = runCatching { sessionRepo.list() }.getOrDefault(emptyList())
+                applyDiskSessionsIfFresh(refreshToken, diskList)
             }
         }
     }
@@ -1144,17 +1165,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(cleared)
     }
 
-    /** P1-3：安全压缩（按工具调用原子组切分，绝不拆散 assistant+tool 对，且写入的 summary 会由 AgentEngine 注入上下文） */
+    /** P1-3 / #102 P1 #7：安全压缩（遵守分割线、按工具调用原子组切分、跳过已排除消息，写入的 summary 自动注入上下文） */
     fun compactNow() {
         val cur = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，请先停止再压缩"; return }
-        val res = AgentEngine.compactMessagesSafe(cur.messages, keepHeadGroups = 2, keepTailGroups = 4)
+        stopArena()
+        val res = AgentEngine.compactMessagesSafe(
+            messages = cur.messages,
+            keepHeadGroups = 2,
+            keepTailGroups = 4,
+            contextBoundaryMsgId = cur.contextBoundaryMsgId,
+        )
         if (res == null) {
             toast.value = "会话太短，无需压缩"
             return
         }
         val (kept, summary) = res
-        val combinedSummary = listOfNotNull(cur.summary?.takeIf { it.isNotBlank() }, summary).joinToString("\n\n")
+        val combinedSummary = listOfNotNull(
+            cur.summary?.takeIf { it.isNotBlank() },
+            summary.takeIf { it.isNotBlank() },
+        ).joinToString("\n\n").ifBlank { null }
         val compacted = cur.copy(
             messages = kept,
             summary = combinedSummary,
@@ -1361,7 +1391,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(updated)
     }
 
-    // ============ W6-4 单消息钉选/排除与工作区固定文件 ============
+    // ============ W6-4 单消息钉选/排除与工作区固定文件（#102 P0 #1：绝不 bumpGen，流式期间经 mergeMeta 无损合入） ============
 
     fun togglePinMessageInContext(msgId: String) {
         val cur = _activeSession.value ?: return
@@ -1378,10 +1408,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             },
             updatedAt = System.currentTimeMillis(),
         )
-        bumpGen(updated.id)
         _activeSession.value = updated
         updateSessionsCache(updated)
-        saveSessionBg(updated)
+        if (runningSessionId != updated.id) {
+            saveSessionBg(updated)
+        }
         toast.value = if (nextPinned) "已钉选到上下文（压缩时保留）" else "已取消钉选"
     }
 
@@ -1400,33 +1431,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             },
             updatedAt = System.currentTimeMillis(),
         )
-        bumpGen(updated.id)
         _activeSession.value = updated
         updateSessionsCache(updated)
-        saveSessionBg(updated)
+        if (runningSessionId != updated.id) {
+            saveSessionBg(updated)
+        }
         toast.value = if (nextExcluded) "已排除出模型上下文（仅不发送，历史保留）" else "已恢复计入模型上下文"
     }
 
     fun togglePinWorkspaceFile(relPath: String) {
         val cur = _activeSession.value ?: return
-        val norm = relPath.trim().replace('\\', '/').removePrefix("./")
-        if (norm.isEmpty()) return
-        val alreadyPinned = cur.pinnedWorkspaceFiles.any { it == norm }
-        val nextList = if (alreadyPinned) {
-            cur.pinnedWorkspaceFiles.filterNot { it == norm }
+        val stripped = stripRepeatedDotSlash(relPath)
+        if (stripped.isEmpty()) return
+        val alreadyPinned = cur.pinnedWorkspaceFiles.any {
+            it == stripped || it == relPath.trim() || stripRepeatedDotSlash(it) == stripped
+        }
+        val nextList: List<String>
+        val displayRel: String
+        if (alreadyPinned) {
+            nextList = cur.pinnedWorkspaceFiles.filterNot {
+                it == stripped || it == relPath.trim() || stripRepeatedDotSlash(it) == stripped
+            }
+            displayRel = stripped
         } else {
-            cur.pinnedWorkspaceFiles + norm
+            val validated = normalizePinnedWorkspaceRelPath(stripped, workspaceRepo.root)
+            if (validated == null) {
+                toast.value = "无法固定该文件（路径无效、为符号链接或超出工作区）"
+                return
+            }
+            if (cur.pinnedWorkspaceFiles.any { stripRepeatedDotSlash(it) == validated }) {
+                nextList = cur.pinnedWorkspaceFiles.filterNot { stripRepeatedDotSlash(it) == validated }
+                displayRel = validated
+            } else {
+                nextList = cur.pinnedWorkspaceFiles + validated
+                displayRel = validated
+            }
         }
         val updated = cur.copy(
             pinnedWorkspaceFiles = nextList,
             updatedAt = System.currentTimeMillis(),
         )
-        bootstrapBlankSessionId = null
-        bumpGen(updated.id)
         _activeSession.value = updated
         updateSessionsCache(updated)
-        saveSessionBg(updated)
-        toast.value = if (alreadyPinned) "已取消固定：$norm" else "已固定到上下文：$norm"
+        if (runningSessionId != updated.id) {
+            saveSessionBg(updated)
+        }
+        val nowPinned = updated.pinnedWorkspaceFiles.size > cur.pinnedWorkspaceFiles.size
+        toast.value = if (nowPinned) "已固定到上下文：$displayRel" else "已取消固定：$displayRel"
     }
 
     // ============ W6-6 会话分组、标签与批量管理 ============
@@ -1440,12 +1491,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             tags = cleanTags,
             updatedAt = System.currentTimeMillis(),
         )
-        bumpGen(updated.id)
         if (_activeSession.value?.id == sessionId) {
             _activeSession.value = updated
         }
         updateSessionsCache(updated)
-        saveSessionBg(updated)
+        if (runningSessionId != updated.id) {
+            saveSessionBg(updated)
+        }
     }
 
     fun batchMoveSessions(sessionIds: Set<String>, folder: String) {
@@ -1457,11 +1509,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (s.id in sessionIds) {
                 moved++
                 val u = s.copy(folder = cleanFolder, updatedAt = now)
-                bumpGen(u.id)
                 if (_activeSession.value?.id == u.id) {
                     _activeSession.value = u
                 }
-                saveSessionBg(u)
+                if (runningSessionId != u.id) {
+                    saveSessionBg(u)
+                }
                 u
             } else s
         }
@@ -1469,9 +1522,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (active != null && active.id in sessionIds && updatedList.none { it.id == active.id }) {
             moved++
             val u = active.copy(folder = cleanFolder, updatedAt = now)
-            bumpGen(u.id)
             _activeSession.value = u
-            saveSessionBg(u)
+            if (runningSessionId != u.id) {
+                saveSessionBg(u)
+            }
             _sessions.value = sortSessions(updatedList + u)
         } else {
             _sessions.value = sortSessions(updatedList)
@@ -1488,15 +1542,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val removed = if (active != null) fromCache + active else fromCache
         if (removed.isEmpty()) return emptyList()
 
+        val refreshToken = sessionsRefreshGen.incrementAndGet()
         val delGens = LinkedHashMap<String, Long>(removed.size)
         removed.forEach { s ->
             deletedSessions.add(s.id)
             delGens[s.id] = bumpGen(s.id)
-            if (bootstrapBlankSessionId == s.id) bootstrapBlankSessionId = null
             if (runningSessionId == s.id) stop()
             if (arenaState.value?.sessionId == s.id) {
-                stopArena()
-                arenaRunner.clear()
+                clearArena()
             }
             if (_activeSession.value?.id == s.id) _activeSession.value = null
             if (_lastRunFailure.value?.sessionId == s.id) _lastRunFailure.value = null
@@ -1516,29 +1569,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 if (actuallyDeleted) anyDeleted = true
             }
-            if (anyDeleted) {
+            if (anyDeleted && sessionsRefreshGen.get() == refreshToken) {
                 val diskList = runCatching { sessionRepo.list() }.getOrDefault(emptyList())
-                _sessions.value = sortSessions(diskList.filterNot { deletedSessions.contains(it.id) })
+                applyDiskSessionsIfFresh(refreshToken, diskList)
             }
         }
         return removed
     }
 
+    /** #102 P1 #6：在单个 IO 协程内串行加锁落盘全部恢复会话，并以单调 refreshToken 阻断过期批量删除刷新覆写 */
     fun restoreDeletedSessions(sessions: List<ChatSession>) {
         if (sessions.isEmpty()) return
-        bootstrapBlankSessionId = null
+        explicitNewChatRequested = false
+        val refreshToken = sessionsRefreshGen.incrementAndGet()
         openSessionSeq.incrementAndGet()
+        val expectedGens = LinkedHashMap<String, Long>(sessions.size)
         sessions.forEach { s ->
             deletedSessions.remove(s.id)
-            bumpGen(s.id)
+            expectedGens[s.id] = bumpGen(s.id)
         }
         val restoredIds = sessions.mapTo(HashSet()) { it.id }
         _sessions.value = sortSessions(_sessions.value.filterNot { it.id in restoredIds } + sessions)
         if (_activeSession.value == null) {
             _activeSession.value = sessions.first()
         }
-        sessions.forEachIndexed { idx, s ->
-            saveSessionBg(s, refreshList = idx == sessions.lastIndex)
+        viewModelScope.launch(Dispatchers.IO) {
+            sessions.forEach { s ->
+                val expectedGen = expectedGens[s.id] ?: return@forEach
+                saveLockFor(s.id).withLock {
+                    if (deletedSessions.contains(s.id)) return@withLock
+                    if ((sessionGen[s.id] ?: 0L) != expectedGen) return@withLock
+                    runCatching { sessionRepo.save(s) }
+                }
+            }
+            if (sessionsRefreshGen.get() == refreshToken) {
+                val diskList = runCatching { sessionRepo.list() }.getOrDefault(emptyList())
+                applyDiskSessionsIfFresh(refreshToken, diskList)
+            }
         }
     }
 
@@ -1563,19 +1630,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun getPreferences(): android.content.SharedPreferences =
         getApplication<Application>().getSharedPreferences("maling_stats", android.content.Context.MODE_PRIVATE)
 
-    /** P1-3：手动压缩（保持工具调用配对合法，生成摘要并同步写入 session.summary） */
+    /** P1-3 / #102 P1 #7：手动压缩（遵守分割线、保持工具调用配对合法、跳过已排除消息，摘要同步写入 session.summary） */
     fun compactSessionNow() {
         val s = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，请先停止再压缩"; return }
-        val res = AgentEngine.compactMessagesSafe(s.messages, keepHeadGroups = 2, keepTailGroups = 6)
+        stopArena()
+        val res = AgentEngine.compactMessagesSafe(
+            messages = s.messages,
+            keepHeadGroups = 2,
+            keepTailGroups = 6,
+            contextBoundaryMsgId = s.contextBoundaryMsgId,
+        )
         if (res == null) {
             toast.value = "会话太短，无需压缩"
             return
         }
         val (kept, summary) = res
-        val stamped = "（前文摘要：手动压缩于 ${SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date())}）\n" +
-            summary.removePrefix("（前文摘要：较早对话已压缩）\n")
-        val combinedSummary = listOfNotNull(s.summary?.takeIf { it.isNotBlank() }, stamped).joinToString("\n\n")
+        val stamped = summary.takeIf { it.isNotBlank() }?.let {
+            "（前文摘要：手动压缩于 ${SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date())}）\n" +
+                it.removePrefix("（前文摘要：较早对话已压缩）\n")
+        }
+        val combinedSummary = listOfNotNull(s.summary?.takeIf { it.isNotBlank() }, stamped)
+            .joinToString("\n\n")
+            .ifBlank { null }
         val compacted = s.copy(
             messages = kept,
             summary = combinedSummary,
@@ -1620,7 +1697,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             createdAt = now,
             updatedAt = now,
         )
-        bootstrapBlankSessionId = null
+        explicitNewChatRequested = false
         openSessionSeq.incrementAndGet()
         deletedSessions.remove(withChar.id)
         bumpGen(withChar.id)
@@ -1679,15 +1756,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteSession(id: String) {
         deletedSessions.add(id)
         val delGen = bumpGen(id)
-        if (bootstrapBlankSessionId == id) {
-            bootstrapBlankSessionId = null
-        }
+        val refreshToken = sessionsRefreshGen.incrementAndGet()
         if (runningSessionId == id) {
             stop()
         }
         if (arenaState.value?.sessionId == id) {
-            stopArena()
-            arenaRunner.clear()
+            clearArena()
         }
         if (_activeSession.value?.id == id) {
             _activeSession.value = null
@@ -1705,16 +1779,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { draftRepo.clear(id) }
                 true
             }
-            if (actuallyDeleted) {
+            if (actuallyDeleted && sessionsRefreshGen.get() == refreshToken) {
                 val diskList = runCatching { sessionRepo.list() }.getOrDefault(emptyList())
-                _sessions.value = sortSessions(diskList.filterNot { deletedSessions.contains(it.id) })
+                applyDiskSessionsIfFresh(refreshToken, diskList)
             }
         }
     }
 
     /** P0-4 / S2：支持 Snackbar Undo 撤销删除会话 */
     fun restoreDeletedSession(session: ChatSession) {
-        bootstrapBlankSessionId = null
+        explicitNewChatRequested = false
         openSessionSeq.incrementAndGet()
         deletedSessions.remove(session.id)
         bumpGen(session.id)
@@ -1822,7 +1896,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        stopArena()
+        clearArena()
         AgentForegroundService.onStopRequested = null
         AgentForegroundService.onApprovalAction = null
         AgentForegroundService.stop(getApplication())
@@ -1831,6 +1905,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private val LEADING_MENTION_REGEX = Regex("^(?:\\s*@[^\\s]+)+[\\s,，、:：\\-—]*")
+
+        /** #105 P1：冷启动 IO 列表返回时，仅在当前无活跃会话且未显式通过 shortcut/openSession(null) 新建对话时自动选中首条历史 */
+        internal fun shouldAutoSelectFirstLoadedSession(
+            curActive: ChatSession?,
+            loaded: List<ChatSession>,
+            explicitNewChatRequested: Boolean,
+        ): Boolean = curActive == null && loaded.isNotEmpty() && !explicitNewChatRequested
+
+        /** #102 P2 #11：剥离重复的 `./` 前缀（含反斜杠归一化） */
+        internal fun stripRepeatedDotSlash(rawPath: String): String {
+            var norm = rawPath.trim().replace('\\', '/')
+            while (norm.startsWith("./")) {
+                norm = norm.removePrefix("./")
+            }
+            return norm.trim()
+        }
+
+        /** #102 P2 #11：规范化并按工作区 canonical 边界校验待固定的相对路径 */
+        internal fun normalizePinnedWorkspaceRelPath(rawPath: String, workspaceRoot: File?): String? {
+            val norm = stripRepeatedDotSlash(rawPath)
+            if (norm.isEmpty() || norm.startsWith("/")) return null
+            val root = workspaceRoot ?: return null
+            val rootCanon = runCatching { root.canonicalFile }.getOrNull() ?: return null
+            if (!rootCanon.isDirectory) return null
+            val rootPrefix = if (rootCanon.path.endsWith(File.separator)) rootCanon.path else rootCanon.path + File.separator
+            val canon = AgentEngine.resolveSafePinnedWorkspaceFile(rootCanon, rootPrefix, norm) ?: return null
+            return runCatching { canon.relativeTo(rootCanon).invariantSeparatorsPath }.getOrNull()?.takeIf { it.isNotEmpty() }
+        }
 
         /**
          * #94 P1：解析「重新生成 / 换模型重试」应回退到的目标 user 消息索引：

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -353,8 +354,8 @@ fun ContextInspectorSheet(
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            modifier = Modifier.padding(start = 8.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.padding(start = 8.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Filled.Description,
@@ -369,18 +370,25 @@ fun ContextInspectorSheet(
                                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier
+                                                    .weight(1f, fill = false)
+                                                    .widthIn(max = 220.dp),
                                             )
                                             if (onRemovePinnedFile != null) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.Close,
-                                                    contentDescription = "移除固定 $rel",
-                                                    tint = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
                                                     modifier = Modifier
-                                                        .size(16.dp)
+                                                        .size(28.dp)
                                                         .clip(CircleShape)
-                                                        .clickable { onRemovePinnedFile(rel) }
-                                                        .padding(1.dp),
-                                                )
+                                                        .clickable { onRemovePinnedFile(rel) },
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Close,
+                                                        contentDescription = "移除固定 $rel",
+                                                        tint = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                }
                                             }
                                         }
                                     }

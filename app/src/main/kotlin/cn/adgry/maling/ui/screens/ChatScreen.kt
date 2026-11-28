@@ -308,7 +308,7 @@ fun ChatScreen(vm: AppViewModel) {
     val retryStatus by vm.retryStatus.collectAsState()
     val checkpoints by vm.checkpoints.collectAsState()
     val arenaState by vm.arenaState.collectAsState()
-    val pendingScrollMsgId by vm.pendingScrollMessageId.collectAsState()
+    val pendingScrollTarget by vm.pendingScrollTarget.collectAsState()
 
     LaunchedEffect(settings.theme.codeTheme) {
         CodeThemeHolder.current = settings.theme.codeTheme
@@ -362,7 +362,13 @@ fun ChatScreen(vm: AppViewModel) {
     var showExportSheet by remember { mutableStateOf(false) }
     var exportSingleMsg by remember { mutableStateOf<Message?>(null) }
     var showPinnedFilesPicker by remember { mutableStateOf(false) }
+    var reopenInspectorAfterPinnedPicker by remember { mutableStateOf(false) }
     var pendingPromptFill by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
+    var drawerQuery by rememberSaveable { mutableStateOf("") }
+    var drawerFolder by rememberSaveable { mutableStateOf<String?>(null) }
+    var drawerTag by rememberSaveable { mutableStateOf<String?>(null) }
+    var drawerPinnedOnly by rememberSaveable { mutableStateOf(false) }
+    var batchExportBusy by remember { mutableStateOf(false) }
 
     val wsRoot = remember(settings.workspaceDir) { vm.workspaceRepo.root }
 
@@ -586,11 +592,21 @@ fun ChatScreen(vm: AppViewModel) {
         Haptics.tick(view)
     }
 
-    // 统一发送入口：校验命令与提供商、清空当前会话持久化草稿
-    fun submitCurrentDraft(overrideText: String? = null, overrideAttachments: List<ChatAttachment>? = null) {
+    // 统一发送入口：校验忙碌态/命令/提供商；仅在清空输入栏模式（clearComposer）下清掉已有草稿
+    fun submitCurrentDraft(
+        overrideText: String? = null,
+        overrideAttachments: List<ChatAttachment>? = null,
+        clearComposer: Boolean = (overrideText == null),
+    ): Boolean {
         val rawText = (overrideText ?: input).trim()
         val curAttachments = overrideAttachments ?: attachments
-        if (rawText.isBlank() && curAttachments.isEmpty()) return
+        if (rawText.isBlank() && curAttachments.isEmpty()) return false
+
+        if (isRunning || arenaState?.isRunning == true) {
+            Haptics.reject(view)
+            vm.toast.value = "当前正在生成中，请先停止"
+            return false
+        }
 
         if (rawText.startsWith("/") && curAttachments.isEmpty()) {
             val handled = SlashCommands.execute(
@@ -604,15 +620,15 @@ fun ChatScreen(vm: AppViewModel) {
             )
             if (handled) {
                 Haptics.tick(view)
-                input = ""
-                return
+                if (clearComposer) input = ""
+                return true
             }
         }
 
         if (!SlashCommands.hasAvailableProvider(settings, session)) {
             Haptics.reject(view)
             vm.toast.value = "未配置可用 API 提供商或模型，请先到「提供商」页配置"
-            return
+            return false
         }
 
         val mentionTokens = curAttachments.mapNotNull { att ->
@@ -628,25 +644,28 @@ fun ChatScreen(vm: AppViewModel) {
             append(rawText)
         }.trim()
 
-        if (finalPayload.isBlank()) return
+        if (finalPayload.isBlank()) return false
         Haptics.tick(view)
         vm.clearLastRunFailure()
         vm.send(finalPayload)
-        input = ""
-        attachments = emptyList()
-        bridgeOverrideSessionId = null
-        val sid = session?.id
-        if (sid != null) {
-            scope.launch {
-                val ids = withContext(Dispatchers.IO) {
-                    runCatching {
-                        vm.draftRepo.clear(sid)
-                        vm.draftRepo.draftSessionIds()
-                    }.getOrDefault(draftSessionIds - sid)
+        if (clearComposer) {
+            input = ""
+            attachments = emptyList()
+            bridgeOverrideSessionId = null
+            val sid = session?.id
+            if (sid != null) {
+                scope.launch {
+                    val ids = withContext(Dispatchers.IO) {
+                        runCatching {
+                            vm.draftRepo.clear(sid)
+                            vm.draftRepo.draftSessionIds()
+                        }.getOrDefault(draftSessionIds - sid)
+                    }
+                    draftSessionIds = ids
                 }
-                draftSessionIds = ids
             }
         }
+        return true
     }
 
     // 消费来自系统分享 / 划词菜单 / 工作区「发到对话」的草稿负载
@@ -723,7 +742,7 @@ fun ChatScreen(vm: AppViewModel) {
         }
 
         if (payload.autoSend && (nextText.isNotBlank() || mergedAtt.isNotEmpty())) {
-            submitCurrentDraft(nextText, mergedAtt)
+            submitCurrentDraft(nextText, mergedAtt, clearComposer = true)
         }
     }
 
@@ -744,6 +763,8 @@ fun ChatScreen(vm: AppViewModel) {
     val messages = session?.messages ?: emptyList()
     val sessionKey = session?.id ?: "new"
     val activeArena = arenaState?.takeIf { session == null || it.sessionId == session?.id }
+    val isArenaRunning = activeArena?.isRunning == true
+    val isBusy = isRunning || isArenaRunning
     val bottomAnchorIndex = messages.size + (if (activeArena != null) 1 else 0)
     LaunchedEffect(messages, speakingMsgId) {
         val spokenId = speakingMsgId ?: return@LaunchedEffect
@@ -787,7 +808,7 @@ fun ChatScreen(vm: AppViewModel) {
     var autoFollow by remember(sessionKey) { mutableStateOf(true) }
 
     LaunchedEffect(sessionKey) {
-        if (vm.pendingScrollMessageId.value != null) return@LaunchedEffect
+        if (vm.pendingScrollTarget.value != null) return@LaunchedEffect
         val saved = vm.chatScrollMap[sessionKey] ?: -1
         if (saved in messages.indices) {
             runCatching { listState.scrollToItem(saved) }
@@ -798,14 +819,15 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // W6-2 全局搜索跨会话瞬跳定位 + 短暂高亮
-    LaunchedEffect(pendingScrollMsgId, session?.id, messages.size) {
-        val targetId = pendingScrollMsgId ?: return@LaunchedEffect
+    // W6-2 / W7 全局搜索跨会话瞬跳定位 + 短暂高亮（进入目标会话后无论命中与否一律清空，绝不永久阻塞滚动恢复）
+    LaunchedEffect(pendingScrollTarget, session?.id, messages.size) {
+        val (targetSid, targetId) = pendingScrollTarget ?: return@LaunchedEffect
+        if (session?.id != targetSid) return@LaunchedEffect
         val targetIdx = messages.indexOfFirst { it.id == targetId }
+        vm.pendingScrollTarget.value = null
         if (targetIdx >= 0) {
             autoFollow = false
             highlightedJumpMsgId = targetId
-            vm.pendingScrollMessageId.value = null
             delay(60L)
             runCatching { listState.animateScrollToItem(targetIdx) }
         }
@@ -872,7 +894,10 @@ fun ChatScreen(vm: AppViewModel) {
     fun handleRenderedPrompt(rendered: String, launchArena: Boolean, autoSend: Boolean) {
         if (rendered.isBlank()) return
         if (launchArena) {
-            if (availableArenaSlots.size >= 2) {
+            if (isBusy) {
+                input = if (input.isBlank()) rendered else "$input\n$rendered"
+                vm.toast.value = "当前正在生成中，已将对比提示词保留到输入框"
+            } else if (availableArenaSlots.size >= 2) {
                 arenaPrefillPrompt = rendered
                 showArenaPicker = true
             } else {
@@ -880,8 +905,12 @@ fun ChatScreen(vm: AppViewModel) {
                 vm.toast.value = "双模型对比需要至少启用 2 个模型，已填入输入框"
             }
         } else if (autoSend) {
-            autoFollow = true
-            submitCurrentDraft(overrideText = rendered, overrideAttachments = attachments)
+            val sent = submitCurrentDraft(
+                overrideText = rendered,
+                overrideAttachments = emptyList(),
+                clearComposer = false,
+            )
+            if (sent) autoFollow = true
         } else {
             input = if (input.isBlank()) rendered else "$input\n$rendered"
         }
@@ -914,28 +943,33 @@ fun ChatScreen(vm: AppViewModel) {
     }
 
     fun shareBatchSessionsZip(selectedSessions: List<ChatSession>) {
-        if (selectedSessions.isEmpty()) return
+        if (selectedSessions.isEmpty() || batchExportBusy) return
+        batchExportBusy = true
         scope.launch {
-            val zipRes = withContext(Dispatchers.IO) {
-                val shareDir = File(context.cacheDir, "preview_share").apply { mkdirs() }
-                val destZip = File(shareDir, "sessions_${System.currentTimeMillis()}.zip")
-                vm.batchExportSessionsZip(selectedSessions, destZip)
-            }
-            zipRes.onSuccess { zipFile ->
-                runCatching {
-                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", zipFile)
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "application/zip"
-                        putExtra(Intent.EXTRA_SUBJECT, "${AppConfig.APP_NAME} 批量会话导出 (${selectedSessions.size})")
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    context.startActivity(Intent.createChooser(intent, "分享批量导出 ZIP"))
-                }.onFailure { err ->
-                    vm.toast.value = "无法打开系统分享：${err.message}"
+            try {
+                val zipRes = withContext(Dispatchers.IO) {
+                    val shareDir = File(context.cacheDir, "preview_share").apply { mkdirs() }
+                    val destZip = File(shareDir, "sessions_${System.currentTimeMillis()}.zip")
+                    vm.batchExportSessionsZip(selectedSessions, destZip)
                 }
-            }.onFailure { err ->
-                vm.toast.value = "批量导出 ZIP 失败：${err.message ?: "未知错误"}"
+                zipRes.onSuccess { zipFile ->
+                    runCatching {
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", zipFile)
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "application/zip"
+                            putExtra(Intent.EXTRA_SUBJECT, "${AppConfig.APP_NAME} 批量会话导出 (${selectedSessions.size})")
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(intent, "分享批量导出 ZIP"))
+                    }.onFailure { err ->
+                        vm.toast.value = "无法打开系统分享：${err.message}"
+                    }
+                }.onFailure { err ->
+                    vm.toast.value = "批量导出 ZIP 失败：${err.message ?: "未知错误"}"
+                }
+            } finally {
+                batchExportBusy = false
             }
         }
     }
@@ -1089,6 +1123,15 @@ fun ChatScreen(vm: AppViewModel) {
                         draftSessionIds = draftSessionIds,
                         folderOf = { it.folder },
                         tagsOf = { it.tags },
+                        query = drawerQuery,
+                        onQueryChange = { drawerQuery = it },
+                        activeFolder = drawerFolder,
+                        onActiveFolderChange = { drawerFolder = it },
+                        activeTag = drawerTag,
+                        onActiveTagChange = { drawerTag = it },
+                        pinnedOnly = drawerPinnedOnly,
+                        onPinnedOnlyChange = { drawerPinnedOnly = it },
+                        batchExportBusy = batchExportBusy,
                         onNewSession = {
                             vm.openSession(null)
                             scope.launch { drawerState.close() }
@@ -1170,7 +1213,7 @@ fun ChatScreen(vm: AppViewModel) {
                                     Modifier.size(14.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                if (isRunning) {
+                                if (isBusy) {
                                     Spacer(Modifier.width(4.dp))
                                     Text("●", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
                                 }
@@ -1212,11 +1255,13 @@ fun ChatScreen(vm: AppViewModel) {
                                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.CompareArrows, null) },
                                     onClick = {
                                         showMore = false
-                                        if (availableArenaSlots.size < 2) {
-                                            vm.toast.value = "双模型对比需要至少启用 2 个模型"
-                                        } else {
-                                            arenaPrefillPrompt = input.trim()
-                                            showArenaPicker = true
+                                        when {
+                                            isBusy -> vm.toast.value = "当前正在生成中，请先停止"
+                                            availableArenaSlots.size < 2 -> vm.toast.value = "双模型对比需要至少启用 2 个模型"
+                                            else -> {
+                                                arenaPrefillPrompt = input.trim()
+                                                showArenaPicker = true
+                                            }
                                         }
                                     },
                                 )
@@ -1430,7 +1475,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                 }
                                                 MsgActionBar(
                                                     msg = msg,
-                                                    isRunning = isRunning,
+                                                    isRunning = isBusy,
                                                     isSpeaking = false,
                                                     onCopy = { c ->
                                                         clipboard.setText(AnnotatedString(c))
@@ -1706,7 +1751,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                     if (!isStreamingAssistant && !isToolOnlyTurn) {
                                                         MsgActionBar(
                                                             msg = msg,
-                                                            isRunning = isRunning,
+                                                            isRunning = isBusy,
                                                             isSpeaking = speakingMsgId == msg.id,
                                                             onCopy = { c ->
                                                                 clipboard.setText(AnnotatedString(c))
@@ -1771,7 +1816,7 @@ fun ChatScreen(vm: AppViewModel) {
                                             Haptics.tick(view)
                                             vm.stopArena()
                                         },
-                                        onDismiss = { vm.arenaRunner.clear() },
+                                        onDismiss = { vm.clearArena() },
                                     )
                                 }
                             }
@@ -1818,7 +1863,7 @@ fun ChatScreen(vm: AppViewModel) {
                 }
 
                 // W4-1 & #61 P1-A 内联异常/中断恢复条（首包前停止隐藏「继续生成」，直接高亮「重试本轮」+「换模型重试」）
-                val activeFailure = lastRunFailure?.takeIf { !isRunning && (session == null || it.sessionId == session?.id) }
+                val activeFailure = lastRunFailure?.takeIf { !isBusy && (session == null || it.sessionId == session?.id) }
                 if (activeFailure != null) {
                     val retryMsgId = activeFailure.msgId
                         ?: messages.lastOrNull { it.role == "user" || it.role == "assistant" }?.id
@@ -2100,7 +2145,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                     input = "$name "
                                                 } else {
                                                     input = name
-                                                    submitCurrentDraft(name, emptyList())
+                                                    submitCurrentDraft(name, emptyList(), clearComposer = true)
                                                 }
                                             }
                                             .padding(horizontal = 14.dp, vertical = 8.dp),
@@ -2243,9 +2288,9 @@ fun ChatScreen(vm: AppViewModel) {
                     },
                     onStop = {
                         Haptics.tick(view)
-                        vm.stop()
+                        if (isArenaRunning) vm.stopArena() else vm.stop()
                     },
-                    running = isRunning,
+                    running = isBusy,
                     modelId = curModelId,
                     modelLabel = modelLabel,
                     curCtx = session?.contextOverride ?: vm.pendingContext,
@@ -2311,8 +2356,10 @@ fun ChatScreen(vm: AppViewModel) {
                     },
                     onStartArena = if (availableArenaSlots.size >= 2) {
                         {
-                            arenaPrefillPrompt = input.trim()
-                            showArenaPicker = true
+                            if (!isBusy) {
+                                arenaPrefillPrompt = input.trim()
+                                showArenaPicker = true
+                            }
                         }
                     } else null,
                 )
@@ -2441,7 +2488,11 @@ fun ChatScreen(vm: AppViewModel) {
                 },
                 onDismiss = { showContextInspector = false },
                 pinnedWorkspaceFiles = activeSess.pinnedWorkspaceFiles,
-                onAddPinnedFile = { showPinnedFilesPicker = true },
+                onAddPinnedFile = {
+                    showContextInspector = false
+                    reopenInspectorAfterPinnedPicker = true
+                    showPinnedFilesPicker = true
+                },
                 onRemovePinnedFile = { rel ->
                     Haptics.tick(view)
                     vm.togglePinWorkspaceFile(rel)
@@ -2589,15 +2640,36 @@ fun ChatScreen(vm: AppViewModel) {
                 handleRenderedPrompt(rendered, launchArena = false, autoSend = false)
             },
             onSend = { rendered ->
-                pendingPromptFill = null
-                Haptics.tick(view)
-                handleRenderedPrompt(rendered, launchArena = fillLaunchArena, autoSend = true)
+                if (fillLaunchArena) {
+                    pendingPromptFill = null
+                    Haptics.tick(view)
+                    handleRenderedPrompt(rendered, launchArena = true, autoSend = true)
+                } else if (isBusy) {
+                    Haptics.reject(view)
+                    vm.toast.value = "当前正在生成中，请先停止后再发送"
+                } else if (!SlashCommands.hasAvailableProvider(settings, session)) {
+                    Haptics.reject(view)
+                    input = if (input.isBlank()) rendered else "$input\n$rendered"
+                    vm.toast.value = "未配置可用 API 提供商或模型，已将填充内容保留到输入框"
+                    pendingPromptFill = null
+                } else {
+                    Haptics.tick(view)
+                    val sent = submitCurrentDraft(
+                        overrideText = rendered,
+                        overrideAttachments = emptyList(),
+                        clearComposer = false,
+                    )
+                    if (sent) {
+                        autoFollow = true
+                        pendingPromptFill = null
+                    }
+                }
             },
             onDismiss = { pendingPromptFill = null },
         )
     }
 
-    // ============ W6-4 固定工作区文件选择器 ============
+    // ============ W6-4 固定工作区文件选择器（单层弹层切换，关闭后自动回到上下文检查器） ============
     if (showPinnedFilesPicker) {
         PinnedFilesPickerSheet(
             workspaceRoot = wsRoot,
@@ -2606,7 +2678,13 @@ fun ChatScreen(vm: AppViewModel) {
                 Haptics.tick(view)
                 vm.togglePinWorkspaceFile(rel)
             },
-            onDismiss = { showPinnedFilesPicker = false },
+            onDismiss = {
+                showPinnedFilesPicker = false
+                if (reopenInspectorAfterPinnedPicker) {
+                    reopenInspectorAfterPinnedPicker = false
+                    showContextInspector = true
+                }
+            },
         )
     }
 
@@ -2645,23 +2723,36 @@ fun ChatScreen(vm: AppViewModel) {
             workspaceRoot = wsRoot,
             onJumpMessage = { sid, mid ->
                 showUniversalSearch = false
-                vm.pendingScrollMessageId.value = mid
+                if (mid != null) {
+                    vm.pendingScrollTarget.value = sid to mid
+                }
                 if (session?.id != sid) {
                     vm.openSession(sid)
                 }
             },
-            onJumpMemory = { _ ->
+            onJumpMemory = { key ->
                 showUniversalSearch = false
+                vm.pendingMemoryKey.value = key
                 vm.settingsPageRequest.value = "memory"
                 vm.navRequest.value = "settings"
             },
-            onOpenFile = { rel ->
+            onOpenFile = { relPath, isDir ->
                 showUniversalSearch = false
-                val targetFile = vm.workspaceRepo.resolve(rel)
-                if (targetFile.exists()) {
-                    previewFile = targetFile
+                if (isDir) {
+                    vm.navRequest.value = "workspace"
                 } else {
-                    vm.toast.value = "文件不存在：$rel"
+                    scope.launch {
+                        val resolved = withContext(Dispatchers.IO) {
+                            runCatching { vm.workspaceRepo.resolve(relPath) }
+                                .getOrNull()
+                                ?.takeIf { it.exists() && it.isFile }
+                        }
+                        if (resolved != null) {
+                            previewFile = resolved
+                        } else {
+                            vm.toast.value = "文件不存在：$relPath"
+                        }
+                    }
                 }
             },
             onDismiss = { showUniversalSearch = false },
@@ -2999,20 +3090,20 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
                 if (sm.role == "user") {
-                    SheetActionItem(Icons.Filled.Edit, "编辑消息 / 编辑并重发", enabled = !isRunning) {
+                    SheetActionItem(Icons.Filled.Edit, "编辑消息 / 编辑并重发", enabled = !isBusy) {
                         editingMsg = sm
                         selectedMsg = null
                     }
-                    SheetActionItem(Icons.Filled.Replay, "重新发送", enabled = !isRunning) {
+                    SheetActionItem(Icons.Filled.Replay, "重新发送", enabled = !isBusy) {
                         vm.resendFrom(sm.id)
                         selectedMsg = null
                     }
                 } else {
-                    SheetActionItem(Icons.Filled.Replay, "重新生成", enabled = !isRunning) {
+                    SheetActionItem(Icons.Filled.Replay, "重新生成", enabled = !isBusy) {
                         vm.regenerateFrom(sm.id)
                         selectedMsg = null
                     }
-                    SheetActionItem(Icons.Filled.SwapHoriz, "换模型重新生成", enabled = !isRunning) {
+                    SheetActionItem(Icons.Filled.SwapHoriz, "换模型重新生成", enabled = !isBusy) {
                         regenModelTargetMsgId = sm.id
                         showModelPicker = true
                         selectedMsg = null
@@ -3040,35 +3131,33 @@ fun ChatScreen(vm: AppViewModel) {
                 SheetActionItem(
                     icon = Icons.Filled.PushPin,
                     label = if (sm.pinnedInContext) "取消钉选上下文" else "钉选上下文（压缩保留）",
-                    enabled = !isRunning,
+                    enabled = !isBusy,
                 ) {
                     Haptics.tick(view)
                     vm.togglePinMessageInContext(sm.id)
-                    vm.toast.value = if (sm.pinnedInContext) "已取消钉选上下文" else "已钉选上下文（压缩时优先保留）"
                     selectedMsg = null
                 }
                 SheetActionItem(
                     icon = Icons.Filled.Block,
                     label = if (sm.excludedFromContext) "恢复纳入上下文" else "排除出上下文（不发给模型）",
-                    enabled = !isRunning,
+                    enabled = !isBusy,
                 ) {
                     Haptics.tick(view)
                     vm.toggleExcludeMessageFromContext(sm.id)
-                    vm.toast.value = if (sm.excludedFromContext) "已恢复纳入上下文" else "已排除出模型上下文"
                     selectedMsg = null
                 }
                 SheetActionItem(Icons.Filled.AccountTree, "从此消息创建分支") {
                     vm.forkSessionFrom(sm.id)
                     selectedMsg = null
                 }
-                SheetActionItem(Icons.AutoMirrored.Filled.Undo, "回退到此消息之前", enabled = !isRunning) {
+                SheetActionItem(Icons.AutoMirrored.Filled.Undo, "回退到此消息之前", enabled = !isBusy) {
                     vm.rewindTo(sm.id)
                     selectedMsg = null
                 }
                 SheetActionItem(
                     icon = Icons.Filled.Delete,
-                    label = if (isRunning) "删除消息（请先停止生成）" else "删除消息",
-                    enabled = !isRunning,
+                    label = if (isBusy) "删除消息（请先停止生成）" else "删除消息",
+                    enabled = !isBusy,
                     tint = MaterialTheme.colorScheme.error,
                 ) {
                     if (speakingMsgId == sm.id) ttsSpeaker.stop()
@@ -3098,7 +3187,7 @@ fun ChatScreen(vm: AppViewModel) {
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TextButton(
-                        enabled = draft.isNotBlank() && !isRunning,
+                        enabled = draft.isNotBlank() && !isBusy,
                         onClick = {
                             vm.editMessageOnly(target.id, draft.trim())
                             Haptics.confirm(view)
@@ -3107,7 +3196,7 @@ fun ChatScreen(vm: AppViewModel) {
                         },
                     ) { Text("仅保存") }
                     Button(
-                        enabled = draft.isNotBlank() && !isRunning,
+                        enabled = draft.isNotBlank() && !isBusy,
                         onClick = {
                             Haptics.tick(view)
                             vm.editAndResend(target.id, draft.trim())
@@ -4576,7 +4665,6 @@ private fun ArenaModelPickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
                 .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp),
@@ -4616,10 +4704,12 @@ private fun ArenaModelPickerSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val selA = pickingTarget == 0
+                val selB = pickingTarget == 1
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (pickingTarget == 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = if (pickingTarget == 0) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                    color = if (selA) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = if (selA) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(12.dp))
@@ -4630,19 +4720,20 @@ private fun ArenaModelPickerSheet(
                             text = "模型 A",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = if (selA) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
                         )
                         Text(
                             text = slotA?.modelId?.substringAfterLast('/') ?: "未选择",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = Mono,
+                            color = if (selA) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = slotA?.provider?.name.orEmpty(),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (selA) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f) else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -4650,8 +4741,8 @@ private fun ArenaModelPickerSheet(
                 }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (pickingTarget == 1) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = if (pickingTarget == 1) BorderStroke(1.5.dp, MaterialTheme.colorScheme.tertiary) else null,
+                    color = if (selB) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = if (selB) BorderStroke(1.5.dp, MaterialTheme.colorScheme.tertiary) else null,
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(12.dp))
@@ -4662,19 +4753,20 @@ private fun ArenaModelPickerSheet(
                             text = "模型 B",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.tertiary,
+                            color = if (selB) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.tertiary,
                         )
                         Text(
                             text = slotB?.modelId?.substringAfterLast('/') ?: "未选择",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = Mono,
+                            color = if (selB) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = slotB?.provider?.name.orEmpty(),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (selB) MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.78f) else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -4703,7 +4795,8 @@ private fun ArenaModelPickerSheet(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 260.dp),
+                    .weight(1f, fill = false)
+                    .heightIn(max = 320.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 items(indexedFiltered, key = { (idx, s) -> "${idx}_${s.provider.id}_${s.modelId}" }) { (idx, slot) ->
