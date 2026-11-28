@@ -7,7 +7,11 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import cn.adgry.maling.agent.AgentEngine
 import cn.adgry.maling.agent.ApprovalRequest
+import cn.adgry.maling.agent.ArenaComparisonState
+import cn.adgry.maling.agent.ArenaSlotConfig
+import cn.adgry.maling.agent.ModelArenaRunner
 import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.data.BatchExportHelper
 import cn.adgry.maling.data.CharacterCard
 import cn.adgry.maling.data.CharacterRepo
 import cn.adgry.maling.data.ChatSession
@@ -109,6 +113,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _activeSession = MutableStateFlow<ChatSession?>(null)
     val activeSession: StateFlow<ChatSession?> = _activeSession
 
+    // W6-1 双模型同屏对比引擎与运行任务
+    val arenaRunner: ModelArenaRunner = ModelArenaRunner()
+    val arenaState: StateFlow<ArenaComparisonState?> = arenaRunner.state
+    @Volatile private var arenaJob: Job? = null
+
+    // W6-2 全局搜索跨会话跳转定位消息 ID（由 ChatScreen 消费后清零）
+    val pendingScrollMessageId = MutableStateFlow<String?>(null)
+
     @Volatile var runningJob: Job? = null
     @Volatile private var runningSessionId: String? = null
     val isRunning = MutableStateFlow(false)
@@ -150,6 +162,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             systemPrompt = cur.systemPrompt,
             contextBoundaryMsgId = cur.contextBoundaryMsgId,
             summary = cur.summary,
+            pinnedWorkspaceFiles = cur.pinnedWorkspaceFiles,
+            folder = cur.folder,
+            tags = cur.tags,
         )
     }
 
@@ -479,6 +494,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             contextBoundaryMsgId = s.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
             updatedAt = System.currentTimeMillis(),
         )
+        _lastRunFailure.value = null
         bumpGen(rewound.id)
         _activeSession.value = rewound
         updateSessionsCache(rewound)
@@ -491,13 +507,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    /** 从 assistant 消息重新生成：回退到其前面最近的 user 提问重发 */
+    /** #94 P1：重新生成——若 msgId 本身是 user（如首 token 前失败/停止移除空壳），直接重发该提问；否则回退到前面最近的 user 提问 */
     fun regenerateFrom(msgId: String) {
         val s = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，稍后重试"; return }
-        val idx = s.messages.indexOfFirst { it.id == msgId }
-        if (idx < 0) return
-        val userIdx = s.messages.subList(0, idx).indexOfLast { it.role == "user" }
+        val userIdx = resolveRegenerateUserIndex(s.messages, msgId)
         if (userIdx < 0) { toast.value = "前面没有可重发的提问"; return }
         resendFrom(s.messages[userIdx].id)
     }
@@ -577,13 +591,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast.value = "已创建会话分支"
     }
 
-    /** B4：换模型重答（切换指定 providerId/modelId 并从对应提问重新生成） */
+    /** B4 / #94 P1：换模型重答（切换指定 providerId/modelId 并从对应提问重新生成，支持 msgId 为 user 或 assistant） */
     fun regenerateWithModel(msgId: String, providerId: String, modelId: String) {
         val s = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，稍后重试"; return }
-        val idx = s.messages.indexOfFirst { it.id == msgId }
-        if (idx < 0) return
-        val userIdx = if (s.messages[idx].role == "user") idx else s.messages.subList(0, idx).indexOfLast { it.role == "user" }
+        val userIdx = resolveRegenerateUserIndex(s.messages, msgId)
         if (userIdx < 0) { toast.value = "前面没有可重发的提问"; return }
         val kept = s.messages.take(userIdx + 1)
         val updated = s.copy(
@@ -593,6 +605,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             contextBoundaryMsgId = s.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
             updatedAt = System.currentTimeMillis(),
         )
+        _lastRunFailure.value = null
         bumpGen(updated.id)
         _activeSession.value = updated
         updateSessionsCache(updated)
@@ -907,6 +920,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runningJob = null
         runningSessionId = null
         job?.cancel()
+        stopArena()
         _pendingApproval.value = null
         _retryStatus.value = null
         isRunning.value = false
@@ -916,13 +930,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * P0 #4：停止并等待运行中的智能体彻底收尾，同时递增全量会话代数并排空在途会话落盘锁，
+     * P0 #4：停止并等待运行中的智能体与双模型对比彻底收尾，同时递增全量会话代数并排空在途会话落盘锁，
      * 确保备份恢复（BackupSyncScreen）写入磁盘时不会与任何残留 saveSessionBg 并发竞态。
      */
     suspend fun stopAndJoin() {
         val job = runningJob
+        val aJob = arenaJob
         runningJob = null
         runningSessionId = null
+        arenaJob = null
         _pendingApproval.value = null
         _retryStatus.value = null
         isRunning.value = false
@@ -935,6 +951,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         knownIds.forEach { bumpGen(it) }
         job?.cancelAndJoin()
+        aJob?.cancelAndJoin()
         withContext(Dispatchers.IO) {
             val allIds = buildSet {
                 addAll(knownIds)
@@ -945,6 +962,148 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 saveLockFor(id).withLock { /* drain any in-flight disk save/delete */ }
             }
         }
+    }
+
+    // ============ W6-1 双模型同屏对比 ============
+
+    fun startArenaCompare(prompt: String, slotA: ArenaSlotConfig, slotB: ArenaSlotConfig) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isEmpty()) return
+        if (isRunning.value) stop()
+        stopArena()
+        _lastRunFailure.value = null
+
+        val session = _activeSession.value ?: ChatSession(
+            id = UUID.randomUUID().toString(),
+            contextOverride = if (pendingContext > 0) pendingContext else 0,
+        ).also {
+            if (pendingContext > 0) pendingContext = 0
+            bootstrapBlankSessionId = null
+            deletedSessions.remove(it.id)
+            bumpGen(it.id)
+            _activeSession.value = it
+            updateSessionsCache(it)
+            saveSessionBg(it)
+        }
+        bootstrapBlankSessionId = null
+        viewModelScope.launch(Dispatchers.IO) { runCatching { draftRepo.clear(session.id) } }
+
+        lateinit var myArenaJob: Job
+        myArenaJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val extraContext = withContext(Dispatchers.IO) {
+                    val mem = if (latestSettings.autoInjectMemory) {
+                        runCatching {
+                            AgentEngine.loadMemoryContext(
+                                File(getApplication<Application>().filesDir, "memory"),
+                                AgentEngine.MAX_MEMORY_INJECT_BYTES,
+                            )
+                        }.getOrDefault("")
+                    } else ""
+                    val pinned = if (session.pinnedWorkspaceFiles.isNotEmpty()) {
+                        runCatching {
+                            AgentEngine.loadPinnedWorkspaceFiles(workspaceRepo.root, session.pinnedWorkspaceFiles)
+                        }.getOrDefault("")
+                    } else ""
+                    buildString {
+                        if (mem.isNotBlank()) append(mem)
+                        if (pinned.isNotBlank()) append(pinned)
+                    }
+                }
+                arenaRunner.compare(
+                    session = session,
+                    prompt = cleanPrompt,
+                    slots = listOf(slotA, slotB),
+                    settings = latestSettings,
+                    memoryText = extraContext,
+                    appendPromptTurn = true,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast.value = "双模型对比失败：${e.message ?: "未知错误"}"
+            } finally {
+                if (arenaJob === myArenaJob) {
+                    arenaJob = null
+                }
+            }
+        }
+        arenaJob = myArenaJob
+        myArenaJob.start()
+    }
+
+    fun stopArena() {
+        val job = arenaJob
+        arenaJob = null
+        job?.cancel()
+    }
+
+    fun adoptArenaSlot(index: Int, forkOther: Boolean = false) {
+        val state = arenaState.value ?: return
+        if (index !in state.slots.indices) return
+        if (state.isRunning) stopArena()
+
+        val chosen = state.slots[index]
+        val baseSession = _activeSession.value?.takeIf { it.id == state.sessionId }
+            ?: findSession(state.sessionId)
+            ?: return
+        val now = System.currentTimeMillis()
+        val cleanPrompt = state.prompt.trim()
+        val needsUserMsg = cleanPrompt.isNotEmpty() &&
+            baseSession.messages.lastOrNull()?.let { it.role == "user" && it.content.trim() == cleanPrompt } != true
+        val extraUser = if (needsUserMsg) {
+            listOf(
+                Message(
+                    id = UUID.randomUUID().toString(),
+                    role = "user",
+                    content = cleanPrompt,
+                    timestamp = now,
+                ),
+            )
+        } else {
+            emptyList()
+        }
+        val adoptedMsg = ModelArenaRunner.toAdoptedMessage(chosen, timestamp = now + 1)
+        val nextTitle = if (baseSession.title == "新会话" && cleanPrompt.isNotEmpty()) {
+            deriveAutoSessionTitle(cleanPrompt)
+        } else {
+            baseSession.title
+        }
+        val updated = baseSession.copy(
+            title = nextTitle,
+            providerId = chosen.providerId,
+            modelId = chosen.modelId,
+            messages = baseSession.messages + extraUser + adoptedMsg,
+            updatedAt = now + 1,
+        )
+        bootstrapBlankSessionId = null
+        deletedSessions.remove(updated.id)
+        bumpGen(updated.id)
+        if (_activeSession.value?.id == updated.id) {
+            _activeSession.value = updated
+        }
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+
+        val shortChosen = chosen.modelId.substringAfterLast('/')
+        if (forkOther && state.slots.size >= 2) {
+            val otherIndex = if (index == 0) 1 else 0
+            val otherSlot = state.slots[otherIndex]
+            val forked = ModelArenaRunner.buildForkedSessionWithSlot(
+                baseSession = baseSession.copy(title = nextTitle),
+                prompt = state.prompt,
+                otherSlot = otherSlot,
+                nowMs = now + 2,
+            )
+            deletedSessions.remove(forked.id)
+            bumpGen(forked.id)
+            updateSessionsCache(forked)
+            saveSessionBg(forked, refreshList = true)
+            toast.value = "已采纳 $shortChosen，并将另一条回复保存为分支"
+        } else {
+            toast.value = "已采纳 $shortChosen 的回复"
+        }
+        arenaRunner.clear()
     }
 
     /** 串行化异步落盘（按 sessionId 互斥锁防并发撕裂，校验代数与删除标记防已删会话复活） */
@@ -1023,6 +1182,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** A2：导出指定会话为 Markdown 文本 */
     fun exportSessionMarkdown(sessionId: String): String {
         val target = findSession(sessionId) ?: return ""
+        return renderSessionMarkdown(target)
+    }
+
+    private fun renderSessionMarkdown(target: ChatSession): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
         return buildString {
             append("# ").append(target.title.ifBlank { "会话" }).append("\n\n")
@@ -1198,6 +1361,205 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(updated)
     }
 
+    // ============ W6-4 单消息钉选/排除与工作区固定文件 ============
+
+    fun togglePinMessageInContext(msgId: String) {
+        val cur = _activeSession.value ?: return
+        val target = cur.messages.firstOrNull { it.id == msgId } ?: return
+        val nextPinned = !target.pinnedInContext
+        val updated = cur.copy(
+            messages = cur.messages.map { m ->
+                if (m.id == msgId) {
+                    m.copy(
+                        pinnedInContext = nextPinned,
+                        excludedFromContext = if (nextPinned) false else m.excludedFromContext,
+                    )
+                } else m
+            },
+            updatedAt = System.currentTimeMillis(),
+        )
+        bumpGen(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+        toast.value = if (nextPinned) "已钉选到上下文（压缩时保留）" else "已取消钉选"
+    }
+
+    fun toggleExcludeMessageFromContext(msgId: String) {
+        val cur = _activeSession.value ?: return
+        val target = cur.messages.firstOrNull { it.id == msgId } ?: return
+        val nextExcluded = !target.excludedFromContext
+        val updated = cur.copy(
+            messages = cur.messages.map { m ->
+                if (m.id == msgId) {
+                    m.copy(
+                        excludedFromContext = nextExcluded,
+                        pinnedInContext = if (nextExcluded) false else m.pinnedInContext,
+                    )
+                } else m
+            },
+            updatedAt = System.currentTimeMillis(),
+        )
+        bumpGen(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+        toast.value = if (nextExcluded) "已排除出模型上下文（仅不发送，历史保留）" else "已恢复计入模型上下文"
+    }
+
+    fun togglePinWorkspaceFile(relPath: String) {
+        val cur = _activeSession.value ?: return
+        val norm = relPath.trim().replace('\\', '/').removePrefix("./")
+        if (norm.isEmpty()) return
+        val alreadyPinned = cur.pinnedWorkspaceFiles.any { it == norm }
+        val nextList = if (alreadyPinned) {
+            cur.pinnedWorkspaceFiles.filterNot { it == norm }
+        } else {
+            cur.pinnedWorkspaceFiles + norm
+        }
+        val updated = cur.copy(
+            pinnedWorkspaceFiles = nextList,
+            updatedAt = System.currentTimeMillis(),
+        )
+        bootstrapBlankSessionId = null
+        bumpGen(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+        toast.value = if (alreadyPinned) "已取消固定：$norm" else "已固定到上下文：$norm"
+    }
+
+    // ============ W6-6 会话分组、标签与批量管理 ============
+
+    fun setSessionFolderAndTags(sessionId: String, folder: String, tags: List<String>) {
+        val target = findSession(sessionId) ?: return
+        val cleanFolder = BatchExportHelper.normalizeFolderName(folder)
+        val cleanTags = BatchExportHelper.normalizeTags(tags)
+        val updated = target.copy(
+            folder = cleanFolder,
+            tags = cleanTags,
+            updatedAt = System.currentTimeMillis(),
+        )
+        bumpGen(updated.id)
+        if (_activeSession.value?.id == sessionId) {
+            _activeSession.value = updated
+        }
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+    }
+
+    fun batchMoveSessions(sessionIds: Set<String>, folder: String) {
+        if (sessionIds.isEmpty()) return
+        val cleanFolder = BatchExportHelper.normalizeFolderName(folder)
+        val now = System.currentTimeMillis()
+        var moved = 0
+        val updatedList = _sessions.value.map { s ->
+            if (s.id in sessionIds) {
+                moved++
+                val u = s.copy(folder = cleanFolder, updatedAt = now)
+                bumpGen(u.id)
+                if (_activeSession.value?.id == u.id) {
+                    _activeSession.value = u
+                }
+                saveSessionBg(u)
+                u
+            } else s
+        }
+        val active = _activeSession.value
+        if (active != null && active.id in sessionIds && updatedList.none { it.id == active.id }) {
+            moved++
+            val u = active.copy(folder = cleanFolder, updatedAt = now)
+            bumpGen(u.id)
+            _activeSession.value = u
+            saveSessionBg(u)
+            _sessions.value = sortSessions(updatedList + u)
+        } else {
+            _sessions.value = sortSessions(updatedList)
+        }
+        if (moved > 0) {
+            toast.value = if (cleanFolder.isEmpty()) "已将 $moved 个会话移出分组" else "已将 $moved 个会话移至「$cleanFolder」"
+        }
+    }
+
+    fun batchDeleteSessions(sessionIds: Set<String>): List<ChatSession> {
+        if (sessionIds.isEmpty()) return emptyList()
+        val fromCache = _sessions.value.filter { it.id in sessionIds }
+        val active = _activeSession.value?.takeIf { it.id in sessionIds && fromCache.none { c -> c.id == it.id } }
+        val removed = if (active != null) fromCache + active else fromCache
+        if (removed.isEmpty()) return emptyList()
+
+        val delGens = LinkedHashMap<String, Long>(removed.size)
+        removed.forEach { s ->
+            deletedSessions.add(s.id)
+            delGens[s.id] = bumpGen(s.id)
+            if (bootstrapBlankSessionId == s.id) bootstrapBlankSessionId = null
+            if (runningSessionId == s.id) stop()
+            if (arenaState.value?.sessionId == s.id) {
+                stopArena()
+                arenaRunner.clear()
+            }
+            if (_activeSession.value?.id == s.id) _activeSession.value = null
+            if (_lastRunFailure.value?.sessionId == s.id) _lastRunFailure.value = null
+        }
+        _sessions.value = _sessions.value.filterNot { it.id in sessionIds }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            var anyDeleted = false
+            delGens.forEach { (id, delGen) ->
+                val actuallyDeleted = saveLockFor(id).withLock {
+                    if (!deletedSessions.contains(id) || (sessionGen[id] ?: 0L) != delGen) {
+                        return@withLock false
+                    }
+                    runCatching { sessionRepo.delete(id) }
+                    runCatching { draftRepo.clear(id) }
+                    true
+                }
+                if (actuallyDeleted) anyDeleted = true
+            }
+            if (anyDeleted) {
+                val diskList = runCatching { sessionRepo.list() }.getOrDefault(emptyList())
+                _sessions.value = sortSessions(diskList.filterNot { deletedSessions.contains(it.id) })
+            }
+        }
+        return removed
+    }
+
+    fun restoreDeletedSessions(sessions: List<ChatSession>) {
+        if (sessions.isEmpty()) return
+        bootstrapBlankSessionId = null
+        openSessionSeq.incrementAndGet()
+        sessions.forEach { s ->
+            deletedSessions.remove(s.id)
+            bumpGen(s.id)
+        }
+        val restoredIds = sessions.mapTo(HashSet()) { it.id }
+        _sessions.value = sortSessions(_sessions.value.filterNot { it.id in restoredIds } + sessions)
+        if (_activeSession.value == null) {
+            _activeSession.value = sessions.first()
+        }
+        sessions.forEachIndexed { idx, s ->
+            saveSessionBg(s, refreshList = idx == sessions.lastIndex)
+        }
+    }
+
+    suspend fun batchExportSessionsZip(
+        sessions: List<ChatSession>,
+        destZip: File,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        try {
+            BatchExportHelper.exportSessionsToZip(
+                sessions = sessions,
+                destZip = destZip,
+                markdownOf = { s -> renderSessionMarkdown(s) },
+                jsonOf = { s -> exportJson.encodeToString(ChatSession.serializer(), s) },
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
     fun getPreferences(): android.content.SharedPreferences =
         getApplication<Application>().getSharedPreferences("maling_stats", android.content.Context.MODE_PRIVATE)
 
@@ -1322,6 +1684,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (runningSessionId == id) {
             stop()
+        }
+        if (arenaState.value?.sessionId == id) {
+            stopArena()
+            arenaRunner.clear()
         }
         if (_activeSession.value?.id == id) {
             _activeSession.value = null
@@ -1456,6 +1822,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        stopArena()
         AgentForegroundService.onStopRequested = null
         AgentForegroundService.onApprovalAction = null
         AgentForegroundService.stop(getApplication())
@@ -1464,6 +1831,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private val LEADING_MENTION_REGEX = Regex("^(?:\\s*@[^\\s]+)+[\\s,，、:：\\-—]*")
+
+        /**
+         * #94 P1：解析「重新生成 / 换模型重试」应回退到的目标 user 消息索引：
+         * - 若目标消息本身 role == "user"（如首 token 前失败/停止移除空壳后回退到尾部 user），直接返回 idx；
+         * - 否则向前查找最近的 role == "user" 消息。
+         */
+        internal fun resolveRegenerateUserIndex(messages: List<Message>, msgId: String): Int {
+            val idx = messages.indexOfFirst { it.id == msgId }
+            if (idx < 0) return -1
+            if (messages[idx].role == "user") return idx
+            return messages.subList(0, idx).indexOfLast { it.role == "user" }
+        }
 
         /** #72 P2-1：推导自动会话标题时剥离前导 @文件名 附件标记，避免标题变成 "@annotated_1795..." */
         internal fun deriveAutoSessionTitle(rawInput: String, maxLen: Int = 20): String {

@@ -35,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
@@ -116,6 +117,49 @@ data class ChatAttachment(
     val isImage: Boolean = false,
 )
 
+/** W6-4 单条消息的上下文钉选/排除状态胶囊（UserBubble 与 Assistant 通用） */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun MessageContextBadges(
+    msg: Message,
+    modifier: Modifier = Modifier,
+) {
+    if (!msg.pinnedInContext && !msg.excludedFromContext) return
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier,
+    ) {
+        if (msg.pinnedInContext) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f),
+                shape = RoundedCornerShape(50),
+            ) {
+                Text(
+                    text = "📌 钉选上下文",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+            }
+        }
+        if (msg.excludedFromContext) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                shape = RoundedCornerShape(50),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Text(
+                    text = "🚫 已排除出上下文",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+}
+
 // ============ 用户消息：rikkahub 式右侧主色气泡 ============
 @Composable
 fun UserBubble(
@@ -124,8 +168,10 @@ fun UserBubble(
     onLongClick: () -> Unit = {},
     onPreviewFile: ((File) -> Unit)? = null,
 ) {
+    val contentAlpha = if (msg.excludedFromContext) 0.55f else 1f
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            MessageContextBadges(msg)
             if (msg.imagePaths.isNotEmpty()) {
                 val files by produceState<List<File>>(initialValue = emptyList(), msg.imagePaths) {
                     value = withContext(Dispatchers.IO) {
@@ -138,7 +184,7 @@ fun UserBubble(
                 }
                 if (files.isNotEmpty()) {
                     Row(
-                        Modifier.widthIn(max = 340.dp).horizontalScroll(rememberScrollState()),
+                        Modifier.widthIn(max = 340.dp).horizontalScroll(rememberScrollState()).alpha(contentAlpha),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         files.forEach { f ->
@@ -163,7 +209,7 @@ fun UserBubble(
                 backgroundColor = MaterialTheme.colorScheme.primaryContainer,
                 textColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 maxLines = 2000,
-                modifier = Modifier.widthIn(max = 340.dp),
+                modifier = Modifier.widthIn(max = 340.dp).alpha(contentAlpha),
                 onLongClick = onLongClick,
             )
         }
@@ -178,6 +224,7 @@ fun AssistantMessage(
     isRunning: Boolean = false,
     isLastAssistant: Boolean = false,
 ) {
+    val contentAlpha = if (msg.excludedFromContext) 0.55f else 1f
     Row(Modifier.fillMaxWidth()) {
         if (showAvatar) {
             Box(
@@ -196,26 +243,29 @@ fun AssistantMessage(
             }
         }
         Column(Modifier.weight(1f)) {
-            if (!msg.thinking.isNullOrBlank()) ThinkingBlock(msg.thinking!!)
-            if (msg.content.isBlank() && msg.toolCalls.isEmpty() && msg.thinking.isNullOrBlank()) {
-                if (isRunning && isLastAssistant) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ClaudeSpark(sparkSize = 18.dp, animate = true)
-                        Text("思考中…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            MessageContextBadges(msg, modifier = Modifier.padding(bottom = 4.dp))
+            Column(Modifier.fillMaxWidth().alpha(contentAlpha)) {
+                if (!msg.thinking.isNullOrBlank()) ThinkingBlock(msg.thinking!!)
+                if (msg.content.isBlank() && msg.toolCalls.isEmpty() && msg.thinking.isNullOrBlank()) {
+                    if (isRunning && isLastAssistant) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ClaudeSpark(sparkSize = 18.dp, animate = true)
+                            Text("思考中…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        Text(
+                            "（已停止生成）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        )
                     }
-                } else {
+                } else if (msg.content.isNotBlank()) {
                     Text(
-                        "（已停止生成）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        msg.content + if (isRunning && isLastAssistant && msg.toolStatus == ToolStatus.RUNNING) " ▍" else "",
+                        Modifier.fillMaxWidth(),
+                        style = MaterialTheme.typography.bodyLarge,
                     )
                 }
-            } else if (msg.content.isNotBlank()) {
-                Text(
-                    msg.content + if (isRunning && isLastAssistant && msg.toolStatus == ToolStatus.RUNNING) " ▍" else "",
-                    Modifier.fillMaxWidth(),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
             }
         }
     }
@@ -840,6 +890,7 @@ fun InputBar(
     onSavePasteAsAttachment: () -> Unit = {},
     onOpenContextInspector: () -> Unit = {},
     onAnnotateAttachment: (ChatAttachment) -> Unit = {},
+    onStartArena: (() -> Unit)? = null,
 ) {
     val effortLevels = remember {
         listOf(
@@ -1090,6 +1141,36 @@ fun InputBar(
                             style = MaterialTheme.typography.labelSmall,
                             color = if (ctxWarn) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+
+                // W6-1 双模型同屏对比快捷入口（存在 >=2 个启用模型时展示）
+                if (onStartArena != null) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .alpha(if (running) 0.45f else 1f)
+                            .clickable(enabled = !running) { onStartArena() },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.CompareArrows,
+                                "双模型对比",
+                                Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Text(
+                                "对比",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
                     }
                 }
             }

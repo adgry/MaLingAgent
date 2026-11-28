@@ -44,12 +44,18 @@ class SessionRepo private constructor(
             ?.sortedWith(compareByDescending<ChatSession> { it.pinned }.thenByDescending { it.updatedAt })
             ?: emptyList()
 
-    /** 搜索会话（按标题或消息内容模糊匹配，保持置顶优先排序） */
+    /** 搜索会话（按标题、分组、标签或消息内容模糊匹配，保持置顶优先排序） */
     fun search(query: String): List<ChatSession> {
         val q = query.trim()
         if (q.isEmpty()) return list()
+        val tagQuery = q.removePrefix("#").trim()
         return list().filter { s ->
             s.title.contains(q, ignoreCase = true) ||
+                s.folder.contains(q, ignoreCase = true) ||
+                s.tags.any { tag ->
+                    tag.contains(q, ignoreCase = true) ||
+                        (tagQuery.isNotEmpty() && tag.contains(tagQuery, ignoreCase = true))
+                } ||
                 s.messages.any { m -> m.content.contains(q, ignoreCase = true) }
         }
     }

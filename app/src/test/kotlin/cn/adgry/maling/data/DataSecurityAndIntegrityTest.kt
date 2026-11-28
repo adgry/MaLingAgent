@@ -504,4 +504,96 @@ class DataSecurityAndIntegrityTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    // ============ Wave 6B: Schema Round-Trip, Legacy Compat & Folder/Tag Search ============
+
+    @Test
+    fun wave6bSchemaRoundTripLegacyCompatAndFolderTagSearch() {
+        val tmpDir = Files.createTempDirectory("maling_wave6b_schema_test").toFile()
+        try {
+            val sessionsDir = File(tmpDir, "sessions")
+            val repo = SessionRepo(sessionsDir)
+
+            // 1. Round-trip all 5 new additive fields via JSON + SessionRepo
+            val richSession = ChatSession(
+                id = "w6b_rich",
+                title = "Kernel Architecture Review",
+                messages = listOf(
+                    Message(
+                        id = "m_pin",
+                        role = "user",
+                        content = "Keep this spec in context",
+                        pinnedInContext = true,
+                        excludedFromContext = false,
+                    ),
+                    Message(
+                        id = "m_excl",
+                        role = "assistant",
+                        content = "Transient scratch reply",
+                        pinnedInContext = false,
+                        excludedFromContext = true,
+                    ),
+                ),
+                updatedAt = 2000L,
+                pinned = true,
+                pinnedWorkspaceFiles = listOf("docs/spec.md", "src/Main.kt"),
+                folder = "工作项目",
+                tags = listOf("Kotlin", "Architecture"),
+            )
+            repo.save(richSession)
+            val loadedRich = repo.get("w6b_rich")
+            assertNotNull(loadedRich)
+            assertEquals(listOf("docs/spec.md", "src/Main.kt"), loadedRich!!.pinnedWorkspaceFiles)
+            assertEquals("工作项目", loadedRich.folder)
+            assertEquals(listOf("Kotlin", "Architecture"), loadedRich.tags)
+            assertEquals(2, loadedRich.messages.size)
+            assertTrue(loadedRich.messages[0].pinnedInContext)
+            assertFalse(loadedRich.messages[0].excludedFromContext)
+            assertFalse(loadedRich.messages[1].pinnedInContext)
+            assertTrue(loadedRich.messages[1].excludedFromContext)
+
+            // 2. Legacy JSON without any of the 5 new Wave 6B fields must deserialize with safe defaults
+            val legacyJson = """
+                {
+                  "id": "w6b_legacy",
+                  "title": "Old v1.2 Session",
+                  "messages": [
+                    {"id": "lm1", "role": "user", "content": "Hello from legacy"}
+                  ],
+                  "createdAt": 1000,
+                  "updatedAt": 1500
+                }
+            """.trimIndent()
+            File(sessionsDir, "w6b_legacy.json").writeText(legacyJson, Charsets.UTF_8)
+            val loadedLegacy = repo.get("w6b_legacy")
+            assertNotNull("Legacy session JSON must decode cleanly", loadedLegacy)
+            assertEquals("Old v1.2 Session", loadedLegacy!!.title)
+            assertEquals("", loadedLegacy.folder)
+            assertEquals(emptyList<String>(), loadedLegacy.tags)
+            assertEquals(emptyList<String>(), loadedLegacy.pinnedWorkspaceFiles)
+            assertEquals(1, loadedLegacy.messages.size)
+            assertFalse(loadedLegacy.messages[0].pinnedInContext)
+            assertFalse(loadedLegacy.messages[0].excludedFromContext)
+
+            // 3. SessionRepo.search matches folder & tags (case-insensitive, with or without '#')
+            repo.save(
+                ChatSession(
+                    id = "w6b_other",
+                    title = "Daily Notes",
+                    updatedAt = 3000L,
+                    pinned = false,
+                    folder = "Learning",
+                    tags = listOf("Rust", "kotlin-notes"),
+                ),
+            )
+            assertEquals(listOf("w6b_rich"), repo.search("工作项目").map { it.id })
+            assertEquals(listOf("w6b_other"), repo.search("learning").map { it.id })
+            assertEquals(listOf("w6b_rich"), repo.search("#architecture").map { it.id })
+            assertEquals(listOf("w6b_rich", "w6b_other"), repo.search("kotlin").map { it.id })
+            assertEquals(listOf("w6b_rich", "w6b_other"), repo.search("#kotlin").map { it.id })
+            assertEquals(listOf("w6b_legacy"), repo.search("Hello from legacy").map { it.id })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

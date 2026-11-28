@@ -30,6 +30,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
@@ -275,6 +276,17 @@ class AgentEngine(
                 }
             }
         } else ""
+        val pinnedFilesSection = if (session.pinnedWorkspaceFiles.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                try {
+                    loadPinnedWorkspaceFiles(BuiltinTools.workspaceRoot(), session.pinnedWorkspaceFiles)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    ""
+                }
+            }
+        } else ""
 
         val extraSys = session.messages
             .filter { it.role == "system" && it.content.isNotBlank() }
@@ -288,6 +300,7 @@ class AgentEngine(
             sessionSummary = session.summary,
             webSearch = session.webSearch,
             safetyBoundary = s.safetyBoundary,
+            pinnedFilesSection = pinnedFilesSection,
         )
 
         val effort = if (session.deepThink) "high" else s.reasoningEffort
@@ -315,57 +328,76 @@ class AgentEngine(
                     return
                 }
 
-                // ---- 1. 构造出站上下文（遵守 contextBoundaryMsgId + 安全配对工具调用 + 自动压缩）----
-                val visibleMessages = filterMessagesByContextBoundary(current.messages, current.contextBoundaryMsgId)
-                val rawTurns = buildList {
-                    add(ChatTurn("system", systemPrompt))
-                    visibleMessages.forEach { m ->
-                        when (m.role) {
-                            "user" -> {
-                                val c = (m.llmContent ?: m.content)
-                                // 视觉模型：把随消息发送的图片读成 base64 附带；非视觉模型仅保留文本中的图片提示
-                                val imgs = if (m.imagePaths.isNotEmpty() && ModelRegistry.lookup(model).vision) {
-                                    withContext(Dispatchers.IO) {
-                                        m.imagePaths.mapNotNull { rel ->
-                                            try {
-                                                val root = BuiltinTools.workspaceRoot().canonicalFile
-                                                val f = File(root, rel).canonicalFile
-                                                if (!f.path.startsWith(root.path + File.separator) || !f.isFile || f.length() > 8L * 1024 * 1024) return@mapNotNull null
-                                                val mime = when (f.extension.lowercase()) {
-                                                    "png" -> "image/png"
-                                                    "webp" -> "image/webp"
-                                                    else -> "image/jpeg"
-                                                }
-                                                ImagePart(mime, java.util.Base64.getEncoder().encodeToString(f.readBytes()))
-                                            } catch (e: CancellationException) {
-                                                throw e
-                                            } catch (_: Throwable) {
-                                                null
+                // ---- 1. 构造出站上下文（遵守 contextBoundaryMsgId + 排除消息过滤 + 钉选豁免压缩 + 安全配对工具调用）----
+                val visibleMessages = filterActiveContextMessages(current.messages, current.contextBoundaryMsgId)
+                val rawConvTurns = mutableListOf<ChatTurn>()
+                val rawPinnedConvIndices = HashSet<Int>()
+                visibleMessages.forEach { m ->
+                    when (m.role) {
+                        "user" -> {
+                            val c = (m.llmContent ?: m.content)
+                            // 视觉模型：把随消息发送的图片读成 base64 附带；非视觉模型仅保留文本中的图片提示
+                            val imgs = if (m.imagePaths.isNotEmpty() && ModelRegistry.lookup(model).vision) {
+                                withContext(Dispatchers.IO) {
+                                    m.imagePaths.mapNotNull { rel ->
+                                        try {
+                                            val root = BuiltinTools.workspaceRoot().canonicalFile
+                                            val f = File(root, rel).canonicalFile
+                                            if (!f.path.startsWith(root.path + File.separator) || !f.isFile || f.length() > 8L * 1024 * 1024) return@mapNotNull null
+                                            val mime = when (f.extension.lowercase()) {
+                                                "png" -> "image/png"
+                                                "webp" -> "image/webp"
+                                                else -> "image/jpeg"
                                             }
+                                            ImagePart(mime, java.util.Base64.getEncoder().encodeToString(f.readBytes()))
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Throwable) {
+                                            null
                                         }
                                     }
-                                } else emptyList()
-                                if (c.isNotBlank() || imgs.isNotEmpty()) add(ChatTurn("user", c, images = imgs))
+                                }
+                            } else emptyList()
+                            if (c.isNotBlank() || imgs.isNotEmpty()) {
+                                if (m.pinnedInContext) rawPinnedConvIndices.add(rawConvTurns.size)
+                                rawConvTurns.add(ChatTurn("user", c, images = imgs))
                             }
-                            "assistant" -> if (m.content.isNotBlank() || m.toolCalls.isNotEmpty()) {
-                                add(ChatTurn("assistant", m.content, m.toolCalls, thinking = m.thinking, thinkingSignature = m.thinkingSignature))
-                            }
-                            "tool" -> if (m.toolCallId != null) {
-                                add(ChatTurn("tool", m.toolResult ?: "(空)", toolCallId = m.toolCallId, name = m.toolName))
-                            }
+                        }
+                        "assistant" -> if (m.content.isNotBlank() || m.toolCalls.isNotEmpty()) {
+                            if (m.pinnedInContext) rawPinnedConvIndices.add(rawConvTurns.size)
+                            rawConvTurns.add(ChatTurn("assistant", m.content, m.toolCalls, thinking = m.thinking, thinkingSignature = m.thinkingSignature))
+                        }
+                        "tool" -> if (m.toolCallId != null) {
+                            if (m.pinnedInContext) rawPinnedConvIndices.add(rawConvTurns.size)
+                            rawConvTurns.add(ChatTurn("tool", m.toolResult ?: "(空)", toolCallId = m.toolCallId, name = m.toolName))
                         }
                     }
                 }
-                var turns = sanitizeTurns(rawTurns)
+                val sanitizedGroups = groupTurnAtomsWithPins(rawConvTurns, rawPinnedConvIndices)
+                val sanitizedConv = mutableListOf<ChatTurn>()
+                val sanitizedPinnedIndices = HashSet<Int>()
+                sanitizedGroups.forEach { (grp, isPinned) ->
+                    val baseIdx = sanitizedConv.size
+                    sanitizedConv.addAll(grp)
+                    if (isPinned) {
+                        for (k in grp.indices) sanitizedPinnedIndices.add(baseIdx + k)
+                    }
+                }
+                var turns: List<ChatTurn> = listOf(ChatTurn("system", systemPrompt)) + sanitizedConv
 
-                // 自动压缩：按会话上下文档位（覆盖或模型上限）的 65% 触发，包含思考与工具参数估算，绝不拆散 assistant(toolCalls)+tool 对
+                // 自动压缩：按会话上下文档位（覆盖或模型上限）的 65% 触发，绝不拆散 assistant(toolCalls)+tool 对且豁免钉选消息
                 if (s.autoCompact) {
                     val ctxLimit = (current.contextOverride.takeIf { it > 0 }
                         ?: ModelRegistry.lookup(model).contextLength
                         ?: 128_000)
                     val estTokens = estimateTurnsTokens(turns)
                     if (estTokens > (ctxLimit * AUTO_COMPACT_TRIGGER_RATIO).toLong()) {
-                        turns = compactTurnsSafe(turns, keepHeadGroups = 2, keepTailGroups = 4)
+                        turns = compactTurnsSafe(
+                            turns = turns,
+                            keepHeadGroups = 2,
+                            keepTailGroups = 4,
+                            pinnedConvTurnIndices = sanitizedPinnedIndices,
+                        )
                     }
                 }
 
@@ -819,6 +851,8 @@ class AgentEngine(
 
     companion object {
         internal const val MAX_MEMORY_INJECT_BYTES = 4096
+        internal const val PINNED_FILE_MAX_SINGLE_BYTES = 24 * 1024
+        internal const val PINNED_FILES_MAX_TOTAL_BYTES = 64 * 1024
         internal const val MCP_TOOL_CALL_TIMEOUT_MS = 60_000L
         internal const val AUTO_COMPACT_TRIGGER_RATIO = 0.65
         internal val CHECKPOINT_MUTATING_TOOLS: Set<String> =
@@ -959,6 +993,100 @@ class AgentEngine(
             return messages.subList(idx + 1, messages.size)
         }
 
+        /**
+         * W6-4：按分割线截取后，过滤掉 excludedFromContext == true 的消息；
+         * 若排除的消息属于带 toolCalls 的 assistant 或其 tool 结果，则整组移除以杜绝孤立 tool 触发 HTTP 400。
+         */
+        internal fun filterActiveContextMessages(messages: List<Message>, boundaryMsgId: String?): List<Message> {
+            val visible = filterMessagesByContextBoundary(messages, boundaryMsgId)
+            val excludedToolCallIds = HashSet<String>()
+            for (m in visible) {
+                if (m.role == "assistant" && m.excludedFromContext && m.toolCalls.isNotEmpty()) {
+                    m.toolCalls.forEach { excludedToolCallIds.add(it.id) }
+                }
+            }
+            val directlyExcludedToolIds = visible
+                .filter { it.role == "tool" && it.excludedFromContext && it.toolCallId != null }
+                .mapNotNull { it.toolCallId }
+                .toSet()
+            if (directlyExcludedToolIds.isNotEmpty()) {
+                for (m in visible) {
+                    if (m.role == "assistant" && m.toolCalls.any { it.id in directlyExcludedToolIds }) {
+                        m.toolCalls.forEach { excludedToolCallIds.add(it.id) }
+                    }
+                }
+            }
+            return visible.filter { m ->
+                when {
+                    m.excludedFromContext -> false
+                    m.role == "assistant" && m.toolCalls.isNotEmpty() && m.toolCalls.any { it.id in excludedToolCallIds } -> false
+                    m.role == "tool" && m.toolCallId != null && m.toolCallId in excludedToolCallIds -> false
+                    else -> true
+                }
+            }
+        }
+
+        /**
+         * W6-4：校验固定工作区文件相对路径严格位于 canonical workspaceRoot 内，
+         * 逐段禁止 `..`、隐藏点文件/目录与任意符号链接（文件或中间目录）。
+         */
+        internal fun resolveSafePinnedWorkspaceFile(
+            rootCanon: File,
+            rootPrefix: String,
+            rawRelPath: String,
+        ): File? {
+            val normalized = rawRelPath.trim().replace('\\', '/').removePrefix("./")
+            if (normalized.isEmpty() || normalized.startsWith("/")) return null
+            if (normalized.any { it.code < 0x20 || it.code == 0x7F }) return null
+            val segments = normalized.split('/')
+            var cur = rootCanon.toPath()
+            for (seg in segments) {
+                if (seg.isEmpty() || seg == "." || seg == ".." || seg.startsWith(".")) return null
+                cur = cur.resolve(seg)
+                if (Files.isSymbolicLink(cur)) return null
+            }
+            val canon = runCatching { cur.toFile().canonicalFile }.getOrNull() ?: return null
+            if (canon == rootCanon || !canon.path.startsWith(rootPrefix)) return null
+            if (!canon.isFile || canon.name.startsWith(".")) return null
+            return canon
+        }
+
+        /**
+         * W6-4：读取会话固定的工作区文件最新文本内容（单文件 <= 24KB，总计 <= 64KB，跳过符号链接与二进制文件）。
+         */
+        internal fun loadPinnedWorkspaceFiles(
+            workspaceRoot: File,
+            relPaths: List<String>,
+            maxSingleBytes: Int = PINNED_FILE_MAX_SINGLE_BYTES,
+            maxTotalBytes: Int = PINNED_FILES_MAX_TOTAL_BYTES,
+        ): String {
+            if (relPaths.isEmpty() || maxSingleBytes <= 0 || maxTotalBytes <= 0) return ""
+            val rootCanon = runCatching { workspaceRoot.canonicalFile }.getOrNull() ?: return ""
+            if (!rootCanon.isDirectory) return ""
+            val rootPrefix = if (rootCanon.path.endsWith(File.separator)) rootCanon.path else rootCanon.path + File.separator
+            val seenCanon = HashSet<String>()
+            val sb = StringBuilder()
+            var usedBytes = 0L
+            for (raw in relPaths) {
+                val canon = resolveSafePinnedWorkspaceFile(rootCanon, rootPrefix, raw) ?: continue
+                if (!seenCanon.add(canon.path)) continue
+                val size = canon.length()
+                if (size <= 0L || size > maxSingleBytes.toLong()) continue
+                if (usedBytes + size > maxTotalBytes.toLong()) continue
+                if (FileCheckpointRepo.isBinaryFile(canon)) continue
+                val text = runCatching { readTextBoundedUtf8(canon, maxSingleBytes) }.getOrNull() ?: continue
+                if (text.isEmpty()) continue
+                val displayRel = runCatching { canon.relativeTo(rootCanon).invariantSeparatorsPath }
+                    .getOrDefault(canon.name)
+                sb.append("### ").append(displayRel).append("\n```\n")
+                    .append(text.trimEnd('\n'))
+                    .append("\n```\n\n")
+                usedBytes += size
+            }
+            val body = sb.toString().trim()
+            return if (body.isEmpty()) "" else "\n\n【固定工作区文件（每轮自动注入最新内容）】\n$body"
+        }
+
         /** A1：读取 filesDir/memory 下已保存的记忆文件（按最近修改排序，总大小严格限制在 maxBytes 字节内） */
         internal fun loadMemoryContext(memoryDir: File, maxBytes: Int = MAX_MEMORY_INJECT_BYTES): String {
             if (!memoryDir.isDirectory || maxBytes <= 0) return ""
@@ -1038,7 +1166,7 @@ class AgentEngine(
             return sb.toString()
         }
 
-        /** 组装完整系统提示词（包含基础提示词、技能、记忆、角色卡/会话 system、前文摘要、联网指引、安全边界） */
+        /** 组装完整系统提示词（包含基础提示词、技能、记忆、固定工作区文件、角色卡/会话 system、前文摘要、联网指引、安全边界） */
         internal fun buildEffectiveSystemPrompt(
             basePrompt: String,
             skillSection: String = "",
@@ -1047,10 +1175,12 @@ class AgentEngine(
             sessionSummary: String? = null,
             webSearch: Boolean = false,
             safetyBoundary: Boolean = false,
+            pinnedFilesSection: String = "",
         ): String = buildString {
             append(basePrompt)
             if (skillSection.isNotBlank()) append(skillSection)
             if (memorySection.isNotBlank()) append(memorySection)
+            if (pinnedFilesSection.isNotBlank()) append(pinnedFilesSection)
             if (extraSessionSystem.isNotBlank()) append("\n\n").append(extraSessionSystem)
             if (!sessionSummary.isNullOrBlank()) {
                 append("\n\n【历史对话摘要】\n").append(sessionSummary.trim())
@@ -1064,12 +1194,15 @@ class AgentEngine(
         }
 
         /**
-         * 将对话轮次切分为不可拆分的原子组：
+         * 将对话轮次切分为不可拆分的原子组（可选携带各组是否被钉选）：
          * - assistant(toolCalls 非空) 与紧随其后的匹配 tool 结果合并为同一组；
          * - 缺失的 tool 结果自动补占位，孤立的 tool 消息自动丢弃，彻底杜绝 OpenAI/Anthropic HTTP 400。
          */
-        internal fun groupTurnAtoms(conversationTurns: List<ChatTurn>): List<List<ChatTurn>> {
-            val groups = mutableListOf<List<ChatTurn>>()
+        internal fun groupTurnAtomsWithPins(
+            conversationTurns: List<ChatTurn>,
+            pinnedIndices: Set<Int> = emptySet(),
+        ): List<Pair<List<ChatTurn>, Boolean>> {
+            val groups = mutableListOf<Pair<List<ChatTurn>, Boolean>>()
             var i = 0
             while (i < conversationTurns.size) {
                 val t = conversationTurns[i]
@@ -1081,12 +1214,14 @@ class AgentEngine(
                         val safeTurn = if (safeToolCalls == t.toolCalls) t else t.copy(toolCalls = safeToolCalls)
                         val expectedIds = safeToolCalls.map { it.id }.toSet()
                         val matchedTools = LinkedHashMap<String, ChatTurn>()
+                        var pinned = i in pinnedIndices
                         var j = i + 1
                         while (j < conversationTurns.size && conversationTurns[j].role == "tool") {
                             val toolTurn = conversationTurns[j]
                             val tid = toolTurn.toolCallId
                             if (tid != null && tid in expectedIds && tid !in matchedTools) {
                                 matchedTools[tid] = toolTurn
+                                if (j in pinnedIndices) pinned = true
                             }
                             j++
                         }
@@ -1102,7 +1237,7 @@ class AgentEngine(
                                 )
                             )
                         }
-                        groups.add(atom)
+                        groups.add(atom to pinned)
                         i = j
                     }
                     t.role == "tool" -> {
@@ -1110,13 +1245,16 @@ class AgentEngine(
                         i++
                     }
                     else -> {
-                        groups.add(listOf(t))
+                        groups.add(listOf(t) to (i in pinnedIndices))
                         i++
                     }
                 }
             }
             return groups
         }
+
+        internal fun groupTurnAtoms(conversationTurns: List<ChatTurn>): List<List<ChatTurn>> =
+            groupTurnAtomsWithPins(conversationTurns).map { it.first }
 
         /** 清洗出站轮次：保留 system 轮次，保证对话轮次内无孤立 tool 且每个 tool_call 均有配对结果 */
         internal fun sanitizeTurns(turns: List<ChatTurn>): List<ChatTurn> {
@@ -1125,24 +1263,48 @@ class AgentEngine(
             return systemTurns + groupTurnAtoms(convTurns).flatten()
         }
 
+        private fun appendTurnsWithAlternation(out: MutableList<ChatTurn>, nextGroup: List<ChatTurn>) {
+            if (nextGroup.isEmpty()) return
+            val prevRole = out.lastOrNull()?.role
+            val nextRole = nextGroup.first().role
+            when {
+                prevRole == "user" && nextRole == "user" ->
+                    out.add(ChatTurn("assistant", "（前文已记录）"))
+                prevRole == "assistant" && nextRole == "assistant" ->
+                    out.add(ChatTurn("user", "（继续）"))
+                prevRole == "tool" && nextRole == "user" ->
+                    out.add(ChatTurn("assistant", "（已处理前文工具结果）"))
+            }
+            out.addAll(nextGroup)
+        }
+
         /**
-         * 安全自动压缩：仅在原子组边界切分，绝不将 assistant(toolCalls) 与其 tool 结果拆开。
+         * 安全自动压缩：仅在原子组边界切分，绝不将 assistant(toolCalls) 与其 tool 结果拆开，
+         * 且豁免 [pinnedConvTurnIndices] 标记的钉选消息组不被压缩丢弃。
          * 失败工具输出（ERROR 开头）会在摘要中重点保留。
          */
         internal fun compactTurnsSafe(
             turns: List<ChatTurn>,
             keepHeadGroups: Int = 2,
             keepTailGroups: Int = 4,
+            pinnedConvTurnIndices: Set<Int> = emptySet(),
         ): List<ChatTurn> {
             val systemTurns = turns.filter { it.role == "system" }
             val convTurns = turns.filter { it.role != "system" }
-            val groups = groupTurnAtoms(convTurns)
+            val groups = groupTurnAtomsWithPins(convTurns, pinnedConvTurnIndices)
             if (groups.size <= keepHeadGroups + keepTailGroups + 1) {
-                return systemTurns + groups.flatten()
+                return systemTurns + groups.flatMap { it.first }
             }
-            val head = groups.take(keepHeadGroups).flatten()
-            val tail = groups.takeLast(keepTailGroups).flatten()
-            val dropped = groups.subList(keepHeadGroups, groups.size - keepTailGroups).flatten()
+            val headGroups = groups.take(keepHeadGroups)
+            val tailGroups = groups.takeLast(keepTailGroups)
+            val middleGroups = groups.subList(keepHeadGroups, groups.size - keepTailGroups)
+            val pinnedMiddleGroups = middleGroups.filter { it.second }.map { it.first }
+            val dropped = middleGroups.filterNot { it.second }.flatMap { it.first }
+            if (dropped.isEmpty()) {
+                return systemTurns + groups.flatMap { it.first }
+            }
+            val head = headGroups.flatMap { it.first }
+            val tail = tailGroups.flatMap { it.first }
             val failures = dropped.filter { it.role == "tool" && it.content.startsWith("ERROR") }
             val summary = buildString {
                 append("（前文摘要：以下为较早对话的压缩记录）\n")
@@ -1163,6 +1325,8 @@ class AgentEngine(
                     }
                 }
             }
+            val afterBridgeFirstRole = pinnedMiddleGroups.firstOrNull()?.firstOrNull()?.role
+                ?: tail.firstOrNull()?.role
             // 构造角色严格交替的摘要桥接，避免产生相邻 user/user、assistant/assistant 或 tool->user 边界
             val bridge = mutableListOf<ChatTurn>()
             when (head.lastOrNull()?.role) {
@@ -1170,15 +1334,21 @@ class AgentEngine(
                 "tool" -> bridge.add(ChatTurn("assistant", "（已处理前文工具结果）"))
             }
             bridge.add(ChatTurn("user", summary))
-            if (tail.firstOrNull()?.role != "assistant") {
+            if (afterBridgeFirstRole != "assistant") {
                 bridge.add(ChatTurn("assistant", "（已了解前文摘要，继续）"))
             }
-            return systemTurns + head + bridge + tail
+            val assembled = mutableListOf<ChatTurn>()
+            assembled.addAll(head)
+            assembled.addAll(bridge)
+            pinnedMiddleGroups.forEach { grp -> appendTurnsWithAlternation(assembled, grp) }
+            appendTurnsWithAlternation(assembled, tail)
+            return systemTurns + assembled
         }
 
         /**
          * 面向 ChatSession.messages 的安全压缩（供 /compact 与手动压缩按钮调用）：
-         * 保留所有 system 消息，按原子组保留头部与尾部，不拆散工具调用对，返回 (保留消息列表, 压缩摘要)。
+         * 保留所有 system 消息，按原子组保留头部、尾部及所有 pinnedInContext == true 的钉选组，
+         * 不拆散工具调用对，返回 (保留消息列表, 压缩摘要)。
          */
         internal fun compactMessagesSafe(
             messages: List<Message>,
@@ -1215,7 +1385,10 @@ class AgentEngine(
             if (groups.size <= keepHeadGroups + keepTailGroups) return null
             val head = groups.take(keepHeadGroups).flatten()
             val tail = groups.takeLast(keepTailGroups).flatten()
-            val dropped = groups.subList(keepHeadGroups, groups.size - keepTailGroups).flatten()
+            val middleGroups = groups.subList(keepHeadGroups, groups.size - keepTailGroups)
+            val pinnedMiddle = middleGroups.filter { grp -> grp.any { it.pinnedInContext } }.flatten()
+            val dropped = middleGroups.filterNot { grp -> grp.any { it.pinnedInContext } }.flatten()
+            if (dropped.isEmpty()) return null
             val summary = buildString {
                 append("（前文摘要：较早对话已压缩）\n")
                 dropped.forEach { m ->
@@ -1229,7 +1402,7 @@ class AgentEngine(
                     }
                 }
             }
-            return (systemMsgs + head + tail) to summary
+            return (systemMsgs + head + pinnedMiddle + tail) to summary
         }
     }
 }

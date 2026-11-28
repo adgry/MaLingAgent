@@ -2,7 +2,9 @@ package cn.adgry.maling.agent
 
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.data.Message
+import java.io.File
 import java.util.Locale
 
 /** 上下文占用构成切片（供堆叠进度条与图例展示） */
@@ -12,7 +14,7 @@ data class ContextSlice(
     val colorKey: String,
 )
 
-/** 上下文预算分析报告（W4-3） */
+/** 上下文预算分析报告（W4-3 / W6-4） */
 data class ContextBudgetReport(
     val totalTokens: Long,
     val maxContextTokens: Long,
@@ -22,6 +24,8 @@ data class ContextBudgetReport(
     val hiddenBeforeBoundaryCount: Int,
     val enabledToolCount: Int,
     val cachedTokensLastTurn: Long,
+    val pinnedMessageCount: Int = 0,
+    val excludedMessageCount: Int = 0,
 )
 
 /**
@@ -58,8 +62,35 @@ object ContextBudgetAnalyzer {
     /** 工作区固定文件 UTF-8 字节到 Token 的折算比例（代码与中文均接近 ~4 字节/token） */
     const val BYTES_PER_PINNED_TOKEN = 4L
 
+    /** 单固定文件上限（24 KB）与总预算上限（64 KB），与 AgentEngine / PinnedFilesPickerSheet 对齐 */
+    const val PINNED_FILE_MAX_SINGLE_BYTES = 24L * 1024L
+    const val PINNED_FILES_MAX_TOTAL_BYTES = 64L * 1024L
+
     /** 联网搜索指引片段的近似 Token 开销 */
     private const val WEB_SEARCH_GUIDANCE_TOKENS = 55L
+
+    /**
+     * W6-4：计算实际会注入上下文的固定工作区文件总字节数。
+     * 严格校验规范路径在 workspaceRoot 内，跳过符号链接、点文件、二进制文件与超出 24KB/64KB 上限的项。
+     */
+    fun computePinnedWorkspaceBytes(workspaceRoot: File?, relPaths: List<String>): Long {
+        if (workspaceRoot == null || relPaths.isEmpty()) return 0L
+        val rootCanon = runCatching { workspaceRoot.canonicalFile }.getOrNull() ?: return 0L
+        if (!rootCanon.isDirectory) return 0L
+        val rootPrefix = if (rootCanon.path.endsWith(File.separator)) rootCanon.path else rootCanon.path + File.separator
+        val seenCanon = HashSet<String>()
+        var total = 0L
+        for (raw in relPaths) {
+            val canon = AgentEngine.resolveSafePinnedWorkspaceFile(rootCanon, rootPrefix, raw) ?: continue
+            if (!seenCanon.add(canon.path)) continue
+            val size = canon.length()
+            if (size <= 0L || size > PINNED_FILE_MAX_SINGLE_BYTES) continue
+            if (total + size > PINNED_FILES_MAX_TOTAL_BYTES) continue
+            if (FileCheckpointRepo.isBinaryFile(canon)) continue
+            total += size
+        }
+        return total
+    }
 
     /**
      * CJK 感知纯 Kotlin Token 估算：
@@ -148,7 +179,7 @@ object ContextBudgetAnalyzer {
             ?.let { estimateTokens(it) }
             ?: 0L
 
-        // 6. 上下文分割线切分：严格对齐 AgentEngine.filterMessagesByContextBoundary
+        // 6. 上下文分割线切分 + W6-4 排除消息过滤：严格对齐 AgentEngine.filterActiveContextMessages
         val boundaryId = session.contextBoundaryMsgId?.takeIf { it.isNotBlank() }
         val boundaryIdx = if (boundaryId != null) {
             session.messages.indexOfFirst { it.id == boundaryId }
@@ -156,14 +187,18 @@ object ContextBudgetAnalyzer {
             -1
         }
         val hiddenMessages: List<Message>
-        val activeMessages: List<Message>
+        val postBoundaryMessages: List<Message>
         if (boundaryIdx >= 0) {
             hiddenMessages = session.messages.subList(0, boundaryIdx + 1).filter { it.role != "system" }
-            activeMessages = session.messages.subList(boundaryIdx + 1, session.messages.size).filter { it.role != "system" }
+            postBoundaryMessages = session.messages.subList(boundaryIdx + 1, session.messages.size).filter { it.role != "system" }
         } else {
             hiddenMessages = emptyList()
-            activeMessages = session.messages.filter { it.role != "system" }
+            postBoundaryMessages = session.messages.filter { it.role != "system" }
         }
+
+        val activeMessages = AgentEngine.filterActiveContextMessages(postBoundaryMessages, null)
+        val pinnedMessageCount = activeMessages.count { it.pinnedInContext }
+        val excludedMessageCount = postBoundaryMessages.count { it.excludedFromContext }
 
         val historyTokens = activeMessages.sumOf { estimateMessageTokens(it) }
 
@@ -195,6 +230,8 @@ object ContextBudgetAnalyzer {
             hiddenBeforeBoundaryCount = hiddenMessages.size,
             enabledToolCount = safeToolCount,
             cachedTokensLastTurn = cachedTokensLastTurn,
+            pinnedMessageCount = pinnedMessageCount,
+            excludedMessageCount = excludedMessageCount,
         )
     }
 

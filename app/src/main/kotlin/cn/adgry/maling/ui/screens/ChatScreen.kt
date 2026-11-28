@@ -55,6 +55,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AccountTree
@@ -63,11 +64,11 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
@@ -80,11 +81,11 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.ManageSearch
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.RestartAlt
@@ -107,12 +108,10 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
@@ -145,6 +144,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -169,6 +169,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.BuildConfig
+import cn.adgry.maling.agent.ArenaSlotConfig
 import cn.adgry.maling.agent.ContextBudgetAnalyzer
 import cn.adgry.maling.agent.ContextBudgetReport
 import cn.adgry.maling.data.AppSettings
@@ -176,9 +177,12 @@ import cn.adgry.maling.data.CharacterCard
 import cn.adgry.maling.data.CharacterRepo
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.FileCheckpoint
+import cn.adgry.maling.data.MemoryEntry
 import cn.adgry.maling.data.MemoryRepo
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.PromptTemplate
+import cn.adgry.maling.data.PromptVariableEngine
+import cn.adgry.maling.data.StarterRecipe
 import cn.adgry.maling.data.SkillRepo
 import cn.adgry.maling.data.TerminalFeed
 import cn.adgry.maling.data.ToolStatus
@@ -197,10 +201,10 @@ import cn.adgry.maling.preview.WorkspaceWebInterceptor
 import cn.adgry.maling.provider.ModelKind
 import cn.adgry.maling.provider.ModelMeta
 import cn.adgry.maling.provider.ModelRegistry
-import cn.adgry.maling.theme.FlexFonts
 import cn.adgry.maling.ui.components.ApprovalCard
 import cn.adgry.maling.ui.components.Avatar
 import cn.adgry.maling.ui.components.ChatAttachment
+import cn.adgry.maling.ui.components.ChatExportSheet
 import cn.adgry.maling.ui.components.CheckpointDiffDialog
 import cn.adgry.maling.ui.components.CheckpointHistorySheet
 import cn.adgry.maling.ui.components.ClaudeSpark
@@ -210,8 +214,15 @@ import cn.adgry.maling.ui.components.DiagramPreviewDialog
 import cn.adgry.maling.ui.components.FilePreviewDialog
 import cn.adgry.maling.ui.components.ImageAnnotateDialog
 import cn.adgry.maling.ui.components.InputBar
+import cn.adgry.maling.ui.components.MessageContextBadges
+import cn.adgry.maling.ui.components.ModelArenaCard
 import cn.adgry.maling.ui.components.ModelLogo
+import cn.adgry.maling.ui.components.PinnedFilesPickerSheet
+import cn.adgry.maling.ui.components.PromptVariableFillDialog
+import cn.adgry.maling.ui.components.SessionDrawerContent
 import cn.adgry.maling.ui.components.SessionOutlineSheet
+import cn.adgry.maling.ui.components.StarterRecipesGrid
+import cn.adgry.maling.ui.components.UniversalSearchDialog
 import cn.adgry.maling.ui.components.ToolCard
 import cn.adgry.maling.ui.components.ToolExecutionTimelineCard
 import cn.adgry.maling.ui.components.UserBubble
@@ -296,6 +307,8 @@ fun ChatScreen(vm: AppViewModel) {
     val lastRunFailure by vm.lastRunFailure.collectAsState()
     val retryStatus by vm.retryStatus.collectAsState()
     val checkpoints by vm.checkpoints.collectAsState()
+    val arenaState by vm.arenaState.collectAsState()
+    val pendingScrollMsgId by vm.pendingScrollMessageId.collectAsState()
 
     LaunchedEffect(settings.theme.codeTheme) {
         CodeThemeHolder.current = settings.theme.codeTheme
@@ -338,10 +351,18 @@ fun ChatScreen(vm: AppViewModel) {
     var previewFile by remember { mutableStateOf<File?>(null) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    var drawerQuery by remember { mutableStateOf("") }
     var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
     var deletingSession by remember { mutableStateOf<ChatSession?>(null) }
-    var deletedSessionForUndo by remember { mutableStateOf<ChatSession?>(null) }
+    var deletedSessionsForUndo by remember { mutableStateOf<List<ChatSession>>(emptyList()) }
+
+    var showArenaPicker by remember { mutableStateOf(false) }
+    var arenaPrefillPrompt by remember { mutableStateOf("") }
+    var showUniversalSearch by remember { mutableStateOf(false) }
+    var highlightedJumpMsgId by remember { mutableStateOf<String?>(null) }
+    var showExportSheet by remember { mutableStateOf(false) }
+    var exportSingleMsg by remember { mutableStateOf<Message?>(null) }
+    var showPinnedFilesPicker by remember { mutableStateOf(false) }
+    var pendingPromptFill by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
 
     val wsRoot = remember(settings.workspaceDir) { vm.workspaceRepo.root }
 
@@ -457,11 +478,11 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // 删除会话 Undo 提示 6 秒后自动消失
-    LaunchedEffect(deletedSessionForUndo?.id) {
-        if (deletedSessionForUndo != null) {
+    // 删除会话（单项或批量）Undo 提示 6 秒后自动消失
+    LaunchedEffect(deletedSessionsForUndo) {
+        if (deletedSessionsForUndo.isNotEmpty()) {
             delay(6000L)
-            deletedSessionForUndo = null
+            deletedSessionsForUndo = emptyList()
         }
     }
 
@@ -722,6 +743,8 @@ fun ChatScreen(vm: AppViewModel) {
 
     val messages = session?.messages ?: emptyList()
     val sessionKey = session?.id ?: "new"
+    val activeArena = arenaState?.takeIf { session == null || it.sessionId == session?.id }
+    val bottomAnchorIndex = messages.size + (if (activeArena != null) 1 else 0)
     LaunchedEffect(messages, speakingMsgId) {
         val spokenId = speakingMsgId ?: return@LaunchedEffect
         if (messages.none { it.id == spokenId }) {
@@ -764,13 +787,33 @@ fun ChatScreen(vm: AppViewModel) {
     var autoFollow by remember(sessionKey) { mutableStateOf(true) }
 
     LaunchedEffect(sessionKey) {
+        if (vm.pendingScrollMessageId.value != null) return@LaunchedEffect
         val saved = vm.chatScrollMap[sessionKey] ?: -1
         if (saved in messages.indices) {
             runCatching { listState.scrollToItem(saved) }
             autoFollow = saved >= (messages.lastIndex - 1).coerceAtLeast(0)
-        } else if (messages.isNotEmpty()) {
-            runCatching { listState.scrollToItem(messages.size) }
+        } else if (bottomAnchorIndex > 0) {
+            runCatching { listState.scrollToItem(bottomAnchorIndex) }
             autoFollow = true
+        }
+    }
+
+    // W6-2 全局搜索跨会话瞬跳定位 + 短暂高亮
+    LaunchedEffect(pendingScrollMsgId, session?.id, messages.size) {
+        val targetId = pendingScrollMsgId ?: return@LaunchedEffect
+        val targetIdx = messages.indexOfFirst { it.id == targetId }
+        if (targetIdx >= 0) {
+            autoFollow = false
+            highlightedJumpMsgId = targetId
+            vm.pendingScrollMessageId.value = null
+            delay(60L)
+            runCatching { listState.animateScrollToItem(targetIdx) }
+        }
+    }
+    LaunchedEffect(highlightedJumpMsgId) {
+        if (highlightedJumpMsgId != null) {
+            delay(2600L)
+            highlightedJumpMsgId = null
         }
     }
 
@@ -789,15 +832,16 @@ fun ChatScreen(vm: AppViewModel) {
     val tailTextLen = messages.lastOrNull()?.content?.length ?: 0
     val tailThinkingLen = messages.lastOrNull()?.thinking?.length ?: 0
     val tailToolsCount = messages.lastOrNull()?.toolCalls?.size ?: 0
-    LaunchedEffect(messages.size, tailTextLen, tailThinkingLen, tailToolsCount) {
-        if (messages.isNotEmpty() && autoFollow && !listState.isScrollInProgress) {
-            runCatching { listState.scrollToItem(messages.size) }
+    val arenaStreamLen = activeArena?.slots?.sumOf { it.content.length + it.thinking.length } ?: 0
+    LaunchedEffect(messages.size, tailTextLen, tailThinkingLen, tailToolsCount, activeArena != null, arenaStreamLen) {
+        if (bottomAnchorIndex > 0 && autoFollow && !listState.isScrollInProgress) {
+            runCatching { listState.scrollToItem(bottomAnchorIndex) }
         }
     }
 
     ImeScrollFollower(
         listState = listState,
-        targetIndex = if (messages.isEmpty()) 0 else messages.size,
+        targetIndex = bottomAnchorIndex,
         autoFollow = autoFollow,
     )
 
@@ -812,48 +856,88 @@ fun ChatScreen(vm: AppViewModel) {
     val modelLabel = curModelId.ifBlank { null }
     val modelMaxCtx = ModelRegistry.lookup(curModelId).contextLength ?: Int.MAX_VALUE
 
-    // 抽屉会话列表仅在抽屉展开/打开动画期间计算，避免流式输出逐 token 重排全部历史会话
+    // W6-1 可用于双模型同屏对比的启用模型清单
+    val availableArenaSlots = remember(settings.providers) {
+        settings.providers
+            .filter { it.enabled && it.enabledModels.isNotEmpty() }
+            .flatMap { p -> p.enabledModels.map { m -> ArenaSlotConfig(provider = p, modelId = m) } }
+    }
+
+    // W6-5 提示词变量与起步配方统一路由（含 {{变量}} 时弹出交互填写框，否则静默展开内置宏）
+    fun buildPromptMacros(): Map<String, String> = PromptVariableEngine.buildDefaultMacros(
+        modelName = curModelId,
+        workspacePath = wsRoot.absolutePath,
+    )
+
+    fun handleRenderedPrompt(rendered: String, launchArena: Boolean, autoSend: Boolean) {
+        if (rendered.isBlank()) return
+        if (launchArena) {
+            if (availableArenaSlots.size >= 2) {
+                arenaPrefillPrompt = rendered
+                showArenaPicker = true
+            } else {
+                input = if (input.isBlank()) rendered else "$input\n$rendered"
+                vm.toast.value = "双模型对比需要至少启用 2 个模型，已填入输入框"
+            }
+        } else if (autoSend) {
+            autoFollow = true
+            submitCurrentDraft(overrideText = rendered, overrideAttachments = attachments)
+        } else {
+            input = if (input.isBlank()) rendered else "$input\n$rendered"
+        }
+    }
+
+    fun triggerTemplateOrRecipe(title: String, template: String, launchArena: Boolean) {
+        if (PromptVariableEngine.hasInteractiveVariables(template)) {
+            pendingPromptFill = Triple(title, template, launchArena)
+        } else {
+            val rendered = PromptVariableEngine.render(
+                template = template,
+                values = emptyMap(),
+                macros = buildPromptMacros(),
+            )
+            handleRenderedPrompt(rendered, launchArena = launchArena, autoSend = false)
+        }
+    }
+
+    // 抽屉与全局搜索会话合并（仅在抽屉或全局搜索打开时构建，隔离流式逐 token 重组）
     val drawerVisible = drawerState.isOpen || drawerState.targetValue == DrawerValue.Open
     val activeDrawerMeta = session?.let { s ->
-        listOf(s.id, s.title, s.updatedAt, s.pinned, s.messages.size)
+        listOf(s.id, s.title, s.updatedAt, s.pinned, s.folder, s.tags, s.messages.size)
     }
-    val drawerSections = remember(drawerVisible, sessions, activeDrawerMeta, drawerQuery) {
-        if (!drawerVisible) return@remember emptyMap<String, List<ChatSession>>()
+    val mergedDrawerSessions = remember(drawerVisible || showUniversalSearch, sessions, activeDrawerMeta) {
+        if (!drawerVisible && !showUniversalSearch) return@remember emptyList<ChatSession>()
         val active = session
-        val mergedSessions = if (active == null) sessions
+        if (active == null) sessions
         else if (sessions.any { it.id == active.id }) sessions.map { if (it.id == active.id) active else it }
         else listOf(active) + sessions
-        val q = drawerQuery.trim()
-        val filtered = if (q.isEmpty()) mergedSessions else mergedSessions.filter { s ->
-            s.title.contains(q, ignoreCase = true) ||
-                s.messages.any { m -> m.role != "tool" && m.content.contains(q, ignoreCase = true) }
-        }
-        val sorted = filtered.sortedByDescending { it.updatedAt }
-        val (pinnedList, normalList) = sorted.partition { it.pinned }
-        val cal = Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-        val todayStart = cal.timeInMillis
-        val yesterdayStart = todayStart - 86_400_000L
-        val weekStart = todayStart - 86_400_000L * 7
+    }
 
-        val groups = LinkedHashMap<String, List<ChatSession>>()
-        if (pinnedList.isNotEmpty()) groups["置顶"] = pinnedList
-        val byDate = normalList.groupBy { s ->
-            when {
-                s.updatedAt >= todayStart -> "今天"
-                s.updatedAt >= yesterdayStart -> "昨天"
-                s.updatedAt >= weekStart -> "7 天内"
-                else -> "更早"
+    fun shareBatchSessionsZip(selectedSessions: List<ChatSession>) {
+        if (selectedSessions.isEmpty()) return
+        scope.launch {
+            val zipRes = withContext(Dispatchers.IO) {
+                val shareDir = File(context.cacheDir, "preview_share").apply { mkdirs() }
+                val destZip = File(shareDir, "sessions_${System.currentTimeMillis()}.zip")
+                vm.batchExportSessionsZip(selectedSessions, destZip)
+            }
+            zipRes.onSuccess { zipFile ->
+                runCatching {
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", zipFile)
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/zip"
+                        putExtra(Intent.EXTRA_SUBJECT, "${AppConfig.APP_NAME} 批量会话导出 (${selectedSessions.size})")
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(intent, "分享批量导出 ZIP"))
+                }.onFailure { err ->
+                    vm.toast.value = "无法打开系统分享：${err.message}"
+                }
+            }.onFailure { err ->
+                vm.toast.value = "批量导出 ZIP 失败：${err.message ?: "未知错误"}"
             }
         }
-        listOf("今天", "昨天", "7 天内", "更早").forEach { key ->
-            byDate[key]?.takeIf { it.isNotEmpty() }?.let { groups[key] = it }
-        }
-        groups
     }
 
     fun shareSessionExport(targetSession: ChatSession, asJson: Boolean) {
@@ -996,250 +1080,58 @@ fun ChatScreen(vm: AppViewModel) {
         drawerState = drawerState,
         drawerContent = {
             ModalDrawerSheet(
-                modifier = Modifier.fillMaxHeight().widthIn(max = 312.dp),
+                modifier = Modifier.fillMaxHeight().widthIn(max = 316.dp),
             ) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(start = 18.dp, end = 14.dp, top = 16.dp, bottom = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        AppConfig.APP_NAME,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontFamily = FlexFonts.AnthropicSerif,
-                        modifier = Modifier.weight(1f),
-                    )
-                    FilledIconButton(
-                        onClick = {
+                if (drawerVisible) {
+                    SessionDrawerContent(
+                        sessions = mergedDrawerSessions,
+                        activeSessionId = session?.id,
+                        draftSessionIds = draftSessionIds,
+                        folderOf = { it.folder },
+                        tagsOf = { it.tags },
+                        onNewSession = {
                             vm.openSession(null)
                             scope.launch { drawerState.close() }
                         },
-                        modifier = Modifier.size(36.dp),
-                        shape = CircleShape,
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = Color(0xFFD97757),
-                            contentColor = Color.White,
-                        ),
-                    ) {
-                        Icon(Icons.Filled.Add, "新建会话", Modifier.size(18.dp))
-                    }
-                }
-
-                OutlinedTextField(
-                    value = drawerQuery,
-                    onValueChange = { drawerQuery = it },
-                    placeholder = { Text("搜索会话标题或消息…", style = MaterialTheme.typography.bodySmall) },
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (drawerQuery.isNotEmpty()) {
-                            IconButton(onClick = { drawerQuery = "" }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Filled.Close, "清空搜索", Modifier.size(16.dp))
+                        onSelectSession = { s ->
+                            vm.openSession(s.id)
+                            scope.launch { drawerState.close() }
+                        },
+                        onOpenUniversalSearch = {
+                            scope.launch { drawerState.close() }
+                            showUniversalSearch = true
+                        },
+                        onOpenCharacters = { showCharacters = true },
+                        onTogglePin = { s -> vm.togglePinSession(s.id) },
+                        onRenameSession = { s -> renamingSession = s },
+                        onUpdateFolderAndTags = { s, folder, tags ->
+                            vm.setSessionFolderAndTags(s.id, folder, tags)
+                            Haptics.confirm(view)
+                            vm.toast.value = "已更新分组与标签"
+                        },
+                        onExportMarkdown = { s -> shareSessionExport(s, asJson = false) },
+                        onExportJson = { s -> shareSessionExport(s, asJson = true) },
+                        onDeleteSession = { s -> deletingSession = s },
+                        onBatchMoveFolder = { ids, targetFolder ->
+                            vm.batchMoveSessions(ids, targetFolder)
+                            Haptics.confirm(view)
+                            vm.toast.value = if (targetFolder.isBlank()) {
+                                "已移出分组（${ids.size} 个会话）"
+                            } else {
+                                "已移至「$targetFolder」（${ids.size} 个会话）"
                             }
-                        }
-                    },
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp),
-                )
-
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { showCharacters = true }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Filled.Psychology, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
-                    Text("角色卡", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                    Text("查看/导入", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                }
-                HorizontalDivider()
-
-                LazyColumn(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                    horizontalAlignment = Alignment.Start,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (drawerSections.isEmpty()) {
-                        item(key = "drawer-empty") {
-                            Text(
-                                if (drawerQuery.isNotBlank()) "未找到匹配「$drawerQuery」的会话" else "暂无历史会话",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp),
-                            )
-                        }
-                    } else {
-                        drawerSections.forEach { (group, groupItems) ->
-                            item(key = "grp-$group") {
-                                Text(
-                                    group,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 14.dp, top = 10.dp, bottom = 2.dp),
-                                )
+                        },
+                        onBatchExportZip = { selected ->
+                            shareBatchSessionsZip(selected)
+                        },
+                        onBatchDelete = { ids ->
+                            Haptics.reject(view)
+                            val removed = vm.batchDeleteSessions(ids)
+                            if (removed.isNotEmpty()) {
+                                deletedSessionsForUndo = removed
                             }
-                            items(groupItems, key = { it.id }) { s ->
-                                val selected = s.id == session?.id
-                                val hasDraft = s.id in draftSessionIds
-                                // #41 P2 #12：清洗前导 Markdown 符号（#/*/ `/ >），避免抽屉预览露出原始井号
-                                val preview = remember(s.messages) {
-                                    val raw = s.messages.lastOrNull { it.role != "tool" && it.content.isNotBlank() }?.content.orEmpty()
-                                    stripMarkdownSnippet(raw, maxLen = 90)
-                                }
-                                var showItemMenu by remember(s.id) { mutableStateOf(false) }
-
-                                Surface(
-                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                    else Color.Transparent,
-                                    shape = MaterialTheme.shapes.small,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 4.dp)
-                                        .clip(MaterialTheme.shapes.small)
-                                        .combinedClickable(
-                                            onClick = {
-                                                vm.openSession(s.id)
-                                                scope.launch { drawerState.close() }
-                                            },
-                                            onLongClick = {
-                                                Haptics.longPress(view)
-                                                showItemMenu = true
-                                            },
-                                        ),
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                                    ) {
-                                        Column(Modifier.weight(1f)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                if (s.pinned) {
-                                                    Icon(
-                                                        Icons.Filled.PushPin,
-                                                        "已置顶",
-                                                        Modifier.size(13.dp),
-                                                        tint = MaterialTheme.colorScheme.primary,
-                                                    )
-                                                    Spacer(Modifier.width(4.dp))
-                                                }
-                                                if (hasDraft) {
-                                                    Surface(
-                                                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                                                        shape = RoundedCornerShape(4.dp),
-                                                    ) {
-                                                        Text(
-                                                            "草稿",
-                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                                                        )
-                                                    }
-                                                    Spacer(Modifier.width(4.dp))
-                                                }
-                                                Text(
-                                                    s.title.ifBlank { "新会话" },
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                Spacer(Modifier.width(6.dp))
-                                                Text(
-                                                    formatRelativeTime(s.updatedAt),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                            if (preview.isNotBlank()) {
-                                                Text(
-                                                    preview,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                        Box {
-                                            IconButton(
-                                                onClick = { showItemMenu = true },
-                                                modifier = Modifier.size(32.dp),
-                                            ) {
-                                                Icon(
-                                                    Icons.Filled.MoreVert,
-                                                    "会话操作",
-                                                    Modifier.size(16.dp),
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                            DropdownMenu(
-                                                expanded = showItemMenu,
-                                                onDismissRequest = { showItemMenu = false },
-                                            ) {
-                                                DropdownMenuItem(
-                                                    text = { Text(if (s.pinned) "取消置顶" else "置顶会话") },
-                                                    leadingIcon = { Icon(Icons.Filled.PushPin, null, Modifier.size(18.dp)) },
-                                                    onClick = {
-                                                        showItemMenu = false
-                                                        vm.togglePinSession(s.id)
-                                                    },
-                                                )
-                                                DropdownMenuItem(
-                                                    text = { Text("重命名") },
-                                                    leadingIcon = { Icon(Icons.Filled.Edit, null, Modifier.size(18.dp)) },
-                                                    onClick = {
-                                                        showItemMenu = false
-                                                        renamingSession = s
-                                                    },
-                                                )
-                                                DropdownMenuItem(
-                                                    text = { Text("导出 Markdown") },
-                                                    leadingIcon = { Icon(Icons.Filled.Share, null, Modifier.size(18.dp)) },
-                                                    onClick = {
-                                                        showItemMenu = false
-                                                        shareSessionExport(s, asJson = false)
-                                                    },
-                                                )
-                                                DropdownMenuItem(
-                                                    text = { Text("导出 JSON") },
-                                                    leadingIcon = { Icon(Icons.Filled.Code, null, Modifier.size(18.dp)) },
-                                                    onClick = {
-                                                        showItemMenu = false
-                                                        shareSessionExport(s, asJson = true)
-                                                    },
-                                                )
-                                                DropdownMenuItem(
-                                                    text = { Text("删除会话", color = MaterialTheme.colorScheme.error) },
-                                                    leadingIcon = {
-                                                        Icon(
-                                                            Icons.Filled.Delete,
-                                                            null,
-                                                            Modifier.size(18.dp),
-                                                            tint = MaterialTheme.colorScheme.error,
-                                                        )
-                                                    },
-                                                    onClick = {
-                                                        showItemMenu = false
-                                                        deletingSession = s
-                                                    },
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                        },
+                    )
                 }
             }
         },
@@ -1311,6 +1203,24 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                             DropdownMenu(expanded = showMore, onDismissRequest = { showMore = false }) {
                                 DropdownMenuItem(
+                                    text = { Text("全局搜索") },
+                                    leadingIcon = { Icon(Icons.Filled.ManageSearch, null) },
+                                    onClick = { showMore = false; showUniversalSearch = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("双模型对比") },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.CompareArrows, null) },
+                                    onClick = {
+                                        showMore = false
+                                        if (availableArenaSlots.size < 2) {
+                                            vm.toast.value = "双模型对比需要至少启用 2 个模型"
+                                        } else {
+                                            arenaPrefillPrompt = input.trim()
+                                            showArenaPicker = true
+                                        }
+                                    },
+                                )
+                                DropdownMenuItem(
                                     text = { Text("对话大纲") },
                                     leadingIcon = { Icon(Icons.Filled.Toc, null) },
                                     onClick = { showMore = false; showOutline = true },
@@ -1363,23 +1273,16 @@ fun ChatScreen(vm: AppViewModel) {
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("导出对话 (Markdown)") },
+                                    text = { Text("导出与打印") },
                                     leadingIcon = { Icon(Icons.Filled.Share, null) },
                                     onClick = {
                                         showMore = false
-                                        val cur = session
-                                        if (cur != null) shareSessionExport(cur, asJson = false)
-                                        else vm.toast.value = "当前没有可导出的会话"
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("导出对话 (JSON)") },
-                                    leadingIcon = { Icon(Icons.Filled.Code, null) },
-                                    onClick = {
-                                        showMore = false
-                                        val cur = session
-                                        if (cur != null) shareSessionExport(cur, asJson = true)
-                                        else vm.toast.value = "当前没有可导出的会话"
+                                        if (session != null) {
+                                            exportSingleMsg = null
+                                            showExportSheet = true
+                                        } else {
+                                            vm.toast.value = "当前没有可导出的会话"
+                                        }
                                     },
                                 )
                                 HorizontalDivider()
@@ -1495,7 +1398,8 @@ fun ChatScreen(vm: AppViewModel) {
                         ) {
                             items(messages.size, key = { messages[it].id }) { idx ->
                                 val msg = messages[idx]
-                                val isSearchHit = focusedSearchMsgIdx == idx
+                                val isSearchHit = focusedSearchMsgIdx == idx ||
+                                    (highlightedJumpMsgId != null && msg.id == highlightedJumpMsgId)
                                 val hitModifier = if (isSearchHit) {
                                     Modifier
                                         .clip(RoundedCornerShape(14.dp))
@@ -1650,6 +1554,12 @@ fun ChatScreen(vm: AppViewModel) {
                                                             } else Modifier,
                                                         ),
                                                 ) {
+                                                    MessageContextBadges(
+                                                        msg = msg,
+                                                        modifier = Modifier.padding(bottom = 4.dp),
+                                                    )
+                                                    val assistantBodyAlpha = if (msg.excludedFromContext) 0.55f else 1f
+                                                    Column(Modifier.fillMaxWidth().alpha(assistantBodyAlpha)) {
                                                     if (!msg.thinking.isNullOrBlank()) {
                                                         ThinkingBlockInline(
                                                             text = msg.thinking!!,
@@ -1787,6 +1697,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                         )
                                                     }
 
+                                                    }
                                                     if (!isToolOnlyTurn) {
                                                         MessageStats(msg, session)
                                                     }
@@ -1820,6 +1731,10 @@ fun ChatScreen(vm: AppViewModel) {
                                                                     ttsSpeaker.toggle(msg.id, msg.content)
                                                                 }
                                                             },
+                                                            onShareCard = {
+                                                                exportSingleMsg = msg
+                                                                showExportSheet = true
+                                                            },
                                                             onDelete = {
                                                                 if (speakingMsgId == msg.id) ttsSpeaker.stop()
                                                                 Haptics.reject(view)
@@ -1840,9 +1755,38 @@ fun ChatScreen(vm: AppViewModel) {
                                     }
                                 }
                             }
-                            if (messages.isEmpty()) {
+                            if (activeArena != null) {
+                                item(key = "model-arena-card") {
+                                    ModelArenaCard(
+                                        state = activeArena,
+                                        onAdopt = { idx ->
+                                            Haptics.confirm(view)
+                                            vm.adoptArenaSlot(idx, forkOther = false)
+                                        },
+                                        onAdoptAndFork = { idx ->
+                                            Haptics.confirm(view)
+                                            vm.adoptArenaSlot(idx, forkOther = true)
+                                        },
+                                        onStop = {
+                                            Haptics.tick(view)
+                                            vm.stopArena()
+                                        },
+                                        onDismiss = { vm.arenaRunner.clear() },
+                                    )
+                                }
+                            }
+                            if (messages.isEmpty() && activeArena == null) {
                                 item(key = "empty-hint") {
-                                    EmptyHint(onExample = { input = it })
+                                    EmptyHint(
+                                        onSelectRecipe = { recipe ->
+                                            Haptics.tick(view)
+                                            triggerTemplateOrRecipe(
+                                                title = recipe.title,
+                                                template = recipe.promptTemplate,
+                                                launchArena = recipe.launchArena,
+                                            )
+                                        },
+                                    )
                                 }
                             } else {
                                 item(key = "bottom-anchor") {
@@ -1853,12 +1797,12 @@ fun ChatScreen(vm: AppViewModel) {
                     }
 
                     // 回到底部悬浮按钮
-                    if (!nearBottom && messages.isNotEmpty()) {
+                    if (!nearBottom && bottomAnchorIndex > 0) {
                         SmallFloatingActionButton(
                             onClick = {
                                 autoFollow = true
                                 scope.launch {
-                                    runCatching { listState.animateScrollToItem(messages.size) }
+                                    runCatching { listState.animateScrollToItem(bottomAnchorIndex) }
                                 }
                             },
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -1992,8 +1936,14 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
-                // 删除会话撤销条
-                deletedSessionForUndo?.let { deleted ->
+                // 删除会话撤销条（支持单项与批量删除一键恢复）
+                if (deletedSessionsForUndo.isNotEmpty()) {
+                    val deletedBatch = deletedSessionsForUndo
+                    val deletedLabel = if (deletedBatch.size == 1) {
+                        "已删除「${deletedBatch.first().title.ifBlank { "新会话" }}」"
+                    } else {
+                        "已批量删除 ${deletedBatch.size} 个会话"
+                    }
                     Surface(
                         color = MaterialTheme.colorScheme.inverseSurface,
                         contentColor = MaterialTheme.colorScheme.inverseOnSurface,
@@ -2007,7 +1957,7 @@ fun ChatScreen(vm: AppViewModel) {
                             modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                         ) {
                             Text(
-                                "已删除「${deleted.title.ifBlank { "新会话" }}」",
+                                deletedLabel,
                                 style = MaterialTheme.typography.bodySmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -2015,16 +1965,20 @@ fun ChatScreen(vm: AppViewModel) {
                             )
                             TextButton(
                                 onClick = {
-                                    vm.restoreDeletedSession(deleted)
-                                    deletedSessionForUndo = null
+                                    if (deletedBatch.size == 1) {
+                                        vm.restoreDeletedSession(deletedBatch.first())
+                                    } else {
+                                        vm.restoreDeletedSessions(deletedBatch)
+                                    }
+                                    deletedSessionsForUndo = emptyList()
                                     Haptics.confirm(view)
-                                    vm.toast.value = "已恢复会话"
+                                    vm.toast.value = if (deletedBatch.size == 1) "已恢复会话" else "已恢复 ${deletedBatch.size} 个会话"
                                 },
                             ) {
                                 Text("撤销", color = MaterialTheme.colorScheme.inversePrimary)
                             }
                             IconButton(
-                                onClick = { deletedSessionForUndo = null },
+                                onClick = { deletedSessionsForUndo = emptyList() },
                                 modifier = Modifier.size(28.dp),
                             ) {
                                 Icon(Icons.Filled.Close, "关闭", Modifier.size(16.dp))
@@ -2271,7 +2225,8 @@ fun ChatScreen(vm: AppViewModel) {
                     } else {
                         messages
                     }
-                    val est = (activeMessages.sumOf { (it.content.length / 2.5).toLong() + it.toolCalls.size * 50 }) * 100 / ctxMax
+                    val includedMessages = activeMessages.filterNot { it.excludedFromContext }
+                    val est = (includedMessages.sumOf { (it.content.length / 2.5).toLong() + it.toolCalls.size * 50 }) * 100 / ctxMax
                     est.toInt().coerceIn(0, 100)
                 }
                 val isLongPaste = input.length > 2000
@@ -2354,6 +2309,12 @@ fun ChatScreen(vm: AppViewModel) {
                             annotatingAttachment = att
                         }
                     },
+                    onStartArena = if (availableArenaSlots.size >= 2) {
+                        {
+                            arenaPrefillPrompt = input.trim()
+                            showArenaPicker = true
+                        }
+                    } else null,
                 )
             }
         }
@@ -2426,6 +2387,7 @@ fun ChatScreen(vm: AppViewModel) {
             activeSess,
             settings,
             curModelId,
+            wsRoot,
         ) {
             value = withContext(Dispatchers.IO) {
                 val basePrompt = activeSess.systemPrompt?.takeIf { it.isNotBlank() }
@@ -2440,6 +2402,10 @@ fun ChatScreen(vm: AppViewModel) {
                 } else {
                     ""
                 }
+                val pinnedBytes = ContextBudgetAnalyzer.computePinnedWorkspaceBytes(
+                    workspaceRoot = wsRoot,
+                    relPaths = activeSess.pinnedWorkspaceFiles,
+                )
                 val modelMeta = ModelRegistry.lookup(curModelId)
                 val effectiveWindow = ContextBudgetAnalyzer.resolveEffectiveWindow(activeSess, modelMeta.contextLength)
                 ContextBudgetAnalyzer.analyze(
@@ -2449,6 +2415,7 @@ fun ChatScreen(vm: AppViewModel) {
                     memoryText = memoryText,
                     enabledToolCount = settings.enabledTools.size + settings.customTools.count { it.enabled },
                     effectiveWindow = effectiveWindow,
+                    pinnedWorkspaceBytes = pinnedBytes,
                 )
             }
         }
@@ -2473,6 +2440,12 @@ fun ChatScreen(vm: AppViewModel) {
                     vm.navRequest.value = "settings"
                 },
                 onDismiss = { showContextInspector = false },
+                pinnedWorkspaceFiles = activeSess.pinnedWorkspaceFiles,
+                onAddPinnedFile = { showPinnedFilesPicker = true },
+                onRemovePinnedFile = { rel ->
+                    Haptics.tick(view)
+                    vm.togglePinWorkspaceFile(rel)
+                },
             )
         }
     }
@@ -2584,17 +2557,135 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ 提示词模板弹层 ============
+    // ============ 提示词模板弹层（接入 W6-5 交互式 {{变量}} 填写引擎） ============
     if (showTemplates) {
         PromptTemplatesSheet(
             userTemplates = settings.promptTemplates,
             onInsert = { tpl ->
-                input = if (input.isBlank()) tpl.content else "$input\n${tpl.content}"
                 Haptics.tick(view)
                 showTemplates = false
+                triggerTemplateOrRecipe(
+                    title = tpl.title,
+                    template = tpl.content,
+                    launchArena = false,
+                )
             },
             onSaveUserTemplates = { updated -> vm.savePromptTemplates(updated) },
             onDismiss = { showTemplates = false },
+        )
+    }
+
+    // ============ W6-5 交互式 {{变量}} 提示词填写弹窗 ============
+    pendingPromptFill?.let { (fillTitle, fillTemplate, fillLaunchArena) ->
+        val macros = remember(curModelId, wsRoot.absolutePath) { buildPromptMacros() }
+        PromptVariableFillDialog(
+            title = fillTitle,
+            template = fillTemplate,
+            macros = macros,
+            confirmSendLabel = if (fillLaunchArena) "双模型对比" else "直接发送",
+            onInsert = { rendered ->
+                pendingPromptFill = null
+                Haptics.tick(view)
+                handleRenderedPrompt(rendered, launchArena = false, autoSend = false)
+            },
+            onSend = { rendered ->
+                pendingPromptFill = null
+                Haptics.tick(view)
+                handleRenderedPrompt(rendered, launchArena = fillLaunchArena, autoSend = true)
+            },
+            onDismiss = { pendingPromptFill = null },
+        )
+    }
+
+    // ============ W6-4 固定工作区文件选择器 ============
+    if (showPinnedFilesPicker) {
+        PinnedFilesPickerSheet(
+            workspaceRoot = wsRoot,
+            pinnedRelPaths = session?.pinnedWorkspaceFiles.orEmpty(),
+            onTogglePin = { rel ->
+                Haptics.tick(view)
+                vm.togglePinWorkspaceFile(rel)
+            },
+            onDismiss = { showPinnedFilesPicker = false },
+        )
+    }
+
+    // ============ W6-3 精美离线导出与打印（HTML / PDF / PNG 卡片 / MD / JSON） ============
+    if (showExportSheet) {
+        val curSess = session
+        if (curSess != null) {
+            ChatExportSheet(
+                session = curSess,
+                singleMessage = exportSingleMsg,
+                onDismiss = {
+                    showExportSheet = false
+                    exportSingleMsg = null
+                },
+                onMessage = { vm.toast.value = it },
+            )
+        } else {
+            showExportSheet = false
+            exportSingleMsg = null
+        }
+    }
+
+    // ============ W6-2 全局跨库 Spotlight 搜索弹窗 ============
+    if (showUniversalSearch) {
+        val searchMemories by produceState<List<MemoryEntry>>(
+            initialValue = emptyList(),
+            showUniversalSearch,
+        ) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { MemoryRepo(context).list() }.getOrDefault(emptyList())
+            }
+        }
+        UniversalSearchDialog(
+            sessions = mergedDrawerSessions,
+            memories = searchMemories,
+            workspaceRoot = wsRoot,
+            onJumpMessage = { sid, mid ->
+                showUniversalSearch = false
+                vm.pendingScrollMessageId.value = mid
+                if (session?.id != sid) {
+                    vm.openSession(sid)
+                }
+            },
+            onJumpMemory = { _ ->
+                showUniversalSearch = false
+                vm.settingsPageRequest.value = "memory"
+                vm.navRequest.value = "settings"
+            },
+            onOpenFile = { rel ->
+                showUniversalSearch = false
+                val targetFile = vm.workspaceRepo.resolve(rel)
+                if (targetFile.exists()) {
+                    previewFile = targetFile
+                } else {
+                    vm.toast.value = "文件不存在：$rel"
+                }
+            },
+            onDismiss = { showUniversalSearch = false },
+        )
+    }
+
+    // ============ W6-1 双模型同屏对比选择器 ============
+    if (showArenaPicker) {
+        ArenaModelPickerSheet(
+            slots = availableArenaSlots,
+            currentProviderId = activeProvider?.id,
+            currentModelId = curModelId,
+            initialPrompt = arenaPrefillPrompt,
+            isBusy = isRunning || arenaState?.isRunning == true,
+            onStart = { promptText, slotA, slotB ->
+                Haptics.confirm(view)
+                showArenaPicker = false
+                autoFollow = true
+                if (input.trim() == promptText.trim()) {
+                    input = ""
+                }
+                vm.startArenaCompare(promptText.trim(), slotA, slotB)
+            },
+            onDismiss = { showArenaPicker = false },
         )
     }
 
@@ -2731,7 +2822,13 @@ fun ChatScreen(vm: AppViewModel) {
                                                 .clickable {
                                                     Haptics.tick(view)
                                                     if (regenTarget != null) {
-                                                        vm.regenerateWithModel(regenTarget, p.id, m)
+                                                        val targetMsg = messages.firstOrNull { it.id == regenTarget }
+                                                        if (targetMsg?.role == "user") {
+                                                            vm.updateSessionModel(p.id, m)
+                                                            vm.resendFrom(regenTarget)
+                                                        } else {
+                                                            vm.regenerateWithModel(regenTarget, p.id, m)
+                                                        }
                                                     } else {
                                                         vm.updateSessionModel(p.id, m)
                                                     }
@@ -2933,7 +3030,32 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                             selectedMsg = null
                         }
+                        SheetActionItem(Icons.Filled.Share, "分享卡片 / 导出") {
+                            exportSingleMsg = sm
+                            showExportSheet = true
+                            selectedMsg = null
+                        }
                     }
+                }
+                SheetActionItem(
+                    icon = Icons.Filled.PushPin,
+                    label = if (sm.pinnedInContext) "取消钉选上下文" else "钉选上下文（压缩保留）",
+                    enabled = !isRunning,
+                ) {
+                    Haptics.tick(view)
+                    vm.togglePinMessageInContext(sm.id)
+                    vm.toast.value = if (sm.pinnedInContext) "已取消钉选上下文" else "已钉选上下文（压缩时优先保留）"
+                    selectedMsg = null
+                }
+                SheetActionItem(
+                    icon = Icons.Filled.Block,
+                    label = if (sm.excludedFromContext) "恢复纳入上下文" else "排除出上下文（不发给模型）",
+                    enabled = !isRunning,
+                ) {
+                    Haptics.tick(view)
+                    vm.toggleExcludeMessageFromContext(sm.id)
+                    vm.toast.value = if (sm.excludedFromContext) "已恢复纳入上下文" else "已排除出模型上下文"
+                    selectedMsg = null
                 }
                 SheetActionItem(Icons.Filled.AccountTree, "从此消息创建分支") {
                     vm.forkSessionFrom(sm.id)
@@ -3084,7 +3206,7 @@ fun ChatScreen(vm: AppViewModel) {
                         val snapshot = target
                         Haptics.reject(view)
                         vm.deleteSession(snapshot.id)
-                        deletedSessionForUndo = snapshot
+                        deletedSessionsForUndo = listOf(snapshot)
                         deletingSession = null
                     },
                 ) { Text("删除", color = MaterialTheme.colorScheme.error) }
@@ -3844,13 +3966,13 @@ private fun HtmlPreviewDialog(
 }
 
 @Composable
-private fun EmptyHint(onExample: (String) -> Unit) {
+private fun EmptyHint(onSelectRecipe: (StarterRecipe) -> Unit) {
     Column(
-        Modifier.fillMaxWidth().padding(top = 52.dp, start = 24.dp, end = 24.dp),
+        Modifier.fillMaxWidth().padding(top = 36.dp, start = 8.dp, end = 8.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         ClaudeSpark(sparkSize = 44.dp, animate = true)
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
         val cal = remember { Calendar.getInstance() }
         val hour = cal.get(Calendar.HOUR_OF_DAY)
         Text(
@@ -3868,35 +3990,18 @@ private fun EmptyHint(onExample: (String) -> Unit) {
             },
             style = MaterialTheme.typography.headlineMedium,
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
             "${AppConfig.APP_NAME} v${BuildConfig.VERSION_NAME} · 免提权 Android AI 智能体",
             style = MaterialTheme.typography.labelMedium,
             fontFamily = Mono,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(20.dp))
-        Text("试试这些指令：", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(8.dp))
-        listOf(
-            "查看当前工作区有哪些文件",
-            "读取当前屏幕内容或截屏分析",
-            "写一段待办清单到工作区 notes.txt",
-            "查看设备信息与当前沙箱通道",
-        ).forEach { line ->
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                shape = MaterialTheme.shapes.small,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { onExample(line) },
-            ) {
-                Text(
-                    "❯ $line",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = Mono,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                )
-            }
-        }
+        Spacer(Modifier.height(18.dp))
+        StarterRecipesGrid(
+            onSelectRecipe = onSelectRecipe,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
@@ -4127,6 +4232,7 @@ private fun MsgActionBar(
     onSelectText: () -> Unit,
     onRewind: () -> Unit,
     onSpeakToggle: (() -> Unit)?,
+    onShareCard: (() -> Unit)? = null,
     onDelete: () -> Unit,
 ) {
     val activeTint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f)
@@ -4199,21 +4305,13 @@ private fun MsgActionBar(
                         onClick = onSpeakToggle,
                     )
                 }
+                if (onShareCard != null) {
+                    ActionBtn("分享卡片", Icons.Filled.Share, onClick = onShareCard)
+                }
             }
         }
 
         ActionBtn("删除", Icons.Filled.Delete, enabled = !isRunning, onClick = onDelete)
-    }
-}
-
-private fun formatRelativeTime(ts: Long): String {
-    val diff = (System.currentTimeMillis() - ts) / 1000
-    return when {
-        diff < 60 -> "刚刚"
-        diff < 3600 -> "${diff / 60} 分钟前"
-        diff < 86400 -> "${diff / 3600} 小时前"
-        diff < 86400 * 7 -> "${diff / 86400} 天前"
-        else -> SimpleDateFormat("MM-dd", Locale.getDefault()).format(Date(ts))
     }
 }
 
@@ -4430,6 +4528,283 @@ private fun MiniTerminalStrip(isRunning: Boolean) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ArenaModelPickerSheet(
+    slots: List<ArenaSlotConfig>,
+    currentProviderId: String?,
+    currentModelId: String,
+    initialPrompt: String,
+    isBusy: Boolean,
+    onStart: (prompt: String, slotA: ArenaSlotConfig, slotB: ArenaSlotConfig) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val defaultAIdx = remember(slots, currentProviderId, currentModelId) {
+        slots.indexOfFirst { it.provider.id == currentProviderId && it.modelId == currentModelId }
+            .takeIf { it >= 0 } ?: 0
+    }
+    val defaultBIdx = remember(slots, defaultAIdx) {
+        val slotA = slots.getOrNull(defaultAIdx)
+        slots.indexOfFirst {
+            it != slotA && (it.modelId != slotA?.modelId || it.provider.id != slotA.provider.id)
+        }.takeIf { it >= 0 } ?: if (slots.size > 1) (defaultAIdx + 1) % slots.size else 0
+    }
+
+    var slotAIdx by remember(slots, defaultAIdx) { mutableIntStateOf(defaultAIdx) }
+    var slotBIdx by remember(slots, defaultBIdx) { mutableIntStateOf(defaultBIdx) }
+    var pickingTarget by remember { mutableIntStateOf(0) } // 0 = A, 1 = B
+    var promptText by remember(initialPrompt) { mutableStateOf(initialPrompt) }
+    var searchQuery by remember { mutableStateOf("") }
+
+    val slotA = slots.getOrNull(slotAIdx)
+    val slotB = slots.getOrNull(slotBIdx)
+    val indexedFiltered = remember(slots, searchQuery) {
+        val q = searchQuery.trim()
+        slots.mapIndexedNotNull { idx, slot ->
+            if (q.isEmpty() ||
+                slot.modelId.contains(q, ignoreCase = true) ||
+                slot.provider.name.contains(q, ignoreCase = true)
+            ) idx to slot else null
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.CompareArrows,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = "双模型同屏对比",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            OutlinedTextField(
+                value = promptText,
+                onValueChange = { promptText = it },
+                label = { Text("对比提问") },
+                placeholder = { Text("输入要同时发给两个模型的提示词…") },
+                minLines = 2,
+                maxLines = 5,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (pickingTarget == 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = if (pickingTarget == 0) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { pickingTarget = 0 },
+                ) {
+                    Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                        Text(
+                            text = "模型 A",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = slotA?.modelId?.substringAfterLast('/') ?: "未选择",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = Mono,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = slotA?.provider?.name.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (pickingTarget == 1) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = if (pickingTarget == 1) BorderStroke(1.5.dp, MaterialTheme.colorScheme.tertiary) else null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { pickingTarget = 1 },
+                ) {
+                    Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                        Text(
+                            text = "模型 B",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                        Text(
+                            text = slotB?.modelId?.substringAfterLast('/') ?: "未选择",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = Mono,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = slotB?.provider?.name.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            if (slots.size > 6) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("筛选模型…", style = MaterialTheme.typography.bodySmall) },
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(16.dp)) },
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Text(
+                text = if (pickingTarget == 0) "点击下方列表选择「模型 A」：" else "点击下方列表选择「模型 B」：",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 260.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(indexedFiltered, key = { (idx, s) -> "${idx}_${s.provider.id}_${s.modelId}" }) { (idx, slot) ->
+                    val isA = idx == slotAIdx
+                    val isB = idx == slotBIdx
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = when {
+                            isA || isB -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                            else -> MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                if (pickingTarget == 0) {
+                                    slotAIdx = idx
+                                    if (slotBIdx == idx && slots.size > 1) {
+                                        slotBIdx = (idx + 1) % slots.size
+                                    }
+                                } else {
+                                    slotBIdx = idx
+                                    if (slotAIdx == idx && slots.size > 1) {
+                                        slotAIdx = (idx + 1) % slots.size
+                                    }
+                                }
+                            },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            ModelLogo(slot.modelId, 22.dp)
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = slot.modelId,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = Mono,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = slot.provider.name.ifBlank { slot.provider.id },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (isA) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = MaterialTheme.colorScheme.primary,
+                                ) {
+                                    Text(
+                                        text = "A",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            if (isB) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                ) {
+                                    Text(
+                                        text = "B",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onTertiary,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onDismiss) { Text("取消") }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    enabled = !isBusy && promptText.isNotBlank() && slotA != null && slotB != null,
+                    onClick = {
+                        if (slotA != null && slotB != null) {
+                            onStart(promptText, slotA, slotB)
+                        }
+                    },
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.CompareArrows, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("开始同屏对比")
+                }
+            }
         }
     }
 }

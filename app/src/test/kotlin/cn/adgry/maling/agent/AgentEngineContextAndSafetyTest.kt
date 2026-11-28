@@ -15,6 +15,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 
 class AgentEngineContextAndSafetyTest {
 
@@ -215,5 +216,151 @@ class AgentEngineContextAndSafetyTest {
         )
         assertEquals(2000L, session.messages.first().thinkingMs)
         assertEquals("hello world", session.messages.first().content)
+    }
+
+    // ============ Wave 6B: Excluded/Pinned Messages & Pinned Workspace Files ============
+
+    @Test
+    fun filterActiveContextMessagesDropsExcludedTurnsAndPairedToolGroups() {
+        val msgs = listOf(
+            Message("m0", "user", "before boundary"),
+            Message("m1", "assistant", "boundary reply"),
+            Message("m2", "user", "keep question"),
+            Message("m3", "assistant", "excluded normal", excludedFromContext = true),
+            Message("m4", "assistant", "", toolCalls = listOf(ToolCall("tc1", "fs_read", "{}"), ToolCall("tc2", "fs_list", "{}")), excludedFromContext = true),
+            Message("m5", "tool", toolCallId = "tc1", toolName = "fs_read", toolResult = "secret"),
+            Message("m6", "tool", toolCallId = "tc2", toolName = "fs_list", toolResult = "dir"),
+            Message("m7", "assistant", "", toolCalls = listOf(ToolCall("tc3", "fs_read", "{}"))),
+            Message("m8", "tool", toolCallId = "tc3", toolName = "fs_read", toolResult = "drop me", excludedFromContext = true),
+            Message("m9", "user", "final active"),
+            Message("m10", "assistant", "final reply"),
+        )
+        val filtered = AgentEngine.filterActiveContextMessages(msgs, boundaryMsgId = "m1")
+        assertEquals(listOf("m2", "m9", "m10"), filtered.map { it.id })
+    }
+
+    @Test
+    fun compactTurnsSafeAndCompactMessagesSafeExemptPinnedGroups() {
+        val msgs = listOf(
+            Message("s0", "system", "persona"),
+            Message("u1", "user", "head-q1"),
+            Message("a1", "assistant", "head-a1"),
+            Message("u2", "user", "drop-q2"),
+            Message("a2", "assistant", "drop-a2"),
+            Message("u3", "user", "CRITICAL_SPEC_PINNED", pinnedInContext = true),
+            Message("a3", "assistant", "", toolCalls = listOf(ToolCall("tcPin", "fs_read", "{}")), pinnedInContext = true),
+            Message("t3", "tool", toolCallId = "tcPin", toolName = "fs_read", toolResult = "pinned-tool-output"),
+            Message("u4", "user", "drop-q4"),
+            Message("a4", "assistant", "drop-a4"),
+            Message("u5", "user", "tail-q5"),
+            Message("a5", "assistant", "tail-a5"),
+        )
+        val res = AgentEngine.compactMessagesSafe(msgs, keepHeadGroups = 2, keepTailGroups = 2)
+        assertNotNull(res)
+        val (kept, summary) = res!!
+        val keptIds = kept.map { it.id }
+        assertTrue("Pinned user message must survive compaction", "u3" in keptIds)
+        assertTrue("Pinned tool group must survive compaction intact", "a3" in keptIds && "t3" in keptIds)
+        assertFalse("Unpinned middle message u2 should be compacted", "u2" in keptIds)
+        assertFalse("Unpinned middle message u4 should be compacted", "u4" in keptIds)
+        assertTrue(summary.contains("drop-q2"))
+        assertFalse("Pinned message should not be moved into dropped summary", summary.contains("CRITICAL_SPEC_PINNED"))
+
+        // compactTurnsSafe with pinnedConvTurnIndices preserves pinned middle turns & strict role alternation
+        val turns = listOf(
+            ChatTurn("system", "sys"),
+            ChatTurn("user", "u1"),
+            ChatTurn("assistant", "a1"),
+            ChatTurn("user", "u2-drop"),
+            ChatTurn("assistant", "a2-drop"),
+            ChatTurn("user", "u3-pinned"),
+            ChatTurn("assistant", "a3-pinned"),
+            ChatTurn("user", "u4-drop"),
+            ChatTurn("assistant", "a4-drop"),
+            ChatTurn("user", "u5-tail"),
+            ChatTurn("assistant", "a5-tail"),
+        )
+        val compacted = AgentEngine.compactTurnsSafe(
+            turns = turns,
+            keepHeadGroups = 2,
+            keepTailGroups = 2,
+            pinnedConvTurnIndices = setOf(4, 5), // u3-pinned, a3-pinned
+        )
+        assertValidToolPairing(compacted)
+        assertTrue(compacted.any { it.content == "u3-pinned" })
+        assertTrue(compacted.any { it.content == "a3-pinned" })
+        assertFalse(compacted.any { it.content == "u2-drop" })
+        val conv = compacted.filter { it.role != "system" }
+        for (i in 1 until conv.size) {
+            assertFalse("Adjacent same role ${conv[i - 1].role} -> ${conv[i].role}", conv[i - 1].role == conv[i].role && conv[i].role != "tool")
+        }
+    }
+
+    @Test
+    fun loadPinnedWorkspaceFilesEnforcesContainmentCapsAndSkipsSymlinksAndBinaries() {
+        val outside = tmp.newFolder("outside_ws")
+        val secretFile = File(outside, "secret.txt").apply { writeText("TOP_SECRET") }
+        val ws = tmp.newFolder("ws_pinned")
+
+        val note = File(ws, "notes.md").apply { writeText("v1-content") }
+        val nestedDir = File(ws, "docs").apply { mkdirs() }
+        File(nestedDir, "spec.kt").apply { writeText("val spec = 42") }
+        File(ws, ".hidden.md").apply { writeText("hidden-secret") }
+        File(ws, "oversized.txt").apply { writeText("X".repeat(25 * 1024)) }
+        File(ws, "bin.dat").apply { writeBytes(byteArrayOf(0x00, 0x01, 0x02, 0x7F)) }
+        val symlinkPath = File(ws, "link.txt").toPath()
+        runCatching { Files.createSymbolicLink(symlinkPath, secretFile.toPath()) }
+
+        // 总预算测试：每个 20KB，3 个 = 60KB（允许），第 4 个 = 80KB > 64KB（跳过）
+        val chunk20k = "A".repeat(20 * 1024)
+        File(ws, "c1.txt").writeText(chunk20k)
+        File(ws, "c2.txt").writeText(chunk20k)
+        File(ws, "c3.txt").writeText(chunk20k)
+        File(ws, "c4.txt").writeText(chunk20k)
+
+        val injected = AgentEngine.loadPinnedWorkspaceFiles(
+            workspaceRoot = ws,
+            relPaths = listOf(
+                "notes.md",
+                "docs/spec.kt",
+                "../outside_ws/secret.txt",
+                secretFile.absolutePath,
+                ".hidden.md",
+                "oversized.txt",
+                "bin.dat",
+                "link.txt",
+                "notes.md", // duplicate should be skipped
+            ),
+        )
+        assertTrue(injected.contains("固定工作区文件"))
+        assertTrue(injected.contains("### notes.md"))
+        assertTrue(injected.contains("v1-content"))
+        assertTrue(injected.contains("### docs/spec.kt"))
+        assertTrue(injected.contains("val spec = 42"))
+        assertFalse(injected.contains("TOP_SECRET"))
+        assertFalse(injected.contains("hidden-secret"))
+        assertFalse(injected.contains("oversized.txt"))
+        assertFalse(injected.contains("bin.dat"))
+        assertFalse(injected.contains("link.txt"))
+
+        // 实时读取：更新磁盘文件后再次读取应反映最新内容
+        note.writeText("v2-fresh-content")
+        val refreshed = AgentEngine.loadPinnedWorkspaceFiles(ws, listOf("notes.md"))
+        assertTrue(refreshed.contains("v2-fresh-content"))
+        assertFalse(refreshed.contains("v1-content"))
+
+        // 64KB 总预算限制：前 3 个 20KB 入选，第 4 个被跳过
+        val capped = AgentEngine.loadPinnedWorkspaceFiles(ws, listOf("c1.txt", "c2.txt", "c3.txt", "c4.txt"))
+        assertTrue(capped.contains("### c1.txt"))
+        assertTrue(capped.contains("### c2.txt"))
+        assertTrue(capped.contains("### c3.txt"))
+        assertFalse(capped.contains("### c4.txt"))
+
+        // buildEffectiveSystemPrompt 注入固定文件段落
+        val fullPrompt = AgentEngine.buildEffectiveSystemPrompt(
+            basePrompt = "BASE",
+            pinnedFilesSection = refreshed,
+        )
+        assertTrue(fullPrompt.contains("v2-fresh-content"))
     }
 }

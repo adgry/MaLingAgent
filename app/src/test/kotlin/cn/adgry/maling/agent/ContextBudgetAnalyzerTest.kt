@@ -8,9 +8,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.nio.file.Files
 
 class ContextBudgetAnalyzerTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
 
     // ============ 1. CJK vs ASCII Token 估算 ============
 
@@ -324,5 +331,91 @@ class ContextBudgetAnalyzerTest {
         assertEquals(1_048_576L, ContextBudgetAnalyzer.resolveEffectiveWindow(unknownBoundarySession, 1_048_576))
         assertEquals(ContextBudgetAnalyzer.DEFAULT_CONTEXT_WINDOW, ContextBudgetAnalyzer.resolveEffectiveWindow(unknownBoundarySession, null))
         assertEquals(ContextBudgetAnalyzer.DEFAULT_CONTEXT_WINDOW, ContextBudgetAnalyzer.resolveEffectiveWindow(unknownBoundarySession, 0))
+    }
+
+    // ============ 7. Wave 6B：单消息钉选/排除统计与固定工作区文件字节核算 ============
+
+    @Test
+    fun analyzeSkipsExcludedMessagesAndReportsPinnedAndExcludedCounts() {
+        val hugeExcluded = "排除掉的大段文本".repeat(500)
+        val session = ChatSession(
+            id = "s-w64",
+            messages = listOf(
+                Message(id = "u1", role = "user", content = "关键约束", pinnedInContext = true),
+                Message(id = "u2", role = "user", content = hugeExcluded, excludedFromContext = true),
+                Message(
+                    id = "a2",
+                    role = "assistant",
+                    content = "跳过此工具调用",
+                    toolCalls = listOf(ToolCall("tc-ex", "fs_read", "{}")),
+                    excludedFromContext = true,
+                ),
+                Message(
+                    id = "t2",
+                    role = "tool",
+                    toolCallId = "tc-ex",
+                    toolName = "fs_read",
+                    toolResult = "巨大工具输出".repeat(400),
+                ),
+                Message(id = "u3", role = "user", content = "继续提问"),
+                Message(id = "a3", role = "assistant", content = "好的收到"),
+            ),
+        )
+        val report = ContextBudgetAnalyzer.analyze(
+            session = session,
+            settings = AppSettings(),
+            systemPrompt = "sys",
+            memoryText = "",
+            enabledToolCount = 0,
+            effectiveWindow = 128_000L,
+        )
+        assertEquals(1, report.pinnedMessageCount)
+        assertEquals(2, report.excludedMessageCount)
+        // 仅 u1, u3, a3 计入有效上下文（u2、a2 及配对的 t2 均跳过）
+        assertEquals(3, report.activeMessageCount)
+        val historyTok = report.slices.first { it.colorKey == ContextBudgetAnalyzer.KEY_HISTORY }.tokens
+        assertTrue("Excluded huge message & tool output must not inflate historyTokens ($historyTok)", historyTok < 200L)
+    }
+
+    @Test
+    fun computePinnedWorkspaceBytesRespectsCapsSymlinksAndBinaries() {
+        val outside = tmp.newFolder("out_budget")
+        val outFile = File(outside, "secret.txt").apply { writeText("outside-secret") }
+        val ws = tmp.newFolder("ws_budget")
+
+        val f1 = File(ws, "a.kt").apply { writeText("A".repeat(10_000)) }
+        val f2 = File(ws, "b.md").apply { writeText("B".repeat(20_000)) }
+        File(ws, "c.txt").apply { writeText("C".repeat(20_000)) }
+        File(ws, "d.txt").apply { writeText("D".repeat(20_000)) }
+        File(ws, "too_big.txt").apply { writeText("X".repeat(25 * 1024)) }
+        File(ws, "bin.png").apply { writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x00, 0x01)) }
+        File(ws, ".env").apply { writeText("SECRET=1") }
+        val link = File(ws, "sym.txt").toPath()
+        runCatching { Files.createSymbolicLink(link, outFile.toPath()) }
+
+        // 基本合法统计 + 去重 + 越界/符号链接/二进制/超大/点文件过滤
+        val bytes = ContextBudgetAnalyzer.computePinnedWorkspaceBytes(
+            workspaceRoot = ws,
+            relPaths = listOf(
+                "a.kt",
+                "a.kt",
+                "b.md",
+                "too_big.txt",
+                "bin.png",
+                ".env",
+                "sym.txt",
+                "../out_budget/secret.txt",
+                "missing.txt",
+            ),
+        )
+        assertEquals(f1.length() + f2.length(), bytes)
+
+        // 64KB 总预算封顶：10k + 20k + 20k = 50k <= 64k，再加 20k (= 70k > 64k) 被跳过
+        val cappedBytes = ContextBudgetAnalyzer.computePinnedWorkspaceBytes(
+            workspaceRoot = ws,
+            relPaths = listOf("a.kt", "b.md", "c.txt", "d.txt"),
+        )
+        assertEquals(50_000L, cappedBytes)
+        assertEquals(0L, ContextBudgetAnalyzer.computePinnedWorkspaceBytes(null, listOf("a.kt")))
     }
 }

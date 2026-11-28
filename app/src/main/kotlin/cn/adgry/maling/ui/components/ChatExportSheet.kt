@@ -1,0 +1,675 @@
+package cn.adgry.maling.ui.components
+
+import android.content.Context
+import android.content.Intent
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.print.PageRange
+import android.print.PrintAttributes
+import android.print.PrintDocumentAdapter
+import android.print.PrintManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Print
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.Message
+import cn.adgry.maling.preview.ChatExportOptions
+import cn.adgry.maling.preview.ChatExportRenderer
+import cn.adgry.maling.preview.ExportHtmlTheme
+import cn.adgry.maling.util.AppConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+
+private const val EXPORT_SHARE_DIR = "preview_share"
+
+/**
+ * Wave 6A 多格式导出与打印弹窗（支持整场会话或单条消息）：
+ * - 原生 PDF 打印（离线 `WebView` + `PrintManager`，零网络加载、零第三方 PDF SDK）
+ * - 独立精美 HTML（离线单文件，通过 `FileProvider` 分享）
+ * - 高清长图卡片 PNG（`StaticLayout` 限高防 OOM，通过 `FileProvider` 分享）
+ * - Markdown / JSON 原文导出
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun ChatExportSheet(
+    session: ChatSession,
+    singleMessage: Message? = null,
+    onDismiss: () -> Unit,
+    onMessage: ((String) -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
+
+    var includeThinking by remember { mutableStateOf(false) }
+    var includeToolSummary by remember { mutableStateOf(true) }
+    var htmlTheme by remember(isDarkTheme) {
+        mutableStateOf(if (isDarkTheme) ExportHtmlTheme.DARK else ExportHtmlTheme.PAPER)
+    }
+    var busyFormat by remember { mutableStateOf<String?>(null) }
+
+    // Track an offscreen print WebView if user cancels before PrintManager hands it off
+    var pendingPrintWebView by remember { mutableStateOf<WebView?>(null) }
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingPrintWebView?.let { destroyOffscreenWebView(it) }
+            pendingPrintWebView = null
+        }
+    }
+
+    fun notify(msg: String) {
+        if (onMessage != null) {
+            onMessage(msg)
+        } else {
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun currentOptions() = ChatExportOptions(
+        includeThinking = includeThinking,
+        includeToolSummary = includeToolSummary,
+        theme = htmlTheme,
+    )
+
+    val displayTitle = session.title.ifBlank { "未命名对话" }
+    val subtitle = if (singleMessage != null) {
+        val speaker = singleMessage.model?.takeIf { it.isNotBlank() }
+            ?: if (singleMessage.role == "user") "我" else AppConfig.APP_NAME
+        "$displayTitle · 单条消息 ($speaker)"
+    } else {
+        val msgCount = session.messages.count { it.role == "user" || it.role == "assistant" }
+        "$displayTitle · $msgCount 条消息"
+    }
+
+    fun exportNativePdf() {
+        if (busyFormat != null) return
+        busyFormat = "pdf"
+        val opts = currentOptions()
+        scope.launch {
+            try {
+                val html = withContext(Dispatchers.IO) {
+                    if (singleMessage != null) {
+                        ChatExportRenderer.renderMessageHtml(displayTitle, singleMessage, opts)
+                    } else {
+                        ChatExportRenderer.renderSessionHtml(session, opts)
+                    }
+                }
+                val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+                if (printManager == null) {
+                    busyFormat = null
+                    notify("当前设备不支持系统 PDF 打印服务")
+                    return@launch
+                }
+                val jobName = ChatExportRenderer.sanitizeExportFileName(displayTitle, "pdf")
+                    .removeSuffix(".pdf")
+                val launched = AtomicBoolean(false)
+                val webView = WebView(context).apply {
+                    settings.apply {
+                        blockNetworkLoads = true
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        javaScriptEnabled = false
+                        domStorageEnabled = false
+                        @Suppress("DEPRECATION")
+                        allowFileAccessFromFileURLs = false
+                        @Suppress("DEPRECATION")
+                        allowUniversalAccessFromFileURLs = false
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse = WebResourceResponse(
+                            "text/plain",
+                            "UTF-8",
+                            403,
+                            "Forbidden",
+                            emptyMap(),
+                            ByteArrayInputStream(ByteArray(0)),
+                        )
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean = true
+
+                        override fun onPageFinished(view: WebView, url: String?) {
+                            if (!launched.compareAndSet(false, true)) return
+                            pendingPrintWebView = null
+                            busyFormat = null
+                            runCatching {
+                                val rawAdapter = view.createPrintDocumentAdapter(jobName)
+                                val lifecycleAdapter = CleanupPrintAdapter(rawAdapter, view)
+                                val attrs = PrintAttributes.Builder()
+                                    .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                                    .build()
+                                printManager.print(jobName, lifecycleAdapter, attrs)
+                            }.onFailure { err ->
+                                destroyOffscreenWebView(view)
+                                notify("拉起系统打印失败：${err.message ?: "未知错误"}")
+                            }
+                        }
+                    }
+                }
+                pendingPrintWebView = webView
+                webView.loadDataWithBaseURL("about:blank", html, "text/html", "UTF-8", null)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                busyFormat = null
+                notify("生成 PDF 失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun exportStandaloneHtml() {
+        if (busyFormat != null) return
+        busyFormat = "html"
+        val opts = currentOptions()
+        scope.launch {
+            try {
+                val outFile = withContext(Dispatchers.IO) {
+                    val html = if (singleMessage != null) {
+                        ChatExportRenderer.renderMessageHtml(displayTitle, singleMessage, opts)
+                    } else {
+                        ChatExportRenderer.renderSessionHtml(session, opts)
+                    }
+                    val shareDir = File(context.cacheDir, EXPORT_SHARE_DIR).apply { mkdirs() }
+                    val fileName = ChatExportRenderer.sanitizeExportFileName(
+                        "${displayTitle}_${session.id.take(6)}",
+                        "html",
+                    )
+                    File(shareDir, fileName).apply { writeText(html, Charsets.UTF_8) }
+                }
+                shareFileViaProvider(
+                    context = context,
+                    file = outFile,
+                    mimeType = "text/html",
+                    subject = displayTitle,
+                    chooserTitle = "分享离线 HTML 网页",
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                notify("导出 HTML 失败：${err.message ?: "未知错误"}")
+            } finally {
+                busyFormat = null
+            }
+        }
+    }
+
+    fun exportShareCardPng() {
+        if (busyFormat != null) return
+        busyFormat = "png"
+        val opts = currentOptions()
+        val cardDark = htmlTheme == ExportHtmlTheme.DARK
+        scope.launch {
+            try {
+                val outFile = withContext(Dispatchers.IO) {
+                    val cardModel = singleMessage?.model ?: session.modelId
+                    val cardContent = if (singleMessage != null) {
+                        buildString {
+                            if (opts.includeThinking && !singleMessage.thinking.isNullOrBlank()) {
+                                append("【思考过程】\n").append(singleMessage.thinking.trim()).append("\n\n")
+                            }
+                            if (opts.includeToolSummary && singleMessage.toolCalls.isNotEmpty()) {
+                                append("【工具调用】").append(singleMessage.toolCalls.joinToString(" · ") { it.name })
+                                    .append("\n\n")
+                            }
+                            append(singleMessage.content)
+                        }
+                    } else {
+                        ChatExportRenderer.buildSessionCardDigest(session, opts)
+                    }
+                    ChatExportRenderer.saveShareCardPng(
+                        context = context,
+                        title = displayTitle,
+                        model = cardModel,
+                        content = cardContent,
+                        darkTheme = cardDark,
+                    )
+                }
+                shareFileViaProvider(
+                    context = context,
+                    file = outFile,
+                    mimeType = "image/png",
+                    subject = displayTitle,
+                    chooserTitle = "分享高清长图卡片",
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                notify("生成长图卡片失败：${err.message ?: "未知错误"}")
+            } finally {
+                busyFormat = null
+            }
+        }
+    }
+
+    fun exportRawText(asJson: Boolean) {
+        if (busyFormat != null) return
+        busyFormat = if (asJson) "json" else "md"
+        val opts = currentOptions()
+        scope.launch {
+            try {
+                val (outFile, textPayload) = withContext(Dispatchers.IO) {
+                    val text = when {
+                        asJson && singleMessage != null -> ChatExportRenderer.renderMessageJson(singleMessage)
+                        asJson -> ChatExportRenderer.renderSessionJson(session)
+                        singleMessage != null -> ChatExportRenderer.renderMessageMarkdown(displayTitle, singleMessage, opts)
+                        else -> ChatExportRenderer.renderSessionMarkdown(session, opts)
+                    }
+                    val ext = if (asJson) "json" else "md"
+                    val shareDir = File(context.cacheDir, EXPORT_SHARE_DIR).apply { mkdirs() }
+                    val fileName = ChatExportRenderer.sanitizeExportFileName(
+                        "${displayTitle}_${session.id.take(6)}",
+                        ext,
+                    )
+                    val f = File(shareDir, fileName).apply { writeText(text, Charsets.UTF_8) }
+                    f to text
+                }
+                shareFileViaProvider(
+                    context = context,
+                    file = outFile,
+                    mimeType = if (asJson) "application/json" else "text/markdown",
+                    subject = displayTitle,
+                    chooserTitle = if (asJson) "导出 JSON" else "导出 Markdown",
+                    extraText = textPayload.takeIf { it.length <= 32_000 },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                notify("导出${if (asJson) " JSON" else " Markdown"} 失败：${err.message ?: "未知错误"}")
+            } finally {
+                busyFormat = null
+            }
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = if (singleMessage != null) "导出与分享卡片" else "导出与打印对话",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            // Options Card: thinking, tool summary, visual theme
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "包含思考过程",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "导出模型的深度推理折叠区",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = includeThinking,
+                            onCheckedChange = { includeThinking = it },
+                            enabled = busyFormat == null,
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = "包含工具调用摘要",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "附带 Agent 执行的工具名称、耗时与结果摘要",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = includeToolSummary,
+                            onCheckedChange = { includeToolSummary = it },
+                            enabled = busyFormat == null,
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "排版配色",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = htmlTheme == ExportHtmlTheme.PAPER,
+                                onClick = { htmlTheme = ExportHtmlTheme.PAPER },
+                                enabled = busyFormat == null,
+                                label = { Text("浅色纸感") },
+                            )
+                            FilterChip(
+                                selected = htmlTheme == ExportHtmlTheme.LIGHT,
+                                onClick = { htmlTheme = ExportHtmlTheme.LIGHT },
+                                enabled = busyFormat == null,
+                                label = { Text("纯净白底") },
+                            )
+                            FilterChip(
+                                selected = htmlTheme == ExportHtmlTheme.DARK,
+                                onClick = { htmlTheme = ExportHtmlTheme.DARK },
+                                enabled = busyFormat == null,
+                                label = { Text("深色暗夜") },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Format 1: Native PDF Print
+            ExportActionCard(
+                icon = Icons.Filled.Print,
+                title = "原生 PDF 打印",
+                subtitle = "调用系统打印服务生成 A4 排版 PDF（100% 离线，无需额外插件）",
+                loading = busyFormat == "pdf",
+                enabled = busyFormat == null,
+                onClick = { exportNativePdf() },
+            )
+
+            // Format 2: Standalone HTML
+            ExportActionCard(
+                icon = Icons.Filled.Language,
+                title = "独立精美 HTML",
+                subtitle = "单文件离线网页，含代码高亮排版与表格，支持浏览器直接打开",
+                loading = busyFormat == "html",
+                enabled = busyFormat == null,
+                onClick = { exportStandaloneHtml() },
+            )
+
+            // Format 3: Shareable PNG Long Card
+            ExportActionCard(
+                icon = Icons.Filled.Image,
+                title = "高清长图卡片 PNG",
+                subtitle = "原生排版生成高清分享卡片，自动安全限高防 OOM，适合发微信",
+                loading = busyFormat == "png",
+                enabled = busyFormat == null,
+                onClick = { exportShareCardPng() },
+            )
+
+            // Format 4: Markdown & JSON
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { exportRawText(asJson = false) },
+                    enabled = busyFormat == null,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (busyFormat == "md") {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("Markdown (.md)", style = MaterialTheme.typography.labelLarge)
+                }
+                OutlinedButton(
+                    onClick = { exportRawText(asJson = true) },
+                    enabled = busyFormat == null,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (busyFormat == "json") {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Filled.Code, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("JSON (.json)", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExportActionCard(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    loading: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.size(40.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    if (loading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+private fun shareFileViaProvider(
+    context: Context,
+    file: File,
+    mimeType: String,
+    subject: String,
+    chooserTitle: String,
+    extraText: String? = null,
+) {
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = mimeType
+        putExtra(Intent.EXTRA_SUBJECT, subject)
+        putExtra(Intent.EXTRA_STREAM, uri)
+        if (!extraText.isNullOrBlank()) {
+            putExtra(Intent.EXTRA_TEXT, extraText)
+        }
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(intent, chooserTitle))
+}
+
+/**
+ * Delegates Android print callbacks to [delegate] and destroys the offscreen [WebView]
+ * cleanly inside [onFinish] so Print Spooler never reads from a prematurely destroyed WebView.
+ */
+private class CleanupPrintAdapter(
+    private val delegate: PrintDocumentAdapter,
+    private val webView: WebView,
+) : PrintDocumentAdapter() {
+    private val cleaned = AtomicBoolean(false)
+
+    override fun onStart() {
+        delegate.onStart()
+    }
+
+    override fun onLayout(
+        oldAttributes: PrintAttributes?,
+        newAttributes: PrintAttributes?,
+        cancellationSignal: CancellationSignal?,
+        callback: LayoutResultCallback?,
+        extras: android.os.Bundle?,
+    ) {
+        delegate.onLayout(oldAttributes, newAttributes, cancellationSignal, callback, extras)
+    }
+
+    override fun onWrite(
+        pages: Array<out PageRange>?,
+        destination: ParcelFileDescriptor?,
+        cancellationSignal: CancellationSignal?,
+        callback: WriteResultCallback?,
+    ) {
+        delegate.onWrite(pages, destination, cancellationSignal, callback)
+    }
+
+    override fun onFinish() {
+        try {
+            delegate.onFinish()
+        } finally {
+            if (cleaned.compareAndSet(false, true)) {
+                Handler(Looper.getMainLooper()).post {
+                    destroyOffscreenWebView(webView)
+                }
+            }
+        }
+    }
+}
+
+private fun destroyOffscreenWebView(webView: WebView) {
+    runCatching {
+        webView.stopLoading()
+        webView.loadUrl("about:blank")
+        webView.clearHistory()
+        webView.removeAllViews()
+        webView.destroy()
+    }
+}

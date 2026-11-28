@@ -1,0 +1,962 @@
+package cn.adgry.maling.ui.components
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DriveFileMove
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.filled.ManageSearch
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import cn.adgry.maling.data.BatchExportHelper
+import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.util.Haptics
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Wave 6A 模块化历史会话抽屉内容（可直接嵌入 `ModalDrawerSheet`）：
+ * - 头部：标题「历史会话」、全局跨库搜索入口、批量管理开关、新建会话按钮；
+ * - 过滤层：会话搜索框 + 横向分组/标签 `FilterChip` 栏（全部 / 置顶 / 自定义分组 / 标签）；
+ * - 列表层：按「置顶 / 今天 / 昨天 / 7 天内 / 更早」分组，使用 `stripMarkdownSnippet` 保留 `snake_case`，
+ *   展示 `[草稿]`、分组徽章、标签胶囊与单项菜单（含「设置分组/标签」）；
+ * - 批量模式：每项复选框 + 底部吸底操作栏（全选/取消、移动分组、批量导出 ZIP、批量删除确认）。
+ *
+ * 通过 [folderOf] 与 [tagsOf] 回调解耦，在 `Models.kt` 尚未新增 `folder`/`tags` 字段前即可独立编译与单测。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun SessionDrawerContent(
+    sessions: List<ChatSession>,
+    activeSessionId: String?,
+    draftSessionIds: Set<String> = emptySet(),
+    folderOf: (ChatSession) -> String = { "" },
+    tagsOf: (ChatSession) -> List<String> = { emptyList() },
+    onNewSession: () -> Unit,
+    onSelectSession: (ChatSession) -> Unit,
+    onOpenUniversalSearch: (() -> Unit)? = null,
+    onOpenCharacters: (() -> Unit)? = null,
+    onTogglePin: (ChatSession) -> Unit,
+    onRenameSession: (ChatSession) -> Unit,
+    onUpdateFolderAndTags: ((session: ChatSession, folder: String, tags: List<String>) -> Unit)? = null,
+    onExportMarkdown: (ChatSession) -> Unit,
+    onExportJson: (ChatSession) -> Unit,
+    onDeleteSession: (ChatSession) -> Unit,
+    onBatchMoveFolder: ((sessionIds: Set<String>, targetFolder: String) -> Unit)? = null,
+    onBatchExportZip: ((selectedSessions: List<ChatSession>) -> Unit)? = null,
+    onBatchDelete: ((sessionIds: Set<String>) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+
+    var query by remember { mutableStateOf("") }
+    var pinnedOnly by remember { mutableStateOf(false) }
+    var activeFolder by remember { mutableStateOf<String?>(null) }
+    var activeTag by remember { mutableStateOf<String?>(null) }
+
+    var batchMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var editingMetaSession by remember { mutableStateOf<ChatSession?>(null) }
+    var showBatchMoveDialog by remember { mutableStateOf(false) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+
+    val availableFolders = remember(sessions, folderOf) {
+        BatchExportHelper.collectDistinctFolders(sessions, folderOf)
+    }
+    val availableTags = remember(sessions, tagsOf) {
+        BatchExportHelper.collectDistinctTags(sessions, tagsOf)
+    }
+
+    // 清理已不存在的选中 ID 或筛选条件
+    LaunchedEffect(sessions) {
+        val validIds = sessions.mapTo(HashSet()) { it.id }
+        if (selectedIds.any { it !in validIds }) {
+            selectedIds = selectedIds.filterTo(LinkedHashSet()) { it in validIds }
+        }
+        if (activeFolder != null && availableFolders.none { it.equals(activeFolder, ignoreCase = true) }) {
+            activeFolder = null
+        }
+        if (activeTag != null && availableTags.none { it.equals(activeTag, ignoreCase = true) }) {
+            activeTag = null
+        }
+    }
+
+    val filteredSessions = remember(sessions, query, activeFolder, activeTag, pinnedOnly, folderOf, tagsOf) {
+        BatchExportHelper.filterSessions(
+            sessions = sessions,
+            query = query,
+            folderFilter = activeFolder,
+            tagFilter = activeTag,
+            pinnedOnly = pinnedOnly,
+            folderOf = folderOf,
+            tagsOf = tagsOf,
+        )
+    }
+
+    val drawerSections = remember(filteredSessions) {
+        BatchExportHelper.groupSessionsForDrawer(filteredSessions)
+    }
+
+    val filteredIds = remember(filteredSessions) { filteredSessions.mapTo(LinkedHashSet()) { it.id } }
+    val allVisibleSelected = filteredIds.isNotEmpty() && selectedIds.containsAll(filteredIds)
+    val selectedSessionList = remember(sessions, selectedIds) {
+        sessions.filter { it.id in selectedIds }
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        // 1. 顶部标题与操作栏
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "历史会话",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (onOpenUniversalSearch != null) {
+                IconButton(
+                    onClick = onOpenUniversalSearch,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ManageSearch,
+                        contentDescription = "全局搜索",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            if (onBatchMoveFolder != null || onBatchExportZip != null || onBatchDelete != null) {
+                if (batchMode) {
+                    TextButton(
+                        onClick = {
+                            batchMode = false
+                            selectedIds = emptySet()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text("完成", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else {
+                    IconButton(
+                        onClick = {
+                            batchMode = true
+                            selectedIds = emptySet()
+                        },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Checklist,
+                            contentDescription = "批量管理",
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(4.dp))
+            FilledIconButton(
+                onClick = onNewSession,
+                modifier = Modifier.size(34.dp),
+                shape = CircleShape,
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = Color(0xFFD97757),
+                    contentColor = Color.White,
+                ),
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = "新建会话", modifier = Modifier.size(18.dp))
+            }
+        }
+
+        // 2. 会话搜索框
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("搜索会话标题、分组、标签或消息…", style = MaterialTheme.typography.bodySmall) },
+            singleLine = true,
+            leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { query = "" }, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Filled.Close, "清空搜索", Modifier.size(16.dp))
+                    }
+                }
+            },
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+        )
+
+        // 3. 横向筛选芯片栏（全部 / 置顶 / 分组 / 标签）
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val isAll = !pinnedOnly && activeFolder == null && activeTag == null
+            item(key = "chip-all") {
+                FilterChip(
+                    selected = isAll,
+                    onClick = {
+                        pinnedOnly = false
+                        activeFolder = null
+                        activeTag = null
+                    },
+                    label = { Text("全部", style = MaterialTheme.typography.labelSmall) },
+                )
+            }
+            item(key = "chip-pinned") {
+                FilterChip(
+                    selected = pinnedOnly,
+                    onClick = { pinnedOnly = !pinnedOnly },
+                    leadingIcon = {
+                        Icon(Icons.Filled.PushPin, contentDescription = null, modifier = Modifier.size(14.dp))
+                    },
+                    label = { Text("置顶", style = MaterialTheme.typography.labelSmall) },
+                )
+            }
+            items(availableFolders, key = { "folder:$it" }) { folder ->
+                val isSelected = activeFolder?.equals(folder, ignoreCase = true) == true
+                FilterChip(
+                    selected = isSelected,
+                    onClick = { activeFolder = if (isSelected) null else folder },
+                    leadingIcon = {
+                        Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(14.dp))
+                    },
+                    label = {
+                        Text(
+                            text = folder,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                )
+            }
+            items(availableTags, key = { "tag:$it" }) { tag ->
+                val isSelected = activeTag?.equals(tag, ignoreCase = true) == true
+                FilterChip(
+                    selected = isSelected,
+                    onClick = { activeTag = if (isSelected) null else tag },
+                    label = {
+                        Text(
+                            text = "#$tag",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                )
+            }
+        }
+
+        // 4. 角色卡快捷入口（保持原抽屉入口）
+        if (onOpenCharacters != null && !batchMode) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenCharacters)
+                    .padding(horizontal = 16.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.Psychology, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("角色卡", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text("查看/导入", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            }
+        }
+
+        HorizontalDivider()
+
+        // 5. 分组会话列表
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (drawerSections.isEmpty()) {
+                item(key = "drawer-empty") {
+                    Text(
+                        text = when {
+                            query.isNotBlank() -> "未找到匹配「$query」的会话"
+                            pinnedOnly || activeFolder != null || activeTag != null -> "当前筛选条件下暂无会话"
+                            else -> "暂无历史会话"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp),
+                    )
+                }
+            } else {
+                drawerSections.forEach { (group, groupItems) ->
+                    item(key = "grp-$group") {
+                        Text(
+                            text = group,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, top = 8.dp, bottom = 2.dp),
+                        )
+                    }
+                    items(groupItems, key = { it.id }) { s ->
+                        val isActive = s.id == activeSessionId
+                        val isChecked = s.id in selectedIds
+                        val hasDraft = s.id in draftSessionIds
+                        val folder = remember(s, folderOf) { BatchExportHelper.normalizeFolderName(folderOf(s)) }
+                        val tags = remember(s, tagsOf) { BatchExportHelper.normalizeTags(tagsOf(s)) }
+                        val preview = remember(s.messages) {
+                            val raw = s.messages.lastOrNull { it.role != "tool" && it.content.isNotBlank() }?.content.orEmpty()
+                            stripMarkdownSnippet(raw, maxLen = 90)
+                        }
+                        var showItemMenu by remember(s.id) { mutableStateOf(false) }
+
+                        fun toggleItemSelection() {
+                            selectedIds = if (isChecked) selectedIds - s.id else selectedIds + s.id
+                        }
+
+                        Surface(
+                            color = when {
+                                batchMode && isChecked -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                                isActive -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                else -> Color.Transparent
+                            },
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp)
+                                .clip(MaterialTheme.shapes.small)
+                                .combinedClickable(
+                                    onClick = {
+                                        if (batchMode) toggleItemSelection() else onSelectSession(s)
+                                    },
+                                    onLongClick = {
+                                        Haptics.longPress(view)
+                                        if (batchMode) toggleItemSelection() else showItemMenu = true
+                                    },
+                                ),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = if (batchMode) 2.dp else 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                            ) {
+                                if (batchMode) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { toggleItemSelection() },
+                                    )
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (s.pinned) {
+                                            Icon(
+                                                imageVector = Icons.Filled.PushPin,
+                                                contentDescription = "已置顶",
+                                                modifier = Modifier.size(13.dp),
+                                                tint = MaterialTheme.colorScheme.primary,
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                        }
+                                        if (hasDraft) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                                shape = RoundedCornerShape(4.dp),
+                                            ) {
+                                                Text(
+                                                    text = "草稿",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                            Spacer(Modifier.width(4.dp))
+                                        }
+                                        Text(
+                                            text = s.title.ifBlank { "新会话" },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = formatDrawerRelativeTime(s.updatedAt),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    if (preview.isNotBlank()) {
+                                        Text(
+                                            text = preview,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (folder.isNotEmpty() || tags.isNotEmpty()) {
+                                        Spacer(Modifier.height(3.dp))
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            if (folder.isNotEmpty()) {
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                                    shape = RoundedCornerShape(4.dp),
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Filled.Folder,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                            modifier = Modifier.size(10.dp),
+                                                        )
+                                                        Spacer(Modifier.width(3.dp))
+                                                        Text(
+                                                            text = folder,
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            tags.take(3).forEach { tag ->
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                                    shape = RoundedCornerShape(4.dp),
+                                                ) {
+                                                    Text(
+                                                        text = "#$tag",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!batchMode) {
+                                    Box {
+                                        IconButton(
+                                            onClick = { showItemMenu = true },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.MoreVert,
+                                                contentDescription = "会话操作",
+                                                modifier = Modifier.size(16.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = showItemMenu,
+                                            onDismissRequest = { showItemMenu = false },
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text(if (s.pinned) "取消置顶" else "置顶会话") },
+                                                leadingIcon = { Icon(Icons.Filled.PushPin, null, Modifier.size(18.dp)) },
+                                                onClick = {
+                                                    showItemMenu = false
+                                                    onTogglePin(s)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("重命名") },
+                                                leadingIcon = { Icon(Icons.Filled.Edit, null, Modifier.size(18.dp)) },
+                                                onClick = {
+                                                    showItemMenu = false
+                                                    onRenameSession(s)
+                                                },
+                                            )
+                                            if (onUpdateFolderAndTags != null) {
+                                                DropdownMenuItem(
+                                                    text = { Text("设置分组/标签") },
+                                                    leadingIcon = { Icon(Icons.Filled.Label, null, Modifier.size(18.dp)) },
+                                                    onClick = {
+                                                        showItemMenu = false
+                                                        editingMetaSession = s
+                                                    },
+                                                )
+                                            }
+                                            DropdownMenuItem(
+                                                text = { Text("导出 Markdown") },
+                                                leadingIcon = { Icon(Icons.Filled.Share, null, Modifier.size(18.dp)) },
+                                                onClick = {
+                                                    showItemMenu = false
+                                                    onExportMarkdown(s)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("导出 JSON") },
+                                                leadingIcon = { Icon(Icons.Filled.Code, null, Modifier.size(18.dp)) },
+                                                onClick = {
+                                                    showItemMenu = false
+                                                    onExportJson(s)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("删除会话", color = MaterialTheme.colorScheme.error) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Delete,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp),
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showItemMenu = false
+                                                    onDeleteSession(s)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. 批量管理吸底操作栏
+        if (batchMode) {
+            HorizontalDivider()
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "已选 ${selectedIds.size} 项",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                selectedIds = if (allVisibleSelected) {
+                                    selectedIds - filteredIds
+                                } else {
+                                    selectedIds + filteredIds
+                                }
+                            },
+                            enabled = filteredIds.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Icon(Icons.Filled.SelectAll, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (allVisibleSelected) "取消全选" else "全选",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val hasSelection = selectedIds.isNotEmpty()
+                        if (onBatchMoveFolder != null) {
+                            TextButton(
+                                onClick = { showBatchMoveDialog = true },
+                                enabled = hasSelection,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.DriveFileMove, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("移动分组", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (onBatchExportZip != null) {
+                            TextButton(
+                                onClick = {
+                                    val snapshot = selectedSessionList
+                                    if (snapshot.isNotEmpty()) {
+                                        onBatchExportZip(snapshot)
+                                    }
+                                },
+                                enabled = hasSelection,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Filled.Archive, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("导出 ZIP", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (onBatchDelete != null) {
+                            TextButton(
+                                onClick = { showBatchDeleteConfirm = true },
+                                enabled = hasSelection,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Delete,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = if (hasSelection) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = "批量删除",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (hasSelection) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 单项分组/标签编辑弹窗
+    val editingTarget = editingMetaSession
+    if (editingTarget != null && onUpdateFolderAndTags != null) {
+        SessionFolderTagDialog(
+            sessionTitle = editingTarget.title.ifBlank { "新会话" },
+            initialFolder = folderOf(editingTarget),
+            initialTags = tagsOf(editingTarget),
+            existingFolders = availableFolders,
+            existingTags = availableTags,
+            onSave = { newFolder, newTags ->
+                onUpdateFolderAndTags(editingTarget, newFolder, newTags)
+                editingMetaSession = null
+            },
+            onDismiss = { editingMetaSession = null },
+        )
+    }
+
+    // 批量移动分组弹窗
+    if (showBatchMoveDialog && onBatchMoveFolder != null) {
+        BatchMoveFolderDialog(
+            selectedCount = selectedIds.size,
+            existingFolders = availableFolders,
+            onConfirm = { targetFolder ->
+                val ids = selectedIds
+                onBatchMoveFolder(ids, targetFolder)
+                showBatchMoveDialog = false
+                batchMode = false
+                selectedIds = emptySet()
+            },
+            onDismiss = { showBatchMoveDialog = false },
+        )
+    }
+
+    // 批量删除确认弹窗
+    if (showBatchDeleteConfirm && onBatchDelete != null) {
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            title = { Text("批量删除会话？") },
+            text = { Text("确定要删除已选中的 ${selectedIds.size} 个会话吗？") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val ids = selectedIds
+                        showBatchDeleteConfirm = false
+                        batchMode = false
+                        selectedIds = emptySet()
+                        onBatchDelete(ids)
+                    },
+                ) {
+                    Text("确认删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+}
+
+/**
+ * 单个会话的分组与标签设置对话框（带已有分组/标签快选、`verticalScroll` + `imePadding`）。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SessionFolderTagDialog(
+    sessionTitle: String,
+    initialFolder: String,
+    initialTags: List<String>,
+    existingFolders: List<String> = emptyList(),
+    existingTags: List<String> = emptyList(),
+    onSave: (folder: String, tags: List<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var folderInput by remember(initialFolder) { mutableStateOf(BatchExportHelper.normalizeFolderName(initialFolder)) }
+    var tagsInput by remember(initialTags) {
+        mutableStateOf(BatchExportHelper.normalizeTags(initialTags).joinToString(", "))
+    }
+
+    val previewTags = remember(tagsInput) { BatchExportHelper.parseTagsInput(tagsInput) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "设置分组与标签",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = sessionTitle,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                OutlinedTextField(
+                    value = folderInput,
+                    onValueChange = { folderInput = it.take(BatchExportHelper.MAX_FOLDER_LENGTH + 4) },
+                    label = { Text("分组（留空表示未分组）") },
+                    placeholder = { Text("如：工作、开发、学习") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (existingFolders.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        existingFolders.take(8).forEach { existing ->
+                            val selected = folderInput.trim().equals(existing, ignoreCase = true)
+                            FilterChip(
+                                selected = selected,
+                                onClick = { folderInput = if (selected) "" else existing },
+                                label = { Text(existing, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = tagsInput,
+                    onValueChange = { tagsInput = it },
+                    label = { Text("标签（逗号分隔，最多 6 个）") },
+                    placeholder = { Text("如：Kotlin, 待办, 灵感") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (existingTags.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        existingTags.take(10).forEach { existing ->
+                            val selected = previewTags.any { it.equals(existing, ignoreCase = true) }
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val next = if (selected) {
+                                        previewTags.filterNot { it.equals(existing, ignoreCase = true) }
+                                    } else {
+                                        BatchExportHelper.normalizeTags(previewTags + existing)
+                                    }
+                                    tagsInput = next.joinToString(", ")
+                                },
+                                label = { Text("#$existing", style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onSave(
+                        BatchExportHelper.normalizeFolderName(folderInput),
+                        BatchExportHelper.parseTagsInput(tagsInput),
+                    )
+                },
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BatchMoveFolderDialog(
+    selectedCount: Int,
+    existingFolders: List<String>,
+    onConfirm: (targetFolder: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var folderInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("移动 $selectedCount 个会话到分组") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = folderInput,
+                    onValueChange = { folderInput = it.take(BatchExportHelper.MAX_FOLDER_LENGTH + 4) },
+                    label = { Text("目标分组（留空移出分组）") },
+                    placeholder = { Text("输入新分组名或点击下方已有分组") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (existingFolders.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        existingFolders.take(10).forEach { existing ->
+                            val selected = folderInput.trim().equals(existing, ignoreCase = true)
+                            FilterChip(
+                                selected = selected,
+                                onClick = { folderInput = if (selected) "" else existing },
+                                label = { Text(existing, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(BatchExportHelper.normalizeFolderName(folderInput)) }) {
+                Text("确认移动")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+private fun formatDrawerRelativeTime(ts: Long): String {
+    if (ts <= 0L) return ""
+    val diff = System.currentTimeMillis() - ts
+    return when {
+        diff < 60_000L -> "刚刚"
+        diff < 3_600_000L -> "${diff / 60_000L}分钟前"
+        diff < 86_400_000L -> "${diff / 3_600_000L}小时前"
+        diff < 86_400_000L * 7 -> "${diff / 86_400_000L}天前"
+        else -> SimpleDateFormat("MM-dd", Locale.US).format(Date(ts))
+    }
+}

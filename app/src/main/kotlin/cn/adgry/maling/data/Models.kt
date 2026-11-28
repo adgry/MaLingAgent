@@ -90,6 +90,8 @@ data class Message(
     val model: String? = null,
     val timestamp: Long = 0,
     val pendingApproval: PendingApproval? = null,
+    val pinnedInContext: Boolean = false,
+    val excludedFromContext: Boolean = false,
 )
 
 @Serializable
@@ -118,6 +120,9 @@ data class ChatSession(
     val topP: Float? = null,
     val maxTokens: Int? = null,
     val contextBoundaryMsgId: String? = null,
+    val pinnedWorkspaceFiles: List<String> = emptyList(),
+    val folder: String = "",
+    val tags: List<String> = emptyList(),
 )
 
 // ============ 设置 ============

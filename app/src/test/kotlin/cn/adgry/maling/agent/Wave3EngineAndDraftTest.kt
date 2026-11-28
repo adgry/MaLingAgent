@@ -5,6 +5,7 @@ import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.DraftRepo
 import cn.adgry.maling.data.FileCheckpointRepo
+import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.provider.ChatTurn
 import cn.adgry.maling.provider.ModelKind
@@ -449,5 +450,32 @@ class Wave3EngineAndDraftTest {
         listOf("foo1-chat", "pro3-mini", "turbo4", "mimo3-pro").forEach { id ->
             assertEquals("$id must not false-match OpenAI o1/o3/o4", ModelMeta.UNKNOWN, ModelRegistry.lookupDefault(id))
         }
+    }
+
+    // ============ Wave 6B: #94 P1 regenerateFrom / regenerateWithModel on user turns ============
+
+    @Test
+    fun resolveRegenerateUserIndexHandlesUserTurnOneAndLaterTurnsForIssue94() {
+        // Turn 1 首 token 前失败/停止移除空壳，仅剩尾部 user 消息：必须直接命中 idx=0（不能返回 -1）
+        val turn1Only = listOf(Message(id = "u1", role = "user", content = "第一轮提问"))
+        assertEquals(0, AppViewModel.resolveRegenerateUserIndex(turn1Only, "u1"))
+
+        // Turn 2 首 token 前失败/停止移除空壳，尾部为 u2：必须命中 idx=2（不能错误重发 u1！）
+        val turn2Pending = listOf(
+            Message(id = "u1", role = "user", content = "第一轮"),
+            Message(id = "a1", role = "assistant", content = "第一轮回答"),
+            Message(id = "u2", role = "user", content = "第二轮失败提问"),
+        )
+        assertEquals(2, AppViewModel.resolveRegenerateUserIndex(turn2Pending, "u2"))
+
+        // 正常 assistant 消息仍正确回退至其前一条 user
+        val normalConv = turn2Pending + Message(id = "a2", role = "assistant", content = "第二轮回答")
+        assertEquals(2, AppViewModel.resolveRegenerateUserIndex(normalConv, "a2"))
+        assertEquals(0, AppViewModel.resolveRegenerateUserIndex(normalConv, "a1"))
+
+        // 不存在的消息或前面无 user 的首条 assistant 返回 -1
+        assertEquals(-1, AppViewModel.resolveRegenerateUserIndex(normalConv, "missing"))
+        val assistantFirst = listOf(Message(id = "first", role = "assistant", content = "开场白"))
+        assertEquals(-1, AppViewModel.resolveRegenerateUserIndex(assistantFirst, "first"))
     }
 }
