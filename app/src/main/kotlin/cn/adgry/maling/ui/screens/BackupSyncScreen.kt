@@ -85,6 +85,7 @@ import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.AssistantPresetRepo
 import cn.adgry.maling.data.BackupManager
 import cn.adgry.maling.data.BackupSummary
+import cn.adgry.maling.data.BookmarkRepo
 import cn.adgry.maling.data.MemoryRepo
 import cn.adgry.maling.data.RemoteBackupItem
 import cn.adgry.maling.data.RestoreResult
@@ -111,6 +112,7 @@ private class PendingRestorePayload(
 private data class LocalBackupInventory(
     val sessions: Int = 0,
     val memories: Int = 0,
+    val bookmarks: Int = 0,
     val skills: Int = 0,
     val assistantPresets: Int = 0,
     val customWorkflowMacros: Int = 0,
@@ -174,7 +176,7 @@ fun BackupSyncScreen(
     var remoteListLoaded by remember { mutableStateOf(false) }
     var deletingRemoteItem by remember { mutableStateOf<RemoteBackupItem?>(null) }
 
-    // 本地数据清单统计（后台 IO 加载，含会话/记忆/技能/智能体预设/自定义工作流）
+    // 本地数据清单统计（后台 IO 加载，含会话/长期记忆/收藏夹/技能/智能体预设/自定义工作流）
     var inventory by remember { mutableStateOf(LocalBackupInventory()) }
     var inventoryRefreshTick by remember { mutableIntStateOf(0) }
 
@@ -239,6 +241,7 @@ fun BackupSyncScreen(
             LocalBackupInventory(
                 sessions = runCatching { vm.sessionRepo.list().size }.getOrDefault(0),
                 memories = runCatching { MemoryRepo(appCtx).list().size }.getOrDefault(0),
+                bookmarks = runCatching { BookmarkRepo(appCtx).loadAll().size }.getOrDefault(0),
                 skills = runCatching { SkillRepo(appCtx).list().size }.getOrDefault(0),
                 assistantPresets = runCatching { AssistantPresetRepo(appCtx).listCustom().size }.getOrDefault(0),
                 customWorkflowMacros = runCatching { WorkflowMacroRepo(appCtx).loadCustom().size }.getOrDefault(0),
@@ -534,6 +537,7 @@ fun BackupSyncScreen(
                                 listOf(
                                     "会话" to inventory.sessions,
                                     "长期记忆" to inventory.memories,
+                                    "收藏夹" to inventory.bookmarks,
                                     "技能" to inventory.skills,
                                     "智能体预设" to inventory.assistantPresets,
                                     "工作流宏" to inventory.customWorkflowMacros,
@@ -585,7 +589,7 @@ fun BackupSyncScreen(
                             )
                         }
                         Text(
-                            "打包设置、全部会话、角色卡、长期记忆、技能、插件、智能体预设、工作流宏、自定义字体与头像（自动排除缓存、日志与 Linux 沙箱根文件系统）。",
+                            "打包设置、全部会话、角色卡、长期记忆、收藏夹、技能、插件、智能体预设、工作流宏、自定义字体与头像（自动排除缓存、日志与 Linux 沙箱根文件系统）。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1066,7 +1070,7 @@ fun BackupSyncScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "恢复操作将覆盖当前设备上的设置、会话、长期记忆、角色卡、技能、插件、智能体预设与工作流宏数据（如备份失败会自动回滚保护原数据）。确定继续吗？",
+                        text = "恢复操作将覆盖当前设备上的设置、会话、长期记忆、收藏夹、角色卡、技能、插件、智能体预设与工作流宏数据（如备份失败会自动回滚保护原数据）。确定继续吗？",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                     )

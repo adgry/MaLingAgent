@@ -54,13 +54,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.BuildConfig
+import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.provider.ModelRegistry
+import cn.adgry.maling.ui.components.CostBudgetCard
 import cn.adgry.maling.ui.components.ModelLeaderboardCard
+import cn.adgry.maling.util.CostBudgetEvaluator
+import cn.adgry.maling.util.CostBudgetLevel
+import cn.adgry.maling.util.CostBudgetStatus
 import cn.adgry.maling.util.LeaderboardReport
 import cn.adgry.maling.util.LeaderboardSort
 import cn.adgry.maling.util.ModelLeaderboardAnalyzer
 import cn.adgry.maling.util.ModelPricing
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -106,6 +114,31 @@ data class ModelUsage(
     val requests: Int = 0,
 )
 
+private class BudgetEvalMark(
+    val sessionsRef: List<ChatSession>,
+    val dailyBudgetUsd: Double,
+    val monthlyBudgetUsd: Double,
+    val modelCaps: Map<String, ModelRegistry.ModelCapsOverride>,
+) {
+    fun matches(
+        sessions: List<ChatSession>,
+        daily: Double,
+        monthly: Double,
+        caps: Map<String, ModelRegistry.ModelCapsOverride>,
+    ): Boolean = sessionsRef === sessions &&
+        dailyBudgetUsd == daily &&
+        monthlyBudgetUsd == monthly &&
+        modelCaps == caps
+}
+
+private data class InitialStatsBundle(
+    val sessions: List<ChatSession>,
+    val stats: FullStats,
+    val leaderboard: LeaderboardReport,
+    val budgetStatus: CostBudgetStatus,
+    val settingsSnapshot: AppSettings,
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun StatsScreen(
@@ -117,12 +150,15 @@ fun StatsScreen(
     val context = LocalContext.current
     val sessionsFlow by vm.sessions.collectAsState()
     val activeSessionFlow by vm.activeSession.collectAsState()
+    val settingsState by vm.settings.collectAsState(initial = null)
     var stats by remember { mutableStateOf<FullStats?>(null) }
     var loadedSessions by remember { mutableStateOf<List<ChatSession>>(emptyList()) }
     var period by remember { mutableIntStateOf(4) } // 0日 1周 2月 3年 4累计
     var sortBy by remember { mutableStateOf(LeaderboardSort.USAGE) }
     var leaderboardReport by remember { mutableStateOf<LeaderboardReport?>(null) }
     var leaderboardComputedPeriod by remember { mutableIntStateOf(-1) }
+    var budgetStatus by remember { mutableStateOf<CostBudgetStatus?>(null) }
+    var budgetEvalMark by remember { mutableStateOf<BudgetEvalMark?>(null) }
 
     // Read-only: MaLingApp.onCreate() increments launch_count ONCE per cold start in "stats" prefs.
     val launches = remember(context) {
@@ -131,7 +167,17 @@ fun StatsScreen(
 
     LaunchedEffect(sessionsFlow.size, activeSessionFlow?.messages?.size, activeSessionFlow?.updatedAt) {
         val targetPeriod = period
-        val (sessions, computed, initialLeaderboard) = withContext(Dispatchers.IO) {
+        val capturedSettings = settingsState
+        val bundle = withContext(Dispatchers.IO) {
+            val effectiveSettings = capturedSettings ?: try {
+                vm.settings.first()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                AppSettings()
+            }
+            // Ensure custom model pricing overrides are active before leaderboard & budget calculation
+            runCatching { ModelRegistry.setOverrides(effectiveSettings.modelCaps) }
             val sessions = vm.sessionRepo.list()
             val byDay = TreeMap<Long, DayUsage>()
             val byModel = HashMap<String, ModelUsage>()
@@ -222,16 +268,31 @@ fun StatsScreen(
                 sortBy = LeaderboardSort.USAGE,
                 sinceMs = periodStartMs,
             )
-            Triple(
-                sessions,
-                FullStats(byDay, byModel, total, sessions.size, inTok, outTok, cacheTok, peak, cur, maxS, tools),
-                report,
+            val initialBudget = CostBudgetEvaluator.evaluate(
+                sessions = sessions,
+                dailyLimitUsd = effectiveSettings.dailyBudgetUsd,
+                monthlyLimitUsd = effectiveSettings.monthlyBudgetUsd,
+                nowMs = now,
+            )
+            InitialStatsBundle(
+                sessions = sessions,
+                stats = FullStats(byDay, byModel, total, sessions.size, inTok, outTok, cacheTok, peak, cur, maxS, tools),
+                leaderboard = report,
+                budgetStatus = initialBudget,
+                settingsSnapshot = effectiveSettings,
             )
         }
-        loadedSessions = sessions
-        leaderboardReport = initialLeaderboard
+        loadedSessions = bundle.sessions
+        leaderboardReport = bundle.leaderboard
         leaderboardComputedPeriod = targetPeriod
-        stats = computed
+        budgetStatus = bundle.budgetStatus
+        budgetEvalMark = BudgetEvalMark(
+            sessionsRef = bundle.sessions,
+            dailyBudgetUsd = bundle.settingsSnapshot.dailyBudgetUsd,
+            monthlyBudgetUsd = bundle.settingsSnapshot.monthlyBudgetUsd,
+            modelCaps = bundle.settingsSnapshot.modelCaps,
+        )
+        stats = bundle.stats
     }
 
     LaunchedEffect(loadedSessions, period) {
@@ -250,6 +311,62 @@ fun StatsScreen(
             )
         }
         leaderboardComputedPeriod = targetPeriod
+    }
+
+    LaunchedEffect(
+        loadedSessions,
+        settingsState?.dailyBudgetUsd,
+        settingsState?.monthlyBudgetUsd,
+        settingsState?.modelCaps,
+    ) {
+        val currentSettings = settingsState ?: return@LaunchedEffect
+        if (stats == null) return@LaunchedEffect
+        val prevMark = budgetEvalMark
+        if (prevMark?.matches(
+                sessions = loadedSessions,
+                daily = currentSettings.dailyBudgetUsd,
+                monthly = currentSettings.monthlyBudgetUsd,
+                caps = currentSettings.modelCaps,
+            ) == true
+        ) {
+            return@LaunchedEffect
+        }
+        val capsChanged = prevMark != null && prevMark.modelCaps != currentSettings.modelCaps
+        val targetPeriod = period
+        val (updatedBudget, updatedLeaderboard) = withContext(Dispatchers.IO) {
+            runCatching { ModelRegistry.setOverrides(currentSettings.modelCaps) }
+            val now = System.currentTimeMillis()
+            val evaluated = CostBudgetEvaluator.evaluate(
+                sessions = loadedSessions,
+                dailyLimitUsd = currentSettings.dailyBudgetUsd,
+                monthlyLimitUsd = currentSettings.monthlyBudgetUsd,
+                nowMs = now,
+            )
+            val refreshedLeaderboard = if (capsChanged) {
+                val days = ModelLeaderboardAnalyzer.periodDaysForIndex(targetPeriod)
+                val periodStartMs = ModelLeaderboardAnalyzer.localMidnightCutoffMs(days, now).takeIf { it > 0L }
+                ModelLeaderboardAnalyzer.analyze(
+                    sessions = loadedSessions,
+                    periodDays = days,
+                    nowMs = now,
+                    sortBy = LeaderboardSort.USAGE,
+                    sinceMs = periodStartMs,
+                )
+            } else {
+                null
+            }
+            evaluated to refreshedLeaderboard
+        }
+        budgetStatus = updatedBudget
+        if (updatedLeaderboard != null && period == targetPeriod) {
+            leaderboardReport = updatedLeaderboard
+        }
+        budgetEvalMark = BudgetEvalMark(
+            sessionsRef = loadedSessions,
+            dailyBudgetUsd = currentSettings.dailyBudgetUsd,
+            monthlyBudgetUsd = currentSettings.monthlyBudgetUsd,
+            modelCaps = currentSettings.modelCaps,
+        )
     }
 
     @Composable
@@ -382,6 +499,22 @@ fun StatsScreen(
                     }
                 }
             }
+
+            // W15 费用预算守护（日/月预算上限 + 实时参考消耗进度 + 设置弹窗）
+            val currentBudget = budgetStatus ?: CostBudgetStatus(
+                dailySpentUsd = 0.0,
+                dailyLimitUsd = 0.0,
+                monthlySpentUsd = 0.0,
+                monthlyLimitUsd = 0.0,
+                dailyRatio = 0f,
+                monthlyRatio = 0f,
+                level = CostBudgetLevel.OFF,
+                summaryText = "",
+            )
+            CostBudgetCard(
+                status = currentBudget,
+                onUpdateBudgets = { d, m -> vm.updateCostBudgets(d, m) },
+            )
 
             // Token 构成（0 token 显示干净空态而非 100% 3色条）
             Card {

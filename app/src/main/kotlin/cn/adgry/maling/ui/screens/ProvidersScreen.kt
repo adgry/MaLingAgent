@@ -3,6 +3,8 @@ package cn.adgry.maling.ui.screens
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -91,6 +93,7 @@ import cn.adgry.maling.provider.ProviderHealthResult
 import cn.adgry.maling.provider.ProviderHealthStatus
 import cn.adgry.maling.ui.components.FallbackRouteSheet
 import cn.adgry.maling.ui.components.ModelLogo
+import cn.adgry.maling.util.ModelPricing
 import cn.adgry.maling.util.ProxySupport
 import cn.adgry.maling.util.describe
 import kotlinx.coroutines.Dispatchers
@@ -1208,7 +1211,35 @@ private fun hostOf(url: String): String = runCatching {
     java.net.URI(url).host?.removePrefix("www.")?.replaceFirstChar { it.uppercase() } ?: url
 }.getOrDefault(url.ifBlank { "提供商" })
 
-// ============ 模型能力编辑（使用纯 lookupDefault，不修改全局覆盖表） ============
+// ============ 模型能力与自定义单价编辑（Wave 15：大小写不敏感查找 + 推理/思考 + 上下文快捷档 + 自定义 $/1M 单价） ============
+private fun parseOptionalNonNegPrice(raw: String): Pair<Double?, Boolean> {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null to true
+    val parsed = trimmed.toDoubleOrNull()
+    return if (parsed != null && parsed.isFinite() && parsed >= 0.0) {
+        parsed to true
+    } else {
+        null to false
+    }
+}
+
+private fun sanitizePriceInput(raw: String): String {
+    var dotSeen = false
+    val sb = StringBuilder(raw.length)
+    for (ch in raw) {
+        when {
+            ch.isDigit() -> sb.append(ch)
+            ch == '.' && !dotSeen -> {
+                dotSeen = true
+                sb.append(ch)
+            }
+        }
+        if (sb.length >= 10) break
+    }
+    return sb.toString()
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ModelCapsDialog(
     model: String,
@@ -1216,35 +1247,83 @@ private fun ModelCapsDialog(
     onDismiss: () -> Unit,
 ) {
     val t by vm.settings.collectAsState(initial = AppSettings())
-    val cur = t.modelCaps[model]
+    val cur = remember(model, t.modelCaps) { ModelRegistry.findOverride(t.modelCaps, model) }
     var toolsSel by remember(model, cur) { mutableStateOf(cur?.tools) }
     var visionSel by remember(model, cur) { mutableStateOf(cur?.vision) }
+    var reasoningSel by remember(model, cur) { mutableStateOf(cur?.reasoning) }
     var ctxText by remember(model, cur) { mutableStateOf(cur?.contextLength?.toString() ?: "") }
     var outText by remember(model, cur) { mutableStateOf(cur?.maxOutput?.toString() ?: "") }
+    var inPriceText by remember(model, cur) {
+        mutableStateOf(cur?.inputPricePerM?.let { ModelPricing.formatRateHint(it) } ?: "")
+    }
+    var cachedPriceText by remember(model, cur) {
+        mutableStateOf(cur?.cachedInputPricePerM?.let { ModelPricing.formatRateHint(it) } ?: "")
+    }
+    var outPriceText by remember(model, cur) {
+        mutableStateOf(cur?.outputPricePerM?.let { ModelPricing.formatRateHint(it) } ?: "")
+    }
+
     val auto = remember(model) { ModelRegistry.lookupDefault(model) }
+    val defaultRate = remember(model) { ModelPricing.lookupDefaultRate(model) }
+
+    val (parsedInPrice, inPriceOk) = parseOptionalNonNegPrice(inPriceText)
+    val (parsedCachedPrice, cachedPriceOk) = parseOptionalNonNegPrice(cachedPriceText)
+    val (parsedOutPrice, outPriceOk) = parseOptionalNonNegPrice(outPriceText)
+    val allPricesValid = inPriceOk && cachedPriceOk && outPriceOk
+    val hasAnyDraftOverride = toolsSel != null ||
+        visionSel != null ||
+        reasoningSel != null ||
+        ctxText.isNotBlank() ||
+        outText.isNotBlank() ||
+        inPriceText.isNotBlank() ||
+        cachedPriceText.isNotBlank() ||
+        outPriceText.isNotBlank()
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("模型能力 · $model", style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        title = { Text("模型参数与单价 · $model", style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+            ) {
                 Text(
-                    "留空/自动 = 跟随内置识别（工具${if (auto.tools == true) "✓" else if (auto.tools == false) "✗" else "?"} · 视觉${if (auto.vision) "✓" else "✗"} · ${auto.contextLength?.let { "${it / 1000}k 上下文" } ?: "上下文未知"}）",
+                    "留空/自动 = 跟随内置识别（工具${if (auto.tools == true) "✓" else if (auto.tools == false) "✗" else "?"} · 视觉${if (auto.vision) "✓" else "✗"} · 推理${if (auto.reasoning) "✓" else "✗"} · ${auto.contextLength?.let { "${it / 1000}k 上下文" } ?: "上下文未知"}）",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(10.dp))
                 Text("工具调用", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(null to "自动", true to "开", false to "关").forEach { (v, l) ->
-                        FilterChip(selected = toolsSel == v, onClick = { toolsSel = v }, label = { Text(l) })
+                    listOf(null to "自动", true to "开启", false to "关闭").forEach { (v, l) ->
+                        FilterChip(
+                            selected = toolsSel == v,
+                            onClick = { toolsSel = v },
+                            label = { Text(l, maxLines = 1, softWrap = false) },
+                        )
                     }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 Text("图片输入", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(null to "自动", true to "开", false to "关").forEach { (v, l) ->
-                        FilterChip(selected = visionSel == v, onClick = { visionSel = v }, label = { Text(l) })
+                    listOf(null to "自动", true to "开启", false to "关闭").forEach { (v, l) ->
+                        FilterChip(
+                            selected = visionSel == v,
+                            onClick = { visionSel = v },
+                            label = { Text(l, maxLines = 1, softWrap = false) },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("推理 / 思考", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(null to "自动", true to "开启", false to "关闭").forEach { (v, l) ->
+                        FilterChip(
+                            selected = reasoningSel == v,
+                            onClick = { reasoningSel = v },
+                            label = { Text(l, maxLines = 1, softWrap = false) },
+                        )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1252,34 +1331,134 @@ private fun ModelCapsDialog(
                     value = ctxText,
                     onValueChange = { ctxText = it.filter { c -> c.isDigit() }.take(8) },
                     label = { Text("上下文窗口（tokens）") },
+                    placeholder = { Text(auto.contextLength?.toString() ?: "自动") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Spacer(Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    listOf(128_000 to "128k", 256_000 to "256k", 1_048_576 to "1M").forEach { (presetVal, label) ->
+                        FilterChip(
+                            selected = ctxText.toIntOrNull() == presetVal,
+                            onClick = { ctxText = presetVal.toString() },
+                            label = { Text(label, maxLines = 1, softWrap = false) },
+                        )
+                    }
+                }
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     value = outText,
                     onValueChange = { outText = it.filter { c -> c.isDigit() }.take(7) },
                     label = { Text("最大输出（tokens）") },
+                    placeholder = { Text(auto.maxOutput?.toString() ?: "自动") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Spacer(Modifier.height(8.dp))
+                Text("参考单价（USD / 1M tokens，可选）", style = MaterialTheme.typography.labelLarge)
+                Text(
+                    defaultRate?.let {
+                        "内置参考：输入 \$${ModelPricing.formatRateHint(it.inputPerM)} · 缓存 \$${ModelPricing.formatRateHint(it.cachedInputPerM)} · 输出 \$${ModelPricing.formatRateHint(it.outputPerM)}"
+                    } ?: "未命中内置参考单价，填写后将自动计入统计页与费用预算。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = inPriceText,
+                    onValueChange = { inPriceText = sanitizePriceInput(it) },
+                    label = { Text("输入单价 ($/1M)") },
+                    placeholder = { Text(defaultRate?.let { ModelPricing.formatRateHint(it.inputPerM) } ?: "自动") },
+                    singleLine = true,
+                    isError = !inPriceOk,
+                    supportingText = if (!inPriceOk) {
+                        { Text("请输入 ≥ 0 的有效数字") }
+                    } else null,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = cachedPriceText,
+                    onValueChange = { cachedPriceText = sanitizePriceInput(it) },
+                    label = { Text("缓存命中单价 ($/1M)") },
+                    placeholder = { Text(defaultRate?.let { ModelPricing.formatRateHint(it.cachedInputPerM) } ?: "自动") },
+                    singleLine = true,
+                    isError = !cachedPriceOk,
+                    supportingText = if (!cachedPriceOk) {
+                        { Text("请输入 ≥ 0 的有效数字") }
+                    } else null,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = outPriceText,
+                    onValueChange = { outPriceText = sanitizePriceInput(it) },
+                    label = { Text("输出单价 ($/1M)") },
+                    placeholder = { Text(defaultRate?.let { ModelPricing.formatRateHint(it.outputPerM) } ?: "自动") },
+                    singleLine = true,
+                    isError = !outPriceOk,
+                    supportingText = if (!outPriceOk) {
+                        { Text("请输入 ≥ 0 的有效数字") }
+                    } else null,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (hasAnyDraftOverride) {
+                    Spacer(Modifier.height(4.dp))
+                    TextButton(
+                        onClick = {
+                            toolsSel = null
+                            visionSel = null
+                            reasoningSel = null
+                            ctxText = ""
+                            outText = ""
+                            inPriceText = ""
+                            cachedPriceText = ""
+                            outPriceText = ""
+                        },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Text("清空覆盖（全部恢复自动）")
+                    }
+                }
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val o = ModelRegistry.ModelCapsOverride(
-                    tools = toolsSel,
-                    vision = visionSel,
-                    contextLength = ctxText.toIntOrNull()?.takeIf { it > 0 },
-                    maxOutput = outText.toIntOrNull()?.takeIf { it > 0 },
-                )
-                vm.saveSettings { s2 ->
-                    val caps = s2.modelCaps.toMutableMap()
-                    if (o.tools == null && o.vision == null && o.contextLength == null && o.maxOutput == null) caps.remove(model) else caps[model] = o
-                    s2.copy(modelCaps = caps)
-                }
-                onDismiss()
-            }) { Text("保存") }
+            TextButton(
+                enabled = allPricesValid,
+                onClick = {
+                    val o = ModelRegistry.ModelCapsOverride(
+                        tools = toolsSel,
+                        vision = visionSel,
+                        contextLength = ctxText.toIntOrNull()?.takeIf { it > 0 },
+                        maxOutput = outText.toIntOrNull()?.takeIf { it > 0 },
+                        reasoning = reasoningSel,
+                        inputPricePerM = parsedInPrice,
+                        cachedInputPricePerM = parsedCachedPrice,
+                        outputPricePerM = parsedOutPrice,
+                    )
+                    val normKey = model.trim().lowercase()
+                    vm.saveSettings { s2 ->
+                        val caps = s2.modelCaps.toMutableMap()
+                        // 清理可能残留的不同大小写重复键，统一归一化存储
+                        caps.keys.removeAll { it.trim().lowercase() == normKey }
+                        if (!o.isEmpty() && normKey.isNotEmpty()) {
+                            caps[normKey] = o
+                        }
+                        s2.copy(modelCaps = caps)
+                    }
+                    onDismiss()
+                },
+            ) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )

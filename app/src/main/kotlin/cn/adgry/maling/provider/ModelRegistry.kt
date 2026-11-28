@@ -115,22 +115,49 @@ object ModelRegistry {
         ModelRule(keywords = listOf("gemma"), meta = ModelMeta(F)),
     )
 
-    /** 用户手动能力覆盖：字段全可空，null=沿用自动识别（AppViewModel 在设置变化时整体灌入） */
+    /** 用户手动能力与单价覆盖：字段全可空，null=沿用自动识别（AppViewModel 在设置变化时整体灌入） */
     @kotlinx.serialization.Serializable
     data class ModelCapsOverride(
         val tools: Boolean? = null,
         val vision: Boolean? = null,
         val contextLength: Int? = null,
         val maxOutput: Int? = null,
-    )
+        val reasoning: Boolean? = null,
+        val inputPricePerM: Double? = null,
+        val cachedInputPricePerM: Double? = null,
+        val outputPricePerM: Double? = null,
+    ) {
+        fun isEmpty(): Boolean =
+            tools == null &&
+                vision == null &&
+                contextLength == null &&
+                maxOutput == null &&
+                reasoning == null &&
+                inputPricePerM == null &&
+                cachedInputPricePerM == null &&
+                outputPricePerM == null
+    }
 
     /** 原子不可变快照（key 全部归一化为 trim().lowercase()，消除大小写失配与并发数据竞争） */
     private val userOverridesRef = AtomicReference<Map<String, ModelCapsOverride>>(emptyMap())
 
-    /** 整体替换用户覆盖表（不可变快照，键大小写不敏感） */
+    /** 大小写不敏感地从持久化映射中查找某模型的用户覆盖项 */
+    fun findOverride(
+        overrides: Map<String, ModelCapsOverride>,
+        modelId: String,
+    ): ModelCapsOverride? {
+        val norm = modelId.trim().lowercase()
+        if (norm.isEmpty() || overrides.isEmpty()) return null
+        overrides[modelId]?.let { return it }
+        overrides[norm]?.let { return it }
+        return overrides.entries.firstOrNull { it.key.trim().lowercase() == norm }?.value
+    }
+
+    /** 整体替换用户覆盖表（不可变快照，键大小写不敏感，并同步更新 ModelPricing 自定义单价表） */
     fun setOverrides(map: Map<String, ModelCapsOverride>) {
         if (map.isEmpty()) {
             userOverridesRef.set(emptyMap())
+            cn.adgry.maling.util.ModelPricing.setPriceOverrides(emptyMap())
             return
         }
         val normalized = LinkedHashMap<String, ModelCapsOverride>(map.size)
@@ -140,7 +167,9 @@ object ModelRegistry {
                 normalized[normKey] = v
             }
         }
-        userOverridesRef.set(java.util.Collections.unmodifiableMap(normalized))
+        val immutable = java.util.Collections.unmodifiableMap(normalized)
+        userOverridesRef.set(immutable)
+        cn.adgry.maling.util.ModelPricing.setPriceOverrides(immutable)
     }
 
     /** 纯内置识别（忽略全局用户覆盖，供 UI 展示自动推断值而无需修改全局状态） */
@@ -154,7 +183,7 @@ object ModelRegistry {
         }?.meta ?: ModelMeta.UNKNOWN
     }
 
-    /** 查询模型元数据（内置规则 + 大小写不敏感的用户覆盖） */
+    /** 查询模型元数据（内置规则 + 大小写不敏感的用户覆盖，含 reasoning 覆盖） */
     fun lookup(modelId: String): ModelMeta {
         val id = modelId.trim().lowercase()
         val rule = lookupDefault(id)
@@ -163,7 +192,7 @@ object ModelRegistry {
             tools = o.tools ?: rule.tools,
             vision = o.vision ?: rule.vision,
             maxOutput = o.maxOutput ?: rule.maxOutput,
-            reasoning = rule.reasoning,
+            reasoning = o.reasoning ?: rule.reasoning,
             contextLength = o.contextLength ?: rule.contextLength,
             kind = rule.kind,
         )

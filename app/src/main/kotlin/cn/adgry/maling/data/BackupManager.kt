@@ -108,6 +108,7 @@ object BackupManager {
     const val MAX_ENCRYPTED_BYTES = 120L * 1024L * 1024L // 120 MB
     const val MAX_MANIFEST_JSON_BYTES = 256L * 1024L // 256 KB
     const val MAX_CONFIG_JSON_BYTES = 4L * 1024L * 1024L // 4 MB
+    const val MAX_BOOKMARKS_JSON_BYTES = BookmarkRepo.MAX_FILE_BYTES // 8 MB
 
     private const val MANIFEST_FILE = "manifest.json"
     private const val SETTINGS_FILE = "settings.json"
@@ -125,6 +126,7 @@ object BackupManager {
     val BACKUP_ROOT_FILES: List<String> = listOf(
         AssistantPresetRepo.FILE_NAME,
         WorkflowMacroRepo.FILE_NAME,
+        BookmarkRepo.FILE_NAME,
     )
 
     private val ALLOWED_DIRS: Set<String> = BACKUP_DIRS.toSet()
@@ -751,6 +753,7 @@ object BackupManager {
                         val entryMaxBytes = when (safeRel) {
                             MANIFEST_FILE -> MAX_MANIFEST_JSON_BYTES
                             SETTINGS_FILE, AssistantPresetRepo.FILE_NAME, WorkflowMacroRepo.FILE_NAME -> MAX_CONFIG_JSON_BYTES
+                            BookmarkRepo.FILE_NAME -> MAX_BOOKMARKS_JSON_BYTES
                             else -> Long.MAX_VALUE
                         }
                         var entryBytes = 0L
@@ -844,6 +847,22 @@ object BackupManager {
                         json.decodeFromString(ListSerializer(WorkflowMacro.serializer()), rawWorkflows)
                     }.getOrElse {
                         throw IllegalArgumentException("备份中的 ${WorkflowMacroRepo.FILE_NAME} 损坏：${it.message}")
+                    }
+                }
+            }
+            // 预校验 bookmarks.json，越限或损坏均在触碰正式目录前中止
+            val stagedBookmarksFile = File(stagingCanon, BookmarkRepo.FILE_NAME)
+            if (stagedBookmarksFile.isFile) {
+                val rawBookmarks = readBoundedJsonText(
+                    stagedBookmarksFile,
+                    MAX_BOOKMARKS_JSON_BYTES,
+                    BookmarkRepo.FILE_NAME,
+                ).trim()
+                if (rawBookmarks.isNotEmpty()) {
+                    runCatching {
+                        json.decodeFromString(ListSerializer(MessageBookmark.serializer()), rawBookmarks)
+                    }.getOrElse {
+                        throw IllegalArgumentException("备份中的 ${BookmarkRepo.FILE_NAME} 损坏：${it.message}")
                     }
                 }
             }

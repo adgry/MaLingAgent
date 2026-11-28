@@ -85,6 +85,7 @@ import androidx.compose.material.icons.filled.ManageSearch
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Replay
@@ -95,6 +96,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -203,6 +206,7 @@ import cn.adgry.maling.m3l.LocalMarkdownRendererTheme
 import cn.adgry.maling.m3l.MarkdownRendererTheme
 import cn.adgry.maling.m3l.MixedMarkdownLatex
 import cn.adgry.maling.preview.ArtifactExtractor
+import cn.adgry.maling.preview.ArtifactKind
 import cn.adgry.maling.preview.ChatArtifact
 import cn.adgry.maling.preview.DiagramPreviewRenderer
 import cn.adgry.maling.preview.WorkspaceFileDetector
@@ -214,13 +218,16 @@ import cn.adgry.maling.ui.components.ApprovalCard
 import cn.adgry.maling.ui.components.ArtifactStudioDialog
 import cn.adgry.maling.ui.components.AssistantPresetSheet
 import cn.adgry.maling.ui.components.Avatar
+import cn.adgry.maling.ui.components.BookmarksSheet
 import cn.adgry.maling.ui.components.ChatAttachment
 import cn.adgry.maling.ui.components.ChatExportSheet
 import cn.adgry.maling.ui.components.CheckpointDiffDialog
 import cn.adgry.maling.ui.components.CheckpointHistorySheet
 import cn.adgry.maling.ui.components.ClaudeSpark
+import cn.adgry.maling.ui.components.CodeFullscreenDialog
 import cn.adgry.maling.ui.components.CodeRunResultSheet
 import cn.adgry.maling.ui.components.ContextInspectorSheet
+import cn.adgry.maling.ui.components.CostBudgetAlertBanner
 import cn.adgry.maling.ui.components.DiagramPreviewDialog
 import cn.adgry.maling.ui.components.FilePreviewDialog
 import cn.adgry.maling.ui.components.ImageAnnotateDialog
@@ -247,6 +254,8 @@ import cn.adgry.maling.ui.components.WorkspaceFileChips
 import cn.adgry.maling.ui.components.stripMarkdownSnippet
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.ChatDraftBridge
+import cn.adgry.maling.util.CostBudgetEvaluator
+import cn.adgry.maling.util.CostBudgetLevel
 import cn.adgry.maling.util.CrashHandler
 import cn.adgry.maling.util.Haptics
 import cn.adgry.maling.util.ModelPricing
@@ -332,6 +341,8 @@ fun ChatScreen(vm: AppViewModel) {
     val assistantPresets by vm.assistantPresets.collectAsState()
     val workflowMacros by vm.workflowMacros.collectAsState()
     val workflowRunState by vm.workflowRunState.collectAsState()
+    val bookmarks by vm.bookmarks.collectAsState()
+    val costBudgetStatus by vm.costBudgetStatus.collectAsState()
     val ragStats by vm.ragStats.collectAsState()
     val ragIndexing by vm.ragIndexing.collectAsState()
 
@@ -356,6 +367,10 @@ fun ChatScreen(vm: AppViewModel) {
     var showCharacters by remember { mutableStateOf(false) }
     var showAssistantPresets by remember { mutableStateOf(false) }
     var showWorkflowSheet by remember { mutableStateOf(false) }
+    var showBookmarksSheet by remember { mutableStateOf(false) }
+    var dismissedBudgetDateKey by rememberSaveable { mutableStateOf("") }
+    var fullscreenCodeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var adHocArtifactList by remember { mutableStateOf<List<ChatArtifact>?>(null) }
     var replyDiffTarget by remember { mutableStateOf<ReplyDiffTarget?>(null) }
     var showTemplates by remember { mutableStateOf(false) }
     var showSessionSettings by remember { mutableStateOf(false) }
@@ -962,16 +977,26 @@ fun ChatScreen(vm: AppViewModel) {
     val artifactsByMsgId = remember(sessionArtifacts) {
         sessionArtifacts.groupBy { it.messageId }
     }
+    val bookmarkedMsgIds = remember(bookmarks, session?.id) {
+        val sid = session?.id ?: return@remember emptySet<String>()
+        bookmarks.asSequence().filter { it.sessionId == sid }.map { it.messageId }.toSet()
+    }
     LaunchedEffect(session?.id) {
         if (showArtifactStudio) {
             showArtifactStudio = false
+        }
+        if (adHocArtifactList != null) {
+            adHocArtifactList = null
+        }
+        if (fullscreenCodeTarget != null) {
+            fullscreenCodeTarget = null
         }
         if (replyDiffTarget != null) {
             replyDiffTarget = null
         }
     }
-    LaunchedEffect(sessionArtifacts.isEmpty()) {
-        if (showArtifactStudio && sessionArtifacts.isEmpty()) {
+    LaunchedEffect(sessionArtifacts.isEmpty(), adHocArtifactList) {
+        if (showArtifactStudio && adHocArtifactList == null && sessionArtifacts.isEmpty()) {
             showArtifactStudio = false
         }
     }
@@ -1219,18 +1244,85 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
 
-    // 记住代码块工具条回调（接入 A3 离线 Mermaid/SVG 预览 + 沙箱运行 + HTML 预览 + 存文件 + 复制）
+    val latestSessionArtifacts by rememberUpdatedState(sessionArtifacts)
+    fun openArtifactStudioForBlock(code: String, rawLang: String) {
+        val normLang = rawLang.trim().lowercase(Locale.ROOT)
+        val diagramKind = DiagramPreviewRenderer.normalizeDiagramKind(rawLang, code)
+        val targetKind = when {
+            diagramKind == "svg" || normLang == "svg" -> ArtifactKind.SVG
+            diagramKind == "mermaid" || normLang == "mermaid" -> ArtifactKind.MERMAID
+            normLang == "html" || normLang == "htm" -> ArtifactKind.HTML
+            else -> ArtifactKind.CODE
+        }
+        val trimmed = code.trim()
+        val matched = latestSessionArtifacts.lastOrNull { art ->
+            art.kind == targetKind && art.content.trim() == trimmed
+        } ?: latestSessionArtifacts.lastOrNull { art ->
+            art.content.trim() == trimmed
+        }
+        if (matched != null) {
+            adHocArtifactList = null
+            selectedArtifactId = matched.id
+            showArtifactStudio = true
+        } else {
+            val syntheticId = "adhoc_${targetKind.name.lowercase(Locale.ROOT)}_${trimmed.hashCode()}"
+            val fallbackTitle = when (targetKind) {
+                ArtifactKind.HTML -> "HTML 预览"
+                ArtifactKind.SVG -> "SVG 图形"
+                ArtifactKind.MERMAID -> "Mermaid 图表"
+                else -> rawLang.ifBlank { "代码片段" }
+            }
+            val synthetic = ChatArtifact(
+                id = syntheticId,
+                groupKey = syntheticId,
+                title = fallbackTitle,
+                kind = targetKind,
+                language = normLang.ifBlank { targetKind.defaultExt },
+                content = trimmed,
+                messageId = "",
+                versionNumber = 1,
+                totalVersions = 1,
+                timestamp = System.currentTimeMillis(),
+            )
+            adHocArtifactList = listOf(synthetic)
+            selectedArtifactId = syntheticId
+            showArtifactStudio = true
+        }
+    }
+
+    // 记住代码块工具条回调（W15：全屏阅读器 + HTML/SVG/Mermaid 直达成品工作台 + 沙箱运行 + 存文件 + 复制）
     val codeBlockHeader = remember(clipboard, wsRoot) {
         @Composable { block: CodeBlockContent ->
             val rawLang = block.label.ifBlank { block.language }.trim()
             val normLang = rawLang.lowercase(Locale.ROOT)
             val diagramKind = DiagramPreviewRenderer.normalizeDiagramKind(rawLang, block.code)
             val isHtml = normLang == "html" || normLang == "htm"
+            val isArtifactPreviewable = isHtml || diagramKind == "svg" || diagramKind == "mermaid"
             val isRunnable = DiagramPreviewRenderer.isRunnableLanguage(rawLang)
+
+            @Composable
+            fun HeaderChipAction(label: String, onClick: () -> Unit) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onClick)
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
             ) {
                 Text(
                     rawLang.ifBlank { "code" },
@@ -1238,59 +1330,51 @@ fun ChatScreen(vm: AppViewModel) {
                     fontFamily = Mono,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (diagramKind != null) {
-                    TextButton(
-                        onClick = { previewDiagram = diagramKind to block.code },
-                        contentPadding = PaddingValues(horizontal = 6.dp),
-                    ) {
-                        Text("预览", style = MaterialTheme.typography.labelSmall)
+                IconButton(
+                    onClick = {
+                        Haptics.tick(view)
+                        fullscreenCodeTarget = block.code to rawLang
+                    },
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.OpenInFull,
+                        contentDescription = "全屏阅读代码",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+                if (isArtifactPreviewable) {
+                    HeaderChipAction("预览") {
+                        Haptics.tick(view)
+                        openArtifactStudioForBlock(block.code, rawLang)
                     }
-                } else if (isHtml) {
-                    TextButton(
-                        onClick = { previewHtml = block.code },
-                        contentPadding = PaddingValues(horizontal = 6.dp),
-                    ) {
-                        Text("预览", style = MaterialTheme.typography.labelSmall)
+                } else if (diagramKind != null) {
+                    HeaderChipAction("预览") {
+                        Haptics.tick(view)
+                        previewDiagram = diagramKind to block.code
                     }
                 }
                 if (isRunnable) {
-                    TextButton(
-                        onClick = { runCodeTarget = rawLang to block.code },
-                        contentPadding = PaddingValues(horizontal = 6.dp),
-                    ) {
-                        Text("运行", style = MaterialTheme.typography.labelSmall)
+                    HeaderChipAction("运行") {
+                        Haptics.tick(view)
+                        runCodeTarget = rawLang to block.code
                     }
                 }
-                TextButton(
-                    onClick = {
-                        scope.launch {
-                            val ext = codeExtOf(normLang)
-                            val fileName = "snippet_${System.currentTimeMillis() % 100000}.$ext"
-                            val res = withContext(Dispatchers.IO) { vm.workspaceRepo.writeTextFile(fileName, block.code) }
-                            if (res.isSuccess) {
-                                Haptics.confirm(view)
-                                vm.toast.value = "已保存到工作区：$fileName"
-                            } else {
-                                vm.toast.value = "保存代码失败"
-                            }
-                        }
-                    },
-                    contentPadding = PaddingValues(horizontal = 6.dp),
-                ) {
-                    Text("存文件", style = MaterialTheme.typography.labelSmall)
+                HeaderChipAction("存文件") {
+                    val ext = codeExtOf(normLang)
+                    val fileName = "snippet_${System.currentTimeMillis() % 100000}.$ext"
+                    Haptics.confirm(view)
+                    vm.saveCodeSnippetToWorkspace(fileName, block.code)
                 }
-                TextButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(block.code))
-                        Haptics.tick(view)
-                        vm.toast.value = "已复制代码 · ${block.code.length} 字"
-                    },
-                    contentPadding = PaddingValues(horizontal = 6.dp),
-                ) {
-                    Text("复制", style = MaterialTheme.typography.labelSmall)
+                HeaderChipAction("复制") {
+                    clipboard.setText(AnnotatedString(block.code))
+                    Haptics.tick(view)
+                    vm.toast.value = "已复制代码 · ${block.code.length} 字"
                 }
             }
         }
@@ -1449,6 +1533,41 @@ fun ChatScreen(vm: AppViewModel) {
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    scope.launch { drawerState.close() }
+                                    showBookmarksSheet = true
+                                }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Star,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "收藏夹",
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "${bookmarks.size} 条",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     }
                 }
@@ -1520,6 +1639,7 @@ fun ChatScreen(vm: AppViewModel) {
                                     .clip(RoundedCornerShape(50))
                                     .clickable {
                                         Haptics.tick(view)
+                                        adHocArtifactList = null
                                         selectedArtifactId = sessionArtifacts.lastOrNull()?.id
                                         showArtifactStudio = true
                                     },
@@ -1582,6 +1702,11 @@ fun ChatScreen(vm: AppViewModel) {
                                     onClick = { showMore = false; showWorkflowSheet = true },
                                 )
                                 DropdownMenuItem(
+                                    text = { Text("收藏夹 (${bookmarks.size})") },
+                                    leadingIcon = { Icon(Icons.Filled.Star, null) },
+                                    onClick = { showMore = false; showBookmarksSheet = true },
+                                )
+                                DropdownMenuItem(
                                     text = { Text("全局搜索") },
                                     leadingIcon = { Icon(Icons.Filled.ManageSearch, null) },
                                     onClick = { showMore = false; showUniversalSearch = true },
@@ -1612,6 +1737,7 @@ fun ChatScreen(vm: AppViewModel) {
                                         leadingIcon = { Icon(Icons.Filled.AutoAwesome, null) },
                                         onClick = {
                                             showMore = false
+                                            adHocArtifactList = null
                                             selectedArtifactId = sessionArtifacts.lastOrNull()?.id
                                             showArtifactStudio = true
                                         },
@@ -2111,6 +2237,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                                         .clip(RoundedCornerShape(10.dp))
                                                                         .clickable {
                                                                             Haptics.tick(view)
+                                                                            adHocArtifactList = null
                                                                             selectedArtifactId = art.id
                                                                             showArtifactStudio = true
                                                                         },
@@ -2219,6 +2346,13 @@ fun ChatScreen(vm: AppViewModel) {
                                                             onShareCard = {
                                                                 exportSingleMsg = msg
                                                                 showExportSheet = true
+                                                            },
+                                                            isBookmarked = msg.id in bookmarkedMsgIds,
+                                                            onBookmarkToggle = session?.let { s ->
+                                                                {
+                                                                    Haptics.tick(view)
+                                                                    vm.toggleBookmark(s, msg)
+                                                                }
                                                             },
                                                             onDelete = {
                                                                 if (speakingMsgId == msg.id) ttsSpeaker.stop()
@@ -2722,6 +2856,28 @@ fun ChatScreen(vm: AppViewModel) {
 
                 // 可折叠、可关闭的主界面迷你终端窗（独立子 Composable 订阅 TerminalFeed，隔离主树重组）
                 MiniTerminalStrip(isRunning = isRunning)
+
+                // W15 智能费用预算软预警横幅（80% / 超额提醒，按本地日期一键今日忽略，不阻断发消息）
+                val todayBudgetKey = CostBudgetEvaluator.localDateKey()
+                if ((costBudgetStatus.level == CostBudgetLevel.WARNING_80 ||
+                        costBudgetStatus.level == CostBudgetLevel.EXCEEDED) &&
+                    dismissedBudgetDateKey != todayBudgetKey
+                ) {
+                    CostBudgetAlertBanner(
+                        status = costBudgetStatus,
+                        onOpenStats = {
+                            Haptics.tick(view)
+                            vm.navRequest.value = "stats"
+                        },
+                        onDismissToday = {
+                            Haptics.tick(view)
+                            dismissedBudgetDateKey = todayBudgetKey
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
 
                 // W12-1 / W13 多步工作流执行进度 / 异常横幅（按目标会话隔离错误态，后台会话运行提供一键跳转）
                 val wfSessionId = workflowRunState.sessionId
@@ -3453,21 +3609,69 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ W10-4 统一成品工作台（HTML / SVG / Mermaid / Markdown / Code） ============
-    if (showArtifactStudio && sessionArtifacts.isNotEmpty()) {
+    // ============ W15 跨会话消息收藏夹抽屉 ============
+    if (showBookmarksSheet) {
+        BookmarksSheet(
+            bookmarks = bookmarks,
+            onJumpToMessage = { sid, mid ->
+                showBookmarksSheet = false
+                vm.openBookmarkedMessage(sid, mid)
+            },
+            onUpdateMeta = { id, note, tags ->
+                vm.updateBookmarkMeta(id, note, tags)
+            },
+            onRemove = { id ->
+                vm.removeBookmark(id)
+            },
+            onDismiss = { showBookmarksSheet = false },
+        )
+    }
+
+    // ============ W15 全屏代码阅读器弹窗 ============
+    fullscreenCodeTarget?.let { (code, rawLang) ->
+        val normLang = rawLang.trim().lowercase(Locale.ROOT)
+        val diagramKind = DiagramPreviewRenderer.normalizeDiagramKind(rawLang, code)
+        val isRenderable = normLang == "html" || normLang == "htm" ||
+            diagramKind == "svg" || diagramKind == "mermaid" ||
+            normLang == "svg" || normLang == "mermaid"
+        CodeFullscreenDialog(
+            code = code,
+            language = rawLang,
+            onSaveToWorkspace = { fileName, body ->
+                vm.saveCodeSnippetToWorkspace(fileName, body)
+            },
+            onOpenArtifactStudio = if (isRenderable) {
+                {
+                    fullscreenCodeTarget = null
+                    openArtifactStudioForBlock(code, rawLang)
+                }
+            } else {
+                null
+            },
+            onDismiss = { fullscreenCodeTarget = null },
+        )
+    }
+
+    // ============ W10-4 / W15 统一成品工作台（HTML / SVG / Mermaid / Markdown / Code） ============
+    val studioArtifacts = adHocArtifactList ?: sessionArtifacts
+    if (showArtifactStudio && studioArtifacts.isNotEmpty()) {
         ArtifactStudioDialog(
-            artifacts = sessionArtifacts,
+            artifacts = studioArtifacts,
             initialArtifactId = selectedArtifactId,
             isDark = isDarkSurface,
             onSaveToWorkspace = { art, name -> vm.saveArtifactToWorkspace(art, name) },
             onIteratePrompt = { art ->
                 showArtifactStudio = false
+                adHocArtifactList = null
                 val prefix = "请基于「${art.title}」(v${art.versionNumber}) 继续优化："
                 input = if (input.isBlank()) prefix else "$prefix\n$input"
                 Haptics.tick(view)
             },
             onToast = { vm.toast.value = it },
-            onDismiss = { showArtifactStudio = false },
+            onDismiss = {
+                showArtifactStudio = false
+                adHocArtifactList = null
+            },
         )
     }
 
@@ -5186,6 +5390,8 @@ private fun MsgActionBar(
     onRewind: () -> Unit,
     onSpeakToggle: (() -> Unit)?,
     onShareCard: (() -> Unit)? = null,
+    isBookmarked: Boolean = false,
+    onBookmarkToggle: (() -> Unit)? = null,
     onDelete: () -> Unit,
 ) {
     val activeTint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f)
@@ -5260,6 +5466,14 @@ private fun MsgActionBar(
                 }
                 if (onShareCard != null) {
                     ActionBtn("分享卡片", Icons.Filled.Share, onClick = onShareCard)
+                }
+                if (onBookmarkToggle != null) {
+                    ActionBtn(
+                        label = if (isBookmarked) "已收藏" else "收藏",
+                        icon = if (isBookmarked) Icons.Filled.Star else Icons.Filled.StarBorder,
+                        highlighted = isBookmarked,
+                        onClick = onBookmarkToggle,
+                    )
                 }
             }
         }

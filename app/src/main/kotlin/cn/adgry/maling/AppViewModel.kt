@@ -18,6 +18,7 @@ import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.AssistantPreset
 import cn.adgry.maling.data.AssistantPresetRepo
 import cn.adgry.maling.data.BatchExportHelper
+import cn.adgry.maling.data.BookmarkRepo
 import cn.adgry.maling.data.CharacterCard
 import cn.adgry.maling.data.CharacterRepo
 import cn.adgry.maling.data.ChatSession
@@ -26,6 +27,7 @@ import cn.adgry.maling.data.FallbackRoute
 import cn.adgry.maling.data.FileCheckpoint
 import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.MessageBookmark
 import cn.adgry.maling.data.MessageVersion
 import cn.adgry.maling.data.MessageVersionHelper
 import cn.adgry.maling.data.PluginManifest
@@ -50,6 +52,9 @@ import cn.adgry.maling.provider.normalizeReasoningEffortLevel
 import cn.adgry.maling.service.AgentForegroundService
 import cn.adgry.maling.tools.BuiltinTools
 import cn.adgry.maling.tools.RagTools
+import cn.adgry.maling.util.CostBudgetEvaluator
+import cn.adgry.maling.util.CostBudgetLevel
+import cn.adgry.maling.util.CostBudgetStatus
 import cn.adgry.maling.util.DebugLog
 import cn.adgry.maling.util.ProxySupport
 import cn.adgry.maling.util.TtsPreferencesHelper
@@ -100,6 +105,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val draftRepo: DraftRepo = DraftRepo(app)
     val assistantPresetRepo: AssistantPresetRepo = AssistantPresetRepo(app)
     val workflowMacroRepo: WorkflowMacroRepo = WorkflowMacroRepo(app)
+    val bookmarkRepo: BookmarkRepo = BookmarkRepo(app)
 
     val settings = appCtx.settingsRepo.settings
 
@@ -128,6 +134,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val workflowRunState: StateFlow<WorkflowRunState> = _workflowRunState
     @Volatile private var workflowJob: Job? = null
 
+    // W15 精选消息收藏夹与智能费用预算守护状态
+    private val _bookmarks = MutableStateFlow<List<MessageBookmark>>(emptyList())
+    val bookmarks: StateFlow<List<MessageBookmark>> = _bookmarks
+    fun reloadBookmarks() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _bookmarks.value = runCatching { bookmarkRepo.loadAll() }.getOrDefault(emptyList())
+        }
+    }
+
+    private val _costBudgetStatus = MutableStateFlow(OFF_COST_BUDGET_STATUS)
+    val costBudgetStatus: StateFlow<CostBudgetStatus> = _costBudgetStatus
+    private val costBudgetEvalGen = AtomicLong(0L)
+
     private val _plugins = MutableStateFlow<List<PluginManifest>>(emptyList())
     val plugins: StateFlow<List<PluginManifest>> = _plugins
     fun reloadPlugins() {
@@ -143,6 +162,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             val diskList = runCatching { sessionRepo.list() }.getOrDefault(emptyList())
             applyDiskSessionsIfFresh(refreshToken, diskList)
+            refreshCostBudgetStatus(preloadedSessions = diskList)
         }
     }
 
@@ -366,12 +386,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             respondApproval(granted = approve, always = false, expectedToolCallId = toolCallId)
         }
         viewModelScope.launch {
+            var initializedBudgetObs = false
+            var lastDailyBudget = 0.0
+            var lastMonthlyBudget = 0.0
+            var lastModelCaps: Map<String, ModelRegistry.ModelCapsOverride> = emptyMap()
             settings.collect {
                 latestSettings = it
                 val presentIds = it.providers.mapTo(HashSet()) { p -> p.id }
                 deletedProviderIds.retainAll(presentIds)
-                // 模型能力手动覆盖灌入注册表（大小写不敏感不可变快照）
+                // 模型能力与自定义单价手动覆盖灌入注册表（大小写不敏感不可变快照，同步刷新 ModelPricing）
                 runCatching { ModelRegistry.setOverrides(it.modelCaps) }
+                val budgetInputsChanged = !initializedBudgetObs ||
+                    it.dailyBudgetUsd != lastDailyBudget ||
+                    it.monthlyBudgetUsd != lastMonthlyBudget ||
+                    it.modelCaps != lastModelCaps
+                if (budgetInputsChanged) {
+                    initializedBudgetObs = true
+                    lastDailyBudget = it.dailyBudgetUsd
+                    lastMonthlyBudget = it.monthlyBudgetUsd
+                    lastModelCaps = it.modelCaps
+                    refreshCostBudgetStatus(
+                        dailyLimit = it.dailyBudgetUsd,
+                        monthlyLimit = it.monthlyBudgetUsd,
+                    )
+                }
             }
         }
         // 旧审批模式与历史字段一次性迁移
@@ -398,6 +436,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     openSessionSeq.incrementAndGet()
                     _activeSession.value = loaded.first()
                 }
+                refreshCostBudgetStatus(preloadedSessions = merged)
             }
         }
         // 等待内置插件/技能预置完成后再加载插件列表（消除首启空列表竞态）
@@ -408,6 +447,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refreshCheckpoints()
         reloadAssistantPresets()
         reloadWorkflowMacros()
+        reloadBookmarks()
         viewModelScope.launch(Dispatchers.IO) {
             _ragStats.value = try {
                 workspaceRagIndex().getStats()
@@ -975,6 +1015,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .getOrDefault(AssistantPresetRepo.BUILTIN_PRESETS)
                 _workflowMacros.value = runCatching { workflowMacroRepo.loadAll() }
                     .getOrDefault(WorkflowMacroRepo.BUILTIN_MACROS)
+                _bookmarks.value = runCatching { bookmarkRepo.loadAll() }
+                    .getOrDefault(emptyList())
                 _ragStats.value = runCatching { workspaceRagIndex().getStats() }
                     .getOrDefault(RagIndexStats(0, 0, 0L))
                 Triple(s, p, c)
@@ -990,6 +1032,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _activeSession.value = curId?.let { id -> loadedSessions.firstOrNull { it.id == id } }
                 ?: loadedSessions.firstOrNull()
             _lastRunFailure.value = null
+            refreshCostBudgetStatus(preloadedSessions = loadedSessions)
         }
     }
 
@@ -1257,6 +1300,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     updateSessionsCache(finalSession)
                     saveSessionBg(finalSession)
+                    refreshCostBudgetStatus()
                 }
                 outcomeDeferred.complete(
                     AgentRunOutcome(
@@ -1468,6 +1512,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         updateSessionsCache(updated)
         saveSessionBg(updated)
+        refreshCostBudgetStatus()
 
         val shortChosen = chosen.modelId.substringAfterLast('/')
         val otherSlot = if (forkOther && state.slots.size >= 2) {
@@ -1519,6 +1564,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _activeSession.value = cleared
         updateSessionsCache(cleared)
         saveSessionBg(cleared)
+        refreshCostBudgetStatus()
     }
 
     @Volatile var pendingContext: Int = 0
@@ -1533,6 +1579,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _activeSession.value = cleared
         updateSessionsCache(cleared)
         saveSessionBg(cleared)
+        refreshCostBudgetStatus()
     }
 
     /** P1-3 / #102 P1 #7：安全压缩（遵守分割线、按工具调用原子组切分、跳过已排除消息，写入的 summary 自动注入上下文） */
@@ -1942,6 +1989,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (_lastRunFailure.value?.sessionId == s.id) _lastRunFailure.value = null
         }
         _sessions.value = _sessions.value.filterNot { it.id in sessionIds }
+        refreshCostBudgetStatus()
 
         viewModelScope.launch(Dispatchers.IO) {
             var anyDeleted = false
@@ -2161,6 +2209,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _lastRunFailure.value = null
         }
         _sessions.value = _sessions.value.filter { it.id != id }
+        refreshCostBudgetStatus()
         viewModelScope.launch(Dispatchers.IO) {
             val actuallyDeleted = saveLockFor(id).withLock {
                 if (!deletedSessions.contains(id) || (sessionGen[id] ?: 0L) != delGen) {
@@ -2645,8 +2694,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun sanitizeArtifactLeafName(rawName: String, artifact: ChatArtifact): String {
-        val fallback = ArtifactExtractor.suggestedFileName(artifact)
+    /** Wave 15：将代码全屏阅读器中的代码片段安全落盘到工作区 `snippets/<name>`（Mutex 串行防连点同名覆写、防穿越、自动去重） */
+    fun saveCodeSnippetToWorkspace(fileName: String, content: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                artifactSaveMutex.withLock {
+                    runCatching {
+                        val safeName = sanitizeWorkspaceLeafName(fileName, fallback = "snippet.txt")
+                        val snippetsDir = File(workspaceRepo.root.canonicalFile, "snippets").apply { mkdirs() }
+                        val uniqueName = resolveUniqueArtifactFileName(snippetsDir, safeName)
+                        val relPath = "snippets/$uniqueName"
+                        workspaceRepo.writeTextFile(relPath, content).getOrThrow()
+                        relPath
+                    }
+                }
+            }
+            res.fold(
+                onSuccess = { relPath ->
+                    toast.value = "已保存到工作区：$relPath"
+                },
+                onFailure = { e ->
+                    toast.value = "保存代码片段失败：${e.message ?: "未知错误"}"
+                },
+            )
+        }
+    }
+
+    private fun sanitizeWorkspaceLeafName(rawName: String, fallback: String): String {
         val leaf = rawName
             .replace('\\', '/')
             .substringAfterLast('/')
@@ -2658,6 +2732,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .take(80)
         return if (leaf.isEmpty() || leaf == "." || leaf == "..") fallback else leaf
     }
+
+    private fun sanitizeArtifactLeafName(rawName: String, artifact: ChatArtifact): String =
+        sanitizeWorkspaceLeafName(rawName, fallback = ArtifactExtractor.suggestedFileName(artifact))
 
     private fun resolveUniqueArtifactFileName(dir: File, baseName: String): String {
         if (!File(dir, baseName).exists()) return baseName
@@ -3026,6 +3103,171 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ============ W15 精选消息收藏夹与智能费用预算守护 ============
+
+    fun toggleBookmark(session: ChatSession, msg: Message) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    bookmarkRepo.toggle(
+                        sessionId = session.id,
+                        sessionTitle = session.title,
+                        messageId = msg.id,
+                        role = msg.role,
+                        model = msg.model?.takeIf { it.isNotBlank() } ?: session.modelId.orEmpty(),
+                        content = msg.content,
+                    )
+                }
+            }
+            res.fold(
+                onSuccess = { (added, updated) ->
+                    _bookmarks.value = updated
+                    toast.value = if (added) "已加入收藏夹" else "已取消收藏"
+                },
+                onFailure = { e ->
+                    toast.value = "收藏操作失败：${e.message ?: "未知错误"}"
+                },
+            )
+        }
+    }
+
+    fun updateBookmarkMeta(id: String, note: String, tags: List<String>) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { bookmarkRepo.updateMeta(id, note, tags) }
+            }
+            res.fold(
+                onSuccess = { updated ->
+                    _bookmarks.value = updated
+                    toast.value = "已更新收藏备注"
+                },
+                onFailure = { e ->
+                    toast.value = "更新收藏失败：${e.message ?: "未知错误"}"
+                },
+            )
+        }
+    }
+
+    fun removeBookmark(id: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { bookmarkRepo.remove(id) }
+            }
+            res.fold(
+                onSuccess = { updated ->
+                    _bookmarks.value = updated
+                    toast.value = "已移除收藏"
+                },
+                onFailure = { e ->
+                    toast.value = "移除收藏失败：${e.message ?: "未知错误"}"
+                },
+            )
+        }
+    }
+
+    fun openBookmarkedMessage(sessionId: String, messageId: String) {
+        val sid = sessionId.trim()
+        val mid = messageId.trim()
+        if (sid.isEmpty() || deletedSessions.contains(sid)) {
+            toast.value = "原对话已删除，内容仍保留在收藏夹中"
+            return
+        }
+        val inMemory = _activeSession.value?.takeIf { it.id == sid }
+            ?: _sessions.value.firstOrNull { it.id == sid }
+        if (inMemory != null) {
+            if (mid.isNotEmpty() && inMemory.messages.any { it.id == mid }) {
+                pendingScrollTarget.value = sid to mid
+            } else if (mid.isNotEmpty()) {
+                toast.value = "已打开原对话（该消息已被删除或编辑，内容仍保留在收藏夹中）"
+            }
+            if (_activeSession.value?.id != sid) {
+                openSession(sid)
+            }
+            navRequest.value = "chat"
+            return
+        }
+        val reqSeq = openSessionSeq.incrementAndGet()
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching { sessionRepo.get(sid) }.getOrNull()
+            }
+            if (openSessionSeq.get() != reqSeq) return@launch
+            if (loaded == null || deletedSessions.contains(sid)) {
+                toast.value = "原对话已删除，内容仍保留在收藏夹中"
+                return@launch
+            }
+            explicitNewChatRequested = false
+            if (_lastRunFailure.value?.sessionId != sid) {
+                _lastRunFailure.value = null
+            }
+            if (mid.isNotEmpty() && loaded.messages.any { it.id == mid }) {
+                pendingScrollTarget.value = sid to mid
+            } else if (mid.isNotEmpty()) {
+                toast.value = "已打开原对话（该消息已被删除或编辑，内容仍保留在收藏夹中）"
+            }
+            _activeSession.value = loaded
+            updateSessionsCache(loaded)
+            navRequest.value = "chat"
+        }
+    }
+
+    fun updateCostBudgets(dailyUsd: Double, monthlyUsd: Double) {
+        val d = sanitizeBudgetValue(dailyUsd)
+        val m = sanitizeBudgetValue(monthlyUsd)
+        latestSettings = latestSettings.copy(dailyBudgetUsd = d, monthlyBudgetUsd = m)
+        saveSettings { it.copy(dailyBudgetUsd = d, monthlyBudgetUsd = m) }
+        refreshCostBudgetStatus(dailyLimit = d, monthlyLimit = m)
+        toast.value = if (d <= 0.0 && m <= 0.0) "已关闭费用预算预警" else "费用预算已更新"
+    }
+
+    private fun sanitizeBudgetValue(raw: Double): Double {
+        if (!raw.isFinite() || raw <= 0.0) return 0.0
+        val clamped = raw.coerceAtMost(CostBudgetEvaluator.MAX_BUDGET_USD)
+        return CostBudgetEvaluator.sanitizeBudgetUsd(clamped.toString()) ?: 0.0
+    }
+
+    private fun refreshCostBudgetStatus(
+        preloadedSessions: List<ChatSession>? = null,
+        dailyLimit: Double = latestSettings.dailyBudgetUsd,
+        monthlyLimit: Double = latestSettings.monthlyBudgetUsd,
+    ) {
+        val safeDaily = sanitizeBudgetValue(dailyLimit)
+        val safeMonthly = sanitizeBudgetValue(monthlyLimit)
+        val gen = costBudgetEvalGen.incrementAndGet()
+        if (safeDaily <= 0.0 && safeMonthly <= 0.0) {
+            _costBudgetStatus.value = OFF_COST_BUDGET_STATUS
+            return
+        }
+        val liveSnapshot = buildMap<String, ChatSession> {
+            _sessions.value.forEach { if (!deletedSessions.contains(it.id)) put(it.id, it) }
+            _activeSession.value?.let { if (!deletedSessions.contains(it.id)) put(it.id, it) }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val baseList = preloadedSessions
+                ?: runCatching { sessionRepo.list() }.getOrDefault(emptyList())
+            val mergedById = LinkedHashMap<String, ChatSession>(baseList.size + liveSnapshot.size)
+            baseList.forEach { s ->
+                if (!deletedSessions.contains(s.id)) mergedById[s.id] = s
+            }
+            liveSnapshot.forEach { (id, live) ->
+                val existing = mergedById[id]
+                if (existing == null || live.updatedAt >= existing.updatedAt) {
+                    mergedById[id] = live
+                }
+            }
+            val status = runCatching {
+                CostBudgetEvaluator.evaluate(
+                    sessions = mergedById.values.toList(),
+                    dailyLimitUsd = safeDaily,
+                    monthlyLimitUsd = safeMonthly,
+                )
+            }.getOrDefault(OFF_COST_BUDGET_STATUS)
+            if (costBudgetEvalGen.get() == gen) {
+                _costBudgetStatus.value = status
+            }
+        }
+    }
+
     fun saveSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch { settingsRepo.update(transform) }
     }
@@ -3043,6 +3285,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private val OFF_COST_BUDGET_STATUS = CostBudgetStatus(
+            dailySpentUsd = 0.0,
+            dailyLimitUsd = 0.0,
+            monthlySpentUsd = 0.0,
+            monthlyLimitUsd = 0.0,
+            dailyRatio = 0f,
+            monthlyRatio = 0f,
+            level = CostBudgetLevel.OFF,
+            summaryText = "",
+        )
         private const val EMPTY_REPLY_FALLBACK = "（模型未返回正文：可能被截断或接口异常，请重试或换模型）"
         private val LEADING_MENTION_REGEX = Regex("^(?:\\s*@[^\\s]+)+[\\s,，、:：\\-—]*")
 

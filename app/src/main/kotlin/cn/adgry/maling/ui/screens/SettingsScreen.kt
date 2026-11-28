@@ -140,6 +140,7 @@ import cn.adgry.maling.agent.ToolsetProfiles
 import cn.adgry.maling.ui.components.ToolsetProfilePicker
 import cn.adgry.maling.util.Haptics
 import cn.adgry.maling.util.ProxySupport
+import cn.adgry.maling.util.ReleaseNotes
 import cn.adgry.maling.util.TtsPreferencesHelper
 import kotlin.math.abs
 
@@ -248,9 +249,9 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     ),
                     SettingsRootNavItem(
                         title = "备份与云同步",
-                        subtitle = "AES-256 加密本地备份 · WebDAV 云同步恢复",
+                        subtitle = "AES-256 加密本地备份 · WebDAV 云同步恢复（含收藏夹）",
                         icon = Icons.Filled.CloudUpload,
-                        keywords = "备份 云同步 backup sync webdav 坚果云 nextcloud alist 群晖 加密 恢复 导出",
+                        keywords = "备份 云同步 backup sync webdav 坚果云 nextcloud alist 群晖 加密 恢复 导出 收藏 收藏夹 bookmarks",
                         onClick = { page = "backup" },
                     ),
                     SettingsRootNavItem(
@@ -276,9 +277,9 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     ),
                     SettingsRootNavItem(
                         title = "使用统计",
-                        subtitle = "消息热力图 · 模型性能排行 · 今日/累计数据",
+                        subtitle = "消息热力图 · 模型性能排行 · 费用预算预警",
                         icon = Icons.Filled.BarChart,
-                        keywords = "使用统计 stats token 费用 速度 排行 热力图 缓存",
+                        keywords = "使用统计 stats token 费用 预算 budget 预警 单价 速度 排行 热力图 缓存",
                         onClick = { page = "stats" },
                     ),
                     SettingsRootNavItem(
@@ -312,9 +313,9 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     ),
                     SettingsRootNavItem(
                         title = "关于",
-                        subtitle = "版本 · 检查更新 · 诊断信息 · 隐私政策",
+                        subtitle = "版本 · 更新日志 · 检查更新 · 诊断信息 · 隐私政策",
                         icon = Icons.Filled.Info,
-                        keywords = "关于 about 版本 更新 update github 隐私 日志 诊断",
+                        keywords = "关于 about 版本 更新 更新日志 changelog whats new update github 隐私 日志 诊断",
                         onClick = { page = "about" },
                     ),
                 )
@@ -345,7 +346,7 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     OutlinedTextField(
                         value = rootSearchQuery,
                         onValueChange = { rootSearchQuery = it },
-                        placeholder = { Text("搜索设置（代理 / 语音 / 工具 / 备份 / 记忆 / 导入…）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        placeholder = { Text("搜索设置（代理 / 预算 / 收藏 / 备份 / 更新日志…）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         trailingIcon = {
                             if (rootSearchQuery.isNotEmpty()) {
@@ -2228,6 +2229,7 @@ fun AboutPage(
     }
     var showPrivacyDoc by remember { mutableStateOf(false) }
     var showPluginDoc by remember { mutableStateOf(false) }
+    var showReleaseNotes by remember { mutableStateOf(false) }
     var showNetworkSettings by remember { mutableStateOf(false) }
     var showSourcePicker by remember { mutableStateOf(false) }
     var checkingUpdate by remember { mutableStateOf(false) }
@@ -2367,6 +2369,14 @@ fun AboutPage(
             markdown = PLUGIN_DOC_MD,
             codeTheme = settings.theme.codeTheme,
         ) { showPluginDoc = false }
+    }
+    if (showReleaseNotes) {
+        cn.adgry.maling.ui.components.DocViewerDialog(
+            title = "更新日志 · v${ReleaseNotes.CURRENT_VERSION}",
+            markdown = ReleaseNotes.CHANGELOG_MD,
+            codeTheme = settings.theme.codeTheme,
+            onClose = { showReleaseNotes = false },
+        )
     }
     availableRelease?.let { release ->
         UpdateAvailableDialog(
@@ -2512,8 +2522,19 @@ fun AboutPage(
                     style = MaterialTheme.typography.headlineLarge.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Black),
                 )
                 Text("免提权 Android AI 智能体助手", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                androidx.compose.material3.Surface(shape = MaterialTheme.shapes.extraSmall, color = MaterialTheme.colorScheme.secondaryContainer) {
-                    Text("${AppConfig.APP_NAME} v${cn.adgry.maling.BuildConfig.VERSION_NAME}", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                androidx.compose.material3.Surface(
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier
+                        .clip(MaterialTheme.shapes.extraSmall)
+                        .clickable { showReleaseNotes = true },
+                ) {
+                    Text(
+                        "${AppConfig.APP_NAME} v${cn.adgry.maling.BuildConfig.VERSION_NAME} · 更新日志",
+                        Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
                 }
             }
             Text("应用信息", Modifier.fillMaxWidth().padding(start = 8.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
@@ -2521,7 +2542,13 @@ fun AboutPage(
             val t1 = MaterialTheme.colorScheme.onPrimaryContainer
             ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
                 Column {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { showReleaseNotes = true }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Box(Modifier.size(38.dp).background(c1, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) { Icon(Icons.Filled.Code, null, Modifier.size(20.dp), tint = t1) }
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
@@ -2536,6 +2563,28 @@ fun AboutPage(
                             Text("系统", style = MaterialTheme.typography.bodyLarge)
                             Text(android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + " / Android " + android.os.Build.VERSION.RELEASE, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                    }
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { showReleaseNotes = true }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(38.dp).background(c1, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Filled.Notes, null, Modifier.size(20.dp), tint = t1)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("更新日志 (What's New · v${ReleaseNotes.CURRENT_VERSION})", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "查看 v${ReleaseNotes.CURRENT_VERSION} 旗舰演进版新特性与历史变更（离线可读）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     Row(

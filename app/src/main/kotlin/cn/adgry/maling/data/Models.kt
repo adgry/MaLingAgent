@@ -205,6 +205,8 @@ data class AppSettings(
     val ttsSpeechRate: Float = 1.0f,
     val ttsAutoReadReplies: Boolean = false,
     val fallbackRoutes: List<FallbackRoute> = emptyList(),
+    val dailyBudgetUsd: Double = 0.0,
+    val monthlyBudgetUsd: Double = 0.0,
 ) {
     companion object {
         fun defaultTools(): Set<String> = setOf(
