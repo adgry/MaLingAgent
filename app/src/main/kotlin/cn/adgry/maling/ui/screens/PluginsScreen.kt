@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,11 +23,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -42,6 +46,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,20 +59,22 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.PluginManifest
-import cn.adgry.maling.plugin.PluginExecutor
 import cn.adgry.maling.ui.components.DocViewerDialog
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.ProxySupport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -75,9 +82,18 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
+import java.io.ByteArrayOutputStream
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+private const val MAX_PLUGIN_MANIFEST_BYTES = 512 * 1024 // 512 KB cap for plugin manifests
+private const val MAX_MARKETPLACE_BYTES = 2 * 1024 * 1024 // 2 MB cap for marketplace catalog
+
+private val pluginPreviewJson = Json { ignoreUnknownKeys = true }
 
 private data class MarketPluginItem(
     val id: String,
@@ -96,6 +112,30 @@ private val pluginMarketBaseClient by lazy {
         .build()
 }
 
+private fun buildPluginHttpClient(proxyUrl: String): OkHttpClient =
+    if (proxyUrl.isNotEmpty()) {
+        ProxySupport.applyProxy(pluginMarketBaseClient.newBuilder(), proxyUrl).build()
+    } else {
+        pluginMarketBaseClient
+    }
+
+private fun readBoundedPluginText(body: ResponseBody?, maxBytes: Int): String {
+    val stream = body?.byteStream() ?: error("空响应")
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    var total = 0
+    stream.use { input ->
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) error("响应体超过大小上限（${maxBytes / 1024}KB）")
+            out.write(buf, 0, n)
+        }
+    }
+    return out.toByteArray().decodeToString()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
@@ -104,7 +144,9 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     var showInstall by remember { mutableStateOf(false) }
     var showGuide by remember { mutableStateOf(false) }
     var detail by remember { mutableStateOf<PluginManifest?>(null) }
-    var tab by remember { mutableIntStateOf(0) }
+    var inspectingMarket by remember { mutableStateOf<MarketPluginItem?>(null) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var marketQuery by rememberSaveable { mutableStateOf("") }
     var marketItems by remember { mutableStateOf<List<MarketPluginItem>>(emptyList()) }
     var marketLoading by remember { mutableStateOf(false) }
     var marketErr by remember { mutableStateOf<String?>(null) }
@@ -117,16 +159,12 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         val proxyUrl = ProxySupport.resolveProxyUrl(settings.updateProxyUrl, settings.globalProxyUrl)
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val client = if (proxyUrl.isNotEmpty()) {
-                        ProxySupport.applyProxy(pluginMarketBaseClient.newBuilder(), proxyUrl).build()
-                    } else {
-                        pluginMarketBaseClient
-                    }
+                try {
+                    val client = buildPluginHttpClient(proxyUrl)
                     val req = Request.Builder().url(AppConfig.MARKETPLACE_URL).get().build()
-                    client.newCall(req).execute().use { resp ->
+                    val items = client.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                        val txt = resp.body?.string() ?: error("空响应")
+                        val txt = readBoundedPluginText(resp.body, MAX_MARKETPLACE_BYTES)
                         val root = Json.parseToJsonElement(txt) as? JsonObject ?: error("清单格式错误")
                         val arr = root["items"] as? JsonArray ?: JsonArray(emptyList())
                         arr.mapNotNull { e ->
@@ -135,6 +173,11 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                             MarketPluginItem(s("id"), s("name"), s("desc"), s("author"), s("version"), s("manifestText"))
                         }
                     }
+                    Result.success(items)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
             }
             result.fold(
@@ -147,6 +190,18 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     LaunchedEffect(tab) {
         if (tab == 1 && marketItems.isEmpty() && !marketLoading) loadMarket()
+    }
+
+    val filteredMarketItems = remember(marketItems, marketQuery) {
+        val q = marketQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) marketItems
+        else marketItems.filter { m ->
+            m.name.lowercase(Locale.US).contains(q) ||
+                m.desc.lowercase(Locale.US).contains(q) ||
+                m.author.lowercase(Locale.US).contains(q) ||
+                m.id.lowercase(Locale.US).contains(q) ||
+                m.manifestText.lowercase(Locale.US).contains(q)
+        }
     }
 
     Scaffold(
@@ -189,84 +244,148 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                         Spacer(Modifier.height(12.dp))
                         Button(onClick = { loadMarket() }) { Text("重试") }
                     }
-                    else -> LazyColumn(
-                        Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        items(marketItems, key = { it.id }) { m ->
-                            val installed = plugins.any { it.id == m.id }
-                            Card(
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (installed) MaterialTheme.colorScheme.surfaceContainerLowest
-                                    else MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = if (installed) MaterialTheme.colorScheme.onSurface
-                                    else MaterialTheme.colorScheme.onSecondaryContainer,
-                                ),
-                                shape = RoundedCornerShape(16.dp),
-                            ) {
-                                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Filled.Extension, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            m.name,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        Text("v${m.version}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    else -> Column(Modifier.fillMaxSize()) {
+                        OutlinedTextField(
+                            value = marketQuery,
+                            onValueChange = { marketQuery = it },
+                            placeholder = { Text("搜索市场插件名称、作者或工具…", style = MaterialTheme.typography.bodySmall) },
+                            leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
+                            trailingIcon = if (marketQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { marketQuery = "" }) {
+                                        Icon(Icons.Filled.Close, "清空搜索", Modifier.size(18.dp))
                                     }
-                                    if (m.desc.isNotBlank()) {
-                                        Text(
-                                            m.desc,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 3,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(top = 4.dp),
-                                        )
-                                    }
-                                    if (m.author.isNotBlank()) {
-                                        Text(m.author, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary, modifier = Modifier.padding(top = 2.dp))
-                                    }
-                                    if (!installed) {
-                                        Button(
-                                            onClick = {
-                                                scope.launch {
-                                                    val res = withContext(Dispatchers.IO) {
-                                                        vm.pluginRepo.installFromText(m.manifestText)
-                                                    }
-                                                    res.fold(
-                                                        onSuccess = {
-                                                            vm.reloadPlugins()
-                                                            vm.toast.value = "已安装 ${it.name}"
-                                                        },
-                                                        onFailure = { vm.toast.value = "安装失败：${it.message?.take(60)}" },
-                                                    )
-                                                }
-                                            },
+                                }
+                            } else null,
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                        )
+                        LazyColumn(
+                            Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            if (filteredMarketItems.isEmpty()) {
+                                item {
+                                    Text(
+                                        if (marketQuery.isBlank()) "市场暂无可用插件。"
+                                        else "未找到匹配「${marketQuery.trim()}」的插件。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(vertical = 12.dp),
+                                    )
+                                }
+                            }
+                            items(filteredMarketItems, key = { it.id }) { m ->
+                                val installed = plugins.any { it.id == m.id }
+                                // Match secondary text contrast to the card's container surface (#176 #5)
+                                val cardSubtleColor = if (installed) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                }
+                                val cardIconTint = if (installed) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                }
+                                Card(
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = if (installed) MaterialTheme.colorScheme.surfaceContainerLowest
+                                        else MaterialTheme.colorScheme.secondaryContainer,
+                                        contentColor = if (installed) MaterialTheme.colorScheme.onSurface
+                                        else MaterialTheme.colorScheme.onSecondaryContainer,
+                                    ),
+                                    shape = RoundedCornerShape(16.dp),
+                                    onClick = { inspectingMarket = m },
+                                ) {
+                                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Filled.Extension, null, Modifier.size(22.dp), tint = cardIconTint)
+                                            Spacer(Modifier.width(10.dp))
+                                            Text(
+                                                m.name,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                "v${m.version}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = cardSubtleColor,
+                                            )
+                                        }
+                                        if (m.desc.isNotBlank()) {
+                                            Text(
+                                                m.desc,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = cardSubtleColor,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(top = 4.dp),
+                                            )
+                                        }
+                                        if (m.author.isNotBlank()) {
+                                            Text(
+                                                m.author,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = cardSubtleColor,
+                                                modifier = Modifier.padding(top = 2.dp),
+                                            )
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             modifier = Modifier.padding(top = 8.dp),
-                                        ) { Text("安装") }
-                                    } else {
-                                        Text(
-                                            "✓ 已安装",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(top = 8.dp),
-                                        )
+                                        ) {
+                                            if (!installed) {
+                                                Button(
+                                                    onClick = {
+                                                        scope.launch {
+                                                            val res = withContext(Dispatchers.IO) {
+                                                                vm.pluginRepo.installFromText(m.manifestText)
+                                                            }
+                                                            res.fold(
+                                                                onSuccess = {
+                                                                    vm.reloadPlugins()
+                                                                    vm.toast.value = "已安装 ${it.name}"
+                                                                },
+                                                                onFailure = { vm.toast.value = "安装失败：${it.message?.take(60)}" },
+                                                            )
+                                                        }
+                                                    },
+                                                ) { Text("安装") }
+                                            } else {
+                                                Text(
+                                                    "✓ 已安装",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                )
+                                            }
+                                            TextButton(onClick = { inspectingMarket = m }) {
+                                                Text(
+                                                    "查看端点",
+                                                    color = cardIconTint,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                        item {
-                            Text(
-                                "市场源：${AppConfig.GITHUB_OWNER}/${AppConfig.GITHUB_REPO} marketplace.json · 欢迎提 PR 上架插件",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(vertical = 6.dp),
-                            )
+                            item {
+                                Text(
+                                    "市场源：${AppConfig.GITHUB_OWNER}/${AppConfig.GITHUB_REPO} marketplace.json · 欢迎提 PR 上架插件",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(vertical = 6.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -388,7 +507,8 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     }
 
     if (showInstall) {
-        InstallPluginDialog(vm) { showInstall = false }
+        val proxyUrl = ProxySupport.resolveProxyUrl(settings.updateProxyUrl, settings.globalProxyUrl)
+        InstallPluginDialog(vm = vm, proxyUrl = proxyUrl) { showInstall = false }
     }
     if (showGuide) {
         DocViewerDialog(
@@ -396,6 +516,133 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             markdown = PLUGIN_DOC_MD,
             codeTheme = settings.theme.codeTheme,
         ) { showGuide = false }
+    }
+
+    // Marketplace inspect-before-install preview dialog (tools, endpoints, raw manifest)
+    inspectingMarket?.let { item ->
+        val installed = plugins.any { it.id == item.id }
+        val parsedManifest = remember(item.manifestText) {
+            runCatching {
+                pluginPreviewJson.decodeFromString(PluginManifest.serializer(), item.manifestText)
+            }.getOrNull()
+        }
+        var showRawJson by remember(item.id) { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { inspectingMarket = null },
+            title = {
+                Text(
+                    "${item.name} v${item.version}",
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            text = {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (item.author.isNotBlank()) {
+                        Text(
+                            "作者：${item.author}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (item.desc.isNotBlank()) {
+                        Text(item.desc, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (parsedManifest != null && parsedManifest.tools.isNotEmpty()) {
+                        Text(
+                            "声明工具与端点（${parsedManifest.tools.size}）",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        parsedManifest.tools.forEach { t ->
+                            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+                                Column(
+                                    Modifier.fillMaxWidth().padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(t.name, style = MaterialTheme.typography.labelLarge)
+                                    if (t.description.isNotBlank()) {
+                                        Text(
+                                            t.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Text(
+                                        "${t.endpoint.method} ${t.endpoint.url}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    } else if (parsedManifest == null) {
+                        Text(
+                            "清单 JSON 预览解析受限，可展开原始 JSON 核对端点。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    TextButton(
+                        onClick = { showRawJson = !showRawJson },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Text(if (showRawJson) "收起原始清单 JSON" else "展开原始清单 JSON")
+                    }
+                    if (showRawJson) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = if (item.manifestText.length > 4000) {
+                                    item.manifestText.take(4000) + "\n…（已截断）"
+                                } else {
+                                    item.manifestText
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = item
+                        inspectingMarket = null
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                vm.pluginRepo.installFromText(target.manifestText)
+                            }
+                            res.fold(
+                                onSuccess = {
+                                    vm.reloadPlugins()
+                                    vm.toast.value = if (installed) "已更新 ${it.name}" else "已安装 ${it.name}"
+                                },
+                                onFailure = { vm.toast.value = "安装失败：${it.message?.take(60)}" },
+                            )
+                        }
+                    },
+                ) { Text(if (installed) "重装/更新" else "安装") }
+            },
+            dismissButton = {
+                TextButton(onClick = { inspectingMarket = null }) { Text("关闭") }
+            },
+        )
     }
 
     detail?.let { p ->
@@ -451,7 +698,11 @@ fun PluginsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun InstallPluginDialog(vm: AppViewModel, onDone: () -> Unit) {
+private fun InstallPluginDialog(
+    vm: AppViewModel,
+    proxyUrl: String,
+    onDone: () -> Unit,
+) {
     var url by remember { mutableStateOf("") }
     var text by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -481,11 +732,23 @@ private fun InstallPluginDialog(vm: AppViewModel, onDone: () -> Unit) {
                 error = null
                 val content = withContext(Dispatchers.IO) {
                     runCatching {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            var total = 0
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                total += n
+                                if (total > MAX_PLUGIN_MANIFEST_BYTES) error("文件超过 ${MAX_PLUGIN_MANIFEST_BYTES / 1024}KB 上限")
+                                out.write(buf, 0, n)
+                            }
+                            out.toByteArray().decodeToString()
+                        }
                     }.getOrNull()
                 }
                 val ok = if (content == null) {
-                    error = "读取文件失败"
+                    error = "读取文件失败或文件过大"
                     false
                 } else {
                     installAsync(content)
@@ -497,11 +760,13 @@ private fun InstallPluginDialog(vm: AppViewModel, onDone: () -> Unit) {
     }
 
     AlertDialog(
-        onDismissRequest = onDone,
+        onDismissRequest = { if (!busy) onDone() },
         title = { Text("安装插件") },
         text = {
             Column(
-                Modifier.verticalScroll(rememberScrollState()),
+                Modifier
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 TextButton(onClick = { filePicker.launch("*/*") }, enabled = !busy) {
@@ -512,29 +777,38 @@ private fun InstallPluginDialog(vm: AppViewModel, onDone: () -> Unit) {
                     value = url,
                     onValueChange = { url = it },
                     label = { Text("从 URL 安装") },
+                    placeholder = { Text("https://example.com/plugin.json") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 TextButton(
                     onClick = {
+                        val parsed = url.trim().toHttpUrlOrNull()
+                        if (parsed == null || (parsed.scheme != "http" && parsed.scheme != "https")) {
+                            error = "URL 无效：仅支持 http:// 或 https://"
+                            return@TextButton
+                        }
                         scope.launch {
                             busy = true
                             error = null
                             var ok = false
                             try {
-                                val escapedUrl = url.trim().replace("\\", "\\\\").replace("\"", "\\\"")
                                 val body = withContext(Dispatchers.IO) {
-                                    PluginExecutor.executeRaw("""{"url":"$escapedUrl","method":"GET"}""")
+                                    val client = buildPluginHttpClient(proxyUrl)
+                                    val req = Request.Builder().url(parsed).get().build()
+                                    client.newCall(req).execute().use { resp ->
+                                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                                        readBoundedPluginText(resp.body, MAX_PLUGIN_MANIFEST_BYTES)
+                                    }
                                 }
-                                if (body.startsWith("ERROR") || body.startsWith("HTTP 4") || body.startsWith("HTTP 5")) {
-                                    error = body.take(150)
-                                } else {
-                                    ok = installAsync(body)
-                                }
+                                ok = installAsync(body)
+                            } catch (ce: CancellationException) {
+                                throw ce
                             } catch (e: Exception) {
-                                error = e.message ?: "下载失败"
+                                error = e.message?.take(150) ?: "下载失败"
+                            } finally {
+                                busy = false
                             }
-                            busy = false
                             if (ok) onDone()
                         }
                     },
@@ -572,6 +846,8 @@ private fun InstallPluginDialog(vm: AppViewModel, onDone: () -> Unit) {
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         },
-        confirmButton = { TextButton(onClick = onDone) { Text("关闭") } },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = onDone) { Text("关闭") }
+        },
     )
 }

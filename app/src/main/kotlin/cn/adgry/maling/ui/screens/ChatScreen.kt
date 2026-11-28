@@ -232,6 +232,7 @@ import cn.adgry.maling.ui.components.ModelArenaCard
 import cn.adgry.maling.ui.components.ModelLogo
 import cn.adgry.maling.ui.components.PinnedFilesPickerSheet
 import cn.adgry.maling.ui.components.PromptVariableFillDialog
+import cn.adgry.maling.ui.components.ReplyDiffDialog
 import cn.adgry.maling.ui.components.SessionDrawerContent
 import cn.adgry.maling.ui.components.SessionOutlineSheet
 import cn.adgry.maling.ui.components.StarterRecipesGrid
@@ -240,6 +241,8 @@ import cn.adgry.maling.ui.components.ToolCard
 import cn.adgry.maling.ui.components.ToolExecutionTimelineCard
 import cn.adgry.maling.ui.components.ToolsetProfilePicker
 import cn.adgry.maling.ui.components.UserBubble
+import cn.adgry.maling.ui.components.WorkflowMacrosSheet
+import cn.adgry.maling.ui.components.WorkflowRunHudBanner
 import cn.adgry.maling.ui.components.WorkspaceFileChips
 import cn.adgry.maling.ui.components.stripMarkdownSnippet
 import cn.adgry.maling.util.AppConfig
@@ -326,6 +329,8 @@ fun ChatScreen(vm: AppViewModel) {
     val arenaState by vm.arenaState.collectAsState()
     val pendingScrollTarget by vm.pendingScrollTarget.collectAsState()
     val assistantPresets by vm.assistantPresets.collectAsState()
+    val workflowMacros by vm.workflowMacros.collectAsState()
+    val workflowRunState by vm.workflowRunState.collectAsState()
     val ragStats by vm.ragStats.collectAsState()
     val ragIndexing by vm.ragIndexing.collectAsState()
 
@@ -349,6 +354,8 @@ fun ChatScreen(vm: AppViewModel) {
     var regenModelTargetMsgId by remember { mutableStateOf<String?>(null) }
     var showCharacters by remember { mutableStateOf(false) }
     var showAssistantPresets by remember { mutableStateOf(false) }
+    var showWorkflowSheet by remember { mutableStateOf(false) }
+    var replyDiffTarget by remember { mutableStateOf<ReplyDiffTarget?>(null) }
     var showTemplates by remember { mutableStateOf(false) }
     var showSessionSettings by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
@@ -810,7 +817,7 @@ fun ChatScreen(vm: AppViewModel) {
     val sessionKey = session?.id ?: "new"
     val activeArena = arenaState?.takeIf { session == null || it.sessionId == session?.id }
     val isArenaRunning = activeArena?.isRunning == true
-    val isBusy = isRunning || isArenaRunning
+    val isBusy = isRunning || isArenaRunning || workflowRunState.isRunning
     val bottomAnchorIndex = messages.size + (if (activeArena != null) 1 else 0)
     LaunchedEffect(messages, speakingMsgId) {
         val spokenId = speakingMsgId ?: return@LaunchedEffect
@@ -951,6 +958,9 @@ fun ChatScreen(vm: AppViewModel) {
     LaunchedEffect(session?.id) {
         if (showArtifactStudio) {
             showArtifactStudio = false
+        }
+        if (replyDiffTarget != null) {
+            replyDiffTarget = null
         }
     }
     LaunchedEffect(sessionArtifacts.isEmpty()) {
@@ -1391,6 +1401,35 @@ fun ChatScreen(vm: AppViewModel) {
                                 color = MaterialTheme.colorScheme.primary,
                             )
                         }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    scope.launch { drawerState.close() }
+                                    showWorkflowSheet = true
+                                }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Bolt,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "多步工作流",
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "${workflowMacros.size} 个流程",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.tertiary,
+                            )
+                        }
                     }
                     }
                 }
@@ -1511,6 +1550,11 @@ fun ChatScreen(vm: AppViewModel) {
                                     text = { Text("智能体预设") },
                                     leadingIcon = { Icon(Icons.Filled.AutoAwesome, null) },
                                     onClick = { showMore = false; showAssistantPresets = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("工作流宏") },
+                                    leadingIcon = { Icon(Icons.Filled.Bolt, null) },
+                                    onClick = { showMore = false; showWorkflowSheet = true },
                                 )
                                 DropdownMenuItem(
                                     text = { Text("全局搜索") },
@@ -2091,6 +2135,29 @@ fun ChatScreen(vm: AppViewModel) {
                                                                 if (speakingMsgId == msg.id) ttsSpeaker.stop()
                                                                 vm.deleteActiveMessageVersion(msg.id)
                                                             },
+                                                            onCompareVersions = {
+                                                                val choices = msg.versions.mapIndexed { i, v ->
+                                                                    val text = if (i == msg.activeVersionIndex) msg.content else v.content
+                                                                    val label = "v${i + 1} · ${v.model.substringAfterLast('/').ifBlank { "AI" }}"
+                                                                    label to text
+                                                                }
+                                                                if (choices.size >= 2) {
+                                                                    val curIdx = msg.activeVersionIndex.coerceIn(0, choices.lastIndex)
+                                                                    val otherIdx = if (curIdx > 0) curIdx - 1 else 1
+                                                                    val leftIdx = minOf(otherIdx, curIdx)
+                                                                    val rightIdx = maxOf(otherIdx, curIdx)
+                                                                    replyDiffTarget = ReplyDiffTarget(
+                                                                        title = "回复版本对比",
+                                                                        leftLabel = choices[leftIdx].first,
+                                                                        leftText = choices[leftIdx].second,
+                                                                        rightLabel = choices[rightIdx].first,
+                                                                        rightText = choices[rightIdx].second,
+                                                                        versionChoices = choices,
+                                                                        initialLeftIndex = leftIdx,
+                                                                        initialRightIndex = rightIdx,
+                                                                    )
+                                                                }
+                                                            },
                                                             modifier = Modifier.padding(top = 6.dp),
                                                         )
                                                     }
@@ -2165,6 +2232,26 @@ fun ChatScreen(vm: AppViewModel) {
                                             vm.stopArena()
                                         },
                                         onDismiss = { vm.clearArena() },
+                                        onCompareDiff = if (activeArena.slots.size >= 2) {
+                                            {
+                                                val slotA = activeArena.slots[0]
+                                                val slotB = activeArena.slots[1]
+                                                if (slotA.content.isNotBlank() && slotB.content.isNotBlank()) {
+                                                    Haptics.tick(view)
+                                                    val labelA = "A · ${slotA.modelId.substringAfterLast('/').ifBlank { slotA.modelId }}"
+                                                    val labelB = "B · ${slotB.modelId.substringAfterLast('/').ifBlank { slotB.modelId }}"
+                                                    replyDiffTarget = ReplyDiffTarget(
+                                                        title = "双模型回复对比",
+                                                        leftLabel = labelA,
+                                                        leftText = slotA.content,
+                                                        rightLabel = labelB,
+                                                        rightText = slotB.content,
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        },
                                     )
                                 }
                             }
@@ -2182,6 +2269,10 @@ fun ChatScreen(vm: AppViewModel) {
                                         onOpenAssistantPresets = {
                                             Haptics.tick(view)
                                             showAssistantPresets = true
+                                        },
+                                        onOpenWorkflows = {
+                                            Haptics.tick(view)
+                                            showWorkflowSheet = true
                                         },
                                     )
                                 }
@@ -2607,6 +2698,25 @@ fun ChatScreen(vm: AppViewModel) {
                 // 可折叠、可关闭的主界面迷你终端窗（独立子 Composable 订阅 TerminalFeed，隔离主树重组）
                 MiniTerminalStrip(isRunning = isRunning)
 
+                // W12-1 多步工作流执行进度 / 异常横幅
+                if (workflowRunState.isRunning || !workflowRunState.error.isNullOrBlank()) {
+                    WorkflowRunHudBanner(
+                        state = workflowRunState,
+                        onStop = {
+                            Haptics.tick(view)
+                            if (workflowRunState.isRunning) {
+                                userStoppedActiveRun = true
+                                vm.stopWorkflowMacro()
+                            } else {
+                                vm.dismissWorkflowRunError()
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+
                 // 输入栏（含 W4-5 长粘贴转附件 chip；上下文占比严格尊重 contextBoundaryMsgId）
                 val ctxUsedPct = remember(messages, session?.contextBoundaryMsgId, session?.contextOverride, curModelId) {
                     val ctxMax = (session?.contextOverride ?: 0).takeIf { it > 0 }
@@ -2637,11 +2747,16 @@ fun ChatScreen(vm: AppViewModel) {
                     },
                     onStop = {
                         Haptics.tick(view)
-                        if (isArenaRunning) {
-                            vm.stopArena()
-                        } else {
-                            userStoppedActiveRun = true
-                            vm.stop()
+                        when {
+                            workflowRunState.isRunning -> {
+                                userStoppedActiveRun = true
+                                vm.stopWorkflowMacro()
+                            }
+                            isArenaRunning -> vm.stopArena()
+                            else -> {
+                                userStoppedActiveRun = true
+                                vm.stop()
+                            }
                         }
                     },
                     running = isBusy,
@@ -3182,6 +3297,37 @@ fun ChatScreen(vm: AppViewModel) {
                 vm.deleteCustomAssistantPreset(id)
             },
             onDismiss = { showAssistantPresets = false },
+        )
+    }
+
+    // ============ W12-1 多步工作流宏抽屉 ============
+    if (showWorkflowSheet) {
+        WorkflowMacrosSheet(
+            macros = workflowMacros,
+            isBusy = isBusy,
+            onRunMacro = { macro, vals ->
+                showWorkflowSheet = false
+                vm.runWorkflowMacro(macro, vals)
+            },
+            onSaveCustom = { vm.saveCustomWorkflowMacro(it) },
+            onDuplicate = { vm.duplicateWorkflowMacro(it) },
+            onDeleteCustom = { vm.deleteCustomWorkflowMacro(it) },
+            onDismiss = { showWorkflowSheet = false },
+        )
+    }
+
+    // ============ W12-2 回复历史版本 / 双模型行级差异对比 ============
+    replyDiffTarget?.let { target ->
+        ReplyDiffDialog(
+            title = target.title,
+            leftLabel = target.leftLabel,
+            leftText = target.leftText,
+            rightLabel = target.rightLabel,
+            rightText = target.rightText,
+            versionChoices = target.versionChoices,
+            initialLeftIndex = target.initialLeftIndex,
+            initialRightIndex = target.initialRightIndex,
+            onDismiss = { replyDiffTarget = null },
         )
     }
 
@@ -4605,10 +4751,23 @@ private fun HtmlPreviewDialog(
     )
 }
 
+private data class ReplyDiffTarget(
+    val title: String,
+    val leftLabel: String,
+    val leftText: String,
+    val rightLabel: String,
+    val rightText: String,
+    val versionChoices: List<Pair<String, String>> = emptyList(),
+    val initialLeftIndex: Int = 0,
+    val initialRightIndex: Int = 1,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmptyHint(
     onSelectRecipe: (StarterRecipe) -> Unit,
     onOpenAssistantPresets: () -> Unit,
+    onOpenWorkflows: () -> Unit = {},
 ) {
     Column(
         Modifier.fillMaxWidth().padding(top = 36.dp, start = 8.dp, end = 8.dp, bottom = 12.dp),
@@ -4641,35 +4800,66 @@ private fun EmptyHint(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(14.dp))
-        Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-            shape = RoundedCornerShape(50),
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .clickable(onClick = onOpenAssistantPresets),
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+                shape = RoundedCornerShape(50),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onOpenAssistantPresets),
             ) {
-                Icon(
-                    imageVector = Icons.Filled.AutoAwesome,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = "智能体预设",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                )
-                Text(
-                    text = "· 切换角色与工具方案",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "智能体预设",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.82f),
+                shape = RoundedCornerShape(50),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onOpenWorkflows),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Bolt,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "多步工作流",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
         Spacer(Modifier.height(14.dp))

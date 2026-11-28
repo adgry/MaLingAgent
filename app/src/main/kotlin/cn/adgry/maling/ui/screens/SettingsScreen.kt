@@ -125,9 +125,15 @@ import kotlinx.coroutines.withContext
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
 import cn.adgry.maling.agent.ToolsetProfiles
 import cn.adgry.maling.ui.components.ToolsetProfilePicker
 import cn.adgry.maling.util.Haptics
@@ -143,6 +149,8 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var importing by remember { mutableStateOf(false) }
+    var showChatImportSheet by remember { mutableStateOf(false) }
+    var rootSearchQuery by remember { mutableStateOf("") }
 
     BackHandler(enabled = page != "root") {
         page = "root"
@@ -215,208 +223,439 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             "tools" -> ToolsPermPage(vm, settings, Modifier.padding(padding))
             "prompt" -> PromptPage(vm, settings, Modifier.padding(padding))
             "stats" -> StatsScreen(vm, onBack = { page = "root" }, modifier = Modifier.padding(padding), showTopBar = false)
-            "skills" -> SkillsPage(vm, modifier = Modifier.padding(padding)) { page = "root" }
+            "skills" -> SkillsPage(vm, codeTheme = settings.theme.codeTheme, modifier = Modifier.padding(padding)) { page = "root" }
             "about" -> AboutPage(Modifier.padding(padding), vm = vm) { page = "root" }
-            else -> Column(
-                Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                if (importing) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
+            else -> {
+                val navItems = listOf(
+                    SettingsRootNavItem(
+                        title = "长期记忆库",
+                        subtitle = "查看与编辑 AI 跨会话记住的偏好与背景",
+                        icon = Icons.Filled.Psychology,
+                        keywords = "长期记忆库 memory 记忆 偏好 背景 知识 4kb 自动注入",
+                        onClick = { page = "memory" },
+                    ),
+                    SettingsRootNavItem(
+                        title = "备份与云同步",
+                        subtitle = "AES-256 加密本地备份 · WebDAV 云同步恢复",
+                        icon = Icons.Filled.CloudUpload,
+                        keywords = "备份 云同步 backup sync webdav 坚果云 nextcloud alist 群晖 加密 恢复 导出",
+                        onClick = { page = "backup" },
+                    ),
+                    SettingsRootNavItem(
+                        title = "技能 Skills",
+                        subtitle = "SKILL.md 技能包 · 预览/安装/开关/删除",
+                        icon = Icons.Filled.School,
+                        keywords = "技能 skill skills skill.md github 安装 预览",
+                        onClick = { page = "skills" },
+                    ),
+                    SettingsRootNavItem(
+                        title = "插件管理",
+                        subtitle = "本地 HTTP 工具插件与插件市场",
+                        icon = Icons.Filled.Extension,
+                        keywords = "插件 plugin plugins http 市场 扩展工具",
+                        onClick = { vm.navRequest.value = "plugins" },
+                    ),
+                    SettingsRootNavItem(
+                        title = "在线扩展",
+                        subtitle = "从扩展源一键安装技能与插件",
+                        icon = Icons.Filled.Public,
+                        keywords = "在线扩展 extensions 扩展源 市场 安装",
+                        onClick = { vm.navRequest.value = "extensions" },
+                    ),
+                    SettingsRootNavItem(
+                        title = "使用统计",
+                        subtitle = "消息热力图 · 模型性能排行 · 今日/累计数据",
+                        icon = Icons.Filled.BarChart,
+                        keywords = "使用统计 stats token 费用 速度 排行 热力图 缓存",
+                        onClick = { page = "stats" },
+                    ),
+                    SettingsRootNavItem(
+                        title = "导入历史对话",
+                        subtitle = if (importing) "正在导入，请稍候…" else "ChatGPT · Claude · Chatbox · RikkaHub · Markdown",
+                        icon = Icons.Filled.FileDownload,
+                        keywords = "导入 聊天记录 历史对话 import chatgpt claude chatbox rikkahub markdown zip json md",
+                        enabled = !importing,
+                        onClick = { showChatImportSheet = true },
+                    ),
+                    SettingsRootNavItem(
+                        title = "主题与字体",
+                        subtitle = "预设主题 · 深色/AMOLED · 字体 · 语音朗读 TTS",
+                        icon = Icons.Filled.Palette,
+                        keywords = "主题 字体 theme font dark amoled 配色 缩放 语音 朗读 tts 语速 自动朗读 头像 昵称",
+                        onClick = { page = "theme" },
+                    ),
+                    SettingsRootNavItem(
+                        title = "工具与权限",
+                        subtitle = "执行环境 · 无障碍 · SSH · 内置工具开关",
+                        icon = Icons.Filled.Construction,
+                        keywords = "工具 权限 tools permission 无障碍 accessibility ssh linux termux 沙箱 工作区 workspace 审批 mcp",
+                        onClick = { page = "tools" },
+                    ),
+                    SettingsRootNavItem(
+                        title = "系统提示词",
+                        subtitle = (if (settings.customSystemPrompt.isBlank()) (if (settings.jianshangMode) "内置破甲" else "内置默认") else "自定义 · ${settings.customSystemPrompt.take(14)}…") + (if (settings.safetyBoundary) " · 安全边界开" else ""),
+                        icon = Icons.Filled.Notes,
+                        keywords = "系统提示词 prompt 安全边界 safety 破甲 人设 角色",
+                        onClick = { page = "prompt" },
+                    ),
+                    SettingsRootNavItem(
+                        title = "关于",
+                        subtitle = "版本 · 检查更新 · 诊断信息 · 隐私政策",
+                        icon = Icons.Filled.Info,
+                        keywords = "关于 about 版本 更新 update github 隐私 日志 诊断",
+                        onClick = { page = "about" },
+                    ),
+                )
+                val filteredNavItems = navItems.filter {
+                    matchesSettingsQuery(rootSearchQuery, it.title, it.subtitle, it.keywords)
                 }
+                val showAutoCollapse = matchesSettingsQuery(rootSearchQuery, "思考内容自动折叠", "思考 折叠 thinking collapse 对话 运行")
+                val showAutoMemory = matchesSettingsQuery(rootSearchQuery, "自动注入记忆", "记忆 memory 注入 autoInjectMemory 对话 运行")
+                val showKeepScreen = matchesSettingsQuery(rootSearchQuery, "运行时保持屏幕常亮", "常亮 息屏 休眠 screen keepScreenOn 鸿蒙 卓易通 对话 运行")
+                val showHaptics = matchesSettingsQuery(rootSearchQuery, "触觉反馈", "震动 触觉 反馈 haptics vibration 对话 运行")
+                val showBehaviorCard = showAutoCollapse || showAutoMemory || showKeepScreen || showHaptics
+                val showProxyCard = matchesSettingsQuery(rootSearchQuery, "全局网络代理", "代理 proxy http socks5 网络 科学上网")
+                val hasAnyMatch = filteredNavItems.isNotEmpty() || showBehaviorCard || showProxyCard
 
-                // 主导航设置卡
-                Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
-                ) {
-                    ListItem(
-                        headlineContent = { Text("长期记忆库") },
-                        supportingContent = { Text("查看与编辑 AI 跨会话记住的偏好与背景") },
-                        leadingContent = { Icon(Icons.Filled.Psychology, null) },
-                        modifier = Modifier.clickable { page = "memory" },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("备份与云同步") },
-                        supportingContent = { Text("AES-256 加密本地备份 · WebDAV 云同步恢复") },
-                        leadingContent = { Icon(Icons.Filled.CloudUpload, null) },
-                        modifier = Modifier.clickable { page = "backup" },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("技能 Skills") },
-                        supportingContent = { Text("SKILL.md 技能包 · 安装/开关/删除") },
-                        leadingContent = { Icon(Icons.Filled.School, null) },
-                        modifier = Modifier.clickable { page = "skills" },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("插件管理") },
-                        supportingContent = { Text("本地 HTTP 工具插件与插件市场") },
-                        leadingContent = { Icon(Icons.Filled.Extension, null) },
-                        modifier = Modifier.clickable { vm.navRequest.value = "plugins" },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("在线扩展") },
-                        supportingContent = { Text("从扩展源一键安装技能与插件") },
-                        leadingContent = { Icon(Icons.Filled.Public, null) },
-                        modifier = Modifier.clickable { vm.navRequest.value = "extensions" },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("使用统计") },
-                        supportingContent = { Text("消息热力图 · 今日/累计数据") },
-                        leadingContent = { Icon(Icons.Filled.BarChart, null) },
-                        modifier = Modifier.clickable { page = "stats" },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("导入聊天记录") },
-                        supportingContent = { Text(if (importing) "正在导入，请稍候…" else "RikkaHub 备份 zip · Chatbox JSON · 通用 messages JSON") },
-                        leadingContent = { Icon(Icons.Filled.FileDownload, null) },
-                        modifier = Modifier.clickable(enabled = !importing) { importPicker.launch(arrayOf("*/*")) },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("主题与字体") },
-                        supportingContent = { Text("预设主题 · 深色模式 · AMOLED · 字体") },
-                        leadingContent = { Icon(Icons.Filled.Palette, null) },
-                        modifier = Modifier.clickable { page = "theme" },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("工具与权限") },
-                        supportingContent = { Text("执行环境 · 无障碍 · SSH · 内置工具开关") },
-                        leadingContent = { Icon(Icons.Filled.Construction, null) },
-                        modifier = Modifier.clickable { page = "tools" },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("系统提示词") },
-                        supportingContent = { Text((if (settings.customSystemPrompt.isBlank()) (if (settings.jianshangMode) "内置破甲" else "内置默认") else "自定义 · ${settings.customSystemPrompt.take(14)}…") + (if (settings.safetyBoundary) " · 安全边界开" else "")) },
-                        leadingContent = { Icon(Icons.Filled.Notes, null) },
-                        modifier = Modifier.clickable { page = "prompt" },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("关于") },
-                        supportingContent = { Text("版本 · 检查更新 · 仓库 · 隐私政策") },
-                        leadingContent = { Icon(Icons.Filled.Info, null) },
-                        modifier = Modifier.clickable { page = "about" },
-                    )
-                }
-
-                // 对话行为与运行保护（A1 / B3 / 思考自动折叠）
-                Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
-                ) {
-                    Text(
-                        "对话与运行",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 4.dp),
-                    )
-                    ListItem(
-                        headlineContent = { Text("思考内容自动折叠") },
-                        supportingContent = { Text("开启后，模型思考结束将自动折叠思考过程") },
-                        trailingContent = {
-                            Switch(
-                                checked = settings.theme.autoCollapseThinking,
-                                onCheckedChange = { on -> vm.saveSettings { s -> s.copy(theme = s.theme.copy(autoCollapseThinking = on)) } },
-                            )
-                        },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("自动注入记忆") },
-                        supportingContent = { Text("跨会话自动将已保存的长期记忆注入系统提示词") },
-                        trailingContent = {
-                            Switch(
-                                checked = settings.autoInjectMemory,
-                                onCheckedChange = { on -> vm.updateAutoInjectMemory(on) },
-                            )
-                        },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    ListItem(
-                        headlineContent = { Text("运行时保持屏幕常亮") },
-                        supportingContent = { Text("智能体执行长任务期间防息屏休眠（适合鸿蒙卓易通）") },
-                        trailingContent = {
-                            Switch(
-                                checked = settings.keepScreenOnWhileRunning,
-                                onCheckedChange = { on -> vm.updateKeepScreenOn(on) },
-                            )
-                        },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    val localView = LocalView.current
-                    var hapticsEnabled by remember(ctx) { mutableStateOf(Haptics.isEnabled(ctx)) }
-                    ListItem(
-                        headlineContent = { Text("触觉反馈") },
-                        supportingContent = { Text("发送消息、复制、审批与完成时提供轻柔震动反馈") },
-                        trailingContent = {
-                            Switch(
-                                checked = hapticsEnabled,
-                                onCheckedChange = { on ->
-                                    hapticsEnabled = on
-                                    Haptics.setEnabled(ctx, on)
-                                    if (on) Haptics.tick(localView)
-                                },
-                            )
-                        },
-                    )
-                }
-
-                // S5 全局网络代理（统一作用于 LLM / MCP / 媒体 / 插件 / 扩展 / 更新兜底）
-                var globalProxyInput by remember(settings.globalProxyUrl) { mutableStateOf(settings.globalProxyUrl) }
-                val globalProxyError = ProxySupport.validateProxyUrl(globalProxyInput)
                 Column(
                     Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .fillMaxSize()
+                        .padding(padding)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Text("全局网络代理", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                    Text(
-                        "统一作用于 AI 提供商、MCP、插件、扩展与联网搜索（提供商若填写独立代理则优先使用独立代理）。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (importing) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+
+                    // Wave 12：顶部快捷搜索框（支持中英文关键词秒级筛选设置项）
                     OutlinedTextField(
-                        value = globalProxyInput,
-                        onValueChange = { globalProxyInput = it },
-                        label = { Text("代理地址（可选）") },
-                        placeholder = { Text("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080") },
+                        value = rootSearchQuery,
+                        onValueChange = { rootSearchQuery = it },
+                        placeholder = { Text("搜索设置（代理 / 语音 / 工具 / 备份 / 记忆 / 导入…）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                        trailingIcon = {
+                            if (rootSearchQuery.isNotEmpty()) {
+                                IconButton(onClick = { rootSearchQuery = "" }) {
+                                    Icon(Icons.Filled.Close, contentDescription = "清空搜索", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        },
                         singleLine = true,
-                        isError = globalProxyError != null,
-                        supportingText = globalProxyError?.let { err -> { Text(err) } },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            enabled = globalProxyError == null && globalProxyInput.trim() != settings.globalProxyUrl,
-                            onClick = {
-                                val cleaned = globalProxyInput.trim()
-                                vm.updateGlobalProxy(cleaned)
-                                vm.toast.value = if (cleaned.isEmpty()) "已关闭全局代理" else "全局代理已保存"
-                            },
-                        ) { Text("保存") }
-                        if (settings.globalProxyUrl.isNotBlank() || globalProxyInput.isNotBlank()) {
-                            OutlinedButton(onClick = {
-                                globalProxyInput = ""
-                                vm.updateGlobalProxy("")
-                                vm.toast.value = "已清除全局代理"
-                            }) { Text("清除") }
+
+                    if (!hasAnyMatch) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    "未找到与「${rootSearchQuery.trim()}」匹配的设置项",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                TextButton(onClick = { rootSearchQuery = "" }) {
+                                    Text("清空搜索")
+                                }
+                            }
                         }
                     }
+
+                    // 主导航设置卡
+                    if (filteredNavItems.isNotEmpty()) {
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
+                        ) {
+                            filteredNavItems.forEachIndexed { idx, item ->
+                                if (idx > 0) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                }
+                                ListItem(
+                                    headlineContent = { Text(item.title) },
+                                    supportingContent = { Text(item.subtitle) },
+                                    leadingContent = { Icon(item.icon, null) },
+                                    modifier = Modifier.clickable(enabled = item.enabled, onClick = item.onClick),
+                                )
+                            }
+                        }
+                    }
+
+                    // 对话行为与运行保护（A1 / B3 / 思考自动折叠）
+                    if (showBehaviorCard) {
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
+                        ) {
+                            Text(
+                                "对话与运行",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 4.dp),
+                            )
+                            var printedAny = false
+                            if (showAutoCollapse) {
+                                printedAny = true
+                                ListItem(
+                                    headlineContent = { Text("思考内容自动折叠") },
+                                    supportingContent = { Text("开启后，模型思考结束将自动折叠思考过程") },
+                                    trailingContent = {
+                                        Switch(
+                                            checked = settings.theme.autoCollapseThinking,
+                                            onCheckedChange = { on -> vm.saveSettings { s -> s.copy(theme = s.theme.copy(autoCollapseThinking = on)) } },
+                                        )
+                                    },
+                                )
+                            }
+                            if (showAutoMemory) {
+                                if (printedAny) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                printedAny = true
+                                ListItem(
+                                    headlineContent = { Text("自动注入记忆") },
+                                    supportingContent = { Text("跨会话自动将已保存的长期记忆注入系统提示词") },
+                                    trailingContent = {
+                                        Switch(
+                                            checked = settings.autoInjectMemory,
+                                            onCheckedChange = { on -> vm.updateAutoInjectMemory(on) },
+                                        )
+                                    },
+                                )
+                            }
+                            if (showKeepScreen) {
+                                if (printedAny) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                printedAny = true
+                                ListItem(
+                                    headlineContent = { Text("运行时保持屏幕常亮") },
+                                    supportingContent = { Text("智能体执行长任务期间防息屏休眠（适合鸿蒙卓易通）") },
+                                    trailingContent = {
+                                        Switch(
+                                            checked = settings.keepScreenOnWhileRunning,
+                                            onCheckedChange = { on -> vm.updateKeepScreenOn(on) },
+                                        )
+                                    },
+                                )
+                            }
+                            if (showHaptics) {
+                                if (printedAny) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                val localView = LocalView.current
+                                var hapticsEnabled by remember(ctx) { mutableStateOf(Haptics.isEnabled(ctx)) }
+                                ListItem(
+                                    headlineContent = { Text("触觉反馈") },
+                                    supportingContent = { Text("发送消息、复制、审批与完成时提供轻柔震动反馈") },
+                                    trailingContent = {
+                                        Switch(
+                                            checked = hapticsEnabled,
+                                            onCheckedChange = { on ->
+                                                hapticsEnabled = on
+                                                Haptics.setEnabled(ctx, on)
+                                                if (on) Haptics.tick(localView)
+                                            },
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // S5 全局网络代理（统一作用于 LLM / MCP / 媒体 / 插件 / 扩展 / 更新兜底）
+                    if (showProxyCard) {
+                        var globalProxyInput by remember(settings.globalProxyUrl) { mutableStateOf(settings.globalProxyUrl) }
+                        val globalProxyError = ProxySupport.validateProxyUrl(globalProxyInput)
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("全局网络代理", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                "统一作用于 AI 提供商、MCP、插件、扩展与联网搜索（提供商若填写独立代理则优先使用独立代理）。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = globalProxyInput,
+                                onValueChange = { globalProxyInput = it },
+                                label = { Text("代理地址（可选）") },
+                                placeholder = { Text("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080") },
+                                singleLine = true,
+                                isError = globalProxyError != null,
+                                supportingText = globalProxyError?.let { err -> { Text(err) } },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    enabled = globalProxyError == null && globalProxyInput.trim() != settings.globalProxyUrl,
+                                    onClick = {
+                                        val cleaned = globalProxyInput.trim()
+                                        vm.updateGlobalProxy(cleaned)
+                                        vm.toast.value = if (cleaned.isEmpty()) "已关闭全局代理" else "全局代理已保存"
+                                    },
+                                ) { Text("保存") }
+                                if (settings.globalProxyUrl.isNotBlank() || globalProxyInput.isNotBlank()) {
+                                    OutlinedButton(onClick = {
+                                        globalProxyInput = ""
+                                        vm.updateGlobalProxy("")
+                                        vm.toast.value = "已清除全局代理"
+                                    }) { Text("清除") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showChatImportSheet) {
+        ChatImportSheet(
+            importing = importing,
+            onPickFile = {
+                showChatImportSheet = false
+                importPicker.launch(arrayOf("*/*"))
+            },
+            onDismiss = { showChatImportSheet = false },
+        )
+    }
+}
+
+private data class SettingsRootNavItem(
+    val title: String,
+    val subtitle: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val keywords: String,
+    val enabled: Boolean = true,
+    val onClick: () -> Unit,
+)
+
+private fun matchesSettingsQuery(query: String, vararg fields: String): Boolean {
+    val trimmed = query.trim().lowercase()
+    if (trimmed.isEmpty()) return true
+    val terms = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val combined = fields.joinToString(" ").lowercase()
+    return terms.all { combined.contains(it) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatImportSheet(
+    importing: Boolean,
+    onPickFile: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val formats = remember {
+        listOf(
+            Triple("ChatGPT 官方导出", ".zip / conversations.json", "自动沿当前对话分支还原完整消息顺序与时间戳"),
+            Triple("Claude 官方导出", ".json", "兼容 chat_messages 格式，同时保留正文与思考过程"),
+            Triple("Chatbox 导出", ".json", "支持 Chatbox 会话列表及通用 messages JSON"),
+            Triple("RikkaHub 备份", ".zip / .db", "自动读取 SQLite 数据库并批量恢复历史会话"),
+            Triple("Markdown 对话记录", ".md", "支持码灵助手导出及通用标题/问答记录（保留代码块）"),
+        )
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "导入历史对话",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "选择以下任意来源的导出文件，码灵助手将在本地离线识别格式并转换为独立会话（绝不上传云端）。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                formats.forEach { (name, ext, desc) ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                ) {
+                                    Text(
+                                        text = ext,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = desc,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("取消")
+                }
+                Button(
+                    enabled = !importing,
+                    onClick = onPickFile,
+                    modifier = Modifier.weight(1.4f),
+                ) {
+                    Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (importing) "导入中…" else "选择文件导入")
                 }
             }
         }
@@ -1599,9 +1838,14 @@ ${AppConfig.APP_NAME} **不收集任何用户数据**。所有会话、角色卡
 卸载应用或清理应用数据即删除全部本地记录与配置。
 """.trim()
 
-/** 技能管理页：列表/开关/删除/从文件与 GitHub 安装（后台 IO + 底部留白防 FAB 遮挡） */
+/** 技能管理页：列表/搜索/预览/开关/删除确认/从文件与 GitHub 安装（后台 IO + 底部留白防 FAB 遮挡） */
 @Composable
-private fun SkillsPage(vm: AppViewModel, modifier: Modifier = Modifier, onBack: () -> Unit) {
+private fun SkillsPage(
+    vm: AppViewModel,
+    codeTheme: String = "github",
+    modifier: Modifier = Modifier,
+    onBack: () -> Unit,
+) {
     val context = LocalContext.current
     val repo = remember(context) { cn.adgry.maling.data.SkillRepo(context) }
     var skills by remember { mutableStateOf(listOf<cn.adgry.maling.data.SkillRepo.Skill>()) }
@@ -1609,6 +1853,9 @@ private fun SkillsPage(vm: AppViewModel, modifier: Modifier = Modifier, onBack: 
     var msgIsError by remember { mutableStateOf(false) }
     var ghUrl by remember { mutableStateOf("") }
     var ghBusy by remember { mutableStateOf(false) }
+    var skillSearchQuery by remember { mutableStateOf("") }
+    var deletingSkill by remember { mutableStateOf<cn.adgry.maling.data.SkillRepo.Skill?>(null) }
+    var previewingSkill by remember { mutableStateOf<cn.adgry.maling.data.SkillRepo.Skill?>(null) }
     val scope = rememberCoroutineScope()
 
     suspend fun reloadAsync() {
@@ -1767,10 +2014,47 @@ private fun SkillsPage(vm: AppViewModel, modifier: Modifier = Modifier, onBack: 
                 }
             } else {
                 Spacer(Modifier.height(8.dp))
-                Text("已安装 ${skills.size} 个", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedTextField(
+                    value = skillSearchQuery,
+                    onValueChange = { skillSearchQuery = it },
+                    placeholder = { Text("搜索技能名称或简介…") },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        if (skillSearchQuery.isNotEmpty()) {
+                            IconButton(onClick = { skillSearchQuery = "" }) {
+                                Icon(Icons.Filled.Close, contentDescription = "清空搜索", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                )
+                val filteredSkills = remember(skills, skillSearchQuery) {
+                    val q = skillSearchQuery.trim().lowercase()
+                    if (q.isEmpty()) skills
+                    else skills.filter {
+                        it.name.lowercase().contains(q) || it.description.lowercase().contains(q)
+                    }
+                }
+                Text(
+                    if (skillSearchQuery.isBlank()) "已安装 ${skills.size} 个 · 点击卡片预览 SKILL.md"
+                    else "匹配 ${filteredSkills.size} / ${skills.size} 个技能",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Spacer(Modifier.height(4.dp))
-                skills.forEach { sk ->
+                if (filteredSkills.isEmpty()) {
+                    Text(
+                        "未找到与「${skillSearchQuery.trim()}」匹配的技能",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 16.dp),
+                    )
+                }
+                filteredSkills.forEach { sk ->
                     Card(
+                        onClick = { previewingSkill = sk },
                         colors = CardDefaults.cardColors(
                             containerColor = if (sk.enabled) MaterialTheme.colorScheme.surfaceContainerLow
                             else MaterialTheme.colorScheme.surfaceContainer,
@@ -1793,12 +2077,9 @@ private fun SkillsPage(vm: AppViewModel, modifier: Modifier = Modifier, onBack: 
                                         reloadAsync()
                                     }
                                 })
-                                IconButton(onClick = {
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) { repo.delete(sk.name) }
-                                        reloadAsync()
-                                    }
-                                }) { Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp)) }
+                                IconButton(onClick = { deletingSkill = sk }) {
+                                    Icon(Icons.Filled.Delete, "删除技能", Modifier.size(18.dp))
+                                }
                             }
                             Text(
                                 sk.description,
@@ -1812,6 +2093,56 @@ private fun SkillsPage(vm: AppViewModel, modifier: Modifier = Modifier, onBack: 
                 }
             }
         }
+    }
+
+    // Wave 12：点击技能卡片直接预览完整 SKILL.md 文档
+    previewingSkill?.let { sk ->
+        val md = remember(sk) {
+            buildString {
+                append("# ").append(sk.name).append("\n\n")
+                if (sk.description.isNotBlank()) {
+                    append("> ").append(sk.description.trim()).append("\n\n---\n\n")
+                }
+                append(sk.content.ifBlank { "（该技能 SKILL.md 暂无正文内容）" })
+            }
+        }
+        cn.adgry.maling.ui.components.DocViewerDialog(
+            title = "技能详情 · ${sk.name}",
+            markdown = md,
+            codeTheme = codeTheme,
+            onClose = { previewingSkill = null },
+        )
+    }
+
+    // Wave 12：删除技能二次确认弹窗，防误点立即删除
+    deletingSkill?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingSkill = null },
+            title = { Text("确认删除技能") },
+            text = { Text("确定删除技能「${target.name}」吗？删除后需重新导入或从扩展源重新安装。") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    onClick = {
+                        val nameToDelete = target.name
+                        deletingSkill = null
+                        if (previewingSkill?.name == nameToDelete) previewingSkill = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) { repo.delete(nameToDelete) }
+                            reloadAsync()
+                            msg = "已删除技能：$nameToDelete"
+                            msgIsError = false
+                        }
+                    },
+                ) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingSkill = null }) { Text("取消") }
+            },
+        )
     }
 }
 
@@ -2301,6 +2632,41 @@ fun AboutPage(
                         android.widget.Toast.LENGTH_LONG,
                     ).show()
                 }
+            }
+            // Wave 12：一键复制脱敏诊断信息（仅含系统 API / 版本 / 数量统计，绝不含密钥、URL 或本地路径）
+            val localViewAbout = LocalView.current
+            OutlinedButton(
+                onClick = {
+                    scope.launch {
+                        val diag = withContext(Dispatchers.IO) {
+                            val sessionCount = runCatching { vm.sessionRepo.list().size }.getOrDefault(0)
+                            val memoryCount = runCatching { cn.adgry.maling.data.MemoryRepo(context).list().size }.getOrDefault(0)
+                            val skillCount = runCatching { cn.adgry.maling.data.SkillRepo(context).list().size }.getOrDefault(0)
+                            val activeProviders = settings.providers.count { it.enabled }
+                            val totalProviders = settings.providers.size
+                            val abi = android.os.Build.SUPPORTED_ABIS?.firstOrNull() ?: "unknown"
+                            buildString {
+                                appendLine("${AppConfig.APP_NAME} 脱敏诊断信息")
+                                appendLine("- 应用版本: v${cn.adgry.maling.BuildConfig.VERSION_NAME} (${cn.adgry.maling.BuildConfig.VERSION_CODE})")
+                                appendLine("- 系统环境: Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}, $abi)")
+                                appendLine("- 提供商: 已启用 $activeProviders / 总计 $totalProviders · 备用线路 ${settings.fallbackRoutes.size}")
+                                appendLine("- 数据规模: 会话 $sessionCount · 长期记忆 $memoryCount · 技能 $skillCount · 启用工具 ${settings.enabledTools.size}")
+                                appendLine("- 网络代理: ${if (settings.globalProxyUrl.isNotBlank()) "已启用（地址已隐藏）" else "未启用"}")
+                                append("- 主题外观: ${settings.theme.colorMode}${if (settings.theme.amoled) " / AMOLED" else ""} · 缩放 ${settings.theme.uiScale}x")
+                            }
+                        }
+                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("maling_diag", diag))
+                        Haptics.tick(localViewAbout)
+                        vm.toast.value = "已复制脱敏诊断信息"
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.medium,
+            ) {
+                Icon(Icons.Filled.ContentCopy, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("复制脱敏诊断信息", style = MaterialTheme.typography.labelLarge)
             }
             // 导出命名：maling_log_设备型号_时间.zip（型号取 Build 去空格，时间 yyyyMMdd-HHmmss）
             OutlinedButton(onClick = {

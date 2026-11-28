@@ -12,6 +12,8 @@ import cn.adgry.maling.agent.ArenaSlotConfig
 import cn.adgry.maling.agent.ModelArenaRunner
 import cn.adgry.maling.agent.ToolsetProfileId
 import cn.adgry.maling.agent.ToolsetProfiles
+import cn.adgry.maling.agent.WorkflowMacroRunner
+import cn.adgry.maling.agent.WorkflowRunState
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.AssistantPreset
 import cn.adgry.maling.data.AssistantPresetRepo
@@ -32,6 +34,8 @@ import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.RagHit
 import cn.adgry.maling.data.RagIndexStats
 import cn.adgry.maling.data.ToolStatus
+import cn.adgry.maling.data.WorkflowMacro
+import cn.adgry.maling.data.WorkflowMacroRepo
 import cn.adgry.maling.data.WorkspaceRagIndex
 import cn.adgry.maling.data.WorkspaceRepo
 import cn.adgry.maling.preview.ArtifactExtractor
@@ -54,6 +58,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -91,6 +97,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val checkpointRepo: FileCheckpointRepo = FileCheckpointRepo(app)
     val draftRepo: DraftRepo = DraftRepo(app)
     val assistantPresetRepo: AssistantPresetRepo = AssistantPresetRepo(app)
+    val workflowMacroRepo: WorkflowMacroRepo = WorkflowMacroRepo(app)
 
     val settings = appCtx.settingsRepo.settings
 
@@ -104,6 +111,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 .getOrDefault(AssistantPresetRepo.BUILTIN_PRESETS)
         }
     }
+
+    // W12-1 多步智能体工作流宏仓库列表与运行态
+    private val _workflowMacros = MutableStateFlow<List<WorkflowMacro>>(WorkflowMacroRepo.BUILTIN_MACROS)
+    val workflowMacros: StateFlow<List<WorkflowMacro>> = _workflowMacros
+    fun reloadWorkflowMacros() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _workflowMacros.value = runCatching { workflowMacroRepo.loadAll() }
+                .getOrDefault(WorkflowMacroRepo.BUILTIN_MACROS)
+        }
+    }
+
+    private val _workflowRunState = MutableStateFlow(WorkflowRunState())
+    val workflowRunState: StateFlow<WorkflowRunState> = _workflowRunState
+    @Volatile private var workflowJob: Job? = null
 
     private val _plugins = MutableStateFlow<List<PluginManifest>>(emptyList())
     val plugins: StateFlow<List<PluginManifest>> = _plugins
@@ -325,6 +346,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         refreshCheckpoints()
         reloadAssistantPresets()
+        reloadWorkflowMacros()
         viewModelScope.launch(Dispatchers.IO) {
             _ragStats.value = try {
                 workspaceRagIndex().getStats()
@@ -436,7 +458,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun send(text: String) {
         val display = text.trim()
-        if (display.isEmpty() || isRunning.value) return
+        if (display.isEmpty() || isRunning.value || _workflowRunState.value.isRunning) return
         stopArena()
         val active = _activeSession.value
         val hasProvider = latestSettings.providers.any { it.enabled && (it.enabledModels.isNotEmpty() || !active?.modelId.isNullOrBlank()) }
@@ -601,7 +623,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 重发：截断该提问之后的所有消息（含回答），保留提问本身重新生成（含媒体直通路由） */
     fun resendFrom(msgId: String) {
         val s = _activeSession.value ?: return
-        if (isRunning.value) { toast.value = "回复进行中，稍后重发"; return }
+        if (isRunning.value || _workflowRunState.value.isRunning) { toast.value = "回复进行中，稍后重发"; return }
         stopArena()
         val idx = s.messages.indexOfFirst { it.id == msgId && it.role == "user" }
         if (idx < 0) return
@@ -641,7 +663,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** #94 P1 / Wave 10：重新生成——保留旧助手回复快照作为版本历史，失败或取消时无损回退原回复 */
     fun regenerateFrom(msgId: String) {
         val s = _activeSession.value ?: return
-        if (isRunning.value) { toast.value = "回复进行中，稍后重试"; return }
+        if (isRunning.value || _workflowRunState.value.isRunning) { toast.value = "回复进行中，稍后重试"; return }
         stopArena()
         val userIdx = resolveRegenerateUserIndex(s.messages, msgId)
         if (userIdx < 0) { toast.value = "前面没有可重发的提问"; return }
@@ -668,7 +690,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Wave 10 / Wave 11 (#161 P2 #11)：切换助手消息的再生历史版本（运行/对比期间静默忽略；空闲态 bumpGen 防乱序落盘） */
     fun switchMessageVersion(messageId: String, delta: Int) {
-        if (isRunning.value || arenaState.value?.isRunning == true) return
+        if (isRunning.value || arenaState.value?.isRunning == true || _workflowRunState.value.isRunning) return
         val cur = _activeSession.value ?: return
         val target = cur.messages.firstOrNull { it.id == messageId } ?: return
         val switched = MessageVersionHelper.switchVersion(target, delta)
@@ -687,7 +709,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Wave 10 / Wave 11 (#161 P2 #11)：删除当前激活的回复版本并切换到相邻版本（运行/对比期间静默忽略；空闲态 bumpGen 防乱序落盘） */
     fun deleteActiveMessageVersion(messageId: String) {
-        if (isRunning.value || arenaState.value?.isRunning == true) return
+        if (isRunning.value || arenaState.value?.isRunning == true || _workflowRunState.value.isRunning) return
         val cur = _activeSession.value ?: return
         val target = cur.messages.firstOrNull { it.id == messageId } ?: return
         val nextMsg = MessageVersionHelper.deleteActiveVersion(target)
@@ -710,7 +732,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _activeSession.value ?: return
         val trimmed = newContent.trim()
         if (trimmed.isEmpty()) return
-        if (isRunning.value) stop()
+        if (isRunning.value || _workflowRunState.value.isRunning) stop()
         if (cur.messages.none { it.id == msgId }) return
         val updated = cur.copy(
             messages = cur.messages.map { m ->
@@ -732,7 +754,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val s = _activeSession.value ?: return
         val trimmed = newContent.trim()
         if (trimmed.isEmpty()) return
-        if (isRunning.value) { toast.value = "回复进行中，稍后重发"; return }
+        if (isRunning.value || _workflowRunState.value.isRunning) { toast.value = "回复进行中，稍后重发"; return }
         stopArena()
         val idx = s.messages.indexOfFirst { it.id == msgId && it.role == "user" }
         if (idx < 0) return
@@ -784,7 +806,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** B4 / #94 P1 / Wave 10：换模型重答（切换指定 providerId/modelId 并保留既有回复作为可切换版本） */
     fun regenerateWithModel(msgId: String, providerId: String, modelId: String) {
         val s = _activeSession.value ?: return
-        if (isRunning.value) { toast.value = "回复进行中，稍后重试"; return }
+        if (isRunning.value || _workflowRunState.value.isRunning) { toast.value = "回复进行中，稍后重试"; return }
         stopArena()
         val userIdx = resolveRegenerateUserIndex(s.messages, msgId)
         if (userIdx < 0) { toast.value = "前面没有可重发的提问"; return }
@@ -814,7 +836,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** W4-1：在失败或中断保留部分内容后继续生成（追加轻量续写轮次并清除恢复条） */
     fun continueLastTurn() {
         val cur = _activeSession.value ?: return
-        if (isRunning.value) {
+        if (isRunning.value || _workflowRunState.value.isRunning) {
             toast.value = "回复进行中，请稍候"
             return
         }
@@ -890,6 +912,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val c = runCatching { checkpointRepo.list() }.getOrDefault(emptyList())
                 _assistantPresets.value = runCatching { assistantPresetRepo.list() }
                     .getOrDefault(AssistantPresetRepo.BUILTIN_PRESETS)
+                _workflowMacros.value = runCatching { workflowMacroRepo.loadAll() }
+                    .getOrDefault(WorkflowMacroRepo.BUILTIN_MACROS)
                 _ragStats.value = runCatching { workspaceRagIndex().getStats() }
                     .getOrDefault(RagIndexStats(0, 0, 0L))
                 Triple(s, p, c)
@@ -911,7 +935,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         session: ChatSession,
         expandMentionsForMsgId: String? = null,
         regenerateBackup: RegenerateBackup? = null,
-    ) {
+    ): Job {
         _lastRunFailure.value = null
         val startGen = sessionGen[session.id] ?: 0L
         val baseMessageCount = session.messages.size
@@ -1085,7 +1109,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             if (last != null && last.content.isBlank() && last.toolCalls.isEmpty() &&
                                 last.thinking.isNullOrBlank() && last.toolResult.isNullOrBlank()
                             ) {
-                                val fixed = last.copy(content = "（模型未返回正文：可能被截断或接口异常，请重试或换模型）")
+                                val fixed = last.copy(content = EMPTY_REPLY_FALLBACK)
                                 finalSession = finalSession.copy(messages = finalSession.messages.map { if (it.id == last.id) fixed else it })
                             }
                         }
@@ -1143,9 +1167,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         setRunningSessionId(session.id)
         isRunning.value = true
         myJob.start()
+        return myJob
     }
 
     fun stop() {
+        val wJob = workflowJob
+        workflowJob = null
+        _workflowRunState.value = WorkflowRunState()
+        wJob?.cancel()
         val job = runningJob
         runningJob = null
         setRunningSessionId(null)
@@ -1160,15 +1189,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * P0 #4：停止并等待运行中的智能体与双模型对比彻底收尾，同时递增全量会话代数并排空在途会话落盘锁，
+     * P0 #4：停止并等待运行中的智能体、工作流与双模型对比彻底收尾，同时递增全量会话代数并排空在途会话落盘锁，
      * 确保备份恢复（BackupSyncScreen）写入磁盘时不会与任何残留 saveSessionBg 并发竞态。
      */
     suspend fun stopAndJoin() {
+        val wJob = workflowJob
         val job = runningJob
         val aJob = arenaJob
+        workflowJob = null
         runningJob = null
         setRunningSessionId(null)
         arenaJob = null
+        _workflowRunState.value = WorkflowRunState()
         _pendingApproval.value = null
         _retryStatus.value = null
         isRunning.value = false
@@ -1180,6 +1212,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _activeSession.value?.id?.let { add(it) }
         }
         knownIds.forEach { bumpGen(it) }
+        wJob?.cancel()
+        job?.cancel()
+        aJob?.cancel()
+        wJob?.cancelAndJoin()
         job?.cancelAndJoin()
         aJob?.cancelAndJoin()
         withContext(Dispatchers.IO) {
@@ -1199,7 +1235,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun startArenaCompare(prompt: String, slotA: ArenaSlotConfig, slotB: ArenaSlotConfig) {
         val cleanPrompt = prompt.trim()
         if (cleanPrompt.isEmpty()) return
-        if (isRunning.value) stop()
+        if (isRunning.value || _workflowRunState.value.isRunning) stop()
         stopArena()
         _lastRunFailure.value = null
 
@@ -1359,7 +1395,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearActiveSession() {
         val cur = _activeSession.value ?: return
-        if (isRunning.value) stop()
+        if (isRunning.value || _workflowRunState.value.isRunning) stop()
         val cleared = cur.copy(messages = emptyList(), contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
         bumpGen(cleared.id)
         _activeSession.value = cleared
@@ -1372,7 +1408,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearMessages() {
         val cur = _activeSession.value ?: return
-        if (isRunning.value) stop()
+        if (isRunning.value || _workflowRunState.value.isRunning) stop()
         val cleared = cur.copy(messages = emptyList(), summary = null, contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
         bumpGen(cleared.id)
         _activeSession.value = cleared
@@ -1383,7 +1419,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** P1-3 / #102 P1 #7：安全压缩（遵守分割线、按工具调用原子组切分、跳过已排除消息，写入的 summary 自动注入上下文） */
     fun compactNow() {
         val cur = _activeSession.value ?: return
-        if (isRunning.value) { toast.value = "回复进行中，请先停止再压缩"; return }
+        if (isRunning.value || _workflowRunState.value.isRunning) { toast.value = "回复进行中，请先停止再压缩"; return }
         stopArena()
         val res = AgentEngine.compactMessagesSafe(
             messages = cur.messages,
@@ -1763,6 +1799,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             deletedSessions.add(s.id)
             delGens[s.id] = bumpGen(s.id)
             if (runningSessionId == s.id) stop()
+            if (_workflowRunState.value.sessionId == s.id) {
+                stopWorkflowMacro()
+            }
             if (arenaState.value?.sessionId == s.id) {
                 clearArena()
             }
@@ -1848,7 +1887,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** P1-3 / #102 P1 #7：手动压缩（遵守分割线、保持工具调用配对合法、跳过已排除消息，摘要同步写入 session.summary） */
     fun compactSessionNow() {
         val s = _activeSession.value ?: return
-        if (isRunning.value) { toast.value = "回复进行中，请先停止再压缩"; return }
+        if (isRunning.value || _workflowRunState.value.isRunning) { toast.value = "回复进行中，请先停止再压缩"; return }
         stopArena()
         val res = AgentEngine.compactMessagesSafe(
             messages = s.messages,
@@ -1937,7 +1976,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun rewindTo(msgId: String) {
         val s = _activeSession.value ?: return
-        if (isRunning.value) stop()
+        if (isRunning.value || _workflowRunState.value.isRunning) stop()
         val idx = s.messages.indexOfFirst { it.id == msgId }
         if (idx < 0) return
         val kept = s.messages.take(idx)
@@ -1954,7 +1993,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteMessage(msgId: String) {
         val cur = _activeSession.value ?: return
-        if (isRunning.value) stop()
+        if (isRunning.value || _workflowRunState.value.isRunning) stop()
         val kept = cur.messages.filter { it.id != msgId }
         val updated = cur.copy(
             messages = kept,
@@ -1974,6 +2013,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val refreshToken = sessionsRefreshGen.incrementAndGet()
         if (runningSessionId == id) {
             stop()
+        }
+        if (_workflowRunState.value.sessionId == id) {
+            stopWorkflowMacro()
         }
         if (arenaState.value?.sessionId == id) {
             clearArena()
@@ -2497,11 +2539,271 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return "${stem}_${System.currentTimeMillis()}$ext"
     }
 
+    // ============ W12-1 多步智能体工作流宏 ============
+
+    fun saveCustomWorkflowMacro(macro: WorkflowMacro) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { workflowMacroRepo.saveCustom(macro) }
+            res.fold(
+                onSuccess = { saved ->
+                    _workflowMacros.value = withContext(Dispatchers.IO) {
+                        runCatching { workflowMacroRepo.loadAll() }.getOrDefault(WorkflowMacroRepo.BUILTIN_MACROS)
+                    }
+                    toast.value = "已保存工作流：${saved.name}"
+                },
+                onFailure = { e ->
+                    toast.value = e.message ?: "保存工作流失败"
+                },
+            )
+        }
+    }
+
+    fun duplicateWorkflowMacro(macro: WorkflowMacro) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { workflowMacroRepo.duplicate(macro) }
+            res.fold(
+                onSuccess = {
+                    _workflowMacros.value = withContext(Dispatchers.IO) {
+                        runCatching { workflowMacroRepo.loadAll() }.getOrDefault(WorkflowMacroRepo.BUILTIN_MACROS)
+                    }
+                    toast.value = "已复制为自定义工作流"
+                },
+                onFailure = { e ->
+                    toast.value = e.message ?: "复制工作流失败"
+                },
+            )
+        }
+    }
+
+    fun deleteCustomWorkflowMacro(id: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { workflowMacroRepo.deleteCustom(id) }
+            res.fold(
+                onSuccess = { deleted ->
+                    if (deleted) {
+                        _workflowMacros.value = withContext(Dispatchers.IO) {
+                            runCatching { workflowMacroRepo.loadAll() }.getOrDefault(WorkflowMacroRepo.BUILTIN_MACROS)
+                        }
+                        toast.value = "已删除工作流"
+                    }
+                },
+                onFailure = { e ->
+                    toast.value = e.message ?: "删除工作流失败"
+                },
+            )
+        }
+    }
+
+    /**
+     * W12-1：在当前空会话或新建会话中按顺序自动执行多步工作流宏，
+     * 每一步等待智能体轮次完整收尾并将最终非空助手正文传入下一步 `{{prev_output}}`。
+     */
+    fun runWorkflowMacro(macro: WorkflowMacro, userValues: Map<String, String>) {
+        if (isRunning.value || arenaState.value?.isRunning == true || _workflowRunState.value.isRunning) {
+            toast.value = "当前有任务正在执行，请等待完成或先停止"
+            return
+        }
+        if (macro.steps.isEmpty()) {
+            toast.value = "该工作流没有可执行步骤"
+            return
+        }
+        val active = _activeSession.value
+        val reusableSession = active?.takeIf { it.messages.isEmpty() }
+        val hasProvider = latestSettings.providers.any {
+            it.enabled && (it.enabledModels.isNotEmpty() || !reusableSession?.modelId.isNullOrBlank())
+        }
+        if (!hasProvider) {
+            toast.value = "未配置可用 API 提供商，请先到「提供商」页添加并启用模型"
+            return
+        }
+        val targetProvider = latestSettings.providers.find { it.id == reusableSession?.providerId && it.enabled }
+            ?: latestSettings.providers.firstOrNull { it.enabled }
+        val targetModelId = reusableSession?.modelId
+            ?: targetProvider?.enabledModels?.firstOrNull { ModelRegistry.isChatModel(it) }
+        val targetKind = targetModelId?.let { ModelRegistry.kindOf(it) } ?: ModelKind.CHAT
+        if (targetProvider != null && targetModelId != null && targetKind != ModelKind.CHAT) {
+            toast.value = "当前模型（$targetModelId）为非聊天模型，请切换聊天模型后再运行工作流"
+            return
+        }
+
+        clearArena()
+        _lastRunFailure.value = null
+        val cleanProfile = ToolsetProfileId.fromId(macro.toolProfile)?.id.orEmpty()
+        val cleanTitle = macro.name.trim().ifBlank { "多步工作流" }
+        val now = System.currentTimeMillis()
+        val targetSession = if (reusableSession != null) {
+            reusableSession.copy(
+                title = if (reusableSession.title == "新会话" || reusableSession.title.isBlank()) cleanTitle else reusableSession.title,
+                toolProfile = if (cleanProfile.isNotEmpty()) cleanProfile else reusableSession.toolProfile,
+                updatedAt = now,
+            )
+        } else {
+            val consumedContext = pendingContext.takeIf { it > 0 } ?: 0
+            if (pendingContext > 0) pendingContext = 0
+            ChatSession(
+                id = UUID.randomUUID().toString(),
+                title = cleanTitle,
+                createdAt = now,
+                updatedAt = now,
+                contextOverride = consumedContext,
+                toolProfile = cleanProfile,
+            )
+        }
+        explicitNewChatRequested = false
+        openSessionSeq.incrementAndGet()
+        deletedSessions.remove(targetSession.id)
+        bumpGen(targetSession.id)
+        _activeSession.value = targetSession
+        updateSessionsCache(targetSession)
+        saveSessionBg(targetSession, refreshList = reusableSession == null)
+        navRequest.value = "chat"
+
+        val sessionId = targetSession.id
+        lateinit var myWorkflowJob: Job
+        myWorkflowJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val res = WorkflowMacroRunner.runSequential(
+                    sessionId = sessionId,
+                    macro = macro,
+                    userValues = userValues,
+                    onState = { state ->
+                        if (workflowJob === myWorkflowJob) {
+                            _workflowRunState.value = state
+                        }
+                    },
+                ) { _, _, renderedPrompt ->
+                    executeWorkflowStep(sessionId, renderedPrompt)
+                }
+                res.fold(
+                    onSuccess = {
+                        if (workflowJob === myWorkflowJob) {
+                            _workflowRunState.value = WorkflowRunState()
+                            toast.value = "工作流「$cleanTitle」已完成（${macro.steps.size} 步）"
+                        }
+                    },
+                    onFailure = { e ->
+                        if (e is CancellationException) throw e
+                        toast.value = "工作流中断：${e.message ?: "步骤执行失败"}"
+                    },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                if (workflowJob === myWorkflowJob) {
+                    workflowJob = null
+                }
+            }
+        }
+        workflowJob = myWorkflowJob
+        _workflowRunState.value = WorkflowRunState(
+            sessionId = sessionId,
+            macroId = macro.id,
+            macroName = macro.name,
+            currentStepIndex = 0,
+            totalSteps = macro.steps.size,
+            stepTitle = macro.steps.first().title,
+            isRunning = true,
+            error = null,
+        )
+        myWorkflowJob.start()
+    }
+
+    private suspend fun executeWorkflowStep(sessionId: String, renderedPrompt: String): String {
+        currentCoroutineContext().ensureActive()
+        if (deletedSessions.contains(sessionId)) {
+            throw CancellationException("会话已删除")
+        }
+        val latestSession = _activeSession.value?.takeIf { it.id == sessionId }
+            ?: _sessions.value.firstOrNull { it.id == sessionId }
+            ?: throw IllegalStateException("目标会话已不存在")
+        val cleanPrompt = renderedPrompt.trim()
+        if (cleanPrompt.isEmpty()) {
+            throw IllegalStateException("步骤提示词为空")
+        }
+        val userMsg = Message(
+            id = UUID.randomUUID().toString(),
+            role = "user",
+            content = cleanPrompt,
+            timestamp = System.currentTimeMillis(),
+        )
+        val baseMessageCount = latestSession.messages.size + 1
+        val updated = latestSession.copy(
+            messages = latestSession.messages + userMsg,
+            updatedAt = System.currentTimeMillis(),
+        )
+        deletedSessions.remove(updated.id)
+        _lastRunFailure.value = null
+        bumpGen(updated.id)
+        if (_activeSession.value?.id == updated.id) {
+            _activeSession.value = updated
+        }
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+
+        val stepJob = startAgent(
+            session = updated,
+            expandMentionsForMsgId = if (cleanPrompt.contains('@')) userMsg.id else null,
+        )
+        try {
+            stepJob.join()
+        } catch (e: CancellationException) {
+            stepJob.cancel()
+            throw e
+        }
+        currentCoroutineContext().ensureActive()
+        if (stepJob.isCancelled || deletedSessions.contains(sessionId)) {
+            throw CancellationException("工作流已停止")
+        }
+        val failure = _lastRunFailure.value?.takeIf { it.sessionId == sessionId }
+        if (failure != null) {
+            throw IllegalStateException(failure.reason.ifBlank { "步骤执行失败" })
+        }
+        val afterSession = _activeSession.value?.takeIf { it.id == sessionId }
+            ?: _sessions.value.firstOrNull { it.id == sessionId }
+            ?: throw IllegalStateException("目标会话已不存在")
+        val addedMessages = if (afterSession.messages.size > baseMessageCount) {
+            afterSession.messages.subList(baseMessageCount, afterSession.messages.size)
+        } else {
+            emptyList()
+        }
+        val lastNonToolAssistant = addedMessages.lastOrNull { it.role == "assistant" && it.toolCalls.isEmpty() }
+        val finalContent = if (lastNonToolAssistant != null) {
+            lastNonToolAssistant.content.trim()
+        } else {
+            addedMessages.lastOrNull { it.role == "assistant" && it.content.isNotBlank() }?.content?.trim().orEmpty()
+        }
+        if (finalContent.isEmpty() || finalContent == EMPTY_REPLY_FALLBACK) {
+            throw IllegalStateException("模型未返回有效文本输出，已中止后续步骤")
+        }
+        return finalContent
+    }
+
+    fun stopWorkflowMacro() {
+        val prevState = _workflowRunState.value
+        val wJob = workflowJob
+        workflowJob = null
+        _workflowRunState.value = WorkflowRunState()
+        wJob?.cancel()
+        if ((prevState.isRunning || wJob != null) && (runningJob != null || isRunning.value)) {
+            stop()
+        }
+    }
+
+    fun dismissWorkflowRunError() {
+        if (!_workflowRunState.value.isRunning) {
+            _workflowRunState.value = WorkflowRunState()
+        }
+    }
+
     fun saveSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch { settingsRepo.update(transform) }
     }
 
     override fun onCleared() {
+        val wJob = workflowJob
+        workflowJob = null
+        _workflowRunState.value = WorkflowRunState()
+        wJob?.cancel()
         clearArena()
         AgentForegroundService.onStopRequested = null
         AgentForegroundService.onApprovalAction = null
@@ -2510,6 +2812,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private const val EMPTY_REPLY_FALLBACK = "（模型未返回正文：可能被截断或接口异常，请重试或换模型）"
         private val LEADING_MENTION_REGEX = Regex("^(?:\\s*@[^\\s]+)+[\\s,，、:：\\-—]*")
 
         /** Wave 9 (#131 P2 #12)：纯 JVM 构造预设新会话（消费 pendingContext，规范化温度/工具方案/偏好模型） */

@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -88,6 +89,7 @@ fun ModelArenaCard(
     onAdoptAndFork: (Int) -> Unit,
     onStop: () -> Unit,
     onDismiss: () -> Unit,
+    onCompareDiff: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -162,6 +164,12 @@ fun ModelArenaCard(
                         )
                     }
 
+                    val canCompareDiff = onCompareDiff != null &&
+                        !state.isRunning &&
+                        state.slots.size >= 2 &&
+                        state.slots[0].content.isNotBlank() &&
+                        state.slots[1].content.isNotBlank()
+
                     if (state.isRunning) {
                         FilledTonalButton(
                             onClick = onStop,
@@ -177,6 +185,36 @@ fun ModelArenaCard(
                             Text("停止对比", style = MaterialTheme.typography.labelSmall, maxLines = 1)
                         }
                     } else {
+                        if (canCompareDiff) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { onCompareDiff?.invoke() },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.CompareArrows,
+                                        contentDescription = "对比差异",
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = "对比差异",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
                         IconButton(
                             onClick = onDismiss,
                             modifier = Modifier.size(28.dp),

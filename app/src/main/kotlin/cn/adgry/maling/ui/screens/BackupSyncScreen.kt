@@ -8,6 +8,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,6 +45,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,6 +64,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,12 +81,16 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.data.AssistantPresetRepo
 import cn.adgry.maling.data.BackupManager
 import cn.adgry.maling.data.BackupSummary
+import cn.adgry.maling.data.MemoryRepo
 import cn.adgry.maling.data.RemoteBackupItem
 import cn.adgry.maling.data.RestoreResult
+import cn.adgry.maling.data.SkillRepo
 import cn.adgry.maling.data.WebDavClient
 import cn.adgry.maling.data.WebDavConfig
+import cn.adgry.maling.data.WorkflowMacroRepo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -99,7 +107,47 @@ private class PendingRestorePayload(
     val encrypted: Boolean,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+private data class LocalBackupInventory(
+    val sessions: Int = 0,
+    val memories: Int = 0,
+    val skills: Int = 0,
+    val assistantPresets: Int = 0,
+    val customWorkflowMacros: Int = 0,
+    val loaded: Boolean = false,
+)
+
+private data class WebDavServerPreset(
+    val label: String,
+    val urlTemplate: String,
+)
+
+private val WEBDAV_SERVER_PRESETS = listOf(
+    WebDavServerPreset("坚果云", "https://dav.jianguoyun.com/dav/"),
+    WebDavServerPreset("Nextcloud", "https://cloud.example.com/remote.php/dav/files/username/"),
+    WebDavServerPreset("Alist", "https://alist.example.com/dav/"),
+    WebDavServerPreset("群晖 NAS", "https://nas.example.com:5006/"),
+)
+
+/** Wave 12 隐私脱敏：隐藏代理 URL 中可能存在的 user:pass@ 凭证与 query/fragment，仅展示 scheme://host[:port] */
+private fun redactProxyUrlForDisplay(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val uri = runCatching { java.net.URI(trimmed) }.getOrNull()
+    if (uri != null && !uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) {
+        val portPart = if (uri.port in 1..65535) ":${uri.port}" else ""
+        return "${uri.scheme}://${uri.host}$portPart"
+    }
+    val schemeEnd = trimmed.indexOf("://")
+    val afterScheme = if (schemeEnd >= 0) schemeEnd + 3 else 0
+    val slashIdx = trimmed.indexOf('/', startIndex = afterScheme).let { if (it < 0) trimmed.length else it }
+    val authority = trimmed.substring(afterScheme, slashIdx)
+    val lastAt = authority.lastIndexOf('@')
+    val cleanAuthority = if (lastAt >= 0) authority.substring(lastAt + 1) else authority
+    val prefix = if (schemeEnd >= 0) trimmed.substring(0, afterScheme) else ""
+    return (prefix + cleanAuthority).substringBefore('?').substringBefore('#')
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun BackupSyncScreen(
     vm: AppViewModel,
@@ -124,6 +172,10 @@ fun BackupSyncScreen(
     var remoteBackups by remember { mutableStateOf<List<RemoteBackupItem>>(emptyList()) }
     var remoteListLoaded by remember { mutableStateOf(false) }
     var deletingRemoteItem by remember { mutableStateOf<RemoteBackupItem?>(null) }
+
+    // 本地数据清单统计（后台 IO 加载，含会话/记忆/技能/智能体预设/自定义工作流）
+    var inventory by remember { mutableStateOf(LocalBackupInventory()) }
+    var inventoryRefreshTick by remember { mutableIntStateOf(0) }
 
     // 通用状态与弹窗
     var busyMessage by remember { mutableStateOf<String?>(null) }
@@ -181,6 +233,19 @@ fun BackupSyncScreen(
         davRemoteDir = loaded.remoteDir.ifBlank { "/MaLingAgent" }
     }
 
+    LaunchedEffect(inventoryRefreshTick) {
+        inventory = withContext(Dispatchers.IO) {
+            LocalBackupInventory(
+                sessions = runCatching { vm.sessionRepo.list().size }.getOrDefault(0),
+                memories = runCatching { MemoryRepo(appCtx).list().size }.getOrDefault(0),
+                skills = runCatching { SkillRepo(appCtx).list().size }.getOrDefault(0),
+                assistantPresets = runCatching { AssistantPresetRepo(appCtx).listCustom().size }.getOrDefault(0),
+                customWorkflowMacros = runCatching { WorkflowMacroRepo(appCtx).loadCustom().size }.getOrDefault(0),
+                loaded = true,
+            )
+        }
+    }
+
     fun currentDavConfig(): WebDavConfig = WebDavConfig(
         url = davUrl.trim(),
         username = davUser.trim(),
@@ -230,6 +295,7 @@ fun BackupSyncScreen(
                         restorePasswordInput = ""
                         restoreDialogError = null
                         statusBanner = false to summaryMsg
+                        inventoryRefreshTick++
                     }
                 } else {
                     val errMsg = result.exceptionOrNull()?.message ?: "恢复失败"
@@ -422,6 +488,72 @@ fun BackupSyncScreen(
                     }
                 }
 
+                // ============ Wave 12: 本地数据实时清单卡 ============
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = cardColors,
+                    border = cardBorder,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "本地待备份数据清单",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                enabled = !isBusy,
+                                onClick = { inventoryRefreshTick++ },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = "刷新清单", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        if (!inventory.loaded) {
+                            Text(
+                                text = "正在统计本地数据…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(
+                                    "会话" to inventory.sessions,
+                                    "长期记忆" to inventory.memories,
+                                    "技能" to inventory.skills,
+                                    "智能体预设" to inventory.assistantPresets,
+                                    "工作流宏" to inventory.customWorkflowMacros,
+                                ).forEach { (label, count) ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                    ) {
+                                        Text(
+                                            text = "$label $count",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // ============ Card 1: 本地备份与恢复 ============
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -450,7 +582,7 @@ fun BackupSyncScreen(
                             )
                         }
                         Text(
-                            "打包设置、全部会话、角色卡、长期记忆、技能、插件、自定义字体与头像（自动排除缓存、日志与 Linux 沙箱根文件系统）。",
+                            "打包设置、全部会话、角色卡、长期记忆、技能、插件、智能体预设、工作流宏、自定义字体与头像（自动排除缓存、日志与 Linux 沙箱根文件系统）。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -571,17 +703,46 @@ fun BackupSyncScreen(
                         )
 
                         if (settings.globalProxyUrl.isNotBlank()) {
+                            val safeProxyDisplay = remember(settings.globalProxyUrl) {
+                                redactProxyUrlForDisplay(settings.globalProxyUrl)
+                            }
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    text = "已自动复用全局代理：${settings.globalProxyUrl}",
+                                    text = "已自动复用全局代理：$safeProxyDisplay",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 )
+                            }
+                        }
+
+                        // Wave 12：WebDAV 常用服务一键预设填充
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "常用服务快捷模板",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                WEBDAV_SERVER_PRESETS.forEach { preset ->
+                                    val selected = davUrl.trim().equals(preset.urlTemplate, ignoreCase = true)
+                                    FilterChip(
+                                        selected = selected,
+                                        enabled = !isBusy,
+                                        onClick = {
+                                            davUrl = preset.urlTemplate
+                                            if (davRemoteDir.isBlank()) davRemoteDir = "/MaLingAgent"
+                                        },
+                                        label = { Text(preset.label, maxLines = 1, softWrap = false) },
+                                    )
+                                }
                             }
                         }
 
@@ -902,7 +1063,7 @@ fun BackupSyncScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "恢复操作将覆盖当前设备上的设置、会话、长期记忆、角色卡、技能与插件数据（如备份失败会自动回滚保护原数据）。确定继续吗？",
+                        text = "恢复操作将覆盖当前设备上的设置、会话、长期记忆、角色卡、技能、插件、智能体预设与工作流宏数据（如备份失败会自动回滚保护原数据）。确定继续吗？",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                     )

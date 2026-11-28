@@ -124,6 +124,7 @@ object BackupManager {
 
     val BACKUP_ROOT_FILES: List<String> = listOf(
         AssistantPresetRepo.FILE_NAME,
+        WorkflowMacroRepo.FILE_NAME,
     )
 
     private val ALLOWED_DIRS: Set<String> = BACKUP_DIRS.toSet()
@@ -749,7 +750,7 @@ object BackupManager {
                         }
                         val entryMaxBytes = when (safeRel) {
                             MANIFEST_FILE -> MAX_MANIFEST_JSON_BYTES
-                            SETTINGS_FILE, AssistantPresetRepo.FILE_NAME -> MAX_CONFIG_JSON_BYTES
+                            SETTINGS_FILE, AssistantPresetRepo.FILE_NAME, WorkflowMacroRepo.FILE_NAME -> MAX_CONFIG_JSON_BYTES
                             else -> Long.MAX_VALUE
                         }
                         var entryBytes = 0L
@@ -827,6 +828,22 @@ object BackupManager {
                         json.decodeFromString(ListSerializer(AssistantPreset.serializer()), rawPresets)
                     }.getOrElse {
                         throw IllegalArgumentException("备份中的 ${AssistantPresetRepo.FILE_NAME} 损坏：${it.message}")
+                    }
+                }
+            }
+            // 预校验 workflow_macros.json，越限或损坏均在触碰正式目录前中止
+            val stagedWorkflowsFile = File(stagingCanon, WorkflowMacroRepo.FILE_NAME)
+            if (stagedWorkflowsFile.isFile) {
+                val rawWorkflows = readBoundedJsonText(
+                    stagedWorkflowsFile,
+                    MAX_CONFIG_JSON_BYTES,
+                    WorkflowMacroRepo.FILE_NAME,
+                ).trim()
+                if (rawWorkflows.isNotEmpty()) {
+                    runCatching {
+                        json.decodeFromString(ListSerializer(WorkflowMacro.serializer()), rawWorkflows)
+                    }.getOrElse {
+                        throw IllegalArgumentException("备份中的 ${WorkflowMacroRepo.FILE_NAME} 损坏：${it.message}")
                     }
                 }
             }

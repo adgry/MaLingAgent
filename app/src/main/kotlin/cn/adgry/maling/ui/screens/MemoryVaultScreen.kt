@@ -1,10 +1,12 @@
 package cn.adgry.maling.ui.screens
 
+import android.content.ClipData
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,10 +31,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
@@ -42,6 +46,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,6 +71,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -75,12 +82,165 @@ import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.MemoryEntry
 import cn.adgry.maling.data.MemoryRepo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private const val MAX_IMPORT_MD_BYTES = 2 * 1024 * 1024
+
+private enum class MemorySortMode(val label: String) {
+    RECENT("最近更新"),
+    SIZE_DESC("体积最大"),
+    KEY_ASC("键名"),
+}
+
+internal enum class MemoryInjectStatus {
+    FULL,
+    TRUNCATED,
+    ON_DEMAND,
+}
+
+/**
+ * 计算每条记忆按 `AgentEngine.loadMemoryContext` 最新优先顺序在 4 KB 自动注入预算中的实际状态：
+ * - `FULL`: 完整注入系统提示词
+ * - `TRUNCATED`: 恰好跨越 4 KB 边界但剩余预算 > 64 B 且正文可用 > 16 B，按前缀截断注入
+ * - `ON_DEMAND`: 超出 4 KB 预算或内容为空，仅在 AI 主动调用 `memory_read` 时读取
+ */
+internal fun computeMemoryInjectStatus(
+    entries: List<MemoryEntry>,
+    budgetBytes: Int = MemoryRepo.INJECT_BUDGET_BYTES,
+): Map<String, MemoryInjectStatus> {
+    if (entries.isEmpty()) return emptyMap()
+    if (budgetBytes <= 0) return entries.associate { it.key to MemoryInjectStatus.ON_DEMAND }
+    val ordered = entries.sortedWith(
+        compareByDescending<MemoryEntry> { it.updatedAt }.thenBy { "${it.key}.md" },
+    )
+    val result = LinkedHashMap<String, MemoryInjectStatus>(entries.size)
+    var usedBytes = 0
+    var budgetExhausted = false
+    for (entry in ordered) {
+        val trimmed = entry.content.trim()
+        if (trimmed.isEmpty() || budgetExhausted) {
+            result[entry.key] = MemoryInjectStatus.ON_DEMAND
+            continue
+        }
+        val blockBytes = "### ${entry.key}\n$trimmed\n\n".toByteArray(Charsets.UTF_8).size
+        if (usedBytes + blockBytes <= budgetBytes) {
+            result[entry.key] = MemoryInjectStatus.FULL
+            usedBytes += blockBytes
+        } else {
+            val remaining = budgetBytes - usedBytes
+            val titleBytes = "### ${entry.key}\n".toByteArray(Charsets.UTF_8).size
+            val avail = remaining - titleBytes - 8
+            result[entry.key] = if (remaining > 64 && avail > 16) {
+                MemoryInjectStatus.TRUNCATED
+            } else {
+                MemoryInjectStatus.ON_DEMAND
+            }
+            budgetExhausted = true
+        }
+    }
+    return result
+}
+
+/**
+ * 解析 `maling_memories_*.md` 或常规 Markdown 笔记中的 `# key` / `## key` 章节为 `(key, content)` 列表。
+ * 忽略代码块内的 `#` 注释，剥离 UTF-8 BOM、导出元信息引用行（`> 更新于 ...`）与段间分隔线 `---`。
+ */
+internal fun parseMemoriesMarkdown(raw: String): List<Pair<String, String>> {
+    val normalized = raw.removePrefix("\uFEFF")
+    if (normalized.isBlank()) return emptyList()
+    val lines = normalized.replace("\r\n", "\n").replace('\r', '\n').lines()
+    val h2Regex = Regex("^##\\s+(.+?)\\s*$")
+    val h1Regex = Regex("^#\\s+(.+?)\\s*$")
+    val fenceRegex = Regex("^\\s*(```|~~~).*$")
+    val exportMetaQuoteRegex = Regex("^>\\s*更新于\\s+.*·\\s*\\d+\\s*B\\s*$")
+    val hrRegex = Regex("^\\s*-{3,}\\s*$")
+
+    // 统计非代码块内的 H1/H2 数量：
+    // - 含 0~1 个 H1 且存在 H2（如 `MemoryRepo.exportMarkdown()` 导出的单标题 + 多 `## key`）按 H2 分段；
+    // - 含多个 H1 的笔记即使正文内夹带 `## 子标题` 也按 H1 分段。
+    var h1Count = 0
+    var h2Count = 0
+    var inFenceScan = false
+    for (line in lines) {
+        if (fenceRegex.matches(line)) {
+            inFenceScan = !inFenceScan
+            continue
+        }
+        if (!inFenceScan) {
+            when {
+                h2Regex.matches(line) -> h2Count++
+                h1Regex.matches(line) -> h1Count++
+            }
+        }
+    }
+    val headingRegex = if (h2Count > 0 && h1Count <= 1) h2Regex else h1Regex
+
+    val sections = LinkedHashMap<String, String>()
+    var currentRawKey: String? = null
+    val bodyLines = mutableListOf<String>()
+    var inFence = false
+
+    fun flushCurrent() {
+        val rawHeading = currentRawKey ?: return
+        val sanitizedKey = sanitizeImportedMemoryKey(rawHeading) ?: return
+        var startIdx = 0
+        while (startIdx < bodyLines.size && bodyLines[startIdx].isBlank()) startIdx++
+        if (startIdx < bodyLines.size && exportMetaQuoteRegex.matches(bodyLines[startIdx].trim())) {
+            startIdx++
+            while (startIdx < bodyLines.size && bodyLines[startIdx].isBlank()) startIdx++
+        }
+        var endIdx = bodyLines.size
+        while (endIdx > startIdx && (bodyLines[endIdx - 1].isBlank() || hrRegex.matches(bodyLines[endIdx - 1]))) {
+            endIdx--
+        }
+        val content = bodyLines.subList(startIdx, endIdx).joinToString("\n").trim()
+        if (content.isNotEmpty()) {
+            sections[sanitizedKey] = content
+        }
+    }
+
+    for (line in lines) {
+        if (fenceRegex.matches(line)) {
+            inFence = !inFence
+            if (currentRawKey != null) bodyLines.add(line)
+            continue
+        }
+        if (!inFence) {
+            val match = headingRegex.matchEntire(line)
+            if (match != null) {
+                flushCurrent()
+                currentRawKey = match.groupValues[1].trim()
+                bodyLines.clear()
+                continue
+            }
+        }
+        if (currentRawKey != null) {
+            bodyLines.add(line)
+        }
+    }
+    flushCurrent()
+    return sections.entries.map { it.key to it.value }
+}
+
+private fun sanitizeImportedMemoryKey(rawHeading: String): String? {
+    val trimmed = rawHeading.trim().trim('#').trim()
+    if (trimmed.isEmpty()) return null
+    if (MemoryRepo.validateKey(trimmed).isSuccess) return trimmed
+    val cleaned = trimmed
+        .replace(Regex("[^a-zA-Z0-9._\\u4e00-\\u9fff-]+"), "_")
+        .replace(Regex("\\.{2,}"), "_")
+        .replace(Regex("_+"), "_")
+        .trim('.', '_', '-')
+        .take(MemoryRepo.MAX_KEY_LEN)
+    return MemoryRepo.validateKey(cleaned).getOrNull()
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -91,6 +251,7 @@ fun MemoryVaultScreen(
     BackHandler(onBack = onBack)
 
     val ctx = LocalContext.current
+    val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val settings by vm.settings.collectAsState(initial = AppSettings())
     val repo = remember(ctx) { MemoryRepo(ctx) }
@@ -101,6 +262,7 @@ fun MemoryVaultScreen(
     var busy by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
+    var sortMode by remember { mutableStateOf(MemorySortMode.RECENT) }
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<MemoryEntry?>(null) }
@@ -131,11 +293,87 @@ fun MemoryVaultScreen(
         }
     }
 
-    val filteredEntries = remember(allEntries, searchQuery) {
+    val injectStatusMap = remember(allEntries) {
+        computeMemoryInjectStatus(allEntries, MemoryRepo.INJECT_BUDGET_BYTES)
+    }
+
+    val filteredEntries = remember(allEntries, searchQuery, sortMode) {
         val q = searchQuery.trim()
-        if (q.isEmpty()) allEntries
-        else allEntries.filter { e ->
-            e.key.contains(q, ignoreCase = true) || e.content.contains(q, ignoreCase = true)
+        val matched = if (q.isEmpty()) {
+            allEntries
+        } else {
+            allEntries.filter { e ->
+                e.key.contains(q, ignoreCase = true) || e.content.contains(q, ignoreCase = true)
+            }
+        }
+        when (sortMode) {
+            MemorySortMode.RECENT -> matched.sortedWith(
+                compareByDescending<MemoryEntry> { it.updatedAt }.thenBy { it.key },
+            )
+            MemorySortMode.SIZE_DESC -> matched.sortedWith(
+                compareByDescending<MemoryEntry> { it.sizeBytes }.thenByDescending { it.updatedAt },
+            )
+            MemorySortMode.KEY_ASC -> matched.sortedWith(
+                compareBy<MemoryEntry> { it.key.lowercase(Locale.ROOT) }.thenBy { it.key },
+            )
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val rawText = ctx.contentResolver.openInputStream(uri)?.use { input ->
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            var total = 0
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                if (total + n > MAX_IMPORT_MD_BYTES) {
+                                    throw IllegalArgumentException("导入文件超过 2 MB 限制")
+                                }
+                                out.write(buf, 0, n)
+                                total += n
+                            }
+                            out.toString(Charsets.UTF_8.name())
+                        } ?: error("无法读取所选文件")
+
+                        val parsed = parseMemoriesMarkdown(rawText)
+                        if (parsed.isEmpty()) {
+                            throw IllegalArgumentException("未识别到有效的 `# key` 或 `## key` 记忆章节")
+                        }
+                        var savedCount = 0
+                        for ((key, content) in parsed) {
+                            if (repo.save(key, content).isSuccess) {
+                                savedCount++
+                            }
+                        }
+                        if (savedCount == 0) {
+                            throw IllegalArgumentException("未能保存任何有效记忆条目")
+                        }
+                        savedCount
+                    }
+                }
+                res.fold(
+                    onSuccess = { count ->
+                        refreshTick++
+                        vm.toast.value = "已导入 $count 条记忆"
+                    },
+                    onFailure = { err ->
+                        vm.toast.value = "导入失败：${err.message ?: "未知错误"}"
+                    },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                busy = false
+            }
         }
     }
 
@@ -145,20 +383,25 @@ fun MemoryVaultScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         busy = true
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
-                    val md = repo.exportMarkdown()
-                    ctx.contentResolver.openOutputStream(uri)?.use { os ->
-                        os.write(md.toByteArray(Charsets.UTF_8))
-                        os.flush()
-                    } ?: error("无法打开导出文件流")
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val md = repo.exportMarkdown()
+                        ctx.contentResolver.openOutputStream(uri)?.use { os ->
+                            os.write(md.toByteArray(Charsets.UTF_8))
+                            os.flush()
+                        } ?: error("无法打开导出文件流")
+                    }
                 }
+                res.fold(
+                    onSuccess = { vm.toast.value = "已导出长期记忆 Markdown" },
+                    onFailure = { vm.toast.value = "导出失败：${it.message ?: "未知错误"}" },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                busy = false
             }
-            busy = false
-            res.fold(
-                onSuccess = { vm.toast.value = "已导出长期记忆 Markdown" },
-                onFailure = { vm.toast.value = "导出失败：${it.message ?: "未知错误"}" },
-            )
         }
     }
 
@@ -168,13 +411,19 @@ fun MemoryVaultScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("长期记忆库") },
+                title = { Text("长期记忆库", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
                 actions = {
+                    IconButton(
+                        enabled = !busy,
+                        onClick = { importLauncher.launch(arrayOf("text/markdown", "text/plain", "*/*")) },
+                    ) {
+                        Icon(Icons.Filled.FileUpload, contentDescription = "导入 Markdown")
+                    }
                     IconButton(
                         enabled = !busy,
                         onClick = {
@@ -215,7 +464,16 @@ fun MemoryVaultScreen(
                 // 1. 自动注入开关 + 4KB 预算指示卡
                 item(key = "header_budget") {
                     val budget = MemoryRepo.INJECT_BUDGET_BYTES.toLong()
-                    val overBudget = totalBytes > budget
+                    val activeInjectCount = if (settings.autoInjectMemory) {
+                        injectStatusMap.values.count { it != MemoryInjectStatus.ON_DEMAND }
+                    } else {
+                        0
+                    }
+                    val hasBudgetOverflow = allEntries.any { entry ->
+                        entry.content.isNotBlank() &&
+                            injectStatusMap[entry.key] != MemoryInjectStatus.FULL
+                    }
+                    val overBudget = totalBytes > budget || hasBudgetOverflow
                     val ratio = (totalBytes.toFloat() / budget.toFloat()).coerceIn(0f, 1f)
 
                     Card(
@@ -267,12 +525,12 @@ fun MemoryVaultScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        "自动注入预算（按最近修改优先）",
+                                        "自动注入预算（$activeInjectCount/${allEntries.size} 条生效）",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        "${formatMemorySize(totalBytes)} / 4.0 KB · ${allEntries.size} 条",
+                                        "${formatMemorySize(totalBytes)} / 4.0 KB",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         color = if (overBudget) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
@@ -289,7 +547,7 @@ fun MemoryVaultScreen(
                                 )
                                 if (overBudget) {
                                     Text(
-                                        "总记忆已超出 4KB 自动注入上限：较旧条目将仅在 AI 主动调用 memory_read 时读取，建议定期精简。",
+                                        "总记忆已超出 4KB 自动注入上限：带「仅按需」徽章的条目仅在 AI 主动调用 memory_read 时读取，可按「体积最大」排序精简。",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.error,
                                     )
@@ -299,24 +557,40 @@ fun MemoryVaultScreen(
                     }
                 }
 
-                // 2. 搜索框
-                item(key = "search_bar") {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text("搜索记忆键名或内容…") },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(Icons.Filled.Close, contentDescription = "清除搜索")
+                // 2. 搜索框 + 排序切换芯片
+                item(key = "search_and_sort") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("搜索记忆键名或内容…") },
+                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(Icons.Filled.Close, contentDescription = "清除搜索")
+                                    }
                                 }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            MemorySortMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = sortMode == mode,
+                                    onClick = { sortMode = mode },
+                                    label = { Text(mode.label, maxLines = 1) },
+                                )
                             }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                        }
+                    }
                 }
 
                 // 3. 列表状态 / 空态 / 条目卡片
@@ -359,7 +633,7 @@ fun MemoryVaultScreen(
                                 )
                                 Text(
                                     if (allEntries.isEmpty()) {
-                                        "你可以手动记录个人偏好、项目规范或常用信息，AI 对话中调用 memory_save 也会自动沉淀到这里。"
+                                        "你可以手动记录个人偏好、项目规范或常用信息，也可从 Markdown 批量导入；AI 对话中调用 memory_save 也会自动沉淀到这里。"
                                     } else {
                                         "试试其他关键字，或清除搜索词查看全部条目。"
                                     },
@@ -379,10 +653,24 @@ fun MemoryVaultScreen(
                     }
                 } else {
                     items(filteredEntries, key = { it.key }) { entry ->
+                        val effectiveInjectStatus = if (settings.autoInjectMemory) {
+                            injectStatusMap[entry.key] ?: MemoryInjectStatus.ON_DEMAND
+                        } else {
+                            MemoryInjectStatus.ON_DEMAND
+                        }
                         MemoryEntryCard(
                             entry = entry,
+                            injectStatus = effectiveInjectStatus,
                             cardColors = cardColors,
                             cardBorder = cardBorder,
+                            onCopy = {
+                                scope.launch {
+                                    clipboard.setClipEntry(
+                                        ClipEntry(ClipData.newPlainText(entry.key, entry.content)),
+                                    )
+                                    vm.toast.value = "已复制记忆：${entry.key}"
+                                }
+                            },
                             onEdit = { editingEntry = entry },
                             onRename = { renamingEntry = entry },
                             onDelete = { deletingEntry = entry },
@@ -406,16 +694,21 @@ fun MemoryVaultScreen(
                 if (busy) return@MemoryEditorDialog
                 busy = true
                 scope.launch {
-                    val res = withContext(Dispatchers.IO) { repo.save(key, content) }
-                    busy = false
-                    res.fold(
-                        onSuccess = {
-                            showCreateDialog = false
-                            refreshTick++
-                            vm.toast.value = "已保存记忆：${it.key}"
-                        },
-                        onFailure = { vm.toast.value = it.message ?: "保存失败" },
-                    )
+                    try {
+                        val res = withContext(Dispatchers.IO) { repo.save(key, content) }
+                        res.fold(
+                            onSuccess = {
+                                showCreateDialog = false
+                                refreshTick++
+                                vm.toast.value = "已保存记忆：${it.key}"
+                            },
+                            onFailure = { vm.toast.value = it.message ?: "保存失败" },
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } finally {
+                        busy = false
+                    }
                 }
             },
         )
@@ -434,16 +727,21 @@ fun MemoryVaultScreen(
                 if (busy) return@MemoryEditorDialog
                 busy = true
                 scope.launch {
-                    val res = withContext(Dispatchers.IO) { repo.save(key, content) }
-                    busy = false
-                    res.fold(
-                        onSuccess = {
-                            editingEntry = null
-                            refreshTick++
-                            vm.toast.value = "已更新记忆：${it.key}"
-                        },
-                        onFailure = { vm.toast.value = it.message ?: "保存失败" },
-                    )
+                    try {
+                        val res = withContext(Dispatchers.IO) { repo.save(key, content) }
+                        res.fold(
+                            onSuccess = {
+                                editingEntry = null
+                                refreshTick++
+                                vm.toast.value = "已更新记忆：${it.key}"
+                            },
+                            onFailure = { vm.toast.value = it.message ?: "保存失败" },
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } finally {
+                        busy = false
+                    }
                 }
             },
         )
@@ -493,16 +791,21 @@ fun MemoryVaultScreen(
                         val trimmed = newKeyInput.trim()
                         busy = true
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) { repo.rename(target.key, trimmed) }
-                            busy = false
-                            res.fold(
-                                onSuccess = {
-                                    renamingEntry = null
-                                    refreshTick++
-                                    vm.toast.value = "已重命名为：${it.key}"
-                                },
-                                onFailure = { vm.toast.value = it.message ?: "重命名失败" },
-                            )
+                            try {
+                                val res = withContext(Dispatchers.IO) { repo.rename(target.key, trimmed) }
+                                res.fold(
+                                    onSuccess = {
+                                        renamingEntry = null
+                                        refreshTick++
+                                        vm.toast.value = "已重命名为：${it.key}"
+                                    },
+                                    onFailure = { vm.toast.value = it.message ?: "重命名失败" },
+                                )
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } finally {
+                                busy = false
+                            }
                         }
                     },
                 ) { Text("确认") }
@@ -534,14 +837,19 @@ fun MemoryVaultScreen(
                     onClick = {
                         busy = true
                         scope.launch {
-                            val ok = withContext(Dispatchers.IO) { repo.delete(target.key) }
-                            busy = false
-                            deletingEntry = null
-                            if (ok) {
-                                refreshTick++
-                                vm.toast.value = "已删除记忆：${target.key}"
-                            } else {
-                                vm.toast.value = "删除失败或记忆已不存在"
+                            try {
+                                val ok = withContext(Dispatchers.IO) { repo.delete(target.key) }
+                                deletingEntry = null
+                                if (ok) {
+                                    refreshTick++
+                                    vm.toast.value = "已删除记忆：${target.key}"
+                                } else {
+                                    vm.toast.value = "删除失败或记忆已不存在"
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } finally {
+                                busy = false
                             }
                         }
                     },
@@ -558,14 +866,31 @@ fun MemoryVaultScreen(
 @Composable
 private fun MemoryEntryCard(
     entry: MemoryEntry,
+    injectStatus: MemoryInjectStatus,
     cardColors: androidx.compose.material3.CardColors,
     cardBorder: BorderStroke,
+    onCopy: () -> Unit,
     onEdit: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val timeText = remember(entry.updatedAt) {
         SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(entry.updatedAt))
+    }
+    val badgeBg = when (injectStatus) {
+        MemoryInjectStatus.FULL -> MaterialTheme.colorScheme.primaryContainer
+        MemoryInjectStatus.TRUNCATED -> MaterialTheme.colorScheme.tertiaryContainer
+        MemoryInjectStatus.ON_DEMAND -> MaterialTheme.colorScheme.surfaceContainerHighest
+    }
+    val badgeFg = when (injectStatus) {
+        MemoryInjectStatus.FULL -> MaterialTheme.colorScheme.onPrimaryContainer
+        MemoryInjectStatus.TRUNCATED -> MaterialTheme.colorScheme.onTertiaryContainer
+        MemoryInjectStatus.ON_DEMAND -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val badgeText = when (injectStatus) {
+        MemoryInjectStatus.FULL -> "自动注入"
+        MemoryInjectStatus.TRUNCATED -> "自动注入·截断"
+        MemoryInjectStatus.ON_DEMAND -> "仅按需"
     }
     Card(
         modifier = Modifier
@@ -582,7 +907,7 @@ private fun MemoryEntryCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = entry.key,
@@ -596,12 +921,31 @@ private fun MemoryEntryCard(
                 )
                 Surface(
                     shape = RoundedCornerShape(6.dp),
+                    color = badgeBg,
+                    border = if (injectStatus == MemoryInjectStatus.ON_DEMAND) {
+                        BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant)
+                    } else {
+                        null
+                    },
+                ) {
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = badgeFg,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,
                 ) {
                     Text(
                         text = formatMemorySize(entry.sizeBytes),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                     )
                 }
@@ -637,6 +981,14 @@ private fun MemoryEntryCard(
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
+                    TextButton(
+                        onClick = onCopy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("复制", style = MaterialTheme.typography.labelMedium)
+                    }
                     TextButton(
                         onClick = onEdit,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),

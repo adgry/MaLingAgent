@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -47,6 +48,7 @@ fun MessageVersionBar(
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onDeleteVersion: (() -> Unit)? = null,
+    onCompareVersions: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     if (totalCount <= 1) return
@@ -126,6 +128,24 @@ fun MessageVersionBar(
                     contentDescription = "下一版本",
                     modifier = Modifier.size(18.dp),
                 )
+            }
+
+            if (onCompareVersions != null && totalCount >= 2) {
+                IconButton(
+                    onClick = {
+                        Haptics.tick(view)
+                        onCompareVersions()
+                    },
+                    enabled = enabled,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.CompareArrows,
+                        contentDescription = "对比版本差异",
+                        tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
 
             if (onDeleteVersion != null && totalCount > 1) {
