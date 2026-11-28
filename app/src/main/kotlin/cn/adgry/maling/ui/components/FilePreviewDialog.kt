@@ -2,6 +2,7 @@ package cn.adgry.maling.ui.components
 
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -16,6 +17,7 @@ import android.os.ParcelFileDescriptor
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -478,6 +480,7 @@ fun FilePreviewDialog(
     codeTheme: String = "github",
     onCopyRef: (() -> Unit)? = null,
     onSendToChat: (() -> Unit)? = null,
+    onSendDraftToChat: ((ChatDraftPayload) -> Unit)? = null,
     onSaveText: (suspend (String) -> Result<Unit>)? = null,
     onDelete: (() -> Unit)? = null,
     onWorkspaceMutated: (() -> Unit)? = null,
@@ -709,6 +712,11 @@ fun FilePreviewDialog(
                                     }
                                 }
                             } else {
+                                val foldEditToOverflow = canEdit && supportsWebFind && supportsSourceToggle
+                                val showOverflowMenu = onCopyRef != null ||
+                                    onSendToChat != null ||
+                                    onDelete != null ||
+                                    foldEditToOverflow
                                 if (supportsWebFind) {
                                     IconButton(
                                         onClick = {
@@ -727,7 +735,7 @@ fun FilePreviewDialog(
                                         )
                                     }
                                 }
-                                if (canEdit) {
+                                if (canEdit && !foldEditToOverflow) {
                                     TextButton(
                                         onClick = { enterEditMode() },
                                         enabled = !editorLoading,
@@ -759,13 +767,14 @@ fun FilePreviewDialog(
                                         )
                                     }
                                 }
-                                IconButton(
-                                    onClick = triggerExternalOpen,
-                                    enabled = !isOpeningExternal,
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "用其他应用打开")
-                                }
-                                if (onCopyRef != null || onSendToChat != null || onDelete != null) {
+                                if (!showOverflowMenu) {
+                                    IconButton(
+                                        onClick = triggerExternalOpen,
+                                        enabled = !isOpeningExternal,
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "用其他应用打开")
+                                    }
+                                } else {
                                     Box {
                                         IconButton(onClick = { showOverflow = true }) {
                                             Icon(Icons.Filled.MoreVert, contentDescription = "更多操作")
@@ -774,6 +783,17 @@ fun FilePreviewDialog(
                                             expanded = showOverflow,
                                             onDismissRequest = { showOverflow = false },
                                         ) {
+                                            if (foldEditToOverflow) {
+                                                DropdownMenuItem(
+                                                    text = { Text("编辑") },
+                                                    leadingIcon = { Icon(Icons.Filled.Edit, null, Modifier.size(18.dp)) },
+                                                    enabled = !editorLoading,
+                                                    onClick = {
+                                                        showOverflow = false
+                                                        enterEditMode()
+                                                    },
+                                                )
+                                            }
                                             if (onSendToChat != null) {
                                                 DropdownMenuItem(
                                                     text = { Text("发送到对话 (@文件)") },
@@ -907,6 +927,7 @@ fun FilePreviewDialog(
                                 file = file,
                                 reloadTick = reloadTick,
                                 darkTheme = darkTheme,
+                                isAmoled = isAmoled,
                                 webBgArgb = webBgArgb,
                                 onOpenExternal = triggerExternalOpen,
                             )
@@ -922,6 +943,7 @@ fun FilePreviewDialog(
                                 webBgArgb = webBgArgb,
                                 findController = webFindController,
                                 onSendToChat = onSendToChat,
+                                onSendDraftToChat = onSendDraftToChat,
                                 onOpenExternal = triggerExternalOpen,
                             )
                         }
@@ -1175,14 +1197,17 @@ private class WebViewFindController {
     var query by mutableStateOf("")
     var activeMatchOrdinal by mutableIntStateOf(0)
     var totalMatches by mutableIntStateOf(0)
+    var isDoneCounting by mutableStateOf(false)
 
     fun attach(webView: WebView) {
         activeWebView = webView
-        webView.setFindListener { activeOrdinal, numberOfMatches, _ ->
+        webView.setFindListener { activeOrdinal, numberOfMatches, doneCounting ->
             activeMatchOrdinal = if (numberOfMatches > 0) activeOrdinal + 1 else 0
             totalMatches = numberOfMatches
+            isDoneCounting = doneCounting
         }
         if (query.isNotEmpty()) {
+            isDoneCounting = false
             runCatching { webView.findAllAsync(query) }
         }
     }
@@ -1200,8 +1225,10 @@ private class WebViewFindController {
         if (newQuery.isEmpty()) {
             activeMatchOrdinal = 0
             totalMatches = 0
+            isDoneCounting = false
             runCatching { wv.clearMatches() }
         } else {
+            isDoneCounting = false
             runCatching { wv.findAllAsync(newQuery) }
         }
     }
@@ -1209,6 +1236,7 @@ private class WebViewFindController {
     fun refreshIfActive() {
         val wv = activeWebView ?: return
         if (query.isNotEmpty()) {
+            isDoneCounting = false
             runCatching { wv.findAllAsync(query) }
         }
     }
@@ -1224,6 +1252,7 @@ private class WebViewFindController {
         query = ""
         activeMatchOrdinal = 0
         totalMatches = 0
+        isDoneCounting = false
         activeWebView?.let { wv -> runCatching { wv.clearMatches() } }
     }
 }
@@ -1255,14 +1284,17 @@ private fun WebViewFindBar(
                     modifier = Modifier.weight(1f),
                 )
                 if (controller.query.isNotEmpty()) {
+                    val showZeroError = controller.isDoneCounting &&
+                        controller.totalMatches == 0 &&
+                        controller.query.isNotBlank()
                     Text(
                         text = "${controller.activeMatchOrdinal} / ${controller.totalMatches}",
                         style = MaterialTheme.typography.labelMedium,
                         fontFamily = LocalCodeFontFamily.current,
-                        color = if (controller.totalMatches > 0) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
+                        color = if (showZeroError) {
                             MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         maxLines = 1,
                         modifier = Modifier.padding(horizontal = 4.dp),
@@ -1339,11 +1371,10 @@ private fun HtmlPreviewContent(
     webBgArgb: Int,
     findController: WebViewFindController,
     onSendToChat: (() -> Unit)?,
+    onSendDraftToChat: ((ChatDraftPayload) -> Unit)?,
     onOpenExternal: () -> Unit,
 ) {
     val context = LocalContext.current
-    val clipboard = LocalClipboard.current
-    val scope = rememberCoroutineScope()
 
     val scopeState by produceState<HtmlScopeState>(
         initialValue = HtmlScopeState.Resolving,
@@ -1553,10 +1584,9 @@ private fun HtmlPreviewContent(
                                     ) {
                                         TextButton(
                                             onClick = {
-                                                scope.launch {
-                                                    clipboard.setClipEntry(
-                                                        ClipEntry(ClipData.newPlainText("js_console_errors", formattedLog)),
-                                                    )
+                                                runCatching {
+                                                    context.getSystemService(ClipboardManager::class.java)
+                                                        ?.setPrimaryClip(ClipData.newPlainText("js_console_errors", formattedLog))
                                                 }
                                                 Toast.makeText(context, "已复制脚本报错日志", Toast.LENGTH_SHORT).show()
                                             },
@@ -1566,22 +1596,25 @@ private fun HtmlPreviewContent(
                                             Spacer(Modifier.width(4.dp))
                                             Text("复制报错", style = MaterialTheme.typography.labelMedium)
                                         }
-                                        if (onSendToChat != null) {
+                                        if (onSendDraftToChat != null || onSendToChat != null) {
                                             TextButton(
                                                 onClick = {
                                                     val fixPrompt = "请帮我修复 @$relativePath 预览时出现的以下脚本报错：\n\n```\n$formattedLog\n```"
-                                                    scope.launch {
-                                                        clipboard.setClipEntry(
-                                                            ClipEntry(ClipData.newPlainText("ai_fix_prompt", fixPrompt)),
-                                                        )
+                                                    runCatching {
+                                                        context.getSystemService(ClipboardManager::class.java)
+                                                            ?.setPrimaryClip(ClipData.newPlainText("ai_fix_prompt", fixPrompt))
                                                     }
-                                                    onSendToChat()
-                                                    ChatDraftBridge.enqueue(
-                                                        ChatDraftPayload(
-                                                            text = fixPrompt,
-                                                            fileRelPaths = listOf(relativePath),
-                                                        ),
+                                                    val payload = ChatDraftPayload(
+                                                        text = fixPrompt,
+                                                        fileRelPaths = listOf(relativePath),
                                                     )
+                                                    Toast.makeText(context, "已填入修复提示词", Toast.LENGTH_SHORT).show()
+                                                    if (onSendDraftToChat != null) {
+                                                        onSendDraftToChat(payload)
+                                                    } else {
+                                                        onSendToChat?.invoke()
+                                                        ChatDraftBridge.enqueue(payload)
+                                                    }
                                                 },
                                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                             ) {
@@ -1641,7 +1674,7 @@ private fun HtmlPreviewContent(
                                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                             }
                             if (viewportMode == HtmlViewportMode.DESKTOP_1024 && containerWidthPx > 0) {
-                                setInitialScale(((containerWidthPx * 100f) / 1024f).roundToInt().coerceIn(25, 100))
+                                setInitialScale(((containerWidthPx * 100f) / 1024f).roundToInt().coerceIn(25, 250))
                             } else {
                                 setInitialScale(0)
                             }
@@ -1680,7 +1713,13 @@ private fun HtmlPreviewContent(
                                         )
                                     ) {
                                         is WorkspaceWebInterceptor.InterceptDecision.ServeFile -> {
-                                            serveWorkspaceFileResponse(decision.file, decision.mimeType)
+                                            val forceDesktop = viewportMode == HtmlViewportMode.DESKTOP_1024 &&
+                                                request.isForMainFrame
+                                            serveWorkspaceFileResponse(
+                                                file = decision.file,
+                                                mimeType = decision.mimeType,
+                                                forceDesktopViewport = forceDesktop,
+                                            )
                                         }
                                         WorkspaceWebInterceptor.InterceptDecision.Forbidden -> emptyStatusResponse(403, "Forbidden")
                                         WorkspaceWebInterceptor.InterceptDecision.NotFound -> emptyStatusResponse(404, "Not Found")
@@ -1704,12 +1743,6 @@ private fun HtmlPreviewContent(
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
-                                    if (viewportMode == HtmlViewportMode.DESKTOP_1024 && view != null) {
-                                        view.evaluateJavascript(
-                                            "(function(){var m=document.querySelector('meta[name=viewport]');if(!m){m=document.createElement('meta');m.name='viewport';document.head&&document.head.appendChild(m);}m.content='width=1024';})();",
-                                            null,
-                                        )
-                                    }
                                     findController.refreshIfActive()
                                 }
 
@@ -1721,6 +1754,14 @@ private fun HtmlPreviewContent(
                                     if (request?.isForMainFrame == true) {
                                         loadError = error?.description?.toString()?.ifBlank { null } ?: "页面加载失败"
                                     }
+                                }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: RenderProcessGoneDetail?,
+                                ): Boolean {
+                                    loadError = "页面渲染进程已中断，可点击重新加载或用其他应用打开"
+                                    return true
                                 }
                             }
                         }
@@ -1745,11 +1786,16 @@ private fun HtmlPreviewContent(
                         PreviewFallbackCard(
                             message = "HTML 页面加载失败：${loadError}",
                             onOpenExternal = onOpenExternal,
+                            onRetry = {
+                                loadError = null
+                                localReloadTick++
+                            },
                         )
                     } else {
                         val webViewModifier = when (viewportMode) {
                             HtmlViewportMode.MOBILE_390 -> Modifier
                                 .widthIn(max = 390.dp)
+                                .fillMaxWidth()
                                 .fillMaxHeight()
                                 .border(
                                     width = 0.5.dp,
@@ -1792,15 +1838,19 @@ private fun OfflineSvgPreviewContent(
     file: File,
     reloadTick: Int,
     darkTheme: Boolean,
+    isAmoled: Boolean,
     webBgArgb: Int,
     onOpenExternal: () -> Unit,
 ) {
     val context = LocalContext.current
+    var renderRetryTick by remember(file.absolutePath, reloadTick) { mutableIntStateOf(0) }
+    var renderCrashed by remember(file.absolutePath, reloadTick, renderRetryTick) { mutableStateOf(false) }
     val renderState by produceState<SvgRenderState>(
         initialValue = SvgRenderState.Loading,
         file.absolutePath,
         reloadTick,
         darkTheme,
+        isAmoled,
     ) {
         value = withContext(Dispatchers.IO) {
             runCatching {
@@ -1815,12 +1865,26 @@ private fun OfflineSvgPreviewContent(
                     rawSvg = rawSvg,
                     darkTheme = darkTheme,
                     title = file.name,
+                    amoled = isAmoled,
+                    showToolbar = false,
                 )
                 SvgRenderState.Ready(html)
             }.getOrElse { err ->
                 SvgRenderState.Error(err.message ?: "SVG 离线清洗与渲染失败")
             }
         }
+    }
+
+    if (renderCrashed) {
+        PreviewFallbackCard(
+            message = "SVG 渲染进程已中断，可点击重新加载或用其他应用打开",
+            onOpenExternal = onOpenExternal,
+            onRetry = {
+                renderCrashed = false
+                renderRetryTick++
+            },
+        )
+        return
     }
 
     when (val state = renderState) {
@@ -1830,7 +1894,7 @@ private fun OfflineSvgPreviewContent(
             onOpenExternal = onOpenExternal,
         )
         is SvgRenderState.Ready -> {
-            val webView = remember(file.absolutePath, reloadTick, darkTheme, webBgArgb) {
+            val webView = remember(file.absolutePath, reloadTick, renderRetryTick, darkTheme, isAmoled, webBgArgb) {
                 WebView(context).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1878,6 +1942,14 @@ private fun OfflineSvgPreviewContent(
                                 WebNavigationAction.BLOCK -> true
                             }
                         }
+
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: RenderProcessGoneDetail?,
+                        ): Boolean {
+                            renderCrashed = true
+                            return true
+                        }
                     }
                 }
             }
@@ -1920,6 +1992,8 @@ private fun OfflineOfficePreviewContent(
     onOpenExternal: () -> Unit,
 ) {
     val context = LocalContext.current
+    var renderRetryTick by remember(file.absolutePath, reloadTick, previewType) { mutableIntStateOf(0) }
+    var renderCrashed by remember(file.absolutePath, reloadTick, previewType, renderRetryTick) { mutableStateOf(false) }
     var renderState by remember(file.absolutePath, reloadTick, darkTheme, isAmoled, previewType) {
         mutableStateOf<OfficeRenderState>(OfficeRenderState.Loading)
     }
@@ -1957,6 +2031,18 @@ private fun OfflineOfficePreviewContent(
         )
     }
 
+    if (renderCrashed) {
+        PreviewFallbackCard(
+            message = "文档渲染进程已中断，可点击重新加载或用其他应用打开",
+            onOpenExternal = onOpenExternal,
+            onRetry = {
+                renderCrashed = false
+                renderRetryTick++
+            },
+        )
+        return
+    }
+
     when (val state = renderState) {
         OfficeRenderState.Loading -> {
             LoadingPreviewIndicator("正在离线解析文档…")
@@ -1968,7 +2054,7 @@ private fun OfflineOfficePreviewContent(
             )
         }
         is OfficeRenderState.Ready -> {
-            val webView = remember(file.absolutePath, reloadTick, previewType, darkTheme, webBgArgb) {
+            val webView = remember(file.absolutePath, reloadTick, renderRetryTick, previewType, darkTheme, webBgArgb) {
                 WebView(context).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2020,6 +2106,14 @@ private fun OfflineOfficePreviewContent(
                         override fun onPageFinished(view: WebView?, url: String?) {
                             findController.refreshIfActive()
                         }
+
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: RenderProcessGoneDetail?,
+                        ): Boolean {
+                            renderCrashed = true
+                            return true
+                        }
                     }
                 }
             }
@@ -2070,6 +2164,8 @@ private fun StructuredDataWebPreviewContent(
     onFallbackChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
+    var renderRetryTick by remember(file.absolutePath, reloadTick, isJson) { mutableIntStateOf(0) }
+    var renderCrashed by remember(file.absolutePath, reloadTick, isJson, renderRetryTick) { mutableStateOf(false) }
     var renderState by remember(file.absolutePath, reloadTick, darkTheme, isAmoled, isJson) {
         mutableStateOf<OfficeRenderState>(OfficeRenderState.Loading)
     }
@@ -2110,6 +2206,18 @@ private fun StructuredDataWebPreviewContent(
         )
     }
 
+    if (renderCrashed) {
+        PreviewFallbackCard(
+            message = "交互视图渲染进程已中断，可点击重新加载或用其他应用打开",
+            onOpenExternal = onOpenExternal,
+            onRetry = {
+                renderCrashed = false
+                renderRetryTick++
+            },
+        )
+        return
+    }
+
     when (val state = renderState) {
         OfficeRenderState.Loading -> {
             LoadingPreviewIndicator(if (isJson) "正在构建交互式 JSON 树…" else "正在解析可筛选表格…")
@@ -2140,7 +2248,7 @@ private fun StructuredDataWebPreviewContent(
             }
         }
         is OfficeRenderState.Ready -> {
-            val webView = remember(file.absolutePath, reloadTick, isJson, darkTheme, webBgArgb) {
+            val webView = remember(file.absolutePath, reloadTick, renderRetryTick, isJson, darkTheme, webBgArgb) {
                 WebView(context).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2187,6 +2295,14 @@ private fun StructuredDataWebPreviewContent(
                                 }
                                 WebNavigationAction.BLOCK -> true
                             }
+                        }
+
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: RenderProcessGoneDetail?,
+                        ): Boolean {
+                            renderCrashed = true
+                            return true
                         }
                     }
                 }
@@ -3364,6 +3480,7 @@ private fun TruncationInfoBanner(message: String) {
 private fun PreviewFallbackCard(
     message: String,
     onOpenExternal: () -> Unit,
+    onRetry: (() -> Unit)? = null,
 ) {
     Box(
         modifier = Modifier
@@ -3393,10 +3510,24 @@ private fun PreviewFallbackCard(
                     textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(18.dp))
-                Button(onClick = onOpenExternal) {
-                    Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("用其他应用打开")
+                if (onRetry != null) {
+                    Button(onClick = onRetry) {
+                        Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("重新加载")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = onOpenExternal) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("用其他应用打开")
+                    }
+                } else {
+                    Button(onClick = onOpenExternal) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("用其他应用打开")
+                    }
                 }
             }
         }
@@ -3502,16 +3633,59 @@ private fun UnsupportedFileCard(
     }
 }
 
-private fun serveWorkspaceFileResponse(file: File, mimeType: String): WebResourceResponse = try {
-    val stream = FileInputStream(file)
-    WebResourceResponse(
-        mimeType,
-        charsetForMimeType(mimeType),
-        200,
-        "OK",
-        mapOf("Cache-Control" to "no-store"),
-        stream,
-    )
+private val VIEWPORT_META_REGEX = Regex(
+    """<meta\b[^>]*\bname\s*=\s*["']?viewport["']?[^>]*>""",
+    setOf(RegexOption.IGNORE_CASE),
+)
+private val CLOSE_HEAD_REGEX = Regex("""</head\s*>""", setOf(RegexOption.IGNORE_CASE))
+private val OPEN_HEAD_REGEX = Regex("""<head\b[^>]*>""", setOf(RegexOption.IGNORE_CASE))
+
+internal fun injectDesktopViewportHtml(html: String, widthPx: Int = 1024): String {
+    val tag = """<meta name="viewport" content="width=$widthPx">"""
+    if (VIEWPORT_META_REGEX.containsMatchIn(html)) {
+        return VIEWPORT_META_REGEX.replace(html, Regex.escapeReplacement(tag))
+    }
+    val closeHead = CLOSE_HEAD_REGEX.find(html)
+    if (closeHead != null) {
+        return html.substring(0, closeHead.range.first) + tag + html.substring(closeHead.range.first)
+    }
+    val openHead = OPEN_HEAD_REGEX.find(html)
+    if (openHead != null) {
+        val insertAt = openHead.range.last + 1
+        return html.substring(0, insertAt) + tag + html.substring(insertAt)
+    }
+    return tag + "\n" + html
+}
+
+private fun serveWorkspaceFileResponse(
+    file: File,
+    mimeType: String,
+    forceDesktopViewport: Boolean = false,
+): WebResourceResponse = try {
+    val normalizedMime = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+    val isHtmlDoc = normalizedMime == "text/html" || normalizedMime == "application/xhtml+xml"
+    if (forceDesktopViewport && isHtmlDoc && file.length() <= 4L * 1024L * 1024L) {
+        val raw = file.readText(Charsets.UTF_8)
+        val patched = injectDesktopViewportHtml(raw, 1024)
+        WebResourceResponse(
+            mimeType,
+            "UTF-8",
+            200,
+            "OK",
+            mapOf("Cache-Control" to "no-store"),
+            ByteArrayInputStream(patched.toByteArray(Charsets.UTF_8)),
+        )
+    } else {
+        val stream = FileInputStream(file)
+        WebResourceResponse(
+            mimeType,
+            charsetForMimeType(mimeType),
+            200,
+            "OK",
+            mapOf("Cache-Control" to "no-store"),
+            stream,
+        )
+    }
 } catch (_: Exception) {
     emptyStatusResponse(404, "Not Found")
 }

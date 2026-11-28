@@ -547,6 +547,7 @@ object SpreadsheetToHtmlConverter {
 
         val headerRowSpansDown = grid.merges.any { it.startRow == 0 && it.endRow > 0 }
         val useThead = rowCount > 0 && !headerRowSpansDown
+        var inThead = useThead
         var htmlCapped = false
 
         out.append("<div class=\"table-wrap\"><table class=\"sheet-table\">\n")
@@ -558,8 +559,9 @@ object SpreadsheetToHtmlConverter {
                 htmlCapped = true
                 break
             }
-            if (useThead && rIdx == 1) {
+            if (inThead && rIdx == 1) {
                 out.append("</thead>\n<tbody>\n")
+                inThead = false
             }
             val row = grid.rows[rIdx]
             val isHeader = rIdx == 0
@@ -587,13 +589,25 @@ object SpreadsheetToHtmlConverter {
             out.append("</tr>\n")
         }
 
-        if (useThead && rowCount == 1) {
+        if (inThead) {
             out.append("</thead>\n")
         } else {
             out.append("</tbody>\n")
         }
         out.append("</table></div>\n")
         return htmlCapped
+    }
+
+    /** 仅供单元测试直接验证 [renderGridTable] 在极端 `maxOutputChars` 截断下的标签闭合完整性。 */
+    internal fun renderTableHtmlForTest(
+        rows: List<List<String>>,
+        maxOutputChars: Int = MAX_WORKBOOK_HTML_CHARS,
+    ): Pair<String, Boolean> {
+        val colCount = rows.maxOfOrNull { it.size } ?: 0
+        val grid = SheetGrid(name = "Test", rows = rows, colCount = colCount, merges = emptyList(), truncated = false)
+        val out = StringBuilder()
+        val capped = renderGridTable(grid = grid, out = out, showRowNumbers = true, maxOutputChars = maxOutputChars)
+        return out.toString() to capped
     }
 
     private fun parseCellRef(ref: String): Pair<Int, Int>? {

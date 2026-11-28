@@ -2648,6 +2648,9 @@ fun AboutPage(
                     )
                 }
                 showNetworkSettings = false
+                if (configChanged) {
+                    latestProbeStats = emptyList()
+                }
                 android.widget.Toast.makeText(context, "更新网络设置已保存", android.widget.Toast.LENGTH_SHORT).show()
                 val release = availableRelease
                 if (release != null && configChanged) {

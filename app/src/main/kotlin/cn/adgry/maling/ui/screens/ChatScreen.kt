@@ -4833,6 +4833,10 @@ fun ChatScreen(vm: AppViewModel) {
                 Haptics.tick(view)
                 vm.toast.value = "已复制引用"
             },
+            onSendDraftToChat = { payload ->
+                ChatDraftBridge.enqueue(payload)
+                previewFile = null
+            },
             onDelete = null,
             onClose = { previewFile = null },
         )

@@ -34,6 +34,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 /** 单条下载线路的实测探速指标（供 UI 线路选择器展示延迟与吞吐徽章） */
@@ -521,6 +522,7 @@ object AppUpdate {
         repo: String,
         currentVersion: String,
         client: OkHttpClient,
+        mirrorFetcher: (suspend (mirrorPrefix: String) -> ReleaseInfo?)? = null,
     ): CheckResult? = withContext(Dispatchers.IO) {
         if (mirrorPrefixes.isEmpty()) return@withContext null
         val mirrorClient = secureClient(client).newBuilder()
@@ -531,21 +533,32 @@ object AppUpdate {
             .build()
 
         val winner = CompletableDeferred<ReleaseInfo?>()
+        val tagOnlyFallback = AtomicReference<ReleaseInfo?>(null)
         val remaining = AtomicInteger(mirrorPrefixes.size)
         val info = coroutineScope {
             val jobs = mirrorPrefixes.map { rawPrefix ->
                 launch {
-                    val found = fetchReleaseViaSingleMirror(
-                        mirrorPrefix = rawPrefix.trimEnd('/') + "/",
-                        owner = owner,
-                        repo = repo,
-                        currentVersion = currentVersion,
-                        client = mirrorClient,
-                    )
-                    if (found != null) {
+                    val normPrefix = rawPrefix.trimEnd('/') + "/"
+                    val found = if (mirrorFetcher != null) {
+                        mirrorFetcher(normPrefix)
+                    } else {
+                        fetchReleaseViaSingleMirror(
+                            mirrorPrefix = normPrefix,
+                            owner = owner,
+                            repo = repo,
+                            currentVersion = currentVersion,
+                            client = mirrorClient,
+                        )
+                    }
+                    if (found != null && !found.apkUrl.isNullOrBlank()) {
                         winner.complete(found)
-                    } else if (remaining.decrementAndGet() <= 0) {
-                        winner.complete(null)
+                    } else {
+                        if (found != null) {
+                            tagOnlyFallback.compareAndSet(null, found)
+                        }
+                        if (remaining.decrementAndGet() <= 0) {
+                            winner.complete(tagOnlyFallback.get())
+                        }
                     }
                 }
             }

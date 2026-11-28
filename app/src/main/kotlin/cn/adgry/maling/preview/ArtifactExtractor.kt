@@ -74,10 +74,12 @@ object ArtifactExtractor {
     private val CLASS_ATTR_REGEX = Regex("(?is)\\bclass\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
     private val NONCE_ATTR_REGEX = Regex("(?is)\\bnonce\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)")
     private val HEAD_OPEN_REGEX = Regex("(?is)<head\\b[^>]*>")
-    private val HEAD_CLOSE_REGEX = Regex("(?is)</head\\s*>")
     private val BODY_CLOSE_REGEX = Regex("(?is)</body\\s*>")
     private val HTML_OPEN_REGEX = Regex("(?is)<html\\b[^>]*>")
     private val VIEWPORT_META_REGEX = Regex("(?is)<meta\\b[^>]*\\bname\\s*=\\s*['\"]?\\s*viewport\\b[^>]*>")
+    private val AUTHOR_BODY_BG_OR_COLOR_REGEX = Regex(
+        "(?is)(?:^|[{},;\\s])(?:html|body)\\b[^{}]*\\{[^}]*\\b(?:background(?:-color)?|color)\\s*:",
+    )
     private val HTML_ENTITY_DEC_REGEX = Regex("&#(\\d+);?")
     private val HTML_ENTITY_HEX_REGEX = Regex("&#[xX]([0-9a-fA-F]+);?")
     private val DANGEROUS_URI_SCHEME_REGEX = Regex(
@@ -198,11 +200,13 @@ object ArtifactExtractor {
             rawSvg = artifact.content,
             darkTheme = isDark,
             title = artifact.title,
+            amoled = amoled,
         )
         ArtifactKind.MERMAID -> DiagramPreviewRenderer.renderMermaidHtml(
             mermaidSource = artifact.content,
             darkTheme = isDark,
             title = artifact.title,
+            amoled = amoled,
         )
         ArtifactKind.HTML -> buildOfflineHtmlArtifact(artifact.content, artifact.title, isDark, amoled)
         ArtifactKind.MARKDOWN -> buildOfflineMarkdownHtml(artifact.content, artifact.title, isDark, amoled)
@@ -606,6 +610,14 @@ object ArtifactExtractor {
             else -> "#FAF9F5"
         }
         val fg = if (isDark) "#ECEBE6" else "#141413"
+        val authorStylesBody = placeholders.any { (_, original) ->
+            original.startsWith("<style", ignoreCase = true) &&
+                AUTHOR_BODY_BG_OR_COLOR_REGEX.containsMatchIn(
+                    original.substringAfter('>', "").substringBeforeLast('<', ""),
+                )
+        }
+        val fullDocFallbackBg = if (isDark && authorStylesBody) "#FFFFFF" else bg
+        val fullDocFallbackFg = if (isDark && authorStylesBody) "#141413" else fg
 
         val cspMeta =
             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'nonce-$nonce'; style-src 'nonce-$nonce'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';\">"
@@ -614,12 +626,22 @@ object ArtifactExtractor {
         } else {
             "\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
         }
-        // 零特异性兜底：仅在作者未声明 html/body 背景与文字颜色时提供 Claude 主题默认色，绝不覆盖作者样式
-        val fallbackThemeStyle = "\n<style nonce=\"$nonce\">:where(html, body) { background: $bg; color: $fg; }</style>"
+        // 零特异性兜底：仅当完整 HTML 作者未声明 html/body 背景/文字色时应用深色 Claude 主题；若作者已部分自定义则回退中性浅底防反色
+        val fallbackThemeStyle = "\n<style nonce=\"$nonce\">:where(html, body) { background: $fullDocFallbackBg; color: $fullDocFallbackFg; }</style>"
         val hoistedStyleTag = if (hoistedRules.isNotEmpty()) {
             "\n<style nonce=\"$nonce\">\n$hoistedRules</style>"
         } else {
             ""
+        }
+
+        fun insertHoistedBeforeBodyEnd(html: String): String {
+            if (hoistedStyleTag.isEmpty()) return html
+            val bodyCloseMatch = BODY_CLOSE_REGEX.find(html)
+            return if (bodyCloseMatch != null) {
+                html.replaceRange(bodyCloseMatch.range, "$hoistedStyleTag\n${bodyCloseMatch.value}")
+            } else {
+                html + hoistedStyleTag
+            }
         }
 
         val headMatch = HEAD_OPEN_REGEX.find(doc)
@@ -629,27 +651,7 @@ object ArtifactExtractor {
                     headMatch.range,
                     "${headMatch.value}\n<meta charset=\"utf-8\">$viewportMeta\n$cspMeta$fallbackThemeStyle",
                 )
-                if (hoistedStyleTag.isEmpty()) {
-                    withHeadTop
-                } else {
-                    val headCloseMatch = HEAD_CLOSE_REGEX.find(withHeadTop)
-                    if (headCloseMatch != null) {
-                        withHeadTop.replaceRange(
-                            headCloseMatch.range,
-                            "$hoistedStyleTag\n${headCloseMatch.value}",
-                        )
-                    } else {
-                        val bodyCloseMatch = BODY_CLOSE_REGEX.find(withHeadTop)
-                        if (bodyCloseMatch != null) {
-                            withHeadTop.replaceRange(
-                                bodyCloseMatch.range,
-                                "$hoistedStyleTag\n${bodyCloseMatch.value}",
-                            )
-                        } else {
-                            withHeadTop + hoistedStyleTag
-                        }
-                    }
-                }
+                insertHoistedBeforeBodyEnd(withHeadTop)
             }
             else -> {
                 val htmlMatch = HTML_OPEN_REGEX.find(doc)
@@ -658,19 +660,7 @@ object ArtifactExtractor {
                         htmlMatch.range,
                         "${htmlMatch.value}\n<head><meta charset=\"utf-8\">$viewportMeta\n$cspMeta$fallbackThemeStyle</head>",
                     )
-                    if (hoistedStyleTag.isEmpty()) {
-                        withHead
-                    } else {
-                        val bodyCloseMatch = BODY_CLOSE_REGEX.find(withHead)
-                        if (bodyCloseMatch != null) {
-                            withHead.replaceRange(
-                                bodyCloseMatch.range,
-                                "$hoistedStyleTag\n${bodyCloseMatch.value}",
-                            )
-                        } else {
-                            withHead + hoistedStyleTag
-                        }
-                    }
+                    insertHoistedBeforeBodyEnd(withHead)
                 } else {
                     """
 <!doctype html>
@@ -683,10 +673,10 @@ $cspMeta
 <style nonce="$nonce">
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 14px; background: $bg; color: $fg; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif; line-height: 1.65; }
-</style>$hoistedStyleTag
+</style>
 </head>
 <body>
-$doc
+$doc$hoistedStyleTag
 </body>
 </html>
 """.trimIndent()

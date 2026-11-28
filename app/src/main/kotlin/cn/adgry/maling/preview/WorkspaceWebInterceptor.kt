@@ -142,7 +142,44 @@ object WorkspaceWebInterceptor {
             return resolveVirtualHostPath(tail, workspaceRoot)
         }
 
-        return if (allowExternalNetwork) InterceptDecision.PassThrough else InterceptDecision.Forbidden
+        if (!allowExternalNetwork || isBlockedPrivateOrLocalHost(hostNormalized)) {
+            return InterceptDecision.Forbidden
+        }
+        return InterceptDecision.PassThrough
+    }
+
+    /** 阻断回环、链路本地与 RFC1918 内网主机，防止 HTML 预览开启联网后扫描本机/局域网服务。 */
+    private fun isBlockedPrivateOrLocalHost(hostNormalized: String): Boolean {
+        val bare = hostNormalized.removePrefix("[").removeSuffix("]").trimEnd('.')
+        if (bare.isEmpty()) return true
+        if (bare == "localhost" || bare.endsWith(".localhost")) return true
+        if (bare == "::1" || bare == "0:0:0:0:0:0:0:1" || bare == "::") return true
+        if (':' in bare) {
+            val mappedV4 = bare.removePrefix("::ffff:")
+            if (mappedV4 != bare && isBlockedIpv4Literal(mappedV4)) return true
+            if (bare.startsWith("fe80:") || bare.startsWith("fc") || bare.startsWith("fd")) return true
+            return false
+        }
+        return isBlockedIpv4Literal(bare)
+    }
+
+    private fun isBlockedIpv4Literal(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val v = parts[i].toIntOrNull() ?: return false
+            if (v !in 0..255) return false
+            octets[i] = v
+        }
+        val a = octets[0]
+        val b = octets[1]
+        return a == 0 ||
+            a == 10 ||
+            a == 127 ||
+            (a == 169 && b == 254) ||
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168)
     }
 
     private fun resolveVirtualHostPath(tail: String, workspaceRoot: File): InterceptDecision {

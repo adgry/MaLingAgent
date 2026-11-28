@@ -1,8 +1,10 @@
 package cn.adgry.maling.util
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -14,6 +16,8 @@ import org.junit.rules.TemporaryFolder
 import java.net.InetSocketAddress
 import java.util.Collections
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class AppUpdateHardeningTest {
 
@@ -363,6 +367,228 @@ class AppUpdateHardeningTest {
             assertEquals(0L, done.etaSeconds)
             assertEquals(2, done.probeStats.size)
             assertTrue(done.probeStats.any { it.ok && it.bytesPerSec > 0L && it.ttfbMs >= 0L })
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
+
+    // ============ 6. Wave 28 (#423 P1 #1): Tag-only mirror does not preempt sibling with APK ============
+
+    @Test
+    fun checkLatestViaMirrorsDoesNotLetTagOnlyMirrorPreemptSiblingWithApkUrl() = runBlocking {
+        val apkMirrorUrl = "https://github.com/adgry/MaLingAgent/releases/download/v2.0.0/MaLingAgent-v2.0.0-arm64.apk"
+        val res = AppUpdate.checkLatestViaMirrors(
+            mirrorPrefixes = listOf("https://mirror-tag-only.example/", "https://mirror-full.example/"),
+            owner = "adgry",
+            repo = "MaLingAgent",
+            currentVersion = "1.3.0",
+            client = OkHttpClient.Builder().build(),
+            mirrorFetcher = { prefix ->
+                if (prefix.contains("mirror-tag-only")) {
+                    delay(10)
+                    AppUpdate.ReleaseInfo("v2.0.0", null, null, 0L, null, "https://github.com/adgry/MaLingAgent/releases/tag/v2.0.0", "notes")
+                } else {
+                    delay(80)
+                    AppUpdate.ReleaseInfo("v2.0.0", apkMirrorUrl, "MaLingAgent-v2.0.0-arm64.apk", 0L, "$apkMirrorUrl.sha256", "https://github.com/adgry/MaLingAgent/releases/tag/v2.0.0", "notes")
+                }
+            },
+        )
+        assertTrue("Expected Available, got: $res", res is AppUpdate.CheckResult.Available)
+        val avail = res as AppUpdate.CheckResult.Available
+        assertEquals("v2.0.0", avail.info.tagName)
+        assertEquals(apkMirrorUrl, avail.info.apkUrl)
+
+        // When ALL mirrors return tag-only, still falls back to tag-only ReleaseInfo cleanly
+        val fallbackOnly = AppUpdate.checkLatestViaMirrors(
+            mirrorPrefixes = listOf("https://m1.example/", "https://m2.example/"),
+            owner = "adgry",
+            repo = "MaLingAgent",
+            currentVersion = "1.3.0",
+            client = OkHttpClient.Builder().build(),
+            mirrorFetcher = {
+                AppUpdate.ReleaseInfo("v2.0.0", null, null, 0L, null, "https://github.com/adgry/MaLingAgent/releases/tag/v2.0.0", "tag-only")
+            },
+        )
+        assertTrue(fallbackOnly is AppUpdate.CheckResult.Available)
+        assertNull((fallbackOnly as AppUpdate.CheckResult.Available).info.apkUrl)
+    }
+
+    // ============ 7. Wave 28 (#423 P1 #2): Grace-cancelled unprobed mirror stays eligible for chunked failover ============
+
+    @Test
+    fun graceCancelledUnprobedMirrorRemainsEligibleForChunkedTailFailover() = runBlocking {
+        val payload = ByteArray(256 * 1024) { ((it * 29 + 3) % 251).toByte() }
+        val chunkSize = 64L * 1024L
+        val fastServeCount = AtomicInteger(0)
+        val slowProbeDelayed = AtomicBoolean(false)
+        val slowChunkStarts = Collections.synchronizedList(mutableListOf<Long>())
+
+        fun parseRangeStartEnd(header: String?): Pair<Long, Long>? {
+            if (header == null || !header.startsWith("bytes=")) return null
+            val parts = header.removePrefix("bytes=").split("-")
+            if (parts.size != 2) return null
+            val s = parts[0].toLongOrNull() ?: return null
+            val e = parts[1].toLongOrNull() ?: (payload.size - 1L)
+            return s to minOf(e, payload.size - 1L)
+        }
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val executor = Executors.newCachedThreadPool()
+        server.executor = executor
+        server.createContext("/fast.apk") { ex ->
+            val range = parseRangeStartEnd(ex.requestHeaders.getFirst("Range"))
+            if (range != null) {
+                val (s, e) = range
+                // Allow initial probe (0..65535) and first chunk, then fail chunks starting >= 64 KiB
+                if (s >= chunkSize && fastServeCount.incrementAndGet() >= 1) {
+                    ex.sendResponseHeaders(500, -1)
+                    ex.close()
+                } else {
+                    val len = (e - s + 1L).toInt()
+                    ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                    ex.responseHeaders.add("Content-Range", "bytes $s-$e/${payload.size}")
+                    ex.sendResponseHeaders(206, len.toLong())
+                    ex.responseBody.use { it.write(payload, s.toInt(), len) }
+                }
+            } else {
+                ex.sendResponseHeaders(500, -1)
+                ex.close()
+            }
+        }
+        server.createContext("/slow-tail.apk") { ex ->
+            val range = parseRangeStartEnd(ex.requestHeaders.getFirst("Range"))
+            if (range != null && range.first == 0L && slowProbeDelayed.compareAndSet(false, true)) {
+                // Stall first probe past grace window so it becomes unprobed=true
+                try {
+                    Thread.sleep(2_000)
+                } catch (_: InterruptedException) {
+                }
+                runCatching { ex.close() }
+                return@createContext
+            }
+            if (range != null) {
+                val (s, e) = range
+                slowChunkStarts.add(s)
+                val len = (e - s + 1L).toInt()
+                ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                ex.responseHeaders.add("Content-Range", "bytes $s-$e/${payload.size}")
+                ex.sendResponseHeaders(206, len.toLong())
+                ex.responseBody.use { it.write(payload, s.toInt(), len) }
+            } else {
+                ex.sendResponseHeaders(500, -1)
+                ex.close()
+            }
+        }
+        server.start()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val fastSrc = AppUpdateDownloader.DownloadSource("fast", "快源", "$base/fast.apk")
+            val slowSrc = AppUpdateDownloader.DownloadSource("slow", "尾备源", "$base/slow-tail.apk")
+
+            // Direct probe check: slowSrc gets unprobed=true when grace-cancelled
+            val ranked = AppUpdateDownloader.probeAndRankSources(
+                sources = listOf(fastSrc, slowSrc),
+                client = OkHttpClient.Builder().build(),
+                fallbackTotalBytes = payload.size.toLong(),
+                probeTimeoutMs = 3_000L,
+                graceWindowMs = 200L,
+            )
+            assertEquals("fast", ranked[0].source.id)
+            assertTrue(ranked[0].probeSucceeded)
+            assertEquals("slow", ranked[1].source.id)
+            assertTrue("Grace-cancelled mirror must be marked unprobed=true", ranked[1].unprobed)
+
+            // End-to-end chunked failover preserves chunk 0 and lets unprobed slowSrc finish remaining chunks via Range
+            slowProbeDelayed.set(false)
+            slowChunkStarts.clear()
+            fastServeCount.set(0)
+            val updatesDir = tmp.newFolder("updates_tail_failover")
+            val info = AppUpdate.ReleaseInfo("v2.0.1", "$base/fast.apk", "tail.apk", payload.size.toLong(), null, "", "")
+            val res = AppUpdateDownloader.downloadApkWithSources(
+                updatesDir = updatesDir,
+                info = info,
+                candidateSources = listOf(fastSrc, slowSrc),
+                client = OkHttpClient.Builder().build(),
+                chunkSize = chunkSize,
+                concurrency = 1,
+                maxConsecutiveChunkFailures = 1,
+                probeTimeoutMs = 3_000L,
+                onProgress = {},
+            )
+            assertTrue("Chunked tail failover should succeed: $res", res.isSuccess)
+            assertArrayEquals(payload, res.getOrThrow().readBytes())
+            assertTrue("Unprobed tail mirror should serve remaining chunks", slowChunkStarts.isNotEmpty())
+            assertTrue(
+                "Chunk 0 already completed by fastSrc must NOT be re-downloaded by slowSrc: $slowChunkStarts",
+                slowChunkStarts.all { it >= chunkSize },
+            )
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
+
+    // ============ 8. Wave 28 (#423 P1 #3): Reject json/plain/xml & tiny < 1024B when expectedSize == 0 ============
+
+    @Test
+    fun probeRejectsJsonPlainTextAndTinyResponsesWhenExpectedSizeIsZero() = runBlocking {
+        assertTrue(AppUpdateDownloader.isRejectedProbeContentType("application/json; charset=utf-8", 0L))
+        assertTrue(AppUpdateDownloader.isRejectedProbeContentType("text/plain", 0L))
+        assertTrue(AppUpdateDownloader.isRejectedProbeContentType("application/xml", 0L))
+        assertTrue(AppUpdateDownloader.isRejectedProbeContentType("text/html", 0L))
+        assertFalse(AppUpdateDownloader.isRejectedProbeContentType("application/octet-stream", 0L))
+        assertFalse(AppUpdateDownloader.validateProbeTotalBytes(512L, 0L))
+        assertTrue(AppUpdateDownloader.validateProbeTotalBytes(4096L, 0L))
+
+        val jsonErr = """{"error":"rate limited"}""".toByteArray(Charsets.UTF_8)
+        val plainErr = "forbidden".toByteArray(Charsets.UTF_8)
+        val tinyBin = ByteArray(256) { 1 }
+        val validBin = ByteArray(4096) { (it % 251).toByte() }
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val executor = Executors.newCachedThreadPool()
+        server.executor = executor
+        server.createContext("/json.apk") { ex ->
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, jsonErr.size.toLong())
+            ex.responseBody.use { it.write(jsonErr) }
+        }
+        server.createContext("/plain.apk") { ex ->
+            ex.responseHeaders.add("Content-Type", "text/plain; charset=utf-8")
+            ex.sendResponseHeaders(200, plainErr.size.toLong())
+            ex.responseBody.use { it.write(plainErr) }
+        }
+        server.createContext("/tiny.apk") { ex ->
+            ex.responseHeaders.add("Content-Type", "application/octet-stream")
+            ex.sendResponseHeaders(200, tinyBin.size.toLong())
+            ex.responseBody.use { it.write(tinyBin) }
+        }
+        server.createContext("/valid.apk") { ex ->
+            Thread.sleep(30)
+            ex.responseHeaders.add("Content-Type", "application/octet-stream")
+            ex.sendResponseHeaders(200, validBin.size.toLong())
+            ex.responseBody.use { it.write(validBin) }
+        }
+        server.start()
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val ranked = AppUpdateDownloader.probeAndRankSources(
+                sources = listOf(
+                    AppUpdateDownloader.DownloadSource("json", "JSON错", "$base/json.apk"),
+                    AppUpdateDownloader.DownloadSource("plain", "文本错", "$base/plain.apk"),
+                    AppUpdateDownloader.DownloadSource("tiny", "极小错", "$base/tiny.apk"),
+                    AppUpdateDownloader.DownloadSource("valid", "正常包", "$base/valid.apk"),
+                ),
+                client = OkHttpClient.Builder().build(),
+                fallbackTotalBytes = 0L,
+                probeTimeoutMs = 3_000L,
+            )
+            assertEquals("valid", ranked[0].source.id)
+            assertTrue(ranked[0].probeSucceeded)
+            assertFalse(ranked.first { it.source.id == "json" }.probeSucceeded)
+            assertFalse(ranked.first { it.source.id == "plain" }.probeSucceeded)
+            assertFalse(ranked.first { it.source.id == "tiny" }.probeSucceeded)
         } finally {
             server.stop(0)
             executor.shutdownNow()

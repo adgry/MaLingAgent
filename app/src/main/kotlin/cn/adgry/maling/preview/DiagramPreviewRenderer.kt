@@ -230,14 +230,20 @@ object DiagramPreviewRenderer {
     }
 
     /** 按 kind (`"svg"` / `"mermaid"`) 分发生成完全离线的自包含 HTML 页面。 */
-    fun renderHtml(kind: String, source: String, darkTheme: Boolean): String =
+    fun renderHtml(kind: String, source: String, darkTheme: Boolean, amoled: Boolean = false): String =
         when (normalizeDiagramKind(kind, source)) {
-            "svg" -> renderSvgHtml(source, darkTheme)
-            else -> renderMermaidHtml(source, darkTheme)
+            "svg" -> renderSvgHtml(source, darkTheme, amoled = amoled)
+            else -> renderMermaidHtml(source, darkTheme, amoled = amoled)
         }
 
-    /** 将清洗后的 Raw SVG 包装为支持缩放、拖拽的完全离线 HTML 查看器（源码/复制由宿主 TopAppBar 提供）。 */
-    fun renderSvgHtml(rawSvg: String, darkTheme: Boolean, title: String = "SVG 预览"): String {
+    /** 将清洗后的 Raw SVG 包装为完全离线 HTML 查看器（`showToolbar = false` 时输出零脚本纯净居中矢量画布）。 */
+    fun renderSvgHtml(
+        rawSvg: String,
+        darkTheme: Boolean,
+        title: String = "SVG 预览",
+        amoled: Boolean = false,
+        showToolbar: Boolean = true,
+    ): String {
         val safeSvg = sanitizeSvg(rawSvg)
         val hasSvgTag = safeSvg.contains("<svg", ignoreCase = true)
         val bodySvg = if (hasSvgTag) {
@@ -250,6 +256,8 @@ object DiagramPreviewRenderer {
             title = title,
             badge = "SVG",
             darkTheme = darkTheme,
+            amoled = amoled,
+            showToolbar = showToolbar,
             sourceB64 = b64,
             initialStageHtml = bodySvg,
             bootstrapJs = SVG_BOOTSTRAP_JS,
@@ -261,12 +269,19 @@ object DiagramPreviewRenderer {
      *
      * 保证生成的 HTML 中绝不包含任何外部 `http://` / `https://` 链接，并通过 Base64 载荷彻底阻断 `</script>` 注入。
      */
-    fun renderMermaidHtml(mermaidSource: String, darkTheme: Boolean, title: String = "Mermaid 图表"): String {
+    fun renderMermaidHtml(
+        mermaidSource: String,
+        darkTheme: Boolean,
+        title: String = "Mermaid 图表",
+        amoled: Boolean = false,
+    ): String {
         val b64 = Base64.getEncoder().encodeToString(mermaidSource.toByteArray(StandardCharsets.UTF_8))
         return buildViewerShell(
             title = title,
             badge = "Mermaid",
             darkTheme = darkTheme,
+            amoled = amoled,
+            showToolbar = true,
             sourceB64 = b64,
             initialStageHtml = "",
             bootstrapJs = MERMAID_ENGINE_JS,
@@ -297,25 +312,62 @@ object DiagramPreviewRenderer {
         title: String,
         badge: String,
         darkTheme: Boolean,
+        amoled: Boolean = false,
+        showToolbar: Boolean = true,
         sourceB64: String,
         initialStageHtml: String,
         bootstrapJs: String,
     ): String {
         val nonce = generateCspNonce()
-        val bg = if (darkTheme) "#0D1117" else "#F8FAFC"
-        val surface = if (darkTheme) "#161B22" else "#FFFFFF"
-        val border = if (darkTheme) "#30363D" else "#CBD5E1"
-        val text = if (darkTheme) "#E6EDF3" else "#0F172A"
-        val muted = if (darkTheme) "#8B949E" else "#475569"
-        val accent = if (darkTheme) "#58A6FF" else "#2563EB"
-        val nodeFill = if (darkTheme) "#1F2937" else "#EFF6FF"
-        val nodeStroke = if (darkTheme) "#60A5FA" else "#2563EB"
-        val subFill = if (darkTheme) "#111827" else "#F1F5F9"
-        val subStroke = if (darkTheme) "#475569" else "#94A3B8"
-        val edgeStroke = if (darkTheme) "#94A3B8" else "#475569"
-        val gridDot = if (darkTheme) "#21262D" else "#E2E8F0"
+        val useAmoled = darkTheme && amoled
+        val bg = when {
+            useAmoled -> "#000000"
+            darkTheme -> "#262624"
+            else -> "#FAF9F5"
+        }
+        val surface = when {
+            useAmoled -> "#121210"
+            darkTheme -> "#2F2E2B"
+            else -> "#FFFFFF"
+        }
+        val border = when {
+            useAmoled -> "#292826"
+            darkTheme -> "#3E3D3A"
+            else -> "#E5E1D6"
+        }
+        val text = if (darkTheme) "#ECEBE6" else "#141413"
+        val muted = when {
+            useAmoled -> "#96948E"
+            darkTheme -> "#9E9C96"
+            else -> "#6E6A63"
+        }
+        val accent = if (darkTheme) "#D97757" else "#B85635"
+        val badgeBg = if (darkTheme) "rgba(217, 119, 87, 0.16)" else "rgba(184, 86, 53, 0.12)"
+        val nodeFill = when {
+            useAmoled -> "#1A1A18"
+            darkTheme -> "#33312D"
+            else -> "#F6EFE8"
+        }
+        val nodeStroke = accent
+        val subFill = when {
+            useAmoled -> "#121210"
+            darkTheme -> "#1F1E1D"
+            else -> "#F2EFE7"
+        }
+        val subStroke = when {
+            useAmoled -> "#3A3936"
+            darkTheme -> "#52504B"
+            else -> "#CFC9BC"
+        }
+        val edgeStroke = if (darkTheme) "#A8A59E" else "#6E6A63"
+        val gridDot = when {
+            useAmoled -> "#1F1E1C"
+            darkTheme -> "#34332F"
+            else -> "#E5E1D6"
+        }
 
-        return VIEWER_HTML_TEMPLATE
+        val template = if (showToolbar) VIEWER_HTML_TEMPLATE else STATIC_SVG_HTML_TEMPLATE
+        return template
             .replace("__CSP_NONCE__", nonce)
             .replace("__TITLE__", escapeHtml(title))
             .replace("__BADGE__", escapeHtml(badge))
@@ -326,6 +378,7 @@ object DiagramPreviewRenderer {
             .replace("__TEXT__", text)
             .replace("__MUTED__", muted)
             .replace("__ACCENT__", accent)
+            .replace("__BADGE_BG__", badgeBg)
             .replace("__NODE_FILL__", nodeFill)
             .replace("__NODE_STROKE__", nodeStroke)
             .replace("__SUB_FILL__", subFill)
@@ -336,6 +389,66 @@ object DiagramPreviewRenderer {
             .replace("__INITIAL_STAGE__", initialStageHtml)
             .replace("__BOOTSTRAP_JS__", bootstrapJs)
     }
+
+    private val STATIC_SVG_HTML_TEMPLATE = """
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-__CSP_NONCE__'; img-src data:;">
+<title>__TITLE__</title>
+<style nonce="__CSP_NONCE__">
+  :root {
+    --bg: __BG__;
+    --surface: __SURFACE__;
+    --border: __BORDER__;
+    --text: __TEXT__;
+    --muted: __MUTED__;
+    --accent: __ACCENT__;
+    --grid-dot: __GRID_DOT__;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; min-height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "HarmonyOS Sans SC", sans-serif;
+  }
+  .viewport {
+    min-height: 100vh; width: 100%;
+    display: flex; align-items: center; justify-content: center;
+    padding: 20px; overflow: auto; -webkit-overflow-scrolling: touch;
+    background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+    background-size: 18px 18px;
+  }
+  .stage {
+    margin: auto; max-width: 100%;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .stage svg {
+    display: block; max-width: 100%; height: auto;
+  }
+  .src-pre {
+    margin: 0; padding: 14px; border-radius: 10px;
+    background: var(--surface); border: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+    color: var(--text);
+  }
+  .fallback-card {
+    max-width: 680px; width: 100%; padding: 16px; border-radius: 12px;
+    background: var(--surface); border: 1px solid var(--border);
+  }
+  .fallback-card h3 { margin: 0 0 6px; font-size: 14px; color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="viewport">
+  <div class="stage">__INITIAL_STAGE__</div>
+</div>
+</body>
+</html>
+""".trimIndent()
 
     private val VIEWER_HTML_TEMPLATE = """
 <!doctype html>
@@ -376,7 +489,7 @@ object DiagramPreviewRenderer {
   .badge {
     font-size: 11px; font-weight: 700; letter-spacing: 0.3px;
     padding: 2px 7px; border-radius: 6px;
-    color: var(--accent); background: rgba(59, 130, 246, 0.14);
+    color: var(--accent); background: __BADGE_BG__;
     white-space: nowrap;
   }
   .diag-kind {

@@ -53,6 +53,7 @@ internal object AppUpdateDownloader {
     internal const val DEFAULT_PROBE_GRACE_WINDOW_MS = 450L              // 首个有效探速后最多等待 450ms
     internal const val DEFAULT_PROBE_RANGE_BYTES = 64L * 1024L           // 64 KiB
     internal const val MAX_APK_BYTES = 512L * 1024L * 1024L              // 512 MiB 硬上限
+    internal const val MIN_UNKNOWN_APK_BYTES = 1024L                     // 未知总大小时的最小合理 APK 字节数
     private const val DEFAULT_PROGRESS_INTERVAL_MS = 250L
     private const val STALE_CACHE_TTL_MS = 24L * 60L * 60_000L           // 24 hours
 
@@ -83,6 +84,7 @@ internal object AppUpdateDownloader {
         val ttfbMs: Long,
         val throughputBytesPerSec: Long,
         val probeSucceeded: Boolean,
+        val unprobed: Boolean = false,
     ) {
         fun toProbeStat(): SourceProbeStat = SourceProbeStat(
             sourceId = source.id,
@@ -93,19 +95,26 @@ internal object AppUpdateDownloader {
         )
     }
 
-    /** 校验探速响应 Content-Type：拦截镜像/CDN 返回的 HTML 或纯文本错误页，避免其伪装成高速源排第 1 */
-    internal fun isRejectedProbeContentType(contentType: String?, expectedSizeBytes: Long): Boolean {
+    /** 校验探速响应 Content-Type：无条件拦截镜像/CDN 返回的 HTML/纯文本/JSON/XML 错误页 */
+    internal fun isRejectedProbeContentType(contentType: String?, expectedSizeBytes: Long = 0L): Boolean {
         val media = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
         if (media.isEmpty()) return false
-        if (media.startsWith("text/html") || media == "application/xhtml+xml") return true
-        if (expectedSizeBytes > 0L && media.startsWith("text/plain")) return true
-        return false
+        return media.startsWith("text/html") ||
+            media == "application/xhtml+xml" ||
+            media.startsWith("text/plain") ||
+            media.startsWith("application/json") ||
+            media.startsWith("application/xml") ||
+            media.startsWith("text/xml")
     }
 
-    /** 校验探速得到的总字节数：不得超过 MAX_APK_BYTES，且当 Release 已宣告 apkSizeBytes 时必须严格一致 */
+    /** 校验探速得到的总字节数：不得超过 MAX_APK_BYTES；已知 apkSizeBytes 时严格一致，未知时拒绝 < 1024B 错误页 */
     internal fun validateProbeTotalBytes(probedTotal: Long, expectedSizeBytes: Long): Boolean {
         if (probedTotal > MAX_APK_BYTES) return false
-        if (expectedSizeBytes > 0L && probedTotal > 0L && probedTotal != expectedSizeBytes) return false
+        if (expectedSizeBytes > 0L) {
+            if (probedTotal > 0L && probedTotal != expectedSizeBytes) return false
+        } else {
+            if (probedTotal in 1L until MIN_UNKNOWN_APK_BYTES) return false
+        }
         return true
     }
 
@@ -291,7 +300,7 @@ internal object AppUpdateDownloader {
         }
 
         val results = sources.mapIndexed { idx, source ->
-            idx to (completedMap[idx] ?: failedRankedSource(source, fallbackTotalBytes))
+            idx to (completedMap[idx] ?: unprobedRankedSource(source, fallbackTotalBytes))
         }
 
         if (results.none { it.second.probeSucceeded }) {
@@ -300,6 +309,7 @@ internal object AppUpdateDownloader {
 
         results.sortedWith(
             compareByDescending<Pair<Int, RankedSource>> { it.second.probeSucceeded }
+                .thenByDescending { it.second.unprobed }
                 .thenByDescending { it.second.throughputBytesPerSec }
                 .thenBy { it.second.ttfbMs }
                 .thenBy { it.first },
@@ -339,7 +349,7 @@ internal object AppUpdateDownloader {
                                 return@executeCancellable failedRankedSource(source, fallbackTotalBytes)
                             }
                             val bytesRead = readUpTo(resp, maxSampleBytes)
-                            if (bytesRead <= 0L) {
+                            if (bytesRead <= 0L || (fallbackTotalBytes == 0L && parsedTotal <= 0L && bytesRead < MIN_UNKNOWN_APK_BYTES)) {
                                 failedRankedSource(source, fallbackTotalBytes)
                             } else {
                                 val elapsedNs = (System.nanoTime() - startNs).coerceAtLeast(1L)
@@ -362,7 +372,7 @@ internal object AppUpdateDownloader {
                             return@executeCancellable failedRankedSource(source, fallbackTotalBytes)
                         }
                         val bytesRead = readUpTo(resp, maxSampleBytes)
-                        if (bytesRead <= 0L) {
+                        if (bytesRead <= 0L || (fallbackTotalBytes == 0L && bodyLen <= 0L && bytesRead < MIN_UNKNOWN_APK_BYTES)) {
                             failedRankedSource(source, fallbackTotalBytes)
                         } else {
                             val elapsedNs = (System.nanoTime() - startNs).coerceAtLeast(1L)
@@ -396,6 +406,17 @@ internal object AppUpdateDownloader {
         ttfbMs = Long.MAX_VALUE,
         throughputBytesPerSec = 0L,
         probeSucceeded = false,
+        unprobed = false,
+    )
+
+    private fun unprobedRankedSource(source: DownloadSource, fallbackTotalBytes: Long) = RankedSource(
+        source = source,
+        supportsRange = false,
+        totalBytes = fallbackTotalBytes,
+        ttfbMs = Long.MAX_VALUE,
+        throughputBytesPerSec = 0L,
+        probeSucceeded = false,
+        unprobed = true,
     )
 
     private fun readUpTo(resp: Response, maxBytes: Long): Long {
@@ -800,8 +821,10 @@ internal object AppUpdateDownloader {
 
         val completedSet = currentMeta.completedChunks.toMutableSet()
         val completedBytes = AtomicLong(completedSet.sumOf { chunkLength(it, totalBytes, chunkSize) })
-        val rangeSources = rankedSources.filter { it.supportsRange }
-        val nonRangeSources = rankedSources.filter { !it.supportsRange }
+        // 将宽限期提前取消而未测完的候选源追加到 Range 队尾，分片中途熔断切源时保留已完成 .part 分片进度
+        val rangeSources = rankedSources.filter { it.supportsRange } +
+            rankedSources.filter { !it.supportsRange && it.unprobed }
+        val nonRangeSources = rankedSources.filter { !it.supportsRange && !it.unprobed }
         val singleFallbackFromRange = mutableListOf<RankedSource>()
 
         var lastSourceError: Throwable? = null

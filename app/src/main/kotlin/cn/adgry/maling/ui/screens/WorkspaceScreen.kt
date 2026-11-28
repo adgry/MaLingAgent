@@ -954,6 +954,11 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 preview = null
                 sendToChat(e)
             },
+            onSendDraftToChat = { payload ->
+                ChatDraftBridge.enqueue(payload)
+                preview = null
+                vm.navRequest.value = "chat"
+            },
             onSaveText = { newContent ->
                 val writeRes = withContext(Dispatchers.IO) {
                     repo.writeTextFile(e.relativePath, newContent)
