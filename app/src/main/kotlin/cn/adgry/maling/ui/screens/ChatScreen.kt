@@ -89,6 +89,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -111,13 +112,19 @@ import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolStatus
+import cn.adgry.maling.preview.WorkspaceFileDetector
 import cn.adgry.maling.ui.components.ApprovalCard
 import cn.adgry.maling.ui.components.AssistantMessage
+import cn.adgry.maling.ui.components.FilePreviewDialog
 import cn.adgry.maling.ui.components.InputBar
 import cn.adgry.maling.ui.components.ToolCard
 import cn.adgry.maling.ui.components.UserBubble
+import cn.adgry.maling.ui.components.WorkspaceFileChips
 import cn.adgry.maling.util.CrashHandler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -145,6 +152,8 @@ fun ChatScreen(vm: AppViewModel) {
     val clipboard = LocalClipboardManager.current
     // HTML 代码块预览（v0.4.6）：工具条「预览」按钮触发，WebView 内联渲染
     var previewHtml by remember { mutableStateOf<String?>(null) }
+    var previewFile by remember { mutableStateOf<File?>(null) }
+    val wsRoot = remember(settings.workspaceDir) { vm.workspaceRepo.root }
     val context = LocalContext.current
     val attachPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -616,6 +625,8 @@ fun ChatScreen(vm: AppViewModel) {
                                                 ),
                                                 argsJson = tc.argsJson,
                                                 live = isRunning,
+                                                workspaceRoot = wsRoot,
+                                                onPreviewFile = { previewFile = it },
                                             )
                                             val pa = pendingApproval
                                             if (pa != null && pa.first.toolCall.id == tc.id) {
@@ -628,6 +639,30 @@ fun ChatScreen(vm: AppViewModel) {
                                                     onDeny = { vm.respondApproval(granted = false, always = false) },
                                                 )
                                             }
+                                        }
+                                        val isStreamingAssistant = isRunning && idx == messages.lastIndex
+                                        val assistantFiles by produceState<List<File>>(
+                                            initialValue = emptyList(),
+                                            msg.id,
+                                            msg.content,
+                                            isStreamingAssistant,
+                                            wsRoot,
+                                        ) {
+                                            value = if (!isStreamingAssistant && msg.content.isNotBlank()) {
+                                                withContext(Dispatchers.IO) {
+                                                    WorkspaceFileDetector.detectInAssistantText(msg.content, wsRoot)
+                                                }
+                                            } else {
+                                                emptyList()
+                                            }
+                                        }
+                                        if (assistantFiles.isNotEmpty()) {
+                                            WorkspaceFileChips(
+                                                files = assistantFiles,
+                                                workspaceRoot = wsRoot,
+                                                onPreview = { previewFile = it },
+                                                modifier = Modifier.padding(top = 6.dp),
+                                            )
                                         }
                                         MessageStats(msg, session)
                                         // cccodroid：AI 消息底部操作栏（复制/回退/删除）
@@ -1100,6 +1135,26 @@ fun ChatScreen(vm: AppViewModel) {
                     modifier = Modifier.fillMaxWidth().height(420.dp),
                 )
             },
+        )
+    }
+
+    previewFile?.let { file ->
+        val relPath = remember(file.absolutePath, wsRoot.absolutePath) {
+            runCatching {
+                file.canonicalFile.relativeTo(wsRoot.canonicalFile).invariantSeparatorsPath
+            }.getOrElse { file.name }
+        }
+        FilePreviewDialog(
+            file = file,
+            workspaceRoot = wsRoot,
+            relativePath = relPath,
+            codeTheme = settings.theme.codeTheme,
+            onCopyRef = {
+                clipboard.setText(AnnotatedString("@${file.name}"))
+                vm.toast.value = "已复制引用"
+            },
+            onDelete = null,
+            onClose = { previewFile = null },
         )
     }
 

@@ -76,6 +76,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,6 +87,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolStatus
+import cn.adgry.maling.preview.WorkspaceFileDetector
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 
 private val Mono = FontFamily.Monospace
 
@@ -255,7 +260,13 @@ private fun toolIconOf(name: String): androidx.compose.ui.graphics.vector.ImageV
 }
 
 @Composable
-fun ToolCard(msg: Message, argsJson: String = "", live: Boolean = true) {
+fun ToolCard(
+    msg: Message,
+    argsJson: String = "",
+    live: Boolean = true,
+    workspaceRoot: File? = null,
+    onPreviewFile: ((File) -> Unit)? = null,
+) {
     var expanded by remember { mutableStateOf(false) }
     val status = msg.toolStatus
     val result = msg.toolResult
@@ -365,7 +376,42 @@ fun ToolCard(msg: Message, argsJson: String = "", live: Boolean = true) {
                 )
             }
             // 生图/视频工具结果中的 FILE: 行：在卡片内直接预览生成的媒体
-            if (status == ToolStatus.DONE) MediaPreview(result)
+            if (status == ToolStatus.DONE) {
+                MediaPreview(result)
+                if (onPreviewFile != null) {
+                    val effectiveRoot = remember(workspaceRoot) {
+                        workspaceRoot ?: runCatching { cn.adgry.maling.tools.BuiltinTools.workspaceRoot() }.getOrNull()
+                    }
+                    val detectedFiles by produceState<List<File>>(
+                        initialValue = emptyList(),
+                        msg.toolName,
+                        argsJson,
+                        result,
+                        effectiveRoot,
+                    ) {
+                        value = if (effectiveRoot != null) {
+                            withContext(Dispatchers.IO) {
+                                WorkspaceFileDetector.detectInToolCall(
+                                    toolName = msg.toolName ?: "",
+                                    argsJson = argsJson,
+                                    result = result,
+                                    workspaceRoot = effectiveRoot,
+                                )
+                            }
+                        } else {
+                            emptyList()
+                        }
+                    }
+                    if (effectiveRoot != null && detectedFiles.isNotEmpty()) {
+                        WorkspaceFileChips(
+                            files = detectedFiles,
+                            workspaceRoot = effectiveRoot,
+                            onPreview = onPreviewFile,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                }
+            }
             if (expanded) {
                 if (argsJson.isNotBlank() && argsJson != "{}") {
                     Text(

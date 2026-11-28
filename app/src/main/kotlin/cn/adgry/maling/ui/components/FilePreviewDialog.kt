@@ -1,0 +1,2044 @@
+package cn.adgry.maling.ui.components
+
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.pdf.PdfRenderer
+import android.media.ExifInterface
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.view.ViewGroup
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Article
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.TextSnippet
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Slideshow
+import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
+import cn.adgry.maling.m3l.CodeBlockPalette
+import cn.adgry.maling.m3l.LocalCodeBlockDark
+import cn.adgry.maling.m3l.LocalCodeBlockHeader
+import cn.adgry.maling.m3l.LocalCodeTheme
+import cn.adgry.maling.m3l.LocalMarkdownRendererTheme
+import cn.adgry.maling.m3l.MarkdownRendererTheme
+import cn.adgry.maling.m3l.MixedMarkdownLatex
+import cn.adgry.maling.m3l.darkPaletteForTheme
+import cn.adgry.maling.m3l.lightPaletteForTheme
+import cn.adgry.maling.preview.ConvertedHtml
+import cn.adgry.maling.preview.DocxToHtmlConverter
+import cn.adgry.maling.preview.FilePreviewClassifier
+import cn.adgry.maling.preview.FilePreviewType
+import cn.adgry.maling.preview.PptxToHtmlConverter
+import cn.adgry.maling.preview.SpreadsheetToHtmlConverter
+import cn.adgry.maling.preview.WorkspaceWebInterceptor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private const val SHARE_DIR_NAME = "preview_share"
+private const val SHARE_CACHE_TTL_MS = 30L * 60L * 1000L
+private const val PDF_MAX_WIDTH_PX = 1440
+private const val PDF_MAX_HEIGHT_PX = 4096
+private const val PDF_MAX_CACHED_PAGES = 6
+private const val IMAGE_MAX_DIMENSION = 4096
+private const val MAX_PREVIEW_TEXT_CHARS = 250_000
+private const val MAX_PREVIEW_CODE_LINES = 4_000
+
+private val UTF8_EXTRA_MIMES = setOf(
+    "image/svg+xml",
+    "application/javascript",
+    "text/javascript",
+    "application/json",
+    "application/xml",
+    "application/xhtml+xml",
+)
+
+private val CODE_TOKEN_REGEX = Regex(
+    """(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|//.*$|#.*$|<!--.*?-->|\b(?:fun|val|var|class|object|interface|if|else|for|while|when|return|import|package|public|private|protected|internal|static|final|void|def|let|const|struct|enum|fn|match|async|await|try|catch|throw|new|extends|implements|with|yield|lambda|export|default|from|function|type|suspend|override|data|sealed|open)\b|\b(?:true|false|null|None|nil|undefined|this|self|super)\b|\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?[fFlLdD]?)\b)""",
+)
+private val CODE_KEYWORD_REGEX = Regex(
+    """^(?:fun|val|var|class|object|interface|if|else|for|while|when|return|import|package|public|private|protected|internal|static|final|void|def|let|const|struct|enum|fn|match|async|await|try|catch|throw|new|extends|implements|with|yield|lambda|export|default|from|function|type|suspend|override|data|sealed|open)$""",
+)
+private val CODE_BOOL_REGEX = Regex("""^(?:true|false|null|None|nil|undefined|this|self|super)$""")
+
+internal enum class WebNavigationAction {
+    ALLOW_IN_WEBVIEW,
+    OPEN_EXTERNAL,
+    BLOCK,
+}
+
+internal data class PreviewBadgeStyle(
+    val label: String,
+    val color: Color,
+    val icon: ImageVector,
+)
+
+internal fun previewBadgeStyle(type: FilePreviewType, ext: String): PreviewBadgeStyle {
+    val label = FilePreviewClassifier.badgeLabel(type, ext)
+    return when (type) {
+        FilePreviewType.DOCX -> PreviewBadgeStyle(label, Color(0xFF2563EB), Icons.Filled.Description)
+        FilePreviewType.PPTX -> PreviewBadgeStyle(label, Color(0xFFEA580C), Icons.Filled.Slideshow)
+        FilePreviewType.XLSX -> PreviewBadgeStyle(label, Color(0xFF16A34A), Icons.Filled.TableChart)
+        FilePreviewType.CSV -> PreviewBadgeStyle(label, Color(0xFF15803D), Icons.Filled.TableChart)
+        FilePreviewType.HTML -> PreviewBadgeStyle(label, Color(0xFF7C3AED), Icons.Filled.Language)
+        FilePreviewType.MARKDOWN -> PreviewBadgeStyle(label, Color(0xFF0891B2), Icons.AutoMirrored.Filled.Article)
+        FilePreviewType.PDF -> PreviewBadgeStyle(label, Color(0xFFDC2626), Icons.Filled.PictureAsPdf)
+        FilePreviewType.IMAGE -> PreviewBadgeStyle(label, Color(0xFFDB2777), Icons.Filled.Image)
+        FilePreviewType.DIFF -> PreviewBadgeStyle(label, Color(0xFFD97706), Icons.AutoMirrored.Filled.CompareArrows)
+        FilePreviewType.CODE -> PreviewBadgeStyle(label, Color(0xFF4F46E5), Icons.Filled.Code)
+        FilePreviewType.PLAIN_TEXT -> PreviewBadgeStyle(label, Color(0xFF64748B), Icons.AutoMirrored.Filled.TextSnippet)
+        FilePreviewType.LEGACY_OFFICE -> PreviewBadgeStyle(label, Color(0xFF9333EA), Icons.Filled.Description)
+        FilePreviewType.BINARY -> PreviewBadgeStyle(label, Color(0xFF6B7280), Icons.AutoMirrored.Filled.InsertDriveFile)
+    }
+}
+
+internal fun sanitizeShareFileName(rawName: String): String {
+    val leaf = rawName.trim()
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .replace('\u0000', '_')
+    val lastDot = leaf.lastIndexOf('.')
+    val hasExt = lastDot > 0 && lastDot < leaf.length - 1
+    val rawStem = if (hasExt) leaf.substring(0, lastDot) else leaf
+    val rawExt = if (hasExt) leaf.substring(lastDot + 1) else ""
+
+    val safeExt = rawExt.replace(Regex("[^A-Za-z0-9]"), "").take(16)
+    val safeStem = rawStem
+        .replace(Regex("[^\\p{L}\\p{N}._-]"), "_")
+        .replace(Regex("\\.{2,}"), "_")
+        .replace(Regex("_+"), "_")
+        .trim('.', '_', '-')
+        .take(60)
+        .ifBlank { "preview_file" }
+
+    return if (safeExt.isNotEmpty()) "$safeStem.$safeExt" else safeStem
+}
+
+internal fun cleanupExpiredShareFiles(
+    shareDir: File,
+    nowMs: Long = System.currentTimeMillis(),
+    maxAgeMs: Long = SHARE_CACHE_TTL_MS,
+) {
+    val cutoff = nowMs - maxAgeMs
+    runCatching {
+        shareDir.listFiles()?.forEach { candidate ->
+            if (candidate.isFile && candidate.lastModified() < cutoff) {
+                candidate.delete()
+            }
+        }
+    }
+}
+
+internal fun charsetForMimeType(mimeType: String): String? {
+    val normalized = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+    return if (normalized.startsWith("text/") || normalized in UTF8_EXTRA_MIMES) "UTF-8" else null
+}
+
+internal fun computePdfTargetDimensions(
+    pageWidth: Int,
+    pageHeight: Int,
+    maxWidthPx: Int = PDF_MAX_WIDTH_PX,
+): Pair<Int, Int> {
+    if (pageWidth <= 0 || pageHeight <= 0) return 1 to 1
+    var w = maxWidthPx.coerceIn(1, PDF_MAX_WIDTH_PX)
+    var h = (w.toDouble() * pageHeight / pageWidth).roundToInt().coerceAtLeast(1)
+    if (h > PDF_MAX_HEIGHT_PX) {
+        h = PDF_MAX_HEIGHT_PX
+        w = (h.toDouble() * pageWidth / pageHeight).roundToInt().coerceIn(1, PDF_MAX_WIDTH_PX)
+    }
+    return w to h
+}
+
+internal fun computeInSampleSize(
+    srcWidth: Int,
+    srcHeight: Int,
+    maxDimension: Int = IMAGE_MAX_DIMENSION,
+): Int {
+    if (srcWidth <= 0 || srcHeight <= 0 || maxDimension <= 0) return 1
+    var sampleSize = 1
+    while (srcWidth / sampleSize > maxDimension || srcHeight / sampleSize > maxDimension) {
+        sampleSize *= 2
+    }
+    return sampleSize
+}
+
+internal fun classifyHtmlNavigation(url: String?, workspaceRoot: File): WebNavigationAction {
+    val raw = url?.trim()?.takeIf { it.isNotEmpty() } ?: return WebNavigationAction.BLOCK
+    if (raw.equals("about:blank", ignoreCase = true)) return WebNavigationAction.ALLOW_IN_WEBVIEW
+    return when (WorkspaceWebInterceptor.decideForHtmlPreview(raw, workspaceRoot)) {
+        is WorkspaceWebInterceptor.InterceptDecision.ServeFile,
+        WorkspaceWebInterceptor.InterceptDecision.NotFound,
+        -> WebNavigationAction.ALLOW_IN_WEBVIEW
+        WorkspaceWebInterceptor.InterceptDecision.Forbidden -> WebNavigationAction.BLOCK
+        WorkspaceWebInterceptor.InterceptDecision.PassThrough -> {
+            if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+                WebNavigationAction.OPEN_EXTERNAL
+            } else {
+                WebNavigationAction.BLOCK
+            }
+        }
+    }
+}
+
+internal fun classifyOfflineNavigation(url: String?): WebNavigationAction {
+    val raw = url?.trim()?.takeIf { it.isNotEmpty() } ?: return WebNavigationAction.BLOCK
+    return if (
+        raw.startsWith("http://", ignoreCase = true) ||
+        raw.startsWith("https://", ignoreCase = true) ||
+        raw.startsWith("mailto:", ignoreCase = true)
+    ) {
+        WebNavigationAction.OPEN_EXTERNAL
+    } else {
+        WebNavigationAction.BLOCK
+    }
+}
+
+internal fun formatPreviewFileSize(bytes: Long): String = when {
+    bytes < 1024L -> "${bytes}B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1fKB", bytes / 1024.0)
+    else -> String.format(Locale.US, "%.1fMB", bytes / 1024.0 / 1024.0)
+}
+
+/**
+ * 将工作区文件安全复制到 `cacheDir/preview_share/` 后调用系统应用打开。
+ */
+fun openWithExternalApp(context: Context, file: File) {
+    CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
+        openWithExternalAppSuspend(context, file)
+    }
+}
+
+internal suspend fun openWithExternalAppSuspend(context: Context, file: File) {
+    if (!file.exists() || !file.isFile) {
+        withContext(Dispatchers.Main.immediate) {
+            Toast.makeText(context, "文件不存在或已被移除", Toast.LENGTH_SHORT).show()
+        }
+        return
+    }
+
+    val copyResult = withContext(Dispatchers.IO) {
+        runCatching {
+            val shareDir = File(context.cacheDir, SHARE_DIR_NAME).apply { mkdirs() }
+            cleanupExpiredShareFiles(shareDir)
+            val shareDirCanon = shareDir.canonicalFile
+            val sanitizedName = sanitizeShareFileName(file.name)
+            val sharedFile = File(shareDirCanon, sanitizedName)
+            val sharedCanon = sharedFile.canonicalFile
+            val prefix = if (shareDirCanon.path.endsWith(File.separator)) {
+                shareDirCanon.path
+            } else {
+                shareDirCanon.path + File.separator
+            }
+            require(sharedCanon.path.startsWith(prefix)) { "分享路径校验失败" }
+
+            if (sharedCanon.exists()) {
+                sharedCanon.delete()
+            }
+            file.inputStream().use { input ->
+                sharedCanon.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            sharedCanon
+        }
+    }
+
+    withContext(Dispatchers.Main.immediate) {
+        val sharedFile = copyResult.getOrElse { err ->
+            Toast.makeText(context, "准备外部打开失败：${err.message ?: "无法读取文件"}", Toast.LENGTH_LONG).show()
+            return@withContext
+        }
+        try {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", sharedFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, FilePreviewClassifier.mimeTypeFor(file))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "未找到可打开此格式的应用（可安装 WPS 等）", Toast.LENGTH_LONG).show()
+        } catch (err: Exception) {
+            Toast.makeText(context, "无法打开此文件：${err.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+        }
+    }
+}
+
+/**
+ * 全屏多格式文件预览弹窗：支持 HTML 沙箱、离线 Office、Markdown、PDF 分页、可缩放图片及源码/Diff 视图。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FilePreviewDialog(
+    file: File,
+    workspaceRoot: File,
+    relativePath: String,
+    codeTheme: String = "github",
+    onCopyRef: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
+
+    var previewType by remember(file.absolutePath, file.lastModified(), file.length()) {
+        mutableStateOf(FilePreviewClassifier.classify(file))
+    }
+    LaunchedEffect(file.absolutePath, file.lastModified(), file.length()) {
+        val shouldProbeSample = file.isFile && (
+            previewType == FilePreviewType.PLAIN_TEXT ||
+                (previewType == FilePreviewType.BINARY && file.length() > 4096L)
+            )
+        if (shouldProbeSample) {
+            val refined = withContext(Dispatchers.IO) {
+                val sample = readHeadSample(file)
+                if (sample != null) FilePreviewClassifier.classify(file, sample) else previewType
+            }
+            if (refined != previewType) {
+                previewType = refined
+            }
+        }
+    }
+
+    var showSource by remember(file.absolutePath, file.lastModified(), previewType) {
+        mutableStateOf(false)
+    }
+    var showOverflow by remember { mutableStateOf(false) }
+    var isOpeningExternal by remember { mutableStateOf(false) }
+
+    val badge = remember(previewType, file.extension) {
+        previewBadgeStyle(previewType, file.extension)
+    }
+    val supportsSourceToggle = FilePreviewClassifier.supportsSourceToggle(previewType)
+    val subtitleText = remember(badge.label, file.length(), relativePath) {
+        val sizeText = formatPreviewFileSize(file.length())
+        if (relativePath.isNotBlank() && relativePath != file.name) {
+            "${badge.label} · $sizeText · $relativePath"
+        } else {
+            "${badge.label} · $sizeText"
+        }
+    }
+
+    val triggerExternalOpen: () -> Unit = {
+        if (!isOpeningExternal) {
+            isOpeningExternal = true
+            scope.launch {
+                try {
+                    openWithExternalAppSuspend(context, file)
+                } finally {
+                    isOpeningExternal = false
+                }
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Scaffold(
+                containerColor = Color.Transparent,
+                topBar = {
+                    TopAppBar(
+                        navigationIcon = {
+                            IconButton(onClick = onClose) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                            }
+                        },
+                        title = {
+                            Column {
+                                Text(
+                                    text = file.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = subtitleText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
+                        actions = {
+                            if (supportsSourceToggle) {
+                                TextButton(
+                                    onClick = { showSource = !showSource },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (showSource) Icons.Filled.Visibility else Icons.Filled.Code,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = if (showSource) "渲染" else "源码",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = triggerExternalOpen,
+                                enabled = !isOpeningExternal,
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "用其他应用打开")
+                            }
+                            if (onCopyRef != null || onDelete != null) {
+                                Box {
+                                    IconButton(onClick = { showOverflow = true }) {
+                                        Icon(Icons.Filled.MoreVert, contentDescription = "更多操作")
+                                    }
+                                    DropdownMenu(
+                                        expanded = showOverflow,
+                                        onDismissRequest = { showOverflow = false },
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("用其他应用打开") },
+                                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp)) },
+                                            onClick = {
+                                                showOverflow = false
+                                                triggerExternalOpen()
+                                            },
+                                        )
+                                        if (onCopyRef != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("复制引用") },
+                                                leadingIcon = { Icon(Icons.Filled.ContentCopy, null, Modifier.size(18.dp)) },
+                                                onClick = {
+                                                    showOverflow = false
+                                                    onCopyRef()
+                                                },
+                                            )
+                                        }
+                                        if (onDelete != null) {
+                                            DropdownMenuItem(
+                                                text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Filled.Delete,
+                                                        null,
+                                                        Modifier.size(18.dp),
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showOverflow = false
+                                                    onDelete()
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    )
+                },
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                ) {
+                    when {
+                        showSource && supportsSourceToggle -> {
+                            TextAndCodePreviewContent(
+                                file = file,
+                                previewType = FilePreviewType.CODE,
+                                codeTheme = codeTheme,
+                                darkTheme = darkTheme,
+                                onOpenExternal = triggerExternalOpen,
+                            )
+                        }
+                        previewType == FilePreviewType.HTML -> {
+                            HtmlPreviewContent(
+                                file = file,
+                                workspaceRoot = workspaceRoot,
+                                onOpenExternal = triggerExternalOpen,
+                            )
+                        }
+                        previewType == FilePreviewType.DOCX ||
+                        previewType == FilePreviewType.XLSX ||
+                        previewType == FilePreviewType.CSV ||
+                        previewType == FilePreviewType.PPTX -> {
+                            OfflineOfficePreviewContent(
+                                file = file,
+                                previewType = previewType,
+                                darkTheme = darkTheme,
+                                onOpenExternal = triggerExternalOpen,
+                            )
+                        }
+                        previewType == FilePreviewType.MARKDOWN -> {
+                            MarkdownPreviewContent(
+                                file = file,
+                                codeTheme = codeTheme,
+                                darkTheme = darkTheme,
+                                onOpenExternal = triggerExternalOpen,
+                            )
+                        }
+                        previewType == FilePreviewType.PDF -> {
+                            PdfPreviewContent(
+                                file = file,
+                                onOpenExternal = triggerExternalOpen,
+                            )
+                        }
+                        previewType == FilePreviewType.IMAGE -> {
+                            ImagePreviewContent(
+                                file = file,
+                                onOpenExternal = triggerExternalOpen,
+                            )
+                        }
+                        previewType == FilePreviewType.DIFF ||
+                        previewType == FilePreviewType.CODE ||
+                        previewType == FilePreviewType.PLAIN_TEXT -> {
+                            TextAndCodePreviewContent(
+                                file = file,
+                                previewType = previewType,
+                                codeTheme = codeTheme,
+                                darkTheme = darkTheme,
+                                onOpenExternal = triggerExternalOpen,
+                            )
+                        }
+                        previewType == FilePreviewType.LEGACY_OFFICE -> {
+                            UnsupportedFileCard(
+                                badge = badge,
+                                file = file,
+                                relativePath = relativePath,
+                                title = "旧版 Office 格式暂不支持内置渲染",
+                                description = "当前文件为 .${file.extension.lowercase(Locale.ROOT)} 二进制旧格式，可使用 WPS Office 等设备应用直接查看。",
+                                onOpenExternal = triggerExternalOpen,
+                                onCopyRef = onCopyRef,
+                            )
+                        }
+                        else -> {
+                            UnsupportedFileCard(
+                                badge = badge,
+                                file = file,
+                                relativePath = relativePath,
+                                title = "暂不支持内置预览此文件",
+                                description = "此文件为二进制或未知格式，可以通过设备上的其他应用打开。",
+                                onOpenExternal = triggerExternalOpen,
+                                onCopyRef = onCopyRef,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 聊天消息及工具卡片内展示的紧凑工作区文件芯片组。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun WorkspaceFileChips(
+    files: List<File>,
+    workspaceRoot: File,
+    onPreview: (File) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (files.isEmpty()) return
+
+    val duplicateNames = remember(files) {
+        files.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
+    }
+    val rootCanon = remember(workspaceRoot.absolutePath) {
+        runCatching { workspaceRoot.canonicalFile }.getOrNull()
+    }
+
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        files.forEach { file ->
+            val type = remember(file.absolutePath, file.lastModified(), file.length()) {
+                FilePreviewClassifier.classify(file)
+            }
+            val badge = remember(type, file.extension) {
+                previewBadgeStyle(type, file.extension)
+            }
+            val displayName = remember(file.absolutePath, duplicateNames, rootCanon) {
+                if (file.name in duplicateNames && rootCanon != null) {
+                    runCatching { file.canonicalFile.relativeTo(rootCanon).invariantSeparatorsPath }
+                        .getOrElse { file.name }
+                } else {
+                    file.name
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = androidx.compose.foundation.BorderStroke(
+                    width = 1.dp,
+                    color = badge.color.copy(alpha = 0.28f),
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onPreview(file) },
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .background(badge.color.copy(alpha = 0.14f), RoundedCornerShape(5.dp))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = badge.label,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = badge.color,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = displayName,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 200.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HtmlPreviewContent(
+    file: File,
+    workspaceRoot: File,
+    onOpenExternal: () -> Unit,
+) {
+    val context = LocalContext.current
+    val virtualUrl = remember(file.absolutePath, workspaceRoot.absolutePath) {
+        WorkspaceWebInterceptor.buildVirtualUrl(workspaceRoot, file)
+    }
+
+    if (virtualUrl == null) {
+        PreviewFallbackCard(
+            message = "无法在沙箱中加载此 HTML 文件（文件不存在或不在当前工作区内）。",
+            onOpenExternal = onOpenExternal,
+        )
+        return
+    }
+
+    var progress by remember(virtualUrl, file.lastModified()) { mutableIntStateOf(0) }
+    var loadError by remember(virtualUrl, file.lastModified()) { mutableStateOf<String?>(null) }
+
+    val webView = remember(virtualUrl, file.lastModified()) {
+        WebView(context).apply {
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                builtInZoomControls = true
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                allowFileAccess = false
+                allowContentAccess = false
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    progress = newProgress
+                }
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): WebResourceResponse? {
+                    val url = request?.url?.toString() ?: return emptyStatusResponse(403, "Forbidden")
+                    return when (val decision = WorkspaceWebInterceptor.decideForHtmlPreview(url, workspaceRoot)) {
+                        is WorkspaceWebInterceptor.InterceptDecision.ServeFile -> {
+                            serveWorkspaceFileResponse(decision.file, decision.mimeType)
+                        }
+                        WorkspaceWebInterceptor.InterceptDecision.Forbidden -> emptyStatusResponse(403, "Forbidden")
+                        WorkspaceWebInterceptor.InterceptDecision.NotFound -> emptyStatusResponse(404, "Not Found")
+                        WorkspaceWebInterceptor.InterceptDecision.PassThrough -> null
+                    }
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    val url = request?.url?.toString()
+                    return when (classifyHtmlNavigation(url, workspaceRoot)) {
+                        WebNavigationAction.ALLOW_IN_WEBVIEW -> false
+                        WebNavigationAction.OPEN_EXTERNAL -> {
+                            if (!url.isNullOrBlank()) openExternalLinkSafely(context, url)
+                            true
+                        }
+                        WebNavigationAction.BLOCK -> true
+                    }
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?,
+                ) {
+                    if (request?.isForMainFrame == true) {
+                        loadError = error?.description?.toString()?.ifBlank { null } ?: "页面加载失败"
+                    }
+                }
+            }
+        }
+    }
+
+    DisposableEffect(webView) {
+        onDispose { destroyWebViewSafely(webView) }
+    }
+
+    LaunchedEffect(webView, virtualUrl) {
+        loadError = null
+        progress = 10
+        webView.loadUrl(virtualUrl)
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        if (loadError != null) {
+            PreviewFallbackCard(
+                message = "HTML 页面加载失败：${loadError}",
+                onOpenExternal = onOpenExternal,
+            )
+        } else {
+            AndroidView(
+                factory = { webView },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (progress in 1..99 && loadError == null) {
+            LinearProgressIndicator(
+                progress = { progress / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter),
+            )
+        }
+    }
+}
+
+private sealed interface OfficeRenderState {
+    data object Loading : OfficeRenderState
+    data class Ready(val doc: ConvertedHtml) : OfficeRenderState
+    data class Error(val message: String) : OfficeRenderState
+}
+
+@Composable
+private fun OfflineOfficePreviewContent(
+    file: File,
+    previewType: FilePreviewType,
+    darkTheme: Boolean,
+    onOpenExternal: () -> Unit,
+) {
+    val context = LocalContext.current
+    var renderState by remember(file.absolutePath, file.lastModified(), darkTheme, previewType) {
+        mutableStateOf<OfficeRenderState>(OfficeRenderState.Loading)
+    }
+
+    LaunchedEffect(file.absolutePath, file.lastModified(), darkTheme, previewType) {
+        renderState = OfficeRenderState.Loading
+        val result = withContext(Dispatchers.IO) {
+            when (previewType) {
+                FilePreviewType.DOCX -> DocxToHtmlConverter.convert(file, darkTheme)
+                FilePreviewType.XLSX -> SpreadsheetToHtmlConverter.convertXlsx(file, darkTheme)
+                FilePreviewType.CSV -> SpreadsheetToHtmlConverter.convertCsv(file, darkTheme)
+                FilePreviewType.PPTX -> PptxToHtmlConverter.convert(file, darkTheme)
+                else -> Result.failure(IllegalArgumentException("不支持的文档格式"))
+            }
+        }
+        renderState = result.fold(
+            onSuccess = { OfficeRenderState.Ready(it) },
+            onFailure = { OfficeRenderState.Error(it.message ?: "文档解析失败") },
+        )
+    }
+
+    when (val state = renderState) {
+        OfficeRenderState.Loading -> {
+            LoadingPreviewIndicator("正在离线解析文档…")
+        }
+        is OfficeRenderState.Error -> {
+            PreviewFallbackCard(
+                message = state.message,
+                onOpenExternal = onOpenExternal,
+            )
+        }
+        is OfficeRenderState.Ready -> {
+            val webView = remember(file.absolutePath, file.lastModified(), previewType, darkTheme) {
+                WebView(context).apply {
+                    setBackgroundColor(if (darkTheme) 0xFF0F172A.toInt() else 0xFFFFFFFF.toInt())
+                    settings.apply {
+                        javaScriptEnabled = (previewType == FilePreviewType.XLSX)
+                        domStorageEnabled = false
+                        builtInZoomControls = true
+                        displayZoomControls = false
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        @Suppress("DEPRECATION")
+                        allowFileAccessFromFileURLs = false
+                        @Suppress("DEPRECATION")
+                        allowUniversalAccessFromFileURLs = false
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val url = request?.url?.toString() ?: return emptyStatusResponse(403, "Forbidden")
+                            return when (WorkspaceWebInterceptor.decideForOfflineOfficePreview(url)) {
+                                WorkspaceWebInterceptor.InterceptDecision.PassThrough -> null
+                                else -> emptyStatusResponse(403, "Forbidden")
+                            }
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            val url = request?.url?.toString()
+                            if (classifyOfflineNavigation(url) == WebNavigationAction.OPEN_EXTERNAL && !url.isNullOrBlank()) {
+                                openExternalLinkSafely(context, url)
+                            }
+                            return true
+                        }
+                    }
+                }
+            }
+
+            DisposableEffect(webView) {
+                onDispose { destroyWebViewSafely(webView) }
+            }
+
+            LaunchedEffect(webView, state.doc.html) {
+                webView.loadDataWithBaseURL("about:blank", state.doc.html, "text/html", "UTF-8", null)
+            }
+
+            Column(Modifier.fillMaxSize()) {
+                if (state.doc.truncated) {
+                    val suffix = state.doc.summary.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                    TruncationInfoBanner("文档规模较大，已按安全上限截断预览$suffix")
+                }
+                AndroidView(
+                    factory = { webView },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownPreviewContent(
+    file: File,
+    codeTheme: String,
+    darkTheme: Boolean,
+    onOpenExternal: () -> Unit,
+) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    val textState by loadPreviewTextState(file)
+
+    when (val state = textState) {
+        TextLoadUiState.Loading -> LoadingPreviewIndicator("正在读取 Markdown…")
+        is TextLoadUiState.Error -> PreviewFallbackCard(state.message, onOpenExternal)
+        is TextLoadUiState.Ready -> {
+            Column(Modifier.fillMaxSize()) {
+                if (state.truncated) {
+                    TruncationInfoBanner("文档超过 ${MAX_PREVIEW_TEXT_CHARS / 1000}K 字符，已截断显示前段内容")
+                }
+                CompositionLocalProvider(
+                    LocalCodeTheme provides codeTheme,
+                    LocalCodeBlockDark provides darkTheme,
+                    LocalMarkdownRendererTheme provides MarkdownRendererTheme(
+                        primary = MaterialTheme.colorScheme.primary,
+                        surface = MaterialTheme.colorScheme.surfaceContainerLow,
+                        outlineVariant = MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                    LocalCodeBlockHeader provides { block ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = block.language.ifBlank { "code" },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("code", block.code)))
+                                    }
+                                },
+                            ) {
+                                Text("复制", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    },
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                    ) {
+                        MixedMarkdownLatex(
+                            text = state.text,
+                            textColor = MaterialTheme.colorScheme.onBackground,
+                        )
+                        Spacer(Modifier.height(32.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private class PdfSessionHolder(
+    val pfd: ParcelFileDescriptor,
+    val renderer: PdfRenderer,
+) {
+    val pageCount: Int = renderer.pageCount
+    private val mutex = Mutex()
+
+    @Volatile
+    private var closed = false
+
+    suspend fun renderPage(pageIndex: Int, maxWidthPx: Int): Pair<Bitmap, Float>? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (closed || pageIndex < 0 || pageIndex >= pageCount) return@withContext null
+            renderer.openPage(pageIndex).use { page ->
+                val rawWidth = page.width.coerceAtLeast(1)
+                val rawHeight = page.height.coerceAtLeast(1)
+                val (targetW, targetH) = computePdfTargetDimensions(rawWidth, rawHeight, maxWidthPx)
+                val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                val canvas = android.graphics.Canvas(bitmap)
+                canvas.drawColor(android.graphics.Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bitmap to (rawWidth.toFloat() / rawHeight.toFloat())
+            }
+        }
+    }
+
+    fun closeInBackground() {
+        closed = true
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            mutex.withLock {
+                runCatching { renderer.close() }
+                runCatching { pfd.close() }
+            }
+        }
+    }
+}
+
+private sealed interface PdfOpenState {
+    data object Loading : PdfOpenState
+    data class Ready(val holder: PdfSessionHolder) : PdfOpenState
+    data class Error(val message: String) : PdfOpenState
+}
+
+@Composable
+private fun PdfPreviewContent(
+    file: File,
+    onOpenExternal: () -> Unit,
+) {
+    val openState by produceState<PdfOpenState>(
+        initialValue = PdfOpenState.Loading,
+        file.absolutePath,
+        file.lastModified(),
+    ) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                if (!file.exists() || !file.isFile) {
+                    throw IllegalArgumentException("无法打开 PDF：文件不存在")
+                }
+                val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                try {
+                    val renderer = PdfRenderer(pfd)
+                    PdfOpenState.Ready(PdfSessionHolder(pfd, renderer))
+                } catch (err: Throwable) {
+                    runCatching { pfd.close() }
+                    throw err
+                }
+            }.getOrElse { err ->
+                val msg = when (err) {
+                    is SecurityException -> "此 PDF 已加密或受密码保护，请用其他应用打开"
+                    else -> "无法解析 PDF 文件：${err.message ?: "格式损坏或不支持"}"
+                }
+                PdfOpenState.Error(msg)
+            }
+        }
+    }
+
+    when (val state = openState) {
+        PdfOpenState.Loading -> LoadingPreviewIndicator("正在加载 PDF…")
+        is PdfOpenState.Error -> PreviewFallbackCard(state.message, onOpenExternal)
+        is PdfOpenState.Ready -> {
+            val holder = state.holder
+            val bitmapCache = remember(holder) {
+                object : LinkedHashMap<Pair<Int, Int>, Bitmap>(16, 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Int, Int>, Bitmap>?): Boolean =
+                        size > PDF_MAX_CACHED_PAGES
+                }
+            }
+            val aspectRatios = remember(holder) { mutableStateMapOf<Int, Float>() }
+
+            DisposableEffect(holder) {
+                onDispose {
+                    bitmapCache.clear()
+                    holder.closeInBackground()
+                }
+            }
+
+            if (holder.pageCount <= 0) {
+                PreviewFallbackCard("此 PDF 没有可显示的页面。", onOpenExternal)
+                return
+            }
+
+            PdfPagesViewer(
+                holder = holder,
+                bitmapCache = bitmapCache,
+                aspectRatios = aspectRatios,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PdfPagesViewer(
+    holder: PdfSessionHolder,
+    bitmapCache: MutableMap<Pair<Int, Int>, Bitmap>,
+    aspectRatios: MutableMap<Int, Float>,
+) {
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val hScrollState = rememberScrollState()
+    var zoomScale by remember(holder) { mutableFloatStateOf(1f) }
+    LaunchedEffect(zoomScale <= 1.01f) {
+        if (zoomScale <= 1.01f && hScrollState.value > 0) {
+            hScrollState.scrollTo(0)
+        }
+    }
+
+    val currentPage by remember(holder.pageCount) {
+        derivedStateOf { (listState.firstVisibleItemIndex + 1).coerceIn(1, holder.pageCount) }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .pointerInput(holder) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2) {
+                            val zoomChange = event.calculateZoom()
+                            if (zoomChange != 1f) {
+                                zoomScale = (zoomScale * zoomChange).coerceIn(1f, 2.5f)
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            },
+    ) {
+        val viewportWidthDp = maxWidth
+        val viewportWidthPx = with(density) { maxWidth.roundToPx() }.coerceAtLeast(1)
+        val renderBucketWidthPx = remember(viewportWidthPx, zoomScale) {
+            if (zoomScale > 1.15f) PDF_MAX_WIDTH_PX else viewportWidthPx.coerceIn(1, PDF_MAX_WIDTH_PX)
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .horizontalScroll(hScrollState, enabled = zoomScale > 1.02f),
+        ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .width(viewportWidthDp * zoomScale)
+                    .fillMaxHeight(),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(holder.pageCount, key = { it }) { pageIndex ->
+                    val cacheKey = pageIndex to renderBucketWidthPx
+                    var pageBitmap by remember(cacheKey) {
+                        mutableStateOf(
+                            bitmapCache[cacheKey]
+                                ?: bitmapCache.entries.firstOrNull { it.key.first == pageIndex }?.value,
+                        )
+                    }
+
+                    LaunchedEffect(holder, pageIndex, renderBucketWidthPx) {
+                        val cached = bitmapCache[cacheKey]
+                        if (cached != null) {
+                            pageBitmap = cached
+                        } else {
+                            val rendered = runCatching {
+                                holder.renderPage(pageIndex, renderBucketWidthPx)
+                            }.getOrNull()
+                            if (rendered != null) {
+                                bitmapCache[cacheKey] = rendered.first
+                                aspectRatios[pageIndex] = rendered.second
+                                pageBitmap = rendered.first
+                            }
+                        }
+                    }
+
+                    val ratio = aspectRatios[pageIndex] ?: 0.707f
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        shadowElevation = 2.dp,
+                        color = Color.White,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(ratio),
+                    ) {
+                        val bmp = pageBitmap
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "第 ${pageIndex + 1} 页",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                            }
+                        }
+                    }
+                }
+                item {
+                    Spacer(Modifier.height(52.dp))
+                }
+            }
+        }
+
+        // 底部浮动页码与缩放控制条（不劫持单指上下滑动）
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+            shadowElevation = 4.dp,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 14.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "$currentPage / ${holder.pageCount}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                )
+                HorizontalDivider(
+                    modifier = Modifier
+                        .height(14.dp)
+                        .width(1.dp),
+                )
+                IconButton(
+                    onClick = {
+                        zoomScale = (zoomScale - 0.5f).coerceIn(1f, 2.5f)
+                        if (zoomScale <= 1.01f) {
+                            scope.launch { hScrollState.scrollTo(0) }
+                        }
+                    },
+                    enabled = zoomScale > 1.01f,
+                    modifier = Modifier.size(30.dp),
+                ) {
+                    Icon(Icons.Filled.ZoomOut, contentDescription = "缩小", modifier = Modifier.size(16.dp))
+                }
+                Text(
+                    text = "${(zoomScale * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            zoomScale = 1f
+                            scope.launch { hScrollState.scrollTo(0) }
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+                IconButton(
+                    onClick = { zoomScale = (zoomScale + 0.5f).coerceIn(1f, 2.5f) },
+                    enabled = zoomScale < 2.49f,
+                    modifier = Modifier.size(30.dp),
+                ) {
+                    Icon(Icons.Filled.ZoomIn, contentDescription = "放大", modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+}
+
+private sealed interface ImageDecodeState {
+    data object Loading : ImageDecodeState
+    data class Ready(val bitmap: Bitmap) : ImageDecodeState
+    data class Error(val message: String) : ImageDecodeState
+}
+
+@Composable
+private fun ImagePreviewContent(
+    file: File,
+    onOpenExternal: () -> Unit,
+) {
+    val decodeState by produceState<ImageDecodeState>(
+        initialValue = ImageDecodeState.Loading,
+        file.absolutePath,
+        file.lastModified(),
+    ) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val bmp = decodeBitmapBounded(file)
+                    ?: throw IllegalArgumentException("无法解码图片文件")
+                ImageDecodeState.Ready(bmp)
+            }.getOrElse { err ->
+                ImageDecodeState.Error(err.message ?: "图片解码失败")
+            }
+        }
+    }
+
+    when (val state = decodeState) {
+        ImageDecodeState.Loading -> LoadingPreviewIndicator("正在加载图片…")
+        is ImageDecodeState.Error -> PreviewFallbackCard(state.message, onOpenExternal)
+        is ImageDecodeState.Ready -> {
+            var scale by remember(state.bitmap) { mutableFloatStateOf(1f) }
+            var offset by remember(state.bitmap) { mutableStateOf(Offset.Zero) }
+            var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .onSizeChanged { containerSize = it }
+                    .pointerInput(state.bitmap) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                if (scale > 1.05f) {
+                                    scale = 1f
+                                    offset = Offset.Zero
+                                } else {
+                                    scale = 2.5f
+                                }
+                            },
+                        )
+                    }
+                    .pointerInput(state.bitmap) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (scale * zoom).coerceIn(1f, 5f)
+                            scale = newScale
+                            offset = if (newScale <= 1.01f) {
+                                Offset.Zero
+                            } else {
+                                val maxX = (containerSize.width * (newScale - 1f)) / 2f
+                                val maxY = (containerSize.height * (newScale - 1f)) / 2f
+                                Offset(
+                                    x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                    y = (offset.y + pan.y).coerceIn(-maxY, maxY),
+                                )
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    bitmap = state.bitmap.asImageBitmap(),
+                    contentDescription = file.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
+                )
+                if (scale > 1.02f) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.9f),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 16.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable {
+                                scale = 1f
+                                offset = Offset.Zero
+                            },
+                    ) {
+                        Text(
+                            text = "${(scale * 100).roundToInt()}% · 点击重置",
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private sealed interface TextLoadUiState {
+    data object Loading : TextLoadUiState
+    data class Ready(
+        val text: String,
+        val lines: List<String>,
+        val truncated: Boolean,
+        val totalLinesRead: Int,
+    ) : TextLoadUiState
+    data class Error(val message: String) : TextLoadUiState
+}
+
+@Composable
+private fun loadPreviewTextState(file: File): androidx.compose.runtime.State<TextLoadUiState> =
+    produceState<TextLoadUiState>(
+        initialValue = TextLoadUiState.Loading,
+        file.absolutePath,
+        file.lastModified(),
+        file.length(),
+    ) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                if (!file.exists() || !file.isFile) {
+                    throw IllegalArgumentException("文件不存在")
+                }
+                val builder = StringBuilder()
+                var truncated = false
+                file.bufferedReader(Charsets.UTF_8).use { reader ->
+                    val buf = CharArray(8192)
+                    while (true) {
+                        val remaining = MAX_PREVIEW_TEXT_CHARS - builder.length
+                        if (remaining <= 0) {
+                            if (reader.read() != -1) truncated = true
+                            break
+                        }
+                        val n = reader.read(buf, 0, minOf(buf.size, remaining))
+                        if (n <= 0) break
+                        builder.append(buf, 0, n)
+                    }
+                }
+                val text = builder.toString()
+                val allLines = text.lines()
+                val linesTruncated = allLines.size > MAX_PREVIEW_CODE_LINES
+                val visibleLines = if (linesTruncated) allLines.take(MAX_PREVIEW_CODE_LINES) else allLines
+                TextLoadUiState.Ready(
+                    text = text,
+                    lines = visibleLines,
+                    truncated = truncated || linesTruncated,
+                    totalLinesRead = allLines.size,
+                )
+            }.getOrElse { err ->
+                TextLoadUiState.Error("无法读取文件内容：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+@Composable
+private fun TextAndCodePreviewContent(
+    file: File,
+    previewType: FilePreviewType,
+    codeTheme: String,
+    darkTheme: Boolean,
+    onOpenExternal: () -> Unit,
+) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    val textState by loadPreviewTextState(file)
+
+    when (val state = textState) {
+        TextLoadUiState.Loading -> LoadingPreviewIndicator("正在读取文件内容…")
+        is TextLoadUiState.Error -> PreviewFallbackCard(state.message, onOpenExternal)
+        is TextLoadUiState.Ready -> {
+            Column(Modifier.fillMaxSize()) {
+                if (state.truncated) {
+                    TruncationInfoBanner("文件内容较长，已截断至安全预览上限")
+                }
+                when (previewType) {
+                    FilePreviewType.DIFF -> DiffLinesViewer(
+                        lines = state.lines,
+                        darkTheme = darkTheme,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    )
+                    FilePreviewType.CODE -> {
+                        val palette = remember(codeTheme, darkTheme) {
+                            if (darkTheme) darkPaletteForTheme(codeTheme) else lightPaletteForTheme(codeTheme)
+                        }
+                        val langLabel = remember(file.extension) {
+                            file.extension.uppercase(Locale.ROOT).ifBlank { "CODE" }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.background.copy(alpha = 0.92f))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = langLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.keyword,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "${state.totalLinesRead} 行 · ${formatPreviewFileSize(file.length())}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.muted,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = "复制",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .clickable {
+                                                scope.launch {
+                                                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("code", state.text)))
+                                                }
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = palette.muted.copy(alpha = 0.2f))
+                            CodeLinesViewer(
+                                lines = state.lines,
+                                palette = palette,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                            )
+                        }
+                    }
+                    else -> {
+                        PlainTextViewer(
+                            lines = state.lines,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiffLinesViewer(
+    lines: List<String>,
+    darkTheme: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val addBg = if (darkTheme) Color(0xFF1B4721) else Color(0xFFDFF6DD)
+    val addFg = if (darkTheme) Color(0xFF7EE787) else Color(0xFF116329)
+    val delBg = if (darkTheme) Color(0xFF5D1B1B) else Color(0xFFFFEBE9)
+    val delFg = if (darkTheme) Color(0xFFFF7B72) else Color(0xFF82071E)
+    val hunkBg = if (darkTheme) Color(0xFF123A5D) else Color(0xFFDDF4FF)
+    val hunkFg = if (darkTheme) Color(0xFF79C0FF) else Color(0xFF0969DA)
+    val metaFg = MaterialTheme.colorScheme.onSurfaceVariant
+    val normalFg = MaterialTheme.colorScheme.onSurface
+
+    LazyColumn(
+        modifier = modifier.background(MaterialTheme.colorScheme.surface),
+        contentPadding = PaddingValues(vertical = 6.dp),
+    ) {
+        itemsIndexed(lines) { index, line ->
+            val (bg, fg) = when {
+                line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") ->
+                    Color.Transparent to metaFg
+                line.startsWith("+") -> addBg to addFg
+                line.startsWith("-") -> delBg to delFg
+                line.startsWith("@@") -> hunkBg to hunkFg
+                else -> Color.Transparent to normalFg
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(bg)
+                    .padding(horizontal = 8.dp, vertical = 1.dp),
+            ) {
+                Text(
+                    text = "${index + 1}",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                    textAlign = TextAlign.End,
+                    modifier = Modifier
+                        .width(40.dp)
+                        .padding(end = 8.dp),
+                )
+                Text(
+                    text = line.ifEmpty { " " },
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                    ),
+                    color = fg,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CodeLinesViewer(
+    lines: List<String>,
+    palette: CodeBlockPalette,
+    modifier: Modifier = Modifier,
+) {
+    val gutterBg = remember(palette.background) {
+        if (palette.background.luminance() < 0.5f) {
+            Color(0xFF010409)
+        } else {
+            palette.muted.copy(alpha = 0.08f)
+        }
+    }
+    LazyColumn(
+        modifier = modifier.background(palette.background),
+        contentPadding = PaddingValues(vertical = 6.dp),
+    ) {
+        itemsIndexed(lines) { index, line ->
+            val highlighted = remember(line, palette) { highlightCodeLine(line, palette) }
+            Row(Modifier.fillMaxWidth()) {
+                Text(
+                    text = "${index + 1}",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    ),
+                    color = palette.muted,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier
+                        .width(46.dp)
+                        .background(gutterBg)
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+                Text(
+                    text = highlighted,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = palette.text,
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlainTextViewer(
+    lines: List<String>,
+    modifier: Modifier = Modifier,
+) {
+    val chunks = remember(lines) { lines.chunked(50).map { it.joinToString("\n") } }
+    LazyColumn(
+        modifier = modifier.padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        itemsIndexed(chunks) { _, block ->
+            SelectionContainer {
+                Text(
+                    text = block.ifEmpty { " " },
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 18.sp,
+                    ),
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+private fun highlightCodeLine(line: String, palette: CodeBlockPalette): AnnotatedString {
+    if (line.isEmpty()) return AnnotatedString(" ")
+    return buildAnnotatedString {
+        var pos = 0
+        for (match in CODE_TOKEN_REGEX.findAll(line)) {
+            val start = match.range.first
+            val end = match.range.last + 1
+            if (start > pos) {
+                append(line.substring(pos, start))
+            }
+            val token = match.value
+            val color = when {
+                token.startsWith("//") || token.startsWith("#") || token.startsWith("<!--") -> palette.comment
+                token.startsWith("\"") || token.startsWith("'") || token.startsWith("`") -> palette.string
+                CODE_KEYWORD_REGEX.matches(token) -> palette.keyword
+                CODE_BOOL_REGEX.matches(token) -> palette.type
+                else -> palette.number
+            }
+            withStyle(SpanStyle(color = color)) {
+                append(token)
+            }
+            pos = end
+        }
+        if (pos < line.length) {
+            append(line.substring(pos))
+        }
+    }
+}
+
+@Composable
+private fun LoadingPreviewIndicator(label: String) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator()
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TruncationInfoBanner(message: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Info,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = message,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PreviewFallbackCard(
+    message: String,
+    onOpenExternal: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.widthIn(max = 420.dp),
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(24.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(40.dp),
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(18.dp))
+                Button(onClick = onOpenExternal) {
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("用其他应用打开")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UnsupportedFileCard(
+    badge: PreviewBadgeStyle,
+    file: File,
+    relativePath: String,
+    title: String,
+    description: String,
+    onOpenExternal: () -> Unit,
+    onCopyRef: (() -> Unit)?,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.widthIn(max = 440.dp),
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(64.dp)
+                        .background(badge.color.copy(alpha = 0.14f), RoundedCornerShape(16.dp)),
+                ) {
+                    Icon(
+                        imageVector = badge.icon,
+                        contentDescription = null,
+                        tint = badge.color,
+                        modifier = Modifier.size(34.dp),
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "${file.name} · ${formatPreviewFileSize(file.length())}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                )
+                if (relativePath.isNotBlank() && relativePath != file.name) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = relativePath,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(20.dp))
+                Button(
+                    onClick = onOpenExternal,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("用其他应用打开")
+                }
+                if (onCopyRef != null) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onCopyRef,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Filled.ContentCopy, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("复制引用")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun serveWorkspaceFileResponse(file: File, mimeType: String): WebResourceResponse = try {
+    val stream = FileInputStream(file)
+    WebResourceResponse(
+        mimeType,
+        charsetForMimeType(mimeType),
+        200,
+        "OK",
+        mapOf("Cache-Control" to "no-store"),
+        stream,
+    )
+} catch (_: Exception) {
+    emptyStatusResponse(404, "Not Found")
+}
+
+private fun emptyStatusResponse(statusCode: Int, reason: String): WebResourceResponse =
+    WebResourceResponse(
+        "text/plain",
+        "UTF-8",
+        statusCode,
+        reason,
+        emptyMap(),
+        ByteArrayInputStream(ByteArray(0)),
+    )
+
+private fun openExternalLinkSafely(context: Context, url: String) {
+    runCatching {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+}
+
+private fun destroyWebViewSafely(webView: WebView) {
+    runCatching {
+        webView.stopLoading()
+        webView.loadUrl("about:blank")
+        webView.clearHistory()
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.removeAllViews()
+        webView.destroy()
+    }
+}
+
+private fun readHeadSample(file: File): String? = runCatching {
+    val buf = ByteArray(2048)
+    val n = file.inputStream().use { it.read(buf) }
+    if (n <= 0) "" else String(buf, 0, n, Charsets.UTF_8)
+}.getOrNull()
+
+private fun decodeBitmapBounded(file: File): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+    val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, IMAGE_MAX_DIMENSION)
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
+
+    val orientation = runCatching {
+        ExifInterface(file.absolutePath).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL,
+        )
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+        else -> return decoded
+    }
+    return runCatching {
+        val transformed = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (transformed !== decoded) decoded.recycle()
+        transformed
+    }.getOrDefault(decoded)
+}
