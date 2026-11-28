@@ -16,6 +16,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionHandler
+import java.util.concurrent.RunnableFuture
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
@@ -30,6 +32,7 @@ object DebugLog {
 
     @Volatile private var dir: File? = null
     @Volatile private var syncWritesForTest: Boolean = false
+    @Volatile private var ioThread: Thread? = null
     private val fileLock = Any()
     private val ioExecutor: ExecutorService = ThreadPoolExecutor(
         1,
@@ -37,8 +40,25 @@ object DebugLog {
         0L,
         TimeUnit.MILLISECONDS,
         ArrayBlockingQueue(MAX_QUEUE_CAPACITY),
-        { r -> Thread(r, "DebugLog-IO").apply { isDaemon = true } },
-        ThreadPoolExecutor.DiscardOldestPolicy(),
+        { r ->
+            Thread(r, "DebugLog-IO").apply {
+                isDaemon = true
+                ioThread = this
+            }
+        },
+        RejectedExecutionHandler { runnable, executor ->
+            if (executor.isShutdown) return@RejectedExecutionHandler
+            // 仅丢弃新来的普通日志任务，绝不驱逐队列中活跃的 flush() FutureTask 屏障
+            if (runnable is RunnableFuture<*>) {
+                val q = executor.queue
+                val evicted = synchronized(q) {
+                    val oldestLog = q.firstOrNull { it !is RunnableFuture<*> }
+                    oldestLog != null && q.remove(oldestLog)
+                }
+                if (evicted && q.offer(runnable)) return@RejectedExecutionHandler
+                runnable.cancel(false)
+            }
+        },
     )
     private val timeFmt = ThreadLocal.withInitial { SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US) }
 
@@ -70,8 +90,9 @@ object DebugLog {
         dir = logDir?.apply { mkdirs() }
     }
 
-    /** 等待后台单线程日志写入队列排空（供崩溃处理器、导出/读取/清理与单元测试协调） */
+    /** 等待后台单线程日志写入队列排空（若已在 DebugLog-IO 线程上直接返回，避免自锁；供崩溃处理器、导出/读取/清理与单元测试协调） */
     fun flush(timeoutMs: Long = 1000L) {
+        if (Thread.currentThread() === ioThread) return
         runCatching {
             ioExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
         }

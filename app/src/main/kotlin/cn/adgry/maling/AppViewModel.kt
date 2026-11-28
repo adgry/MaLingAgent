@@ -9,7 +9,9 @@ import cn.adgry.maling.agent.AgentEngine
 import cn.adgry.maling.agent.ApprovalRequest
 import cn.adgry.maling.agent.ArenaComparisonState
 import cn.adgry.maling.agent.ArenaSlotConfig
+import cn.adgry.maling.agent.ConversationBranchHelper
 import cn.adgry.maling.agent.ModelArenaRunner
+import cn.adgry.maling.agent.SmartTitleGenerator
 import cn.adgry.maling.agent.ToolsetProfileId
 import cn.adgry.maling.agent.ToolsetProfiles
 import cn.adgry.maling.agent.WorkflowMacroRunner
@@ -220,6 +222,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _checkingProviderIds = MutableStateFlow<Set<String>>(emptySet())
     val checkingProviderIds: StateFlow<Set<String>> = _checkingProviderIds
     private val deletedProviderIds = ConcurrentHashMap.newKeySet<String>()
+    private val autoTitledSessions = ConcurrentHashMap.newKeySet<String>()
     private val artifactSaveMutex = Mutex()
 
     private data class RegenerateBackup(
@@ -359,6 +362,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             workspaceRagEnabled = cur.workspaceRagEnabled,
             reasoningEffortOverride = cur.reasoningEffortOverride,
             thinkingBudgetOverride = cur.thinkingBudgetOverride,
+            titleCustomized = cur.titleCustomized,
         )
     }
 
@@ -867,32 +871,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(updated)
     }
 
-    /** S1：编辑用户消息并截断后续历史重新发送 */
+    /** S1 / W22 (#329 #1)：非破坏式编辑用户消息并重发（将原提问与后续回复快照为可切换分支，不丢失历史） */
     fun editAndResend(msgId: String, newContent: String) {
         val s = _activeSession.value ?: return
         val trimmed = newContent.trim()
         if (trimmed.isEmpty()) return
         if (isRunning.value || _workflowRunState.value.isRunning) { toast.value = "回复进行中，稍后重发"; return }
         stopArena()
-        val idx = s.messages.indexOfFirst { it.id == msgId && it.role == "user" }
-        if (idx < 0) return
-        val edited = s.messages[idx].copy(
-            content = trimmed,
-            llmContent = null,
-            imagePaths = emptyList(),
-            timestamp = System.currentTimeMillis(),
-        )
-        val kept = s.messages.take(idx) + edited
+        val editRes = ConversationBranchHelper.createBranchOnEdit(
+            messages = s.messages,
+            targetMsgId = msgId,
+            newContent = trimmed,
+            currentBoundaryMsgId = s.contextBoundaryMsgId,
+        ) ?: return
         val rewound = s.copy(
-            messages = kept,
-            contextBoundaryMsgId = s.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
+            messages = editRes.messages,
+            contextBoundaryMsgId = editRes.contextBoundaryMsgId,
             updatedAt = System.currentTimeMillis(),
         )
+        _lastRunFailure.value = null
         bumpGen(rewound.id)
         _activeSession.value = rewound
         updateSessionsCache(rewound)
         saveSessionBg(rewound)
-        dispatchSession(rewound, trimmed, expandMentionsForMsgId = if (trimmed.contains('@')) edited.id else null)
+        dispatchSession(
+            rewound,
+            trimmed,
+            expandMentionsForMsgId = if (trimmed.contains('@')) editRes.editedMessage.id else null,
+        )
+    }
+
+    /** W22 (#329 #1)：切换用户消息的非破坏式对话分支（`< 1 / N >`，自动写回当前分支尾部并恢复目标分支对话树） */
+    fun switchUserBranch(msgId: String, delta: Int) {
+        if (isRunning.value || arenaState.value?.isRunning == true || _workflowRunState.value.isRunning) return
+        val cur = _activeSession.value ?: return
+        val res = ConversationBranchHelper.switchBranch(
+            messages = cur.messages,
+            targetMsgId = msgId,
+            delta = delta,
+            currentBoundaryMsgId = cur.contextBoundaryMsgId,
+        ) ?: return
+        val updated = cur.copy(
+            messages = res.messages,
+            contextBoundaryMsgId = res.contextBoundaryMsgId,
+            updatedAt = System.currentTimeMillis(),
+        )
+        _lastRunFailure.value = null
+        bumpGen(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
     }
 
     /** S1：从任意消息分叉出新会话（克隆至 msgId，标题追加 " (分支)" 并自动切换） */
@@ -1318,6 +1346,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             updatedAt = System.currentTimeMillis(),
                         )
                     }
+                    // W22 (#329 #3)：首轮非自定义标题会话——即时本地提炼标题 + 后台可选轻量 LLM 精炼
+                    var pendingLlmTitleArgs: Triple<String, String, String>? = null
+                    if (!wasCancelled && !runFailed && !finalSession.titleCustomized) {
+                        val completedAssts = finalSession.messages.filter {
+                            it.role == "assistant" && it.model != "local" && it.toolCalls.isEmpty() && it.content.isNotBlank()
+                        }
+                        if (completedAssts.size == 1) {
+                            val firstUser = finalSession.messages.firstOrNull { it.role == "user" && it.content.isNotBlank() }?.content.orEmpty()
+                            val firstAsst = completedAssts.first().content
+                            if (firstUser.isNotBlank() && firstAsst != EMPTY_REPLY_FALLBACK) {
+                                val localTitle = SmartTitleGenerator.deriveSmartLocalTitle(firstUser, firstAsst)
+                                if (localTitle.isNotBlank() && localTitle != "新会话") {
+                                    finalSession = finalSession.copy(title = localTitle)
+                                }
+                                if (latestSettings.autoGenerateTitle &&
+                                    _costBudgetStatus.value.level != CostBudgetLevel.EXCEEDED &&
+                                    autoTitledSessions.add(finalSession.id)
+                                ) {
+                                    pendingLlmTitleArgs = Triple(finalSession.id, firstUser, firstAsst)
+                                }
+                            }
+                        }
+                    }
                     if (_activeSession.value?.id == finalSession.id) {
                         _activeSession.value = finalSession
                         lastUiEmit = 0L
@@ -1325,6 +1376,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     updateSessionsCache(finalSession)
                     saveSessionBg(finalSession)
                     refreshCostBudgetStatus()
+                    pendingLlmTitleArgs?.let { (sid, uText, aText) ->
+                        launchBackgroundAutoTitle(sid, uText, aText)
+                    }
                 }
                 outcomeDeferred.complete(
                     AgentRunOutcome(
@@ -1825,17 +1879,112 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** S2：重命名会话 */
+    /** S2 / W22：重命名会话（标记 titleCustomized = true，防止自动命名覆盖手动标题） */
     fun renameSession(sessionId: String, newTitle: String) {
         val trimmed = newTitle.trim()
         if (trimmed.isEmpty()) return
         val target = findSession(sessionId) ?: return
-        val updated = target.copy(title = trimmed, updatedAt = System.currentTimeMillis())
+        val updated = target.copy(
+            title = trimmed,
+            titleCustomized = true,
+            updatedAt = System.currentTimeMillis(),
+        )
         if (_activeSession.value?.id == sessionId) {
             _activeSession.value = updated
         }
         updateSessionsCache(updated)
-        saveSessionBg(updated)
+        if (!isSessionActivelyOwned(updated.id)) {
+            saveSessionBg(updated)
+        }
+    }
+
+    /** W22 (#329 #3)：设置首轮回复后自动智能命名开关 */
+    fun setAutoGenerateTitle(enabled: Boolean) {
+        saveSettings { it.copy(autoGenerateTitle = enabled) }
+    }
+
+    /** W22 (#329 #3)：一键 AI 智能重命名指定会话（优先轻量 LLM 提炼，失败自动回退本地智能提炼） */
+    fun aiRenameSession(sessionId: String) {
+        val target = findSession(sessionId) ?: return
+        val firstUser = target.messages.firstOrNull { it.role == "user" && it.content.isNotBlank() }?.content.orEmpty()
+        val firstAsst = target.messages.firstOrNull {
+            it.role == "assistant" && it.model != "local" && it.content.isNotBlank()
+        }?.content.orEmpty()
+        if (firstUser.isBlank() && firstAsst.isBlank()) {
+            toast.value = "该对话暂无内容，无法智能命名"
+            return
+        }
+        val (provider, model) = resolveTitleProviderAndModel(target)
+        viewModelScope.launch {
+            val llmTitle = if (provider != null && model != null) {
+                SmartTitleGenerator.generateLlmTitle(
+                    provider = provider,
+                    model = model,
+                    userText = firstUser,
+                    assistantText = firstAsst,
+                    globalProxyUrl = latestSettings.globalProxyUrl,
+                )
+            } else {
+                null
+            }
+            val nextTitle = llmTitle ?: SmartTitleGenerator.deriveSmartLocalTitle(firstUser, firstAsst)
+            if (nextTitle.isBlank() || nextTitle == "新会话") {
+                toast.value = "未能提炼出有效标题"
+                return@launch
+            }
+            if (deletedSessions.contains(sessionId)) return@launch
+            val latest = latestSessionMeta(sessionId) ?: findSession(sessionId) ?: return@launch
+            val updated = latest.copy(
+                title = nextTitle,
+                titleCustomized = true,
+            )
+            if (_activeSession.value?.id == sessionId) {
+                _activeSession.value = updated
+            }
+            updateSessionsCache(updated)
+            if (!isSessionActivelyOwned(updated.id)) {
+                saveSessionBg(updated)
+            }
+            toast.value = "已重命名为「$nextTitle」"
+        }
+    }
+
+    private fun resolveTitleProviderAndModel(session: ChatSession): Pair<ProviderConfig?, String?> {
+        val provider = latestSettings.providers.find { it.id == session.providerId && it.enabled && it.enabledModels.isNotEmpty() }
+            ?: latestSettings.providers.firstOrNull { it.enabled && it.enabledModels.isNotEmpty() }
+            ?: return null to null
+        val chatModels = provider.enabledModels.filter { ModelRegistry.isChatModel(it) }
+        val model = session.modelId?.takeIf { chatModels.contains(it) }
+            ?: chatModels.firstOrNull()
+            ?: return null to null
+        return provider to model
+    }
+
+    private fun launchBackgroundAutoTitle(sessionId: String, userText: String, assistantText: String) {
+        val snap = latestSessionMeta(sessionId) ?: return
+        val (provider, model) = resolveTitleProviderAndModel(snap)
+        if (provider == null || model == null) return
+        val proxyUrl = latestSettings.globalProxyUrl
+        viewModelScope.launch {
+            val llmTitle = SmartTitleGenerator.generateLlmTitle(
+                provider = provider,
+                model = model,
+                userText = userText,
+                assistantText = assistantText,
+                globalProxyUrl = proxyUrl,
+            ) ?: return@launch
+            if (deletedSessions.contains(sessionId)) return@launch
+            val latest = latestSessionMeta(sessionId) ?: return@launch
+            if (latest.titleCustomized || latest.title == llmTitle) return@launch
+            val updated = latest.copy(title = llmTitle)
+            if (_activeSession.value?.id == sessionId) {
+                _activeSession.value = updated
+            }
+            updateSessionsCache(updated)
+            if (!isSessionActivelyOwned(updated.id)) {
+                saveSessionBg(updated)
+            }
+        }
     }
 
     /** S2：置顶/取消置顶会话（置顶会话自动排在抽屉顶部） */
@@ -2056,10 +2205,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             s.copy(projects = persisted)
         }
         if (oldNameIfRenamed != null && oldNameIfRenamed != clean.name) {
-            val now = System.currentTimeMillis()
+            // Wave 22 (#327 P1 #1)：重命名项目时严格保留历史会话原有 updatedAt，绝不打乱抽屉时间线
             val updatedSessions = _sessions.value.map { s ->
                 if (s.folder.equals(oldNameIfRenamed, ignoreCase = true)) {
-                    val u = s.copy(folder = clean.name, updatedAt = now)
+                    val u = s.copy(folder = clean.name)
                     if (_activeSession.value?.id == u.id) {
                         _activeSession.value = u
                     }
@@ -2071,7 +2220,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val active = _activeSession.value
             if (active != null && active.folder.equals(oldNameIfRenamed, ignoreCase = true) && updatedSessions.none { it.id == active.id }) {
-                val u = active.copy(folder = clean.name, updatedAt = now)
+                val u = active.copy(folder = clean.name)
                 _activeSession.value = u
                 if (!isSessionActivelyOwned(u.id)) {
                     saveSessionBg(u)
@@ -3648,33 +3797,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return projects.firstOrNull { it.name.equals(clean, ignoreCase = true) }
         }
 
-        /** Wave 21 (#299 #4)：纯 JVM 构造归属指定项目空间的新会话（继承工具方案、RAG、推理强度与知识库文件） */
+        /**
+         * Wave 21 / Wave 22 (#327 P1 #1)：纯 JVM 构造归属指定项目空间的新会话。
+         * 仅绑定 `folder = project.name.trim()`，保持 `toolProfile` / `workspaceRagEnabled` /
+         * `reasoningEffortOverride` / `pinnedWorkspaceFiles` 为空默认，使会话在运行与预算分析时
+         * 始终动态继承项目空间的最新配置（除非用户后续在单会话内显式覆盖）。
+         */
         internal fun buildSessionForProject(
             project: ProjectSpace,
             pendingContext: Int = 0,
             nowMs: Long = System.currentTimeMillis(),
             sessionId: String = UUID.randomUUID().toString(),
-        ): ChatSession {
-            val cleanProfile = ToolsetProfileId.fromId(project.defaultToolProfile)?.id.orEmpty()
-            val cleanEffort = project.defaultReasoningEffort
-                ?.let { normalizeReasoningEffortLevel(it).ifBlank { null } }
-            val cleanPinned = project.pinnedWorkspaceFiles
-                .map { stripRepeatedDotSlash(it) }
-                .filter { it.isNotEmpty() && !it.startsWith("/") && !it.contains("..") }
-                .distinct()
-            return ChatSession(
-                id = sessionId,
-                title = "新会话",
-                createdAt = nowMs,
-                updatedAt = nowMs,
-                contextOverride = if (pendingContext > 0) pendingContext else 0,
-                folder = project.name.trim(),
-                toolProfile = cleanProfile,
-                workspaceRagEnabled = project.workspaceRagEnabled,
-                reasoningEffortOverride = cleanEffort,
-                pinnedWorkspaceFiles = cleanPinned,
-            )
-        }
+        ): ChatSession = ChatSession(
+            id = sessionId,
+            title = "新会话",
+            createdAt = nowMs,
+            updatedAt = nowMs,
+            contextOverride = if (pendingContext > 0) pendingContext else 0,
+            folder = project.name.trim(),
+            toolProfile = "",
+            workspaceRagEnabled = false,
+            reasoningEffortOverride = null,
+            pinnedWorkspaceFiles = emptyList(),
+        )
 
         /** Wave 9 (#131 P2 #12)：纯 JVM 构造预设新会话（消费 pendingContext，规范化温度/工具方案/偏好模型） */
         internal fun buildSessionFromAssistantPreset(

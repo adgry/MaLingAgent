@@ -180,4 +180,26 @@ class WebSourceAndTableTest {
         assertEquals("Kotlin 官方首页", sources[0].title)
         assertEquals("kotlinlang.org", sources[0].host)
     }
+
+    @Test
+    fun webSourceExtractorSkipsMarkdownImagesAndInlineCodeLinks() {
+        val prose = """
+            ![架构图](https://cdn.example.com/diagram.png)
+            使用 `[示例链接](https://inline-code.example.com/demo)` 语法来写链接。
+            真实参考：[Android Developers](https://developer.android.com/kotlin)。
+        """.trimIndent()
+        val items = groupMessagesForDisplay(
+            messages = listOf(
+                Message("u1", "user", content = "Links"),
+                Message("a1", "assistant", content = prose),
+            ),
+            toolResults = emptyMap(),
+            contextBoundaryMsgId = null,
+            isSessionRunning = false,
+        )
+        val sources = extractTurnWebSources(items[1] as ChatRenderItem.AssistantTurn)
+        assertEquals(1, sources.size)
+        assertEquals("developer.android.com", sources[0].host)
+        assertEquals("Android Developers", sources[0].title)
+    }
 }

@@ -1,5 +1,7 @@
 package cn.adgry.maling.ui.components
 
+import cn.adgry.maling.data.DiffLine
+import cn.adgry.maling.data.FileCheckpointRepo
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
@@ -87,6 +89,15 @@ internal data class ToolArgSection(
     val truncated: Boolean,
 )
 
+/** 时间线中 `fs_edit` / `fs_write` 工具步骤的内联彩色统一 Diff 摘要。 */
+internal data class InlineToolDiffPreview(
+    val relativePath: String,
+    val addedLines: Int,
+    val removedLines: Int,
+    val previewLines: List<String>,
+    val truncated: Boolean = false,
+)
+
 private val GROUPER_JSON = Json {
     isLenient = true
     ignoreUnknownKeys = true
@@ -98,6 +109,8 @@ private val PRETTY_JSON = Json {
 
 private val CONTAINER_WS_PREFIX_REGEX = Regex("""^/(?:root|home/user)/workspace/""")
 private val WHITESPACE_RUN_REGEX = Regex("""\s+""")
+private val RESULT_DIFF_COUNTS_REGEX = Regex("""\+(\d+)\s*/\s*-(\d+)""")
+private const val MAX_INLINE_DIFF_PREVIEW_LINES = 18
 
 private const val FULL_JSON_PARSE_MAX_CHARS = 4096
 private const val LIVE_STREAM_SCAN_MAX_CHARS = 8_192
@@ -418,9 +431,13 @@ private fun computeClaudeToolStep(tc: ToolCall): Triple<String, String, String> 
             val path = firstArg(args, "path", "file", "file_path", "target")
             Triple("正在阅读", "已阅读", compactPath(path))
         }
-        "fs_write", "fs_edit", "fs_patch" -> {
+        "fs_write" -> {
             val path = firstArg(args, "path", "file", "file_path", "target", "out")
             Triple("正在编写", "已编写", compactPath(path))
+        }
+        "fs_edit", "fs_patch" -> {
+            val path = firstArg(args, "path", "file", "file_path", "target", "out")
+            Triple("正在修改", "已修改", compactPath(path))
         }
         "fs_delete" -> {
             val path = firstArg(args, "path", "file", "file_path", "target")
@@ -842,6 +859,108 @@ internal fun formatToolArgsForDisplay(
         return sections
     }
     return listOf(clampArgSection("raw", trimmed, maxValueChars))
+}
+
+/**
+ * 为已完成的 `fs_edit` / `fs_patch` / `fs_write` 步骤构建轻量内联统一 Diff 预览（最多 18 行），
+ * 供 `ClaudeThoughtTimeline` 展示 `+N -M` 徽章与彩色 Diff 卡片。
+ */
+internal fun buildInlineToolDiffPreview(
+    toolName: String,
+    argsJson: String,
+    resultText: String,
+): InlineToolDiffPreview? {
+    val norm = toolName.trim().lowercase(Locale.ROOT)
+    if (norm != "fs_edit" && norm != "fs_patch" && norm != "fs_write") return null
+
+    val trimmedArgs = argsJson.trim()
+    val fullArgs: Map<String, String> = if (trimmedArgs.isNotEmpty() && trimmedArgs.length <= PRETTY_ARGS_MAX_PARSE_CHARS) {
+        runCatching {
+            val obj = GROUPER_JSON.parseToJsonElement(trimmedArgs) as? JsonObject ?: return@runCatching null
+            val m = LinkedHashMap<String, String>(obj.size)
+            for ((k, v) in obj) {
+                val p = (v as? JsonPrimitive)?.contentOrNull
+                if (p != null) m[k.lowercase(Locale.ROOT)] = p
+            }
+            m
+        }.getOrNull() ?: scanJsonFieldsLenient(trimmedArgs, maxValueCaptureChars = 16_000, maxScanChars = LENIENT_SCAN_MAX_CHARS)
+    } else {
+        scanJsonFieldsLenient(trimmedArgs, maxValueCaptureChars = 16_000, maxScanChars = LENIENT_SCAN_MAX_CHARS)
+    }
+
+    val rawPath = firstArg(fullArgs, "path", "file", "file_path", "target", "out")
+    val relPath = CONTAINER_WS_PREFIX_REGEX
+        .replace(rawPath.trim().replace('\\', '/'), "")
+        .trimStart('/')
+    if (relPath.isEmpty()) return null
+
+    val countMatch = RESULT_DIFF_COUNTS_REGEX.find(resultText)
+    val resultAdded = countMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+    val resultRemoved = countMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+
+    if (norm == "fs_edit" || norm == "fs_patch") {
+        val oldText = fullArgs["old_text"] ?: fullArgs["old_str"] ?: fullArgs["old"] ?: fullArgs["search"]
+        val newText = fullArgs["new_text"] ?: fullArgs["new_str"] ?: fullArgs["new"] ?: fullArgs["replace"]
+        if (oldText != null || newText != null) {
+            val diff = FileCheckpointRepo.computeUnifiedDiff(
+                before = oldText.orEmpty(),
+                after = newText.orEmpty(),
+                contextLines = 1,
+                maxLines = 80,
+            )
+            val lines = diff.lines.take(MAX_INLINE_DIFF_PREVIEW_LINES).map { line ->
+                val prefix = when (line.kind) {
+                    DiffLine.Kind.ADD -> "+"
+                    DiffLine.Kind.REMOVE -> "-"
+                    DiffLine.Kind.CONTEXT -> " "
+                }
+                prefix + line.text
+            }
+            return InlineToolDiffPreview(
+                relativePath = relPath,
+                addedLines = diff.added,
+                removedLines = diff.removed,
+                previewLines = lines,
+                truncated = diff.lines.size > MAX_INLINE_DIFF_PREVIEW_LINES || diff.truncated,
+            )
+        }
+        if (resultAdded != null && resultRemoved != null) {
+            return InlineToolDiffPreview(
+                relativePath = relPath,
+                addedLines = resultAdded,
+                removedLines = resultRemoved,
+                previewLines = emptyList(),
+                truncated = false,
+            )
+        }
+        return null
+    }
+
+    // fs_write: 展示写入内容前 18 行作为新增预览，若结果已汇报 +N / -M 则优先采用准确统计
+    val content = fullArgs["content"] ?: fullArgs["text"]
+    if (content != null) {
+        val normalized = content.replace("\r\n", "\n").replace('\r', '\n')
+        val contentLines = if (normalized.isEmpty()) emptyList() else normalized.split('\n')
+        val added = resultAdded ?: contentLines.size
+        val removed = resultRemoved ?: 0
+        return InlineToolDiffPreview(
+            relativePath = relPath,
+            addedLines = added,
+            removedLines = removed,
+            previewLines = contentLines.take(MAX_INLINE_DIFF_PREVIEW_LINES).map { "+$it" },
+            truncated = contentLines.size > MAX_INLINE_DIFF_PREVIEW_LINES,
+        )
+    }
+    if (resultAdded != null && resultRemoved != null) {
+        return InlineToolDiffPreview(
+            relativePath = relPath,
+            addedLines = resultAdded,
+            removedLines = resultRemoved,
+            previewLines = emptyList(),
+            truncated = false,
+        )
+    }
+    return null
 }
 
 private fun clampArgSection(key: String, value: String, maxChars: Int): ToolArgSection {

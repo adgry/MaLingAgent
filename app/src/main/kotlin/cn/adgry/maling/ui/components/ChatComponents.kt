@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
@@ -111,6 +112,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -123,6 +125,7 @@ import cn.adgry.maling.data.ToolStatus
 import cn.adgry.maling.preview.ArtifactKind
 import cn.adgry.maling.preview.WorkspaceFileDetector
 import cn.adgry.maling.theme.LocalCodeFontFamily
+import cn.adgry.maling.util.Haptics
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -238,6 +241,77 @@ fun UserBubble(
                 maxLines = 2000,
                 modifier = Modifier.widthIn(max = 340.dp).alpha(contentAlpha),
                 onLongClick = onLongClick,
+            )
+        }
+    }
+}
+
+// ============ W22 Claude Mobile 用户提问分支切换条（< 2 / 2 >） ============
+@Composable
+fun ClaudeUserBranchBar(
+    currentIndex: Int,
+    totalCount: Int,
+    enabled: Boolean,
+    onSwitch: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (totalCount <= 1) return
+    val view = LocalView.current
+    val codeFont = LocalCodeFontFamily.current
+    val clampedIndex = currentIndex.coerceIn(0, totalCount - 1)
+    val canPrev = enabled && clampedIndex > 0
+    val canNext = enabled && clampedIndex < totalCount - 1
+    val activeTint = MaterialTheme.colorScheme.onSurfaceVariant
+    val disabledTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = modifier,
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(enabled = canPrev) {
+                    Haptics.tick(view)
+                    onSwitch(-1)
+                },
+        ) {
+            Icon(
+                imageVector = Icons.Filled.ChevronLeft,
+                contentDescription = "上一个分支",
+                tint = if (canPrev) activeTint else disabledTint,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        Text(
+            text = "${clampedIndex + 1} / $totalCount",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = codeFont,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = if (enabled) activeTint else disabledTint,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(enabled = canNext) {
+                    Haptics.tick(view)
+                    onSwitch(1)
+                },
+        ) {
+            Icon(
+                imageVector = Icons.Filled.ChevronRight,
+                contentDescription = "下一个分支",
+                tint = if (canNext) activeTint else disabledTint,
+                modifier = Modifier.size(16.dp),
             )
         }
     }

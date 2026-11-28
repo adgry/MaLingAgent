@@ -30,6 +30,7 @@ object BuiltinTools {
     var navigateCallback: ((String) -> Unit)? = null
 
     internal const val MAX_MEMORY_READ_BYTES = 256 * 1024
+    internal const val MAX_EDIT_FILE_BYTES = 2L * 1024L * 1024L
 
     @Volatile
     private var cachedMemoryRepo: MemoryRepo? = null
@@ -220,6 +221,183 @@ object BuiltinTools {
             }, onFailure = { "ERROR: ${it.message}" })
         } else {
             ShellAccess.writeFile(resolved, content)
+        }
+    }
+
+    /** 计算局部替换的 (+added / -removed) 行数净变化（按公共首尾行裁剪后乘以替换次数） */
+    internal fun computeEditLineDelta(oldText: String, newText: String, occurrences: Int): Pair<Int, Int> {
+        if (occurrences <= 0 || oldText == newText) return 0 to 0
+        val oldLines = if (oldText.isEmpty()) emptyList() else oldText.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        val newLines = if (newText.isEmpty()) emptyList() else newText.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        var prefix = 0
+        val minSize = minOf(oldLines.size, newLines.size)
+        while (prefix < minSize && oldLines[prefix] == newLines[prefix]) {
+            prefix++
+        }
+        var suffix = 0
+        while (suffix < (minSize - prefix) &&
+            oldLines[oldLines.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]
+        ) {
+            suffix++
+        }
+        val removedPer = (oldLines.size - prefix - suffix).coerceAtLeast(0)
+        val addedPer = (newLines.size - prefix - suffix).coerceAtLeast(0)
+        return (addedPer * occurrences) to (removedPer * occurrences)
+    }
+
+    private fun readBoundedFileBytes(file: File, maxBytes: Long): ByteArray? = runCatching {
+        val out = ByteArrayOutputStream(minOf(maxBytes, 16_384L).toInt().coerceAtLeast(256))
+        val buf = ByteArray(8192)
+        var total = 0L
+        file.inputStream().use { ins ->
+            while (true) {
+                val n = ins.read(buf)
+                if (n < 0) break
+                total += n.toLong()
+                if (total > maxBytes) return@runCatching null
+                out.write(buf, 0, n)
+            }
+        }
+        out.toByteArray()
+    }.getOrNull()
+
+    private fun looksBinaryBytes(bytes: ByteArray): Boolean {
+        val probe = minOf(bytes.size, 4096)
+        for (i in 0 until probe) {
+            if (bytes[i] == 0.toByte()) return true
+        }
+        return false
+    }
+
+    private fun writeUtf8Atomically(target: File, text: String) {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val payload = text.toByteArray(Charsets.UTF_8)
+        val tmp = File(parent ?: File("."), ".${target.name}.${System.nanoTime()}.tmp")
+        try {
+            tmp.outputStream().use { fos ->
+                fos.write(payload)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(payload)
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
+    }
+
+    internal fun editFileCore(
+        rawPath: String?,
+        oldText: String?,
+        newText: String?,
+        replaceAll: Boolean,
+        wsRoot: File,
+        appDataDir: File?,
+        onWorkspaceFileWritten: ((File) -> Unit)? = null,
+    ): String {
+        val path = rawPath?.trim().orEmpty()
+        if (path.isEmpty()) return "ERROR: 缺少 path"
+        if (oldText.isNullOrEmpty()) return "ERROR: old_text 不能为空"
+        if (newText == null) return "ERROR: 缺少 new_text"
+
+        val resolvedFile = validateAccessPath(path, wsRoot, appDataDir)
+            .getOrElse { return "ERROR: ${it.message}" }
+        if (!resolvedFile.exists()) return "ERROR: 文件不存在: $path"
+        if (!resolvedFile.isFile) return "ERROR: 目标路径不是普通文件: $path"
+        if (!resolvedFile.canRead()) return "ERROR: 无权限读取文件: $path"
+        if (resolvedFile.length() > MAX_EDIT_FILE_BYTES) {
+            return "ERROR: 文件超过 2MB 上限，不支持局部编辑"
+        }
+
+        val rawBytes = readBoundedFileBytes(resolvedFile, MAX_EDIT_FILE_BYTES)
+            ?: return "ERROR: 文件超过 2MB 上限或读取失败"
+        if (looksBinaryBytes(rawBytes)) {
+            return "ERROR: 目标文件疑似二进制文件，不支持文本局部编辑"
+        }
+
+        val original = String(rawBytes, Charsets.UTF_8)
+        var count = 0
+        var searchFrom = 0
+        while (true) {
+            val idx = original.indexOf(oldText, searchFrom)
+            if (idx < 0) break
+            count++
+            searchFrom = idx + oldText.length
+        }
+        if (count == 0) {
+            return "ERROR: 未找到匹配的 old_text，请先使用 fs_read 核对文件内容"
+        }
+        if (count > 1 && !replaceAll) {
+            return "ERROR: 匹配到 $count 处，请提供更多上下文或设置 replace_all=true"
+        }
+
+        val replaced = if (replaceAll) count else 1
+        val updated = if (replaceAll) original.replace(oldText, newText) else original.replaceFirst(oldText, newText)
+        val (added, removed) = computeEditLineDelta(oldText, newText, replaced)
+
+        return runCatching {
+            writeUtf8Atomically(resolvedFile, updated)
+            if (isPathInside(resolvedFile, wsRoot)) {
+                onWorkspaceFileWritten?.invoke(resolvedFile)
+                val rel = runCatching {
+                    resolvedFile.canonicalFile.relativeTo(wsRoot.canonicalFile).path.replace('\\', '/')
+                }.getOrDefault(resolvedFile.path)
+                "OK（工作区: $rel，+$added / -$removed 行，替换 $replaced 处）"
+            } else {
+                "OK（外部路径: ${resolvedFile.path}，+$added / -$removed 行，替换 $replaced 处）"
+            }
+        }.getOrElse { "ERROR: 写入失败: ${it.message}" }
+    }
+
+    val fsEdit = ToolDef(
+        name = "fs_edit",
+        description = "精确局部修改文本文件（查找并替换 old_text 为 new_text，无需整文件覆盖）。参数 path(必填)、old_text(必填，须精确匹配)、new_text(必填)、replace_all(可选，默认 false 仅允许唯一匹配)。",
+        parameters = obj {
+            put("type", "object")
+            put(
+                "properties",
+                obj {
+                    put("path", obj { put("type", "string"); put("description", "目标文件路径（推荐工作区相对路径，或可写绝对路径）") })
+                    put("old_text", obj { put("type", "string"); put("description", "待替换的原文精确片段（不可为空）") })
+                    put("new_text", obj { put("type", "string"); put("description", "替换后的新文本（传空串可删除匹配片段）") })
+                    put("replace_all", obj { put("type", "boolean"); put("description", "是否替换全部匹配项，默认 false（仅唯一匹配）") })
+                },
+            )
+            put(
+                "required",
+                kotlinx.serialization.json.buildJsonArray {
+                    add(kotlinx.serialization.json.JsonPrimitive("path"))
+                    add(kotlinx.serialization.json.JsonPrimitive("old_text"))
+                    add(kotlinx.serialization.json.JsonPrimitive("new_text"))
+                },
+            )
+        },
+        risk = ToolDef.Risk.MEDIUM,
+    ) { args ->
+        val path = cn.adgry.maling.util.JsonArg.string(args, "path")
+        val oldText = cn.adgry.maling.util.JsonArg.string(args, "old_text")
+        val newText = cn.adgry.maling.util.JsonArg.string(args, "new_text")
+        val replaceAll = cn.adgry.maling.util.JsonArg.bool(args, "replace_all") == true
+        val wsRoot = workspaceRoot()
+        withContext(Dispatchers.IO) {
+            editFileCore(
+                rawPath = path,
+                oldText = oldText,
+                newText = newText,
+                replaceAll = replaceAll,
+                wsRoot = wsRoot,
+                appDataDir = appPrivateDataDir(),
+                onWorkspaceFileWritten = { written ->
+                    runCatching {
+                        val sdcard = android.os.Environment.getExternalStorageDirectory()
+                        if (isPathInside(written, sdcard)) {
+                            android.media.MediaScannerConnection.scanFile(appContext, arrayOf(written.path), null, null)
+                        }
+                    }
+                },
+            )
         }
     }
 
@@ -586,7 +764,7 @@ object BuiltinTools {
     }
 
     val all: List<ToolDef> = listOf(
-        fsRead, fsWrite, fsList, fsDelete, shellExec, httpRequest, appOpen, linuxExec, sshExec, sshForward,
+        fsRead, fsWrite, fsEdit, fsList, fsDelete, shellExec, httpRequest, appOpen, linuxExec, sshExec, sshForward,
         memorySave, memoryRead, appList, deviceInfo,
         uiSnapshot, uiTap, uiBack, uiHome, uiScroll, notify,
         skillRead, skillList, RagTools.workspaceRagSearch,

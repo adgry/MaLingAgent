@@ -18,6 +18,7 @@ data class WebSource(
 private const val MAX_WEB_SOURCES_PER_TURN = 24
 private const val MAX_PROSE_SCAN_CHARS = 128_000
 private val SEARCH_BLOCK_HEADER_REGEX = Regex("""^【\d+】\s*(.*)$""")
+private val INLINE_CODE_SPAN_REGEX = Regex("""`[^`\r\n]+`""")
 private val MARKDOWN_LINK_REGEX = Regex("""\[([^\]\r\n]{1,140})\]\(([^()\r\n]+(?:\([^()\r\n]*\)[^()\r\n]*)*)\)""")
 private val BARE_HTTP_URL_REGEX = Regex("""https?://[^\s<>"'`]+""", RegexOption.IGNORE_CASE)
 private val WHITESPACE_RUN_REGEX = Regex("""\s+""")
@@ -94,12 +95,19 @@ fun extractTurnWebSources(turn: ChatRenderItem.AssistantTurn): List<WebSource> {
         }
     }
 
-    // 2. 正文中的 Markdown 链接 [title](https://...)（线性 O(N) 剔除含未闭合围栏在内的代码块，并限制扫描上限）
+    // 2. 正文中的 Markdown 链接 [title](https://...)（线性 O(N) 剔除代码块、掩码行内代码并跳过 ![alt](url) 图片嵌入）
     val prose = turn.anchorMessage.content
     if (prose.isNotBlank() && prose.contains("](")) {
         val cappedProse = if (prose.length > MAX_PROSE_SCAN_CHARS) prose.substring(0, MAX_PROSE_SCAN_CHARS) else prose
         val stripped = stripFencedCodeBlocksLinear(cappedProse)
-        for (m in MARKDOWN_LINK_REGEX.findAll(stripped)) {
+        val masked = if (stripped.contains('`')) {
+            INLINE_CODE_SPAN_REGEX.replace(stripped) { " ".repeat(it.value.length) }
+        } else {
+            stripped
+        }
+        for (m in MARKDOWN_LINK_REGEX.findAll(masked)) {
+            // 跳过 Markdown 图片嵌入 ![alt](https://...)
+            if (m.range.first > 0 && masked[m.range.first - 1] == '!') continue
             val label = m.groupValues[1].trim()
             val rawHref = m.groupValues[2].trim().substringBefore(' ')
             addCandidate(title = label, rawUrl = rawHref, snippet = "", toolName = "markdown")

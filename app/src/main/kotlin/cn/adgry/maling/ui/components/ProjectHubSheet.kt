@@ -10,9 +10,9 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -33,7 +33,6 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -50,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,11 +68,29 @@ import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
 import java.util.UUID
 
+private val PROJECT_REASONING_OPTIONS: List<Pair<String?, String>> = listOf(
+    null to "跟随全局",
+    "off" to "关",
+    "low" to "低",
+    "medium" to "中",
+    "high" to "高",
+)
+
+private fun formatProjectReasoningLabel(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "off" -> "推理关"
+    "low" -> "推理低"
+    "medium" -> "推理中"
+    "high" -> "推理高"
+    null, "" -> ""
+    else -> "推理 ${raw.trim()}"
+}
+
 /**
- * Wave 21 (#299 #4)：Claude Mobile 风格「项目空间（Projects）」管理与启动面板：
- * - 列表态 / 项目详情态 / 内联新建与编辑表单三态无缝切换；
- * - 展示项目专属指令、固定知识文件数量、默认工具方案与 @知识库 RAG 状态；
- * - 列出项目下全部历史会话一键跳转，并提供「+ 在此项目新建对话」主 CTA。
+ * Wave 21 / Wave 22 (#299 #4, #328 P1 #1/#2/#4, P2 #6)：Claude Mobile 风格「项目空间（Projects）」管理与启动面板：
+ * - 支持 `startInCreateMode` 直达新建表单，零空态强跳闪屏；
+ * - 删除确认采用片内联横幅（零 Android 16 叠加 `DialogWindow`）；
+ * - 单层外部滚动（无嵌套 `verticalScroll`）+ `contentWindowInsets = { WindowInsets(0) }` 防双重底栏/键盘留白；
+ * - 支持项目专属指令、默认工具方案、默认推理强度、@知识库 RAG 与固定知识文件配置。
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -86,6 +104,7 @@ fun ProjectHubSheet(
     onCreateSessionInProject: (String) -> Unit,
     onSaveProject: (ProjectSpace) -> Unit,
     onDeleteProject: (String) -> Unit,
+    startInCreateMode: Boolean = false,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isAmoled = MaterialTheme.colorScheme.background == Color.Black
@@ -94,9 +113,7 @@ fun ProjectHubSheet(
     val codeFont = LocalCodeFontFamily.current
 
     var selectedProjectId by remember(initialProject?.id) { mutableStateOf(initialProject?.id) }
-    var editingMode by remember(initialProject?.id, projects.isEmpty()) {
-        mutableStateOf(initialProject == null && projects.isEmpty())
-    }
+    var editingMode by remember(initialProject?.id, startInCreateMode) { mutableStateOf(startInCreateMode) }
     var editingExistingId by remember(initialProject?.id) { mutableStateOf<String?>(null) }
     var confirmDeleteProject by remember { mutableStateOf<ProjectSpace?>(null) }
 
@@ -113,31 +130,45 @@ fun ProjectHubSheet(
     var draftInstructions by remember { mutableStateOf("") }
     var draftPinnedFiles by remember { mutableStateOf<Set<String>>(emptySet()) }
     var draftToolProfile by remember { mutableStateOf("") }
+    var draftReasoningEffort by remember { mutableStateOf<String?>(null) }
     var draftRagEnabled by remember { mutableStateOf(false) }
     var fileQuery by remember { mutableStateOf("") }
+    var showAllFiles by remember { mutableStateOf(false) }
 
     fun openCreateForm() {
+        confirmDeleteProject = null
         editingExistingId = null
         draftName = ""
         draftDescription = ""
         draftInstructions = ""
         draftPinnedFiles = emptySet()
         draftToolProfile = ""
+        draftReasoningEffort = null
         draftRagEnabled = false
         fileQuery = ""
+        showAllFiles = false
         editingMode = true
     }
 
     fun openEditForm(p: ProjectSpace) {
+        confirmDeleteProject = null
         editingExistingId = p.id
         draftName = p.name
         draftDescription = p.description
         draftInstructions = p.instructions
         draftPinnedFiles = p.pinnedWorkspaceFiles.toSet()
         draftToolProfile = p.defaultToolProfile
+        draftReasoningEffort = p.defaultReasoningEffort?.takeIf { it.isNotBlank() }
         draftRagEnabled = p.workspaceRagEnabled
         fileQuery = ""
+        showAllFiles = false
         editingMode = true
+    }
+
+    LaunchedEffect(startInCreateMode) {
+        if (startInCreateMode) {
+            openCreateForm()
+        }
     }
 
     ModalBottomSheet(
@@ -145,6 +176,7 @@ fun ProjectHubSheet(
         sheetState = sheetState,
         containerColor = sheetBg,
         contentColor = MaterialTheme.colorScheme.onSurface,
+        contentWindowInsets = { WindowInsets(0) },
         tonalElevation = 0.dp,
     ) {
         Column(
@@ -155,6 +187,60 @@ fun ProjectHubSheet(
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 18.dp),
         ) {
+            // 内联删除确认横幅（绝不在 ModalBottomSheet 之上叠加 AlertDialog）
+            confirmDeleteProject?.let { target ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "确定删除项目「${target.name}」吗？项目内历史对话不会被删除。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = { confirmDeleteProject = null },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("取消", color = MaterialTheme.colorScheme.onErrorContainer)
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Button(
+                                onClick = {
+                                    confirmDeleteProject = null
+                                    onDeleteProject(target.id)
+                                    if (selectedProjectId == target.id) {
+                                        selectedProjectId = null
+                                    }
+                                    editingMode = false
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError,
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Text("确认删除", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+
             when {
                 editingMode -> {
                     val isEdit = editingExistingId != null
@@ -169,19 +255,20 @@ fun ProjectHubSheet(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (projects.isNotEmpty()) {
-                            IconButton(
-                                onClick = { editingMode = false },
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = "返回",
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                            Spacer(Modifier.width(4.dp))
+                        IconButton(
+                            onClick = {
+                                confirmDeleteProject = null
+                                editingMode = false
+                            },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "返回",
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
+                        Spacer(Modifier.width(4.dp))
                         Text(
                             text = if (isEdit) "编辑项目空间" else "新建项目空间",
                             fontFamily = editorialFont,
@@ -265,6 +352,27 @@ fun ProjectHubSheet(
                             }
                         }
 
+                        // 默认推理强度（Wave 22 #328 P2 #6）
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "默认推理强度",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                PROJECT_REASONING_OPTIONS.forEach { (value, label) ->
+                                    ClaudeFilterChip(
+                                        selected = draftReasoningEffort == value,
+                                        onClick = { draftReasoningEffort = value },
+                                        label = label,
+                                    )
+                                }
+                            }
+                        }
+
                         // 默认开启工作区知识库 RAG
                         ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
                             Row(
@@ -293,7 +401,7 @@ fun ProjectHubSheet(
                             }
                         }
 
-                        // 固定工作区知识文件选择
+                        // 固定工作区知识文件选择（单层外滚动：默认最多展示 12 条 + 展开更多，绝不嵌套 verticalScroll）
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -321,23 +429,22 @@ fun ProjectHubSheet(
                                 if (workspaceFiles.size > 6) {
                                     ClaudeSearchPill(
                                         value = fileQuery,
-                                        onValueChange = { fileQuery = it },
+                                        onValueChange = {
+                                            fileQuery = it
+                                            showAllFiles = false
+                                        },
                                         placeholder = "筛选工作区文件…",
                                     )
                                 }
                                 val filteredFiles = remember(workspaceFiles, fileQuery) {
                                     val q = fileQuery.trim()
-                                    if (q.isEmpty()) workspaceFiles.take(40)
-                                    else workspaceFiles.filter { it.contains(q, ignoreCase = true) }.take(40)
+                                    if (q.isEmpty()) workspaceFiles
+                                    else workspaceFiles.filter { it.contains(q, ignoreCase = true) }
                                 }
+                                val visibleFiles = if (showAllFiles) filteredFiles.take(60) else filteredFiles.take(12)
                                 ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(max = 180.dp)
-                                            .verticalScroll(rememberScrollState()),
-                                    ) {
-                                        if (filteredFiles.isEmpty()) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        if (visibleFiles.isEmpty()) {
                                             Text(
                                                 text = "未找到匹配文件",
                                                 style = MaterialTheme.typography.bodySmall,
@@ -345,7 +452,7 @@ fun ProjectHubSheet(
                                                 modifier = Modifier.padding(12.dp),
                                             )
                                         } else {
-                                            filteredFiles.forEachIndexed { idx, path ->
+                                            visibleFiles.forEachIndexed { idx, path ->
                                                 val checked = path in draftPinnedFiles
                                                 if (idx > 0) {
                                                     HorizontalDivider(
@@ -384,6 +491,25 @@ fun ProjectHubSheet(
                                                     )
                                                 }
                                             }
+                                            if (filteredFiles.size > 12) {
+                                                HorizontalDivider(
+                                                    thickness = 0.5.dp,
+                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                                )
+                                                TextButton(
+                                                    onClick = { showAllFiles = !showAllFiles },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                ) {
+                                                    Text(
+                                                        text = if (showAllFiles) {
+                                                            "收起文件列表"
+                                                        } else {
+                                                            "展开更多（共 ${filteredFiles.size} 个）"
+                                                        },
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -411,7 +537,8 @@ fun ProjectHubSheet(
                         Spacer(Modifier.weight(1f))
                         TextButton(
                             onClick = {
-                                if (projects.isEmpty()) onDismiss() else editingMode = false
+                                confirmDeleteProject = null
+                                editingMode = false
                             },
                         ) {
                             Text("取消")
@@ -427,10 +554,11 @@ fun ProjectHubSheet(
                                     instructions = draftInstructions.trim(),
                                     pinnedWorkspaceFiles = draftPinnedFiles.toList(),
                                     defaultToolProfile = draftToolProfile,
-                                    defaultReasoningEffort = existing?.defaultReasoningEffort,
+                                    defaultReasoningEffort = draftReasoningEffort,
                                     workspaceRagEnabled = draftRagEnabled,
                                     updatedAt = System.currentTimeMillis(),
                                 )
+                                confirmDeleteProject = null
                                 onSaveProject(saved)
                                 selectedProjectId = saved.id
                                 editingMode = false
@@ -457,7 +585,10 @@ fun ProjectHubSheet(
                     ) {
                         if (projects.size > 1) {
                             IconButton(
-                                onClick = { selectedProjectId = null },
+                                onClick = {
+                                    confirmDeleteProject = null
+                                    selectedProjectId = null
+                                },
                                 modifier = Modifier.size(34.dp),
                             ) {
                                 Icon(
@@ -550,8 +681,9 @@ fun ProjectHubSheet(
                                     if (proj.workspaceRagEnabled) {
                                         ProjectMetaPill("@知识库已开", highlighted = true)
                                     }
-                                    if (!proj.defaultReasoningEffort.isNullOrBlank()) {
-                                        ProjectMetaPill("推理 ${proj.defaultReasoningEffort}")
+                                    val reasoningLabel = formatProjectReasoningLabel(proj.defaultReasoningEffort)
+                                    if (reasoningLabel.isNotEmpty()) {
+                                        ProjectMetaPill(reasoningLabel)
                                     }
                                 }
                             }
@@ -638,7 +770,7 @@ fun ProjectHubSheet(
                 }
 
                 else -> {
-                    // 全部项目空间列表态
+                    // 全部项目空间列表态（含空态安稳引导卡）
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -668,65 +800,105 @@ fun ProjectHubSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(12.dp))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f, fill = false)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        projects.forEach { proj ->
-                            val count = remember(sessions, proj.name) {
-                                sessions.count { it.folder.trim().equals(proj.name.trim(), ignoreCase = true) }
-                            }
-                            ClaudeCardSurface(
-                                onClick = { selectedProjectId = proj.id },
-                                modifier = Modifier.fillMaxWidth(),
+                    if (projects.isEmpty()) {
+                        ClaudeCardSurface(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                Icon(
+                                    imageVector = Icons.Filled.FolderOpen,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(28.dp),
+                                )
+                                Text(
+                                    text = "还没有项目空间",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "创建第一个项目空间，自动共享系统指令、工作区知识文件与默认工具方案。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Button(
+                                    onClick = { openCreateForm() },
+                                    shape = RoundedCornerShape(12.dp),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Folder,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            text = proj.name,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("新建项目")
+                                }
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            projects.forEach { proj ->
+                                val count = remember(sessions, proj.name) {
+                                    sessions.count { it.folder.trim().equals(proj.name.trim(), ignoreCase = true) }
+                                }
+                                ClaudeCardSurface(
+                                    onClick = {
+                                        confirmDeleteProject = null
+                                        selectedProjectId = proj.id
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Folder,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp),
                                         )
-                                        val metaLine = buildString {
-                                            append("$count 个对话")
-                                            if (proj.pinnedWorkspaceFiles.isNotEmpty()) {
-                                                append(" · ${proj.pinnedWorkspaceFiles.size} 份知识文件")
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = proj.name,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            val metaLine = buildString {
+                                                append("$count 个对话")
+                                                if (proj.pinnedWorkspaceFiles.isNotEmpty()) {
+                                                    append(" · ${proj.pinnedWorkspaceFiles.size} 份知识文件")
+                                                }
+                                                if (proj.workspaceRagEnabled) {
+                                                    append(" · @知识库")
+                                                }
                                             }
-                                            if (proj.workspaceRagEnabled) {
-                                                append(" · @知识库")
-                                            }
+                                            Text(
+                                                text = proj.description.ifBlank { metaLine },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                         }
-                                        Text(
-                                            text = proj.description.ifBlank { metaLine },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                        Icon(
+                                            imageVector = Icons.Filled.ChevronRight,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
                                         )
                                     }
-                                    Icon(
-                                        imageVector = Icons.Filled.ChevronRight,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp),
-                                    )
                                 }
                             }
                         }
@@ -734,37 +906,6 @@ fun ProjectHubSheet(
                 }
             }
         }
-    }
-
-    confirmDeleteProject?.let { target ->
-        AlertDialog(
-            onDismissRequest = { confirmDeleteProject = null },
-            title = { Text("删除项目空间") },
-            text = { Text("确定删除项目「${target.name}」吗？项目内已有的历史对话不会被删除。") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmDeleteProject = null
-                        onDeleteProject(target.id)
-                        if (selectedProjectId == target.id) {
-                            selectedProjectId = null
-                        }
-                        editingMode = false
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError,
-                    ),
-                ) {
-                    Text("确认删除")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDeleteProject = null }) {
-                    Text("取消")
-                }
-            },
-        )
     }
 }
 

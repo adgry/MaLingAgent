@@ -56,15 +56,15 @@ data class ToolsetProfile(
 object ToolsetProfiles {
 
     private val LIGHT_OFFICE_TOOLS: Set<String> = setOf(
-        "fs_read", "fs_write", "fs_list", "fs_find", "fs_grep", "fs_mkdir", "fs_rename",
+        "fs_read", "fs_write", "fs_edit", "fs_list", "fs_find", "fs_grep", "fs_mkdir", "fs_rename",
         "workspace_rag_search",
         "web_search", "browser_render", "http_request",
         "memory_save", "memory_read", "skill_list", "skill_read",
     )
 
     private val DEV_CODING_TOOLS: Set<String> = setOf(
-        // 全量 15 个工作区文件系统工具
-        "fs_read", "fs_write", "fs_list", "fs_delete",
+        // 全量 16 个工作区文件系统工具
+        "fs_read", "fs_write", "fs_edit", "fs_list", "fs_delete",
         "fs_copy", "fs_move", "fs_mkdir", "fs_rename", "fs_grep", "fs_find",
         "fs_chmod", "fs_tail", "fs_head", "fs_stat", "fs_wc",
         // 工作区知识库、沙盒、终端、SSH、搜索、记忆与技能

@@ -391,23 +391,31 @@ class AgentEngineThinkingTest {
         assertEquals(listOf("README.md", "docs/arch.md", "src/Main.kt"), merged)
         assertEquals(listOf("only.md"), AgentEngine.mergeProjectPinnedFiles(null, listOf(" only.md ", "only.md")))
 
-        // 3. 项目指令格式化与全局/会话提示词组合
+        // 3. 项目指令格式化与全局/会话提示词组合（Wave 22 #327 P1 #2：会话 systemPrompt 替换全局提示词，并保留项目空间指令）
         assertEquals("", AgentEngine.buildProjectInstructionsSection(null))
         assertEquals("", AgentEngine.buildProjectInstructionsSection(blankInstrProj))
         val formatted = AgentEngine.buildProjectInstructionsSection(androidProj)
         assertTrue(formatted.contains("[项目空间指令 · Android Core]"))
         assertTrue(formatted.contains("遵循 Kotlin 惯用法与零主线程 IO。"))
 
-        // 注入在全局系统提示词与会话级覆盖之间
-        val combined = AgentEngine.composeBasePromptWithProject(
+        // 会话级 systemPrompt 覆盖 globalPrompt（不再重复注入 globalPrompt），同时保留追加的 [项目空间指令]
+        val overridden = AgentEngine.composeBasePromptWithProject(
             globalPrompt = "GLOBAL_BASE",
             project = androidProj,
             sessionSystemPrompt = "SESSION_OVERRIDE",
         )
-        val idxGlobal = combined.indexOf("GLOBAL_BASE")
-        val idxProject = combined.indexOf("[项目空间指令 · Android Core]")
-        val idxSession = combined.indexOf("SESSION_OVERRIDE")
-        assertTrue(idxGlobal >= 0 && idxProject > idxGlobal && idxSession > idxProject)
+        assertTrue(overridden.startsWith("SESSION_OVERRIDE"))
+        assertTrue(!overridden.contains("GLOBAL_BASE"))
+        assertTrue(overridden.contains("[项目空间指令 · Android Core]"))
+
+        // 无会话覆盖时保留 globalPrompt 并追加 [项目空间指令]
+        val inheritedGlobal = AgentEngine.composeBasePromptWithProject(
+            globalPrompt = "GLOBAL_BASE",
+            project = androidProj,
+            sessionSystemPrompt = "",
+        )
+        assertTrue(inheritedGlobal.startsWith("GLOBAL_BASE"))
+        assertTrue(inheritedGlobal.contains("[项目空间指令 · Android Core]"))
 
         // 无项目指令时保持既有优先级（会话覆盖 > 全局）
         assertEquals(
@@ -418,5 +426,45 @@ class AgentEngineThinkingTest {
             "GLOBAL_BASE",
             AgentEngine.composeBasePromptWithProject("GLOBAL_BASE", null, ""),
         )
+
+        // 4. fs_edit 纳入检查点自动捕获（Wave 22 #329 #2）
+        assertTrue("fs_edit" in AgentEngine.CHECKPOINT_MUTATING_TOOLS)
+        assertEquals(
+            listOf("src/App.kt"),
+            AgentEngine.extractCheckpointTargetPaths(
+                "fs_edit",
+                """{"path":"src/App.kt","old_text":"foo","new_text":"bar"}""",
+            ),
+        )
+
+        // 5. ContextBudgetAnalyzer 准确反映项目空间的指令、默认工具方案与 @知识库 RAG 继承（Wave 22 #327 P1 #3）
+        val ragChatProject = androidProj.copy(
+            defaultToolProfile = "chat_only",
+            workspaceRagEnabled = true,
+        )
+        val projectSettings = AppSettings(projects = listOf(ragChatProject))
+        val projectSession = ChatSession(id = "s_proj", folder = "Android Core")
+        val report = ContextBudgetAnalyzer.analyze(
+            session = projectSession,
+            settings = projectSettings,
+            systemPrompt = "GLOBAL_BASE",
+            memoryText = "",
+            enabledToolCount = 20,
+            effectiveWindow = 128_000L,
+        )
+        assertEquals(0, report.enabledToolCount) // 继承项目 defaultToolProfile = chat_only
+        assertTrue(report.workspaceRagEnabled)  // 继承项目 workspaceRagEnabled = true
+        assertTrue(report.slices.any { it.colorKey == ContextBudgetAnalyzer.KEY_RAG && it.tokens > 0L })
+        val noProjectReport = ContextBudgetAnalyzer.analyze(
+            session = ChatSession(id = "s_plain", folder = ""),
+            settings = projectSettings,
+            systemPrompt = "GLOBAL_BASE",
+            memoryText = "",
+            enabledToolCount = 20,
+            effectiveWindow = 128_000L,
+        )
+        val projSysTok = report.slices.first { it.colorKey == ContextBudgetAnalyzer.KEY_SYSTEM }.tokens
+        val plainSysTok = noProjectReport.slices.first { it.colorKey == ContextBudgetAnalyzer.KEY_SYSTEM }.tokens
+        assertTrue("Expected project instructions to increase system tokens ($projSysTok > $plainSysTok)", projSysTok > plainSysTok)
     }
 }

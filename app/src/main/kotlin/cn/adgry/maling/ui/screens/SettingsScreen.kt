@@ -312,10 +312,11 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                     matchesSettingsQuery(rootSearchQuery, it.title, it.subtitle, it.keywords)
                 }
                 val showAutoCollapse = matchesSettingsQuery(rootSearchQuery, "思考内容自动折叠", "思考 折叠 thinking collapse 对话 运行")
+                val showAutoTitle = matchesSettingsQuery(rootSearchQuery, "智能自动命名对话", "自动命名 标题 title rename ai autoGenerateTitle 对话 运行")
                 val showAutoMemory = matchesSettingsQuery(rootSearchQuery, "自动注入记忆", "记忆 memory 注入 autoInjectMemory 对话 运行")
                 val showKeepScreen = matchesSettingsQuery(rootSearchQuery, "运行时保持屏幕常亮", "常亮 息屏 休眠 screen keepScreenOn 鸿蒙 卓易通 对话 运行")
                 val showHaptics = matchesSettingsQuery(rootSearchQuery, "触觉反馈", "震动 触觉 反馈 haptics vibration 对话 运行")
-                val showBehaviorCard = showAutoCollapse || showAutoMemory || showKeepScreen || showHaptics
+                val showBehaviorCard = showAutoCollapse || showAutoTitle || showAutoMemory || showKeepScreen || showHaptics
                 val showProxyCard = matchesSettingsQuery(rootSearchQuery, "全局网络代理", "代理 proxy http socks5 网络 科学上网")
                 val hasAnyMatch = filteredNavItems.isNotEmpty() || showBehaviorCard || showProxyCard
 
@@ -401,6 +402,21 @@ fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                         Switch(
                                             checked = settings.theme.autoCollapseThinking,
                                             onCheckedChange = { on -> vm.saveSettings { s -> s.copy(theme = s.theme.copy(autoCollapseThinking = on)) } },
+                                        )
+                                    },
+                                )
+                            }
+                            if (showAutoTitle) {
+                                if (printedAny) HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                printedAny = true
+                                ListItem(
+                                    colors = transparentListColors,
+                                    headlineContent = { Text("智能自动命名对话") },
+                                    supportingContent = { Text("首轮回复后自动提炼精炼标题（不覆盖手动重命名）") },
+                                    trailingContent = {
+                                        Switch(
+                                            checked = settings.autoGenerateTitle,
+                                            onCheckedChange = { on -> vm.setAutoGenerateTitle(on) },
                                         )
                                     },
                                 )

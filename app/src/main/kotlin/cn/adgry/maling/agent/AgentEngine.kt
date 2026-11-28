@@ -1018,8 +1018,8 @@ class AgentEngine(
                         onUpdate(current)
                         continue
                     }
-                    // P0-3 修复：fs_write 豁免严格限定在规范化 workspaceRoot 目录内，绝不豁免整个 filesDir（防覆写 datastore/plugins）
-                    val fsWriteOutside = tc.name == "fs_write" && run {
+                    // P0-3 修复：fs_write / fs_edit 豁免严格限定在规范化 workspaceRoot 目录内，绝不豁免整个 filesDir（防覆写 datastore/plugins）
+                    val fsWriteOutside = (tc.name == "fs_write" || tc.name == "fs_edit") && run {
                         val p = cn.adgry.maling.util.JsonArg.string(tc.argsJson, "path") ?: ""
                         isPathOutsideWorkspace(p, BuiltinTools.workspaceRoot())
                     }
@@ -1206,7 +1206,7 @@ class AgentEngine(
         internal const val MCP_TOOL_CALL_TIMEOUT_MS = 60_000L
         internal const val AUTO_COMPACT_TRIGGER_RATIO = 0.65
         internal val CHECKPOINT_MUTATING_TOOLS: Set<String> =
-            setOf("fs_write", "fs_delete", "fs_move", "fs_rename", "fs_copy")
+            setOf("fs_write", "fs_edit", "fs_delete", "fs_move", "fs_rename", "fs_copy")
         internal val TRANSIENT_RETRY_DELAYS_MS: LongArray = longArrayOf(1500L, 3500L)
         private val TRANSIENT_HTTP_REGEX = Regex("\\bHTTP\\s+(408|429|500|502|503|504|529)\\b", RegexOption.IGNORE_CASE)
         private val CLIENT_HTTP_4XX_REGEX = Regex("\\bHTTP\\s+4\\d\\d\\b", RegexOption.IGNORE_CASE)
@@ -1264,7 +1264,7 @@ class AgentEngine(
         internal fun extractCheckpointTargetPaths(toolName: String, argsJson: String): List<String> {
             if (toolName !in CHECKPOINT_MUTATING_TOOLS) return emptyList()
             val raw = when (toolName) {
-                "fs_write", "fs_delete" -> listOfNotNull(JsonArg.string(argsJson, "path"))
+                "fs_write", "fs_edit", "fs_delete" -> listOfNotNull(JsonArg.string(argsJson, "path"))
                 "fs_rename" -> {
                     val src = JsonArg.string(argsJson, "path")?.trim()
                     val newName = JsonArg.string(argsJson, "newName")?.trim()
@@ -1741,9 +1741,9 @@ class AgentEngine(
         }
 
         /**
-         * Wave 21 (#299 #4)：将项目空间指令注入全局系统提示词与会话级自定义提示词之间：
-         * - 无项目指令时保持既有优先级（会话自定义 > 全局）；
-         * - 有项目指令时输出 `globalPrompt + [项目空间指令 · <name>]`（若有会话级提示词覆盖则接续其后）。
+         * Wave 22 (#327 P1 #2)：严格遵循「会话级 systemPrompt 覆盖全局提示词，再附加项目空间专属指令」：
+         * - 若存在非空 [sessionSystemPrompt]，完全替换 [globalPrompt]（不再重复注入全局提示词）；
+         * - 若命中非空项目空间指令，追加 `[项目空间指令 · <name>]` 到基础提示词末尾。
          */
         internal fun composeBasePromptWithProject(
             globalPrompt: String,
@@ -1752,16 +1752,8 @@ class AgentEngine(
         ): String {
             val projectSection = buildProjectInstructionsSection(project)
             val cleanSessionPrompt = sessionSystemPrompt?.trim().orEmpty()
-            if (projectSection.isEmpty()) {
-                return cleanSessionPrompt.ifEmpty { globalPrompt }
-            }
-            return buildString {
-                append(globalPrompt)
-                append(projectSection)
-                if (cleanSessionPrompt.isNotEmpty()) {
-                    append("\n\n").append(cleanSessionPrompt)
-                }
-            }
+            val base = cleanSessionPrompt.ifEmpty { globalPrompt }
+            return if (projectSection.isEmpty()) base else base + projectSection
         }
 
         /** 组装完整系统提示词（包含基础提示词、技能、记忆、固定工作区文件、工作区知识库、角色卡/会话 system、前文摘要、联网指引、安全边界） */

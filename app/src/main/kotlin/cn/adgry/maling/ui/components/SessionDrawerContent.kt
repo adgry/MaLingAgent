@@ -33,6 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
@@ -131,6 +132,8 @@ fun SessionDrawerContent(
     modifier: Modifier = Modifier,
     projects: List<ProjectSpace> = emptyList(),
     onOpenProjectHub: (ProjectSpace?) -> Unit = {},
+    onCreateProject: () -> Unit = { onOpenProjectHub(null) },
+    onAiRenameSession: ((String) -> Unit)? = null,
 ) {
     val view = LocalView.current
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -522,7 +525,7 @@ fun SessionDrawerContent(
                 if (projects.isEmpty()) {
                     item(key = "projects-create-cta") {
                         Surface(
-                            onClick = { onOpenProjectHub(null) },
+                            onClick = onCreateProject,
                             color = Color.Transparent,
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
@@ -572,7 +575,7 @@ fun SessionDrawerContent(
                                 modifier = Modifier.weight(1f),
                             )
                             Surface(
-                                onClick = { onOpenProjectHub(null) },
+                                onClick = onCreateProject,
                                 color = Color.Transparent,
                                 shape = RoundedCornerShape(8.dp),
                             ) {
@@ -598,7 +601,8 @@ fun SessionDrawerContent(
                             }
                         }
                     }
-                    items(projects, key = { "proj:${it.id}" }) { proj ->
+                    val visibleProjects = projects.take(5)
+                    items(visibleProjects, key = { "proj:${it.id}" }) { proj ->
                         val count = projectSessionCounts[proj.id] ?: 0
                         Row(
                             modifier = Modifier
@@ -631,6 +635,26 @@ fun SessionDrawerContent(
                                 maxLines = 1,
                                 softWrap = false,
                             )
+                        }
+                    }
+                    if (projects.size > 5) {
+                        item(key = "projects-view-all") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onOpenProjectHub(null) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "查看全部项目 (${projects.size})",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 12.sp),
+                                    color = accentColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -822,6 +846,16 @@ fun SessionDrawerContent(
                                                     onRenameSession(s)
                                                 },
                                             )
+                                            if (onAiRenameSession != null) {
+                                                DropdownMenuItem(
+                                                    text = { Text("AI 重命名") },
+                                                    leadingIcon = { Icon(Icons.Filled.AutoAwesome, null, Modifier.size(18.dp)) },
+                                                    onClick = {
+                                                        showItemMenu = false
+                                                        onAiRenameSession(s.id)
+                                                    },
+                                                )
+                                            }
                                             if (onUpdateFolderAndTags != null) {
                                                 DropdownMenuItem(
                                                     text = { Text("设置分组/标签") },

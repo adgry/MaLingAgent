@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
@@ -82,6 +83,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -210,6 +212,7 @@ fun ClaudeThoughtTimeline(
     onDeny: () -> Unit,
     onOpenWorkspaceFile: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onOpenCheckpointDiff: ((relativePath: String) -> Unit)? = null,
 ) {
     val matchingApproval = pendingApproval?.takeIf { req ->
         turn.allToolCalls.any { it.id == req.toolCall.id }
@@ -334,6 +337,7 @@ fun ClaudeThoughtTimeline(
                                 onApproveSession = onApproveSession,
                                 onDeny = onDeny,
                                 onOpenWorkspaceFile = onOpenWorkspaceFile,
+                                onOpenCheckpointDiff = onOpenCheckpointDiff,
                             )
                         }
                     }
@@ -521,15 +525,24 @@ private fun ToolStepTimelineRow(
     onApproveSession: () -> Unit,
     onDeny: () -> Unit,
     onOpenWorkspaceFile: ((String) -> Unit)?,
+    onOpenCheckpointDiff: ((relativePath: String) -> Unit)?,
 ) {
     var detailExpanded by remember(step.call.id) { mutableStateOf(false) }
     val railColor = MaterialTheme.colorScheme.outlineVariant
     val accentColor = MaterialTheme.colorScheme.primary
     val codeFont = LocalCodeFontFamily.current
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val resultText = step.resultMsg?.toolResult
     val toolStatus = step.resultMsg?.toolStatus
     val durationMs = step.resultMsg?.toolMs ?: 0L
     val hasDetail = step.call.argsJson.let { it.isNotBlank() && it.trim() != "{}" } || !resultText.isNullOrBlank()
+    val inlineDiff = remember(step.call.id, step.call.name, step.call.argsJson, resultText, step.isRunning, step.isError, step.isAborted) {
+        if (!step.isRunning && !step.isError && !step.isAborted) {
+            buildInlineToolDiffPreview(step.call.name, step.call.argsJson, resultText.orEmpty())
+        } else {
+            null
+        }
+    }
 
     // 仅在展开详情面板时异步探测工作区文件：既保持收起态竖向轨道极简清爽，又避免收起步骤做多余磁盘扫描
     val workspaceFiles by produceState<List<Pair<String, String>>>(
@@ -706,6 +719,42 @@ private fun ToolStepTimelineRow(
                         )
                     }
                 }
+                if (inlineDiff != null && (inlineDiff.addedLines > 0 || inlineDiff.removedLines > 0)) {
+                    val addColor = if (isDark) Color(0xFF7EE787) else Color(0xFF1A7F37)
+                    val delColor = if (isDark) Color(0xFFFF7B72) else Color(0xFFCF222E)
+                    Spacer(Modifier.width(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        if (inlineDiff.addedLines > 0) {
+                            Text(
+                                text = "+${inlineDiff.addedLines}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = codeFont,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = addColor,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        if (inlineDiff.removedLines > 0) {
+                            Text(
+                                text = "-${inlineDiff.removedLines}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = codeFont,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = delColor,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
                 if (step.isAborted) {
                     Spacer(Modifier.width(6.dp))
                     Surface(
@@ -778,7 +827,87 @@ private fun ToolStepTimelineRow(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (argSections.isNotEmpty()) {
+                        if (inlineDiff != null) {
+                            val addBg = if (isDark) Color(0xFF143D21) else Color(0xFFDFF6DD)
+                            val addFg = if (isDark) Color(0xFF7EE787) else Color(0xFF116329)
+                            val delBg = if (isDark) Color(0xFF521818) else Color(0xFFFFEBE9)
+                            val delFg = if (isDark) Color(0xFFFF7B72) else Color(0xFF82071E)
+                            if (inlineDiff.previewLines.isNotEmpty()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    SelectionContainer {
+                                        Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                            inlineDiff.previewLines.forEach { diffLine ->
+                                                val (bg, fg) = when {
+                                                    diffLine.startsWith("+") -> addBg to addFg
+                                                    diffLine.startsWith("-") -> delBg to delFg
+                                                    else -> Color.Transparent to MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
+                                                Text(
+                                                    text = diffLine.ifEmpty { " " },
+                                                    style = MaterialTheme.typography.bodySmall.copy(
+                                                        fontFamily = codeFont,
+                                                        fontSize = 11.sp,
+                                                        lineHeight = 16.sp,
+                                                    ),
+                                                    color = fg,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .background(bg)
+                                                        .padding(horizontal = 8.dp, vertical = 1.dp),
+                                                )
+                                            }
+                                            if (inlineDiff.truncated) {
+                                                Text(
+                                                    text = "… 仅展示前 ${inlineDiff.previewLines.size} 行变更",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (onOpenCheckpointDiff != null && inlineDiff.relativePath.isNotBlank()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onOpenCheckpointDiff(inlineDiff.relativePath) },
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.CompareArrows,
+                                            contentDescription = null,
+                                            tint = accentColor,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Text(
+                                            text = "查看完整 Diff / 撤回",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (argSections.isNotEmpty() && inlineDiff == null) {
                             Text(
                                 text = "输入参数",
                                 style = MaterialTheme.typography.labelSmall,

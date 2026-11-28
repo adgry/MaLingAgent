@@ -130,7 +130,7 @@ object ContextBudgetAnalyzer {
             ?: DEFAULT_CONTEXT_WINDOW
 
     /**
-     * W8-1：结合会话工具方案（[ChatSession.toolProfile]）与全局启用工具集，
+     * W8-1 / Wave 22 (#327 P1 #3)：结合会话工具方案（及所属项目默认方案）与全局启用工具集，
      * 解析实际发往模型的有效工具总数（`chat_only` 返回 0，禁用所有内置与外部工具）。
      */
     fun resolveEffectiveToolCount(
@@ -138,8 +138,10 @@ object ContextBudgetAnalyzer {
         settings: AppSettings,
         externalToolCount: Int = 0,
     ): Int {
-        val builtinCount = ToolsetProfiles.resolveEnabledTools(session.toolProfile, settings.enabledTools).size
-        val extCount = if (ToolsetProfiles.allowsExternalTools(session.toolProfile)) {
+        val activeProject = AgentEngine.resolveProjectSpace(settings, session.folder)
+        val effectiveProfile = session.toolProfile.ifBlank { activeProject?.defaultToolProfile.orEmpty() }
+        val builtinCount = ToolsetProfiles.resolveEnabledTools(effectiveProfile, settings.enabledTools).size
+        val extCount = if (ToolsetProfiles.allowsExternalTools(effectiveProfile)) {
             externalToolCount.coerceAtLeast(0)
         } else {
             0
@@ -147,16 +149,22 @@ object ContextBudgetAnalyzer {
         return builtinCount + extCount
     }
 
+    /** Wave 22 (#327 P1 #3)：合并会话与其所属项目的固定工作区文件列表（供 UI 预算检查器计算字节数） */
+    fun resolvePinnedFilesForSession(session: ChatSession, settings: AppSettings): List<String> {
+        val activeProject = AgentEngine.resolveProjectSpace(settings, session.folder)
+        return AgentEngine.mergeProjectPinnedFiles(activeProject, session.pinnedWorkspaceFiles)
+    }
+
     /**
      * 汇总当前会话的出站上下文预算构成。
      *
      * @param session 当前会话
-     * @param settings 应用设置（决定 autoInjectMemory / safetyBoundary 是否计入）
+     * @param settings 应用设置（决定 autoInjectMemory / safetyBoundary 及项目空间继承项）
      * @param systemPrompt 基础系统提示词（可含技能目录段落）
      * @param memoryText 自动注入的长期记忆文本（仅当 settings.autoInjectMemory=true 时计入）
      * @param enabledToolCount 当前启用并会发往模型的工具总数
      * @param effectiveWindow 当前有效上下文窗口上限（<=0 时回退会话覆盖或 128k 默认值）
-     * @param pinnedWorkspaceBytes 固定注入工作区文件的总字节数（默认 0）
+     * @param pinnedWorkspaceBytes 固定注入工作区文件的总字节数（默认 0；若为 0 且传入 [workspaceRoot]，自动按项目+会话合并列表计算）
      */
     fun analyze(
         session: ChatSession,
@@ -168,6 +176,7 @@ object ContextBudgetAnalyzer {
         pinnedWorkspaceBytes: Long = 0L,
         externalToolCount: Int? = null,
         workspaceRagText: String = "",
+        workspaceRoot: File? = null,
     ): ContextBudgetReport {
         val maxWindow = when {
             effectiveWindow > 0L -> effectiveWindow
@@ -175,22 +184,32 @@ object ContextBudgetAnalyzer {
             else -> DEFAULT_CONTEXT_WINDOW
         }
 
-        // 1. 系统提示：基础提示词 + 会话内 system 消息（如角色卡设定） + 可选联网/安全边界片段
-        val effectiveTools = ToolsetProfiles.resolveEnabledTools(session.toolProfile, settings.enabledTools)
+        // Wave 22 (#327 P1 #3)：完整解析所属项目空间的指令、工具方案、固定知识文件与 @知识库 RAG 继承
+        val activeProject = AgentEngine.resolveProjectSpace(settings, session.folder)
+        val effectiveToolProfile = session.toolProfile.ifBlank { activeProject?.defaultToolProfile.orEmpty() }
+        val effectiveRagEnabled = session.workspaceRagEnabled || (activeProject?.workspaceRagEnabled == true)
+
+        // 1. 系统提示：基础提示词 + 项目专属指令（若调用方尚未拼入）+ 会话内 system 消息 + 可选联网/安全边界片段
+        val effectiveTools = ToolsetProfiles.resolveEnabledTools(effectiveToolProfile, settings.enabledTools)
+        val projectSection = AgentEngine.buildProjectInstructionsSection(activeProject)
+        val projectInstructionTokens = if (projectSection.isNotEmpty() && !systemPrompt.contains("[项目空间指令 ·")) {
+            estimateTokens(projectSection)
+        } else {
+            0L
+        }
         val extraSystemTokens = session.messages
             .asSequence()
             .filter { it.role == "system" && it.content.isNotBlank() }
             .sumOf { estimateTokens(it.content) }
         val safetyTokens = if (settings.safetyBoundary) estimateTokens(SAFETY_BOUNDARY) else 0L
         val webSearchTokens = if (session.webSearch && ("web_search" in effectiveTools)) WEB_SEARCH_GUIDANCE_TOKENS else 0L
-        val systemTokens = estimateTokens(systemPrompt) + extraSystemTokens + safetyTokens + webSearchTokens
+        val systemTokens = estimateTokens(systemPrompt) + projectInstructionTokens + extraSystemTokens + safetyTokens + webSearchTokens
 
         // 2. 自动注入记忆
         val memoryTokens = if (settings.autoInjectMemory) estimateTokens(memoryText) else 0L
 
-        // 3. 工具 Schema 定义开销（Wave 9 #131 P2 #9：所有已知 ToolsetProfileId 均按方案统一解析工具数，
-        //    防止调用方误传全局 settings.enabledTools.size；仅在 toolProfile 留空/未识别时沿用 enabledToolCount）
-        val resolvedProfile = ToolsetProfiles.findById(session.toolProfile)
+        // 3. 工具 Schema 定义开销（Wave 9 #131 P2 #9 + Wave 22：所有已知 ToolsetProfileId（含项目默认方案）均统一解析工具数）
+        val resolvedProfile = ToolsetProfiles.findById(effectiveToolProfile)
         val safeToolCount = if (resolvedProfile != null) {
             val extCount = externalToolCount ?: settings.customTools.count { it.enabled }
             resolveEffectiveToolCount(
@@ -203,16 +222,23 @@ object ContextBudgetAnalyzer {
         }
         val toolsTokens = safeToolCount * TOKENS_PER_TOOL_SCHEMA
 
-        // 4. 固定注入的工作区文件
-        val safePinnedBytes = pinnedWorkspaceBytes.coerceAtLeast(0L)
+        // 4. 固定注入的工作区文件（支持项目+会话合并后的自动字节统计）
+        val safePinnedBytes = when {
+            pinnedWorkspaceBytes > 0L -> pinnedWorkspaceBytes
+            workspaceRoot != null -> computePinnedWorkspaceBytes(
+                workspaceRoot,
+                AgentEngine.mergeProjectPinnedFiles(activeProject, session.pinnedWorkspaceFiles),
+            )
+            else -> 0L
+        }
         val pinnedTokens = if (safePinnedBytes > 0L) {
             (safePinnedBytes + BYTES_PER_PINNED_TOKEN - 1L) / BYTES_PER_PINNED_TOKEN
         } else {
             0L
         }
 
-        // 4.5 Wave 10：会话自动注入 @知识库 检索片段估算（未启用时为 0，100% 兼容既有统计）
-        val ragTokens = if (session.workspaceRagEnabled) {
+        // 4.5 Wave 10 / Wave 22：会话或所属项目自动注入 @知识库 检索片段估算
+        val ragTokens = if (effectiveRagEnabled) {
             if (workspaceRagText.isNotBlank()) {
                 estimateTokens(workspaceRagText) + WORKSPACE_RAG_GUIDANCE_TOKENS
             } else {
@@ -282,7 +308,7 @@ object ContextBudgetAnalyzer {
             cachedTokensLastTurn = cachedTokensLastTurn,
             pinnedMessageCount = pinnedMessageCount,
             excludedMessageCount = excludedMessageCount,
-            workspaceRagEnabled = session.workspaceRagEnabled,
+            workspaceRagEnabled = effectiveRagEnabled,
         )
     }
 

@@ -42,17 +42,19 @@ class ToolsetAndAssistantTest {
         assertFalse(ToolsetProfiles.allowsExternalTools("chat_only"))
         assertFalse(ToolsetProfiles.allowsExternalTools("  CHAT_ONLY "))
 
-        // LIGHT_OFFICE: 15 工具（含 workspace_rag_search）
+        // LIGHT_OFFICE: 16 工具（含 fs_edit + workspace_rag_search）
         val light = ToolsetProfiles.of(ToolsetProfileId.LIGHT_OFFICE)
-        assertEquals(15, light.toolCount)
+        assertEquals(16, light.toolCount)
+        assertTrue("fs_edit" in light.tools)
         assertTrue("workspace_rag_search" in light.tools)
         assertTrue(light.allowExternalTools)
         assertTrue(ToolsetProfiles.allowsExternalTools("light_office"))
 
-        // DEV_CODING: 包含全部 15 个 fs_* 工具 + 知识库检索 + 沙盒/终端
+        // DEV_CODING: 包含全部 16 个 fs_* 工具 + 知识库检索 + 沙盒/终端
         val dev = ToolsetProfiles.of(ToolsetProfileId.DEV_CODING)
         val allFs = defaultTools.filter { it.startsWith("fs_") }.toSet()
-        assertEquals(15, allFs.size)
+        assertEquals(16, allFs.size)
+        assertTrue("fs_edit" in dev.tools)
         assertTrue(dev.tools.containsAll(allFs))
         assertTrue("workspace_rag_search" in dev.tools)
         assertTrue("linux_exec" in dev.tools)
@@ -60,8 +62,9 @@ class ToolsetAndAssistantTest {
         assertTrue("node_run" in dev.tools)
         assertTrue(dev.allowExternalTools)
 
-        // FULL_AGENT: 完整默认集合（含 workspace_rag_search）
+        // FULL_AGENT: 完整默认集合（含 fs_edit + workspace_rag_search）
         assertEquals(defaultTools, ToolsetProfiles.of(ToolsetProfileId.FULL_AGENT).tools)
+        assertTrue("fs_edit" in ToolsetProfiles.of(ToolsetProfileId.FULL_AGENT).tools)
         assertTrue("workspace_rag_search" in ToolsetProfiles.of(ToolsetProfileId.FULL_AGENT).tools)
         assertTrue(ToolsetProfiles.allowsExternalTools("full_agent"))
         assertTrue(ToolsetProfiles.allowsExternalTools(""))

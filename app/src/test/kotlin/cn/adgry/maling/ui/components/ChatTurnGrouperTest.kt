@@ -488,4 +488,30 @@ class ChatTurnGrouperTest {
         assertTrue(turn.processSteps.any { it is ProcessStep.Thought && it.msgId == "a2" })
         assertEquals(1500L, turn.totalThinkingMs)
     }
+
+    @Test
+    fun fsEditVerbAndInlineToolDiffPreviewComputeExactLineDeltas() {
+        val editArgs = """{"path":"/root/workspace/app/Main.kt","old_text":"val a = 1\nval b = 2","new_text":"val a = 1\nval b = 20\nval c = 30"}"""
+        val editVerb = formatClaudeToolStep(ToolCall("ed1", "fs_edit", editArgs))
+        assertEquals("正在修改", editVerb.first)
+        assertEquals("已修改", editVerb.second)
+        assertEquals("app/Main.kt", editVerb.third)
+
+        val diff = buildInlineToolDiffPreview("fs_edit", editArgs, "OK (+2 / -1)")
+        assertTrue(diff != null)
+        assertEquals("app/Main.kt", diff!!.relativePath)
+        assertEquals(2, diff.addedLines)
+        assertEquals(1, diff.removedLines)
+        assertTrue(diff.previewLines.any { it == "-val b = 2" })
+        assertTrue(diff.previewLines.any { it == "+val b = 20" })
+        assertTrue(diff.previewLines.any { it == "+val c = 30" })
+
+        val writeArgs = """{"path":"notes/hello.txt","content":"line1\nline2\nline3"}"""
+        val writeDiff = buildInlineToolDiffPreview("fs_write", writeArgs, "OK")
+        assertTrue(writeDiff != null)
+        assertEquals("notes/hello.txt", writeDiff!!.relativePath)
+        assertEquals(3, writeDiff.addedLines)
+        assertEquals(0, writeDiff.removedLines)
+        assertEquals(listOf("+line1", "+line2", "+line3"), writeDiff.previewLines)
+    }
 }

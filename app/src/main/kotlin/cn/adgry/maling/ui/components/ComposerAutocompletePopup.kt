@@ -10,18 +10,22 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Image
@@ -44,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -156,6 +161,7 @@ fun ComposerAutocompletePopup(
     onSelectWorkspaceFile: (entry: WorkspaceRepo.Entry, replaceRange: IntRange) -> Unit,
     onSelectMemory: (entry: MemoryEntry, replaceRange: IntRange) -> Unit,
     onPinKnowledgeFile: (entry: WorkspaceRepo.Entry, replaceRange: IntRange) -> Unit,
+    onDismiss: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val isSlashActive = input.startsWith("/") &&
@@ -175,6 +181,8 @@ fun ComposerAutocompletePopup(
         else -> scheme.surfaceContainerLowest
     }
     val codeFont = LocalCodeFontFamily.current
+    val density = LocalDensity.current
+    val maxListHeight = if (WindowInsets.ime.getBottom(density) > 0) 156.dp else 220.dp
 
     if (isSlashActive) {
         val rawQuery = input.removePrefix("/").trim()
@@ -255,18 +263,38 @@ fun ComposerAutocompletePopup(
         ) {
             Column(Modifier.fillMaxWidth()) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 ) {
-                    SlashPaletteCategory.entries.forEach { cat ->
-                        PaletteCategoryPill(
-                            label = cat.label,
-                            selected = selectedCategory == cat,
-                            onClick = { selectedCategory = cat },
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        SlashPaletteCategory.entries.forEach { cat ->
+                            PaletteCategoryPill(
+                                label = cat.label,
+                                selected = selectedCategory == cat,
+                                onClick = { selectedCategory = cat },
+                            )
+                        }
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onDismiss),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "关闭命令面板",
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -282,7 +310,7 @@ fun ComposerAutocompletePopup(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 220.dp),
+                            .heightIn(max = maxListHeight),
                     ) {
                         items(filtered, key = { it.stableKey }) { row ->
                             when (row) {
@@ -385,18 +413,38 @@ fun ComposerAutocompletePopup(
     ) {
         Column(Modifier.fillMaxWidth()) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
             ) {
-                AtMentionCategory.entries.forEach { cat ->
-                    PaletteCategoryPill(
-                        label = cat.label,
-                        selected = selectedAtCategory == cat,
-                        onClick = { selectedAtCategory = cat },
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                ) {
+                    AtMentionCategory.entries.forEach { cat ->
+                        PaletteCategoryPill(
+                            label = cat.label,
+                            selected = selectedAtCategory == cat,
+                            onClick = { selectedAtCategory = cat },
+                        )
+                    }
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "关闭引用面板",
+                        tint = scheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }
@@ -416,7 +464,7 @@ fun ComposerAutocompletePopup(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 220.dp),
+                        .heightIn(max = maxListHeight),
                 ) {
                     items(atRows, key = { it.stableKey }) { row ->
                         when (row) {

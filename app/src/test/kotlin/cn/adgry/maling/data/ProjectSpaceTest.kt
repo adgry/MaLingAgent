@@ -102,7 +102,7 @@ class ProjectSpaceTest {
     }
 
     @Test
-    fun buildSessionForProjectInheritsFolderProfileRagEffortAndPinnedFiles() {
+    fun buildSessionForProjectBindsFolderOnlyForDynamicLiveInheritance() {
         val project = ProjectSpace(
             id = "proj_dev",
             name = "客户端开发",
@@ -120,10 +120,11 @@ class ProjectSpaceTest {
         )
         assertEquals("sess_proj_1", session.id)
         assertEquals("客户端开发", session.folder)
-        assertEquals(ToolsetProfileId.DEV_CODING.id, session.toolProfile)
-        assertTrue(session.workspaceRagEnabled)
-        assertEquals("high", session.reasoningEffortOverride)
-        assertEquals(listOf("build.gradle.kts", "src/Main.kt"), session.pinnedWorkspaceFiles)
+        // Wave 22 (#327 P1 #1): leave per-session overrides empty so edits to ProjectSpace propagate live
+        assertEquals("", session.toolProfile)
+        assertFalse(session.workspaceRagEnabled)
+        assertNull(session.reasoningEffortOverride)
+        assertTrue(session.pinnedWorkspaceFiles.isEmpty())
         assertEquals(128_000, session.contextOverride)
         assertEquals(5_000L, session.createdAt)
         assertFalse(session.deepThink)
