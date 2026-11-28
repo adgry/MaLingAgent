@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -83,6 +84,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -114,6 +116,7 @@ import cn.adgry.maling.shell.ShellAccess
 import cn.adgry.maling.theme.PresetThemes
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.AppUpdate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
@@ -176,7 +179,7 @@ fun SettingsScreen(vm: AppViewModel) {
             "prompt" -> PromptPage(vm, settings, Modifier.padding(padding))
             "stats" -> cn.adgry.maling.ui.screens.StatsScreen(vm) { page = "root" }
             "skills" -> SkillsPage(vm) { page = "root" }
-            "about" -> AboutPage(Modifier.padding(padding)) { page = "root" }
+            "about" -> AboutPage(Modifier.padding(padding), vm = vm) { page = "root" }
             else -> Column(
                 Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 14.dp),
             ) {
@@ -1449,13 +1452,28 @@ private fun SkillsPage(vm: AppViewModel, onBack: () -> Unit) {
     }
 }
 
-/** 关于页：版本/检查更新/仓库/文档/反馈/隐私政策 */
+/** 关于页：版本/检查更新/更新线路与代理/仓库/文档/反馈/隐私政策 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
+fun AboutPage(
+    modifier: Modifier = Modifier,
+    vm: AppViewModel = androidx.lifecycle.viewmodel.compose.viewModel(factory = AppViewModel.FACTORY),
+    onBack: () -> Unit,
+) {
     val scroll = rememberScrollState()
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
+    val settings by vm.settings.collectAsState(initial = AppSettings())
+    val updateConfig = remember(settings.updateProxyUrl, settings.updateMirrorUrl, settings.updateSourceMode) {
+        AppUpdate.UpdateConfig(
+            proxyUrl = settings.updateProxyUrl,
+            customMirrorUrl = settings.updateMirrorUrl,
+            sourceMode = settings.updateSourceMode,
+        )
+    }
+    val networkSummary = remember(settings.updateProxyUrl, settings.updateMirrorUrl, settings.updateSourceMode) {
+        formatUpdateNetworkSummary(settings)
+    }
     fun openUri(u: String) = runCatching {
         context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(u)))
     }.onFailure {
@@ -1463,11 +1481,13 @@ fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
     }
     var showPrivacyDoc by remember { mutableStateOf(false) }
     var showPluginDoc by remember { mutableStateOf(false) }
+    var showNetworkSettings by remember { mutableStateOf(false) }
+    var showSourcePicker by remember { mutableStateOf(false) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateStatus by remember { mutableStateOf<String?>(null) }
     var availableRelease by remember { mutableStateOf<AppUpdate.ReleaseInfo?>(null) }
     var downloading by remember { mutableStateOf(false) }
-    var downloadProgress by remember { mutableIntStateOf(0) }
+    var downloadState by remember { mutableStateOf<AppUpdate.DownloadProgress?>(null) }
     var downloadError by remember { mutableStateOf<String?>(null) }
     var pendingInstallApk by remember { mutableStateOf<java.io.File?>(null) }
     var downloadJob by remember { mutableStateOf<Job?>(null) }
@@ -1521,6 +1541,71 @@ fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
         launchApkInstaller(apkFile)
     }
 
+    fun startDownload(
+        release: AppUpdate.ReleaseInfo,
+        config: AppUpdate.UpdateConfig,
+        forceRestart: Boolean = false,
+    ) {
+        val existingApk = pendingInstallApk
+        if (existingApk != null && existingApk.isFile) {
+            tryInstallApk(existingApk)
+            return
+        }
+        if (release.apkUrl.isNullOrBlank()) {
+            openUri(release.htmlUrl.ifBlank { "${AppConfig.REPO_URL}/releases" })
+            return
+        }
+        if (!forceRestart && (downloading || downloadJob?.isActive == true)) return
+        if (forceRestart) {
+            downloadJob?.cancel()
+            downloadJob = null
+        }
+        downloading = true
+        downloadError = null
+        downloadState = AppUpdate.DownloadProgress(
+            percent = 0,
+            downloadedBytes = 0L,
+            totalBytes = release.apkSizeBytes,
+            speedBytesPerSec = 0L,
+            sourceLabel = "",
+            concurrency = 1,
+            phase = "准备下载…",
+        )
+        val newJob = scope.launch(Dispatchers.Main, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val selfJob = kotlin.coroutines.coroutineContext[Job]
+            try {
+                val res = AppUpdate.downloadApk(context, release, config = config) { progress ->
+                    withContext(Dispatchers.Main) {
+                        if (downloadJob === selfJob) downloadState = progress
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    if (downloadJob === selfJob) {
+                        res.onSuccess { file ->
+                            pendingInstallApk = file
+                            tryInstallApk(file)
+                        }.onFailure { err ->
+                            downloadError = err.message ?: "安装包下载或校验失败，请使用浏览器下载"
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (downloadJob === selfJob) {
+                    downloadError = t.message ?: "安装包下载或校验失败，请使用浏览器下载"
+                }
+            } finally {
+                if (downloadJob === selfJob) {
+                    downloading = false
+                    downloadJob = null
+                }
+            }
+        }
+        downloadJob = newJob
+        newJob.start()
+    }
+
     val privacyDocText = privacyPolicyMarkdown()
     if (showPrivacyDoc) {
         cn.adgry.maling.ui.components.DocViewerDialog(title = "隐私政策", markdown = privacyDocText) { showPrivacyDoc = false }
@@ -1532,51 +1617,15 @@ fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
         UpdateAvailableDialog(
             release = release,
             downloading = downloading,
-            downloadProgress = downloadProgress,
+            downloadState = downloadState,
             downloadError = downloadError,
             hasDownloadedApk = pendingInstallApk?.isFile == true,
+            networkSummary = networkSummary,
             onDownloadAndInstall = {
-                val existingApk = pendingInstallApk
-                if (existingApk != null && existingApk.isFile) {
-                    tryInstallApk(existingApk)
-                    return@UpdateAvailableDialog
-                }
-                if (release.apkUrl.isNullOrBlank()) {
-                    openUri(release.htmlUrl.ifBlank { "${AppConfig.REPO_URL}/releases" })
-                    return@UpdateAvailableDialog
-                }
-                if (downloading || downloadJob?.isActive == true) return@UpdateAvailableDialog
-                downloading = true
-                downloadError = null
-                downloadProgress = 0
-                val newJob = scope.launch(Dispatchers.Main, start = kotlinx.coroutines.CoroutineStart.LAZY) {
-                    val selfJob = kotlin.coroutines.coroutineContext[Job]
-                    try {
-                        val res = AppUpdate.downloadApk(context, release) { pct ->
-                            withContext(Dispatchers.Main) {
-                                if (downloadJob === selfJob) downloadProgress = pct
-                            }
-                        }
-                        withContext(Dispatchers.Main) {
-                            if (downloadJob === selfJob) {
-                                res.onSuccess { file ->
-                                    pendingInstallApk = file
-                                    tryInstallApk(file)
-                                }.onFailure { err ->
-                                    downloadError = err.message ?: "安装包下载或校验失败，请使用浏览器下载"
-                                }
-                            }
-                        }
-                    } finally {
-                        if (downloadJob === selfJob) {
-                            downloading = false
-                            downloadJob = null
-                        }
-                    }
-                }
-                downloadJob = newJob
-                newJob.start()
+                startDownload(release, updateConfig)
             },
+            onOpenSourcePicker = { showSourcePicker = true },
+            onOpenNetworkSettings = { showNetworkSettings = true },
             onOpenBrowser = {
                 openUri(release.htmlUrl.ifBlank { "${AppConfig.REPO_URL}/releases" })
             },
@@ -1584,10 +1633,76 @@ fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
                 downloadJob?.cancel()
                 downloadJob = null
                 downloading = false
+                downloadState = null
                 downloadError = null
                 pendingInstallApk = null
+                showSourcePicker = false
                 availableRelease = null
             },
+        )
+    }
+    if (showSourcePicker && availableRelease != null) {
+        val release = availableRelease!!
+        UpdateSourcePickerDialog(
+            currentMode = settings.updateSourceMode,
+            customMirrorUrl = settings.updateMirrorUrl,
+            onSelect = { option ->
+                showSourcePicker = false
+                val options = AppUpdate.availableSourceOptions(settings.updateMirrorUrl)
+                val currentMode = normalizeSourceMode(settings.updateSourceMode, options)
+                val isRunning = downloading || downloadJob?.isActive == true
+                if (option.modeKey == currentMode && isRunning) {
+                    return@UpdateSourcePickerDialog
+                }
+                val newConfig = updateConfig.copy(sourceMode = option.modeKey)
+                vm.saveSettings { it.copy(updateSourceMode = option.modeKey) }
+                val shouldRestart = !release.apkUrl.isNullOrBlank() &&
+                    pendingInstallApk?.isFile != true &&
+                    (isRunning || !downloadError.isNullOrBlank() || downloadState != null)
+                if (shouldRestart) {
+                    startDownload(release, newConfig, forceRestart = true)
+                } else {
+                    android.widget.Toast.makeText(
+                        context,
+                        "已切换更新线路：${option.label}",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            },
+            onDismiss = { showSourcePicker = false },
+        )
+    }
+    if (showNetworkSettings) {
+        UpdateNetworkSettingsDialog(
+            initialProxyUrl = settings.updateProxyUrl,
+            initialMirrorUrl = settings.updateMirrorUrl,
+            initialSourceMode = settings.updateSourceMode,
+            onSave = { proxyUrl, mirrorUrl, sourceMode ->
+                val newConfig = AppUpdate.UpdateConfig(
+                    proxyUrl = proxyUrl,
+                    customMirrorUrl = mirrorUrl,
+                    sourceMode = sourceMode,
+                )
+                val configChanged = newConfig != updateConfig
+                vm.saveSettings {
+                    it.copy(
+                        updateProxyUrl = proxyUrl,
+                        updateMirrorUrl = mirrorUrl,
+                        updateSourceMode = sourceMode,
+                    )
+                }
+                showNetworkSettings = false
+                android.widget.Toast.makeText(context, "更新网络设置已保存", android.widget.Toast.LENGTH_SHORT).show()
+                val release = availableRelease
+                if (release != null && configChanged) {
+                    if (downloading || downloadJob?.isActive == true) {
+                        startDownload(release, newConfig, forceRestart = true)
+                    } else if (pendingInstallApk?.isFile != true) {
+                        downloadError = null
+                    }
+                }
+            },
+            onDismiss = { showNetworkSettings = false },
         )
     }
 
@@ -1662,7 +1777,7 @@ fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
                                 updateStatus = null
                                 scope.launch {
                                     try {
-                                        when (val res = AppUpdate.checkLatest()) {
+                                        when (val res = AppUpdate.checkLatest(currentVersion = cn.adgry.maling.BuildConfig.VERSION_NAME, config = updateConfig)) {
                                             is AppUpdate.CheckResult.UpToDate -> {
                                                 val msg = "当前已是最新版本 (v${cn.adgry.maling.BuildConfig.VERSION_NAME})"
                                                 updateStatus = msg
@@ -1672,7 +1787,8 @@ fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
                                                 updateStatus = "发现新版本 ${res.info.tagName}"
                                                 pendingInstallApk = null
                                                 downloadError = null
-                                                downloadProgress = 0
+                                                downloadState = null
+                                                showSourcePicker = false
                                                 availableRelease = res.info
                                             }
                                             is AppUpdate.CheckResult.Error -> {
@@ -1706,6 +1822,30 @@ fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { showNetworkSettings = true }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(38.dp).background(c1, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Filled.Public, null, Modifier.size(20.dp), tint = t1)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("更新线路与代理设置", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                text = networkSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1793,10 +1933,13 @@ fun AboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
 private fun UpdateAvailableDialog(
     release: AppUpdate.ReleaseInfo,
     downloading: Boolean,
-    downloadProgress: Int,
+    downloadState: AppUpdate.DownloadProgress?,
     downloadError: String?,
     hasDownloadedApk: Boolean,
+    networkSummary: String,
     onDownloadAndInstall: () -> Unit,
+    onOpenSourcePicker: () -> Unit,
+    onOpenNetworkSettings: () -> Unit,
     onOpenBrowser: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1806,7 +1949,7 @@ private fun UpdateAvailableDialog(
         title = { Text("发现新版本 ${release.tagName}") },
         text = {
             Column(
-                Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                Modifier.fillMaxWidth().heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
@@ -1828,6 +1971,13 @@ private fun UpdateAvailableDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                if (hasApk) {
+                    Text(
+                        "下载策略：$networkSummary",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                 Text(
                     text = release.notes.ifBlank { "暂无更新说明。" },
@@ -1842,15 +1992,31 @@ private fun UpdateAvailableDialog(
                 }
                 if (downloading) {
                     Spacer(Modifier.height(4.dp))
-                    LinearProgressIndicator(
-                        progress = { downloadProgress.coerceIn(0, 100) / 100f },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    val progress = downloadState
+                    val isPreparingOrProbing = progress == null ||
+                        progress.phase.contains("测速") ||
+                        progress.phase.contains("准备")
+                    if (isPreparingOrProbing || progress.totalBytes <= 0L) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { progress.percent.coerceIn(0, 100) / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     Text(
-                        "正在下载并校验安装包… $downloadProgress%",
+                        text = formatDownloadStatusLine(progress),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                    if (!isPreparingOrProbing && progress.sourceLabel.isNotBlank()) {
+                        val threadLabel = if (progress.concurrency > 1) "${progress.concurrency} 线程并发" else "单线程"
+                        Text(
+                            text = "线路：${progress.sourceLabel}（$threadLabel）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 if (!downloadError.isNullOrBlank()) {
                     Text(
@@ -1860,6 +2026,25 @@ private fun UpdateAvailableDialog(
                     )
                 }
                 if (hasApk) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenSourcePicker,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text("切换线路", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenNetworkSettings,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text("代理设置", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                     OutlinedButton(
                         onClick = onOpenBrowser,
                         modifier = Modifier.fillMaxWidth(),
@@ -1878,8 +2063,9 @@ private fun UpdateAvailableDialog(
                     Text(
                         when {
                             downloading -> "下载中…"
-                            hasDownloadedApk -> "立即安装"
-                            else -> "立即下载安装"
+                            hasDownloadedApk -> "继续安装"
+                            !downloadError.isNullOrBlank() -> "继续下载"
+                            else -> "下载并安装"
                         },
                     )
                 }
@@ -1891,16 +2077,254 @@ private fun UpdateAvailableDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text(if (downloading) "取消" else "关闭")
+                Text(if (downloading) "取消" else "稍后再说")
             }
         },
     )
+}
+
+@Composable
+private fun UpdateSourcePickerDialog(
+    currentMode: String,
+    customMirrorUrl: String,
+    onSelect: (AppUpdate.SourceOption) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val options = remember(customMirrorUrl) { AppUpdate.availableSourceOptions(customMirrorUrl) }
+    val activeMode = normalizeSourceMode(currentMode, options)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("切换下载线路") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    "切换后将保留已完成的断点分片，立即改用所选线路继续下载。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+                options.forEach { option ->
+                    val selected = activeMode == option.modeKey
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelect(option) }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = selected,
+                            onClick = { onSelect(option) },
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = option.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+@Composable
+private fun UpdateNetworkSettingsDialog(
+    initialProxyUrl: String,
+    initialMirrorUrl: String,
+    initialSourceMode: String,
+    onSave: (proxyUrl: String, mirrorUrl: String, sourceMode: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var proxyInput by remember(initialProxyUrl) { mutableStateOf(initialProxyUrl) }
+    var mirrorInput by remember(initialMirrorUrl) { mutableStateOf(initialMirrorUrl) }
+    val initialOptions = remember(initialMirrorUrl) { AppUpdate.availableSourceOptions(initialMirrorUrl) }
+    var sourceModeInput by remember(initialSourceMode, initialMirrorUrl) {
+        mutableStateOf(normalizeSourceMode(initialSourceMode, initialOptions))
+    }
+    var proxyError by remember { mutableStateOf<String?>(null) }
+    var mirrorError by remember { mutableStateOf<String?>(null) }
+
+    val sourceOptions = remember(mirrorInput) { AppUpdate.availableSourceOptions(mirrorInput) }
+    val effectiveSourceMode = normalizeSourceMode(sourceModeInput, sourceOptions)
+
+    LaunchedEffect(sourceOptions) {
+        if (sourceModeInput != effectiveSourceMode) {
+            sourceModeInput = effectiveSourceMode
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("更新线路与代理设置") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("下载线路", style = MaterialTheme.typography.labelLarge)
+                    androidx.compose.foundation.layout.FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        sourceOptions.forEach { option ->
+                            FilterChip(
+                                selected = effectiveSourceMode == option.modeKey,
+                                onClick = { sourceModeInput = option.modeKey },
+                                label = { Text(option.label, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (effectiveSourceMode == "auto") {
+                            "自动竞速将在下载前并发测速并优先选择最快线路，低速时自动熔断切换。"
+                        } else {
+                            "已固定优先使用所选线路（同时影响弹窗快速重试与断点续传）。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                OutlinedTextField(
+                    value = proxyInput,
+                    onValueChange = {
+                        proxyInput = it
+                        proxyError = null
+                    },
+                    label = { Text("应用内代理（可选）") },
+                    placeholder = { Text("http://127.0.0.1:7890 或 socks5://127.0.0.1:7891") },
+                    singleLine = true,
+                    isError = proxyError != null,
+                    supportingText = {
+                        Text(
+                            proxyError ?: "支持 http://host:port 或 socks5://host:port；华为鸿蒙 7.0 卓易通容器无法自动走系统 VPN/代理时可在此填写。",
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = mirrorInput,
+                    onValueChange = {
+                        mirrorInput = it
+                        mirrorError = null
+                    },
+                    label = { Text("自定义镜像前缀（可选）") },
+                    placeholder = { Text("https://gh-proxy.com/") },
+                    singleLine = true,
+                    isError = mirrorError != null,
+                    supportingText = {
+                        Text(
+                            mirrorError ?: "可选 HTTPS 镜像前缀，如 https://gh-proxy.com/，留空则仅使用内置加速源。",
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val proxyRes = AppUpdate.validateProxyUrl(proxyInput)
+                    val mirrorRes = AppUpdate.validateMirrorPrefix(mirrorInput)
+                    proxyError = proxyRes.exceptionOrNull()?.message
+                    mirrorError = mirrorRes.exceptionOrNull()?.message
+                    if (proxyRes.isFailure || mirrorRes.isFailure) return@Button
+                    val cleanProxy = proxyInput.trim()
+                    val cleanMirror = mirrorRes.getOrNull().orEmpty()
+                    val finalOptions = AppUpdate.availableSourceOptions(cleanMirror)
+                    val cleanMode = normalizeSourceMode(effectiveSourceMode, finalOptions)
+                    onSave(cleanProxy, cleanMirror, cleanMode)
+                },
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+private fun normalizeSourceMode(rawMode: String, options: List<AppUpdate.SourceOption>): String {
+    val trimmed = rawMode.trim()
+    if (trimmed.isEmpty() || trimmed.equals("auto", ignoreCase = true)) return "auto"
+    if (trimmed.equals("direct", ignoreCase = true)) return "direct"
+    val normalizedMirror = AppUpdate.validateMirrorPrefix(trimmed).getOrNull()
+    if (normalizedMirror != null && options.any { it.modeKey == normalizedMirror }) {
+        return normalizedMirror
+    }
+    return options.firstOrNull { it.modeKey == trimmed }?.modeKey ?: "auto"
+}
+
+private fun formatUpdateNetworkSummary(settings: AppSettings): String {
+    val options = AppUpdate.availableSourceOptions(settings.updateMirrorUrl)
+    val mode = normalizeSourceMode(settings.updateSourceMode, options)
+    val sourceLabel = when (mode) {
+        "auto" -> "自动竞速"
+        "direct" -> "GitHub 直连"
+        else -> options.firstOrNull { it.modeKey == mode }?.label ?: "自动竞速"
+    }
+    val proxyLabel = if (settings.updateProxyUrl.isNotBlank()) "代理已启用" else "未设代理"
+    val hasCustomMirror = AppUpdate.validateMirrorPrefix(settings.updateMirrorUrl).getOrNull() != null
+    return if (hasCustomMirror && !sourceLabel.startsWith("自定义镜像")) {
+        "$sourceLabel · 自定义镜像 · $proxyLabel"
+    } else {
+        "$sourceLabel · $proxyLabel"
+    }
 }
 
 private fun formatApkSize(bytes: Long): String = when {
     bytes >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
     bytes >= 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
     else -> "$bytes B"
+}
+
+private fun formatTransferSpeed(bytesPerSec: Long): String {
+    val safe = bytesPerSec.coerceAtLeast(0L)
+    return when {
+        safe >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB/s", safe / (1024.0 * 1024.0))
+        safe >= 1024L -> String.format(java.util.Locale.US, "%.1f KB/s", safe / 1024.0)
+        else -> "$safe B/s"
+    }
+}
+
+private fun formatDownloadStatusLine(progress: AppUpdate.DownloadProgress?): String {
+    if (progress == null) return "正在准备下载…"
+    if (progress.phase.contains("测速") || progress.phase.contains("准备")) {
+        return progress.phase
+    }
+    if (progress.phase.contains("校验") || progress.phase.contains("完成")) {
+        return if (progress.totalBytes > 0L) {
+            "${progress.phase} (${formatApkSize(progress.totalBytes)})"
+        } else {
+            progress.phase
+        }
+    }
+    val downloaded = formatApkSize(progress.downloadedBytes.coerceAtLeast(0L))
+    val speed = formatTransferSpeed(progress.speedBytesPerSec)
+    return if (progress.totalBytes > 0L) {
+        val total = formatApkSize(progress.totalBytes)
+        "$downloaded / $total · $speed · ${progress.percent.coerceIn(0, 100)}%"
+    } else {
+        "已下载 $downloaded · $speed"
+    }
 }
 
 
