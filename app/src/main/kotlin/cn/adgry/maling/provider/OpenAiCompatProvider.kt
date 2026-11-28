@@ -1,16 +1,43 @@
 package cn.adgry.maling.provider
 
+import cn.adgry.maling.data.KeyRotator
 import cn.adgry.maling.data.ModelTestResult
 import cn.adgry.maling.data.ProviderConfig
-import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.util.describe
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import okhttp3.Request
+import java.io.IOException
 
-/** OpenAI 兼容协议（GLM/DeepSeek/Kimi/OpenAI/OpenRouter/groq 等） */
+/** OpenAI 兼容协议（GLM/DeepSeek/Kimi/OpenAI/OpenRouter/Groq 等） */
 object OpenAiCompatProvider {
 
-    fun chatRequest(p: ProviderConfig, model: String, turns: List<ChatTurn>, tools: List<JsonObject>, stream: Boolean, reasoningEffort: String = ""): Request {
+    internal fun normalizeReasoningEffort(effort: String): String = when (effort.trim().lowercase()) {
+        "low" -> "low"
+        "medium" -> "medium"
+        "high", "xhigh", "max", "ultra" -> "high"
+        else -> ""
+    }
+
+    fun chatRequest(
+        p: ProviderConfig,
+        model: String,
+        turns: List<ChatTurn>,
+        tools: List<JsonObject>,
+        stream: Boolean,
+        reasoningEffort: String = "",
+        temperature: Float? = null,
+        topP: Float? = null,
+        maxTokens: Int? = null,
+    ): Request {
         val messages = turns.map { t ->
             buildJsonObject {
                 put("role", t.role)
@@ -50,11 +77,15 @@ object OpenAiCompatProvider {
                 }
             }
         }
+        val normEffort = normalizeReasoningEffort(reasoningEffort)
         val body = buildJsonObject {
             put("model", model)
             put("messages", buildJsonArray { messages.forEach { add(it) } })
             put("stream", stream)
-            if (reasoningEffort.isNotBlank()) put("reasoning_effort", reasoningEffort)
+            if (normEffort.isNotBlank()) put("reasoning_effort", normEffort)
+            if (temperature != null) put("temperature", temperature)
+            if (topP != null) put("top_p", topP)
+            if (maxTokens != null && maxTokens > 0) put("max_tokens", maxTokens)
             if (tools.isNotEmpty()) {
                 put("tools", buildJsonArray {
                     tools.forEach { t -> add(buildJsonObject { put("type", "function"); put("function", t) }) }
@@ -62,83 +93,139 @@ object OpenAiCompatProvider {
                 put("tool_choice", "auto")
             }
         }
+        val key = KeyRotator.acquire(p)
         return Request.Builder()
             .url("${p.endpoint()}/chat/completions")
-            .addHeader("Authorization", "Bearer ${cn.adgry.maling.data.KeyRotator.acquire(p)}")
-            .addHeader("Content-Type", "application/json")
+            .apply { if (key.isNotBlank()) header("Authorization", "Bearer $key") }
+            .header("Content-Type", "application/json")
+            .applyCustomHeaders(p.customHeaders)
             .post(jsonBody(body))
             .build()
     }
 
-    /** SSE 行 → 事件流 */
+    /** SSE 行 → 事件流（支持无 choices 的 usage 尾帧、内联 JSON error、跳过空 reasoning） */
     fun parseSseLine(line: String): List<StreamEvent> {
-        if (!line.startsWith("data:")) return emptyList()
-        val data = line.removePrefix("data:").trim()
+        val trimmed = line.trim()
+        val data = when {
+            trimmed.startsWith("data:") -> trimmed.removePrefix("data:").trim()
+            trimmed.startsWith("{") -> trimmed
+            else -> return emptyList()
+        }
         if (data == "[DONE]" || data == "null" || data.isBlank()) return emptyList()
-        val obj = runCatching { LlmJson.parseToJsonElement(data) }.getOrNull()
-            as? kotlinx.serialization.json.JsonObject ?: return emptyList()
+        val obj = runCatching { LlmJson.parseToJsonElement(data) }.getOrNull() as? JsonObject
+            ?: return emptyList()
+
+        // 优先识别流内联错误（HTTP 200 下网关返回 {"error": {...}}）
+        obj["error"]?.let { errEl ->
+            if (errEl !is JsonNull) {
+                val errMsg = when (errEl) {
+                    is JsonObject -> (errEl["message"] as? JsonPrimitive)?.contentOrNull
+                        ?: (errEl["error"] as? JsonPrimitive)?.contentOrNull
+                        ?: (errEl["code"] as? JsonPrimitive)?.contentOrNull
+                        ?: errEl.toString()
+                    is JsonPrimitive -> errEl.contentOrNull ?: errEl.toString()
+                    else -> errEl.toString()
+                }
+                return listOf(StreamEvent.Error(IOException("API 错误: $errMsg")))
+            }
+        }
+
         val events = mutableListOf<StreamEvent>()
-        // usage（部分服务在最后一个 chunk 带；字段可能为 null，逐个防御）
-        (obj["usage"] as? kotlinx.serialization.json.JsonObject)?.let { u ->
-            val it2 = (u["prompt_tokens"] as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull ?: 0
-            val ot = (u["completion_tokens"] as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull ?: 0
-            val ct = ((u["prompt_tokens_details"] as? kotlinx.serialization.json.JsonObject)
-                ?.get("cached_tokens") as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull
-                ?: (u["cached_tokens"] as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull ?: 0
+        // usage（部分服务在 choices 为空的最后一个 chunk 才返回，必须保留返回）
+        (obj["usage"] as? JsonObject)?.let { u ->
+            val it2 = (u["prompt_tokens"] as? JsonPrimitive)?.longOrNull ?: 0L
+            val ot = (u["completion_tokens"] as? JsonPrimitive)?.longOrNull ?: 0L
+            val ct = ((u["prompt_tokens_details"] as? JsonObject)
+                ?.get("cached_tokens") as? JsonPrimitive)?.longOrNull
+                ?: (u["cached_tokens"] as? JsonPrimitive)?.longOrNull ?: 0L
             events.add(StreamEvent.Usage(it2, ot, ct))
         }
-        val choices = obj["choices"] as? kotlinx.serialization.json.JsonArray ?: return emptyList()
-        if (choices.isEmpty()) return emptyList()
-        val delta = (choices[0] as? kotlinx.serialization.json.JsonObject)?.get("delta")
-            as? kotlinx.serialization.json.JsonObject ?: return emptyList()
-        delta["reasoning_content"]?.jsonPrimitive?.contentOrNull?.let { events.add(StreamEvent.Reasoning(it)) }
-        delta["content"]?.jsonPrimitive?.contentOrNull?.let { if (it.isNotEmpty()) events.add(StreamEvent.Delta(it)) }
-        delta["tool_calls"]?.jsonArray?.forEach { tcEl ->
-            val tc = tcEl.jsonObject
-            val idx = tc["index"]?.jsonPrimitive?.intOrNull ?: -1
-            val fn = tc["function"]?.jsonObject
-            events.add(StreamEvent.ToolCallDelta(
-                index = idx,
-                id = tc["id"]?.jsonPrimitive?.contentOrNull,
-                name = fn?.get("name")?.jsonPrimitive?.contentOrNull,
-                argsFragment = fn?.get("arguments")?.jsonPrimitive?.contentOrNull ?: "",
-            ))
+
+        val choices = obj["choices"] as? JsonArray ?: return events
+        if (choices.isEmpty()) return events
+        val choice0 = choices[0] as? JsonObject ?: return events
+        val delta = choice0["delta"] as? JsonObject
+        if (delta != null) {
+            val reasoning = (delta["reasoning_content"] as? JsonPrimitive)?.contentOrNull
+                ?: (delta["reasoning"] as? JsonPrimitive)?.contentOrNull
+            if (!reasoning.isNullOrEmpty()) {
+                events.add(StreamEvent.Reasoning(reasoning))
+            }
+            (delta["content"] as? JsonPrimitive)?.contentOrNull?.let {
+                if (it.isNotEmpty()) events.add(StreamEvent.Delta(it))
+            }
+            (delta["tool_calls"] as? JsonArray)?.forEach { tcEl ->
+                val tc = tcEl as? JsonObject ?: return@forEach
+                val idx = (tc["index"] as? JsonPrimitive)?.intOrNull ?: -1
+                val fn = tc["function"] as? JsonObject
+                events.add(
+                    StreamEvent.ToolCallDelta(
+                        index = idx,
+                        id = (tc["id"] as? JsonPrimitive)?.contentOrNull,
+                        name = (fn?.get("name") as? JsonPrimitive)?.contentOrNull,
+                        argsFragment = (fn?.get("arguments") as? JsonPrimitive)?.contentOrNull ?: "",
+                    )
+                )
+            }
         }
-        choices[0].jsonObject["finish_reason"]?.jsonPrimitive?.contentOrNull?.let {
+        (choice0["finish_reason"] as? JsonPrimitive)?.contentOrNull?.let {
             if (it != "null" && it.isNotEmpty()) events.add(StreamEvent.Done(it))
         }
         return events
     }
 
     /** 模型自动识别：GET {base}/models */
-    suspend fun listModels(p: ProviderConfig): List<String> {
+    suspend fun listModels(p: ProviderConfig, globalProxyUrl: String = ""): List<String> {
+        val key = KeyRotator.acquire(p)
         val req = Request.Builder()
             .url("${p.endpoint()}/models")
-            .addHeader("Authorization", "Bearer ${cn.adgry.maling.data.KeyRotator.acquire(p)}")
+            .apply { if (key.isNotBlank()) header("Authorization", "Bearer $key") }
+            .applyCustomHeaders(p.customHeaders)
             .get().build()
-        TestClient.newCall(req).await().use { resp ->
-            if (!resp.isSuccessful) throw java.io.IOException("HTTP ${resp.code}")
+        testClientFor(p, globalProxyUrl).newCall(req).await().use { resp ->
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
             val body = resp.body?.string() ?: ""
-            val obj = LlmJson.parseToJsonElement(body).jsonObject
-            val data = obj["data"]?.jsonArray ?: return emptyList()
+            val obj = LlmJson.parseToJsonElement(body) as? JsonObject ?: return emptyList()
+            val data = obj["data"] as? JsonArray ?: return emptyList()
             return data.mapNotNull { m ->
-                (m as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
+                (m as? JsonObject)?.get("id")?.let { (it as? JsonPrimitive)?.contentOrNull }
             }.sorted()
         }
     }
 
+    /** 连接测试：GET {base}/models */
+    suspend fun testConnection(p: ProviderConfig, globalProxyUrl: String = ""): Result<String> = runCatching {
+        val key = KeyRotator.acquire(p)
+        val req = Request.Builder()
+            .url("${p.endpoint()}/models")
+            .apply { if (key.isNotBlank()) header("Authorization", "Bearer $key") }
+            .applyCustomHeaders(p.customHeaders)
+            .get().build()
+        testClientFor(p, globalProxyUrl).newCall(req).await().use { resp ->
+            val body = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${body.take(160)}")
+            val count = runCatching {
+                ((LlmJson.parseToJsonElement(body) as? JsonObject)?.get("data") as? JsonArray)?.size
+            }.getOrNull()
+            if (count != null) "HTTP ${resp.code}（$count 个模型）" else "HTTP ${resp.code}"
+        }
+    }
+
     /** 单模型三项测试：延迟 / 流式 / 工具支持（对标 rikkahub ProviderConnectionTester） */
-    suspend fun testModel(p: ProviderConfig, model: String): ModelTestResult {
+    suspend fun testModel(p: ProviderConfig, model: String, globalProxyUrl: String = ""): ModelTestResult {
+        val client = testClientFor(p, globalProxyUrl)
         var result = ModelTestResult()
         try {
             // 1. 非流式延迟
             val t0 = System.currentTimeMillis()
             val req = chatRequest(p, model, listOf(ChatTurn("user", "ping")), emptyList(), stream = false)
-            TestClient.newCall(req).await().use { resp ->
-                if (!resp.isSuccessful) throw java.io.IOException("HTTP ${resp.code}: ${resp.body?.string()?.take(200)}")
+            client.newCall(req).await().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${resp.body?.string()?.take(200)}")
                 resp.body?.string()
             }
             result = result.copy(latencyMs = System.currentTimeMillis() - t0)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             return result.copy(error = "非流式失败: ${e.describe()}")
         }
@@ -146,13 +233,16 @@ object OpenAiCompatProvider {
             // 2. 流式
             val req = chatRequest(p, model, listOf(ChatTurn("user", "say hi")), emptyList(), stream = true)
             var gotDelta = false
-            streamPost(TestClient, req) { line ->
+            streamPost(client, req) { line ->
                 parseSseLine(line).forEach { ev ->
+                    if (ev is StreamEvent.Error) throw ev.throwable
                     if (ev is StreamEvent.Delta && ev.text.isNotBlank()) gotDelta = true
                 }
             }
             result = result.copy(streamOk = gotDelta)
             if (!gotDelta) result = result.copy(error = "流式无内容输出")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             result = result.copy(error = "流式失败: ${e.describe()}")
         }
@@ -164,16 +254,19 @@ object OpenAiCompatProvider {
                 put("parameters", buildJsonObject {
                     put("type", "object")
                     put("properties", buildJsonObject { put("text", buildJsonObject { put("type", "string") }) })
-                    put("required", buildJsonArray { add("text") })
+                    put("required", buildJsonArray { add(JsonPrimitive("text")) })
                 })
             }
             val req = chatRequest(p, model, listOf(ChatTurn("user", "调用 echo_test 工具回显 hello")), listOf(testTool), stream = false)
-            TestClient.newCall(req).await().use { resp ->
+            client.newCall(req).await().use { resp ->
                 val body = resp.body?.string() ?: ""
                 if (resp.isSuccessful) {
-                    val obj = LlmJson.parseToJsonElement(body).jsonObject
-                    val msg = obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("message")?.jsonObject
-                    if (msg?.get("tool_calls")?.jsonArray?.isNotEmpty() == true) result = result.copy(toolsOk = true)
+                    val obj = LlmJson.parseToJsonElement(body) as? JsonObject
+                    val msg = ((obj?.get("choices") as? JsonArray)?.firstOrNull() as? JsonObject)
+                        ?.get("message") as? JsonObject
+                    if ((msg?.get("tool_calls") as? JsonArray)?.isNotEmpty() == true) {
+                        result = result.copy(toolsOk = true)
+                    }
                 }
             }
         } catch (e: Exception) {

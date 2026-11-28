@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import cn.adgry.maling.BuildConfig
+import cn.adgry.maling.data.AppSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -19,7 +21,6 @@ import okhttp3.Request
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URI
 import java.security.MessageDigest
@@ -37,12 +38,14 @@ object AppUpdate {
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
+        .followSslRedirects(false)
         .build()
 
-    // 大包下载仅限制连接与单次读取空闲超时，避免慢网速触发整包 callTimeout 中断
+    // 大包下载仅限制连接与单次读取空闲超时，避免慢网速触发整包 callTimeout 中断；禁用跨协议降级重定向
     private val downloadClient = metadataClient.newBuilder()
         .readTimeout(60, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS)
+        .followSslRedirects(false)
         .build()
 
     data class ReleaseInfo(
@@ -59,6 +62,7 @@ object AppUpdate {
         val proxyUrl: String = "",
         val customMirrorUrl: String = "",
         val sourceMode: String = "auto",
+        val globalProxyUrl: String = "",
     )
 
     data class DownloadProgress(
@@ -86,31 +90,29 @@ object AppUpdate {
 
     private data class ReleaseAsset(val name: String, val url: String, val size: Long)
 
+    /** 从 AppSettings 构建 UpdateConfig（updateProxyUrl 优先，未设时回退 globalProxyUrl） */
+    fun configFromSettings(settings: AppSettings): UpdateConfig = UpdateConfig(
+        proxyUrl = ProxySupport.resolveProxyUrl(settings.updateProxyUrl, settings.globalProxyUrl),
+        customMirrorUrl = settings.updateMirrorUrl,
+        sourceMode = settings.updateSourceMode,
+        globalProxyUrl = settings.globalProxyUrl,
+    )
+
+    /** 确保更新请求客户端始终关闭跨协议重定向（拦截 HTTPS→HTTP 降级） */
+    internal fun secureClient(client: OkHttpClient): OkHttpClient =
+        if (client.followSslRedirects) client.newBuilder().followSslRedirects(false).build() else client
+
     /** 校验并解析代理配置：支持空值（走系统默认）、http://host:port 或 socks5://host:port */
     fun validateProxyUrl(raw: String): Result<Proxy?> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return Result.success(null)
-        val errMsg = "代理格式无效，请使用 http://host:port 或 socks5://host:port"
-        val uri = runCatching { URI(trimmed) }.getOrNull()
-            ?: return Result.failure(IllegalArgumentException(errMsg))
-        val proxyType = when (uri.scheme?.lowercase(Locale.US)) {
-            "http" -> Proxy.Type.HTTP
-            "socks5" -> Proxy.Type.SOCKS
-            else -> return Result.failure(IllegalArgumentException(errMsg))
+        val err = ProxySupport.validateProxyUrl(trimmed)
+        if (err != null) {
+            return Result.failure(IllegalArgumentException(err))
         }
-        if (uri.rawUserInfo != null || uri.query != null || uri.fragment != null) {
-            return Result.failure(IllegalArgumentException(errMsg))
-        }
-        val path = uri.rawPath.orEmpty()
-        if (path.isNotEmpty() && path != "/") {
-            return Result.failure(IllegalArgumentException(errMsg))
-        }
-        val host = uri.host?.trim().orEmpty().removeSurrounding("[", "]")
-        val port = uri.port
-        if (host.isEmpty() || host.any { it.isWhitespace() } || port !in 1..65535) {
-            return Result.failure(IllegalArgumentException(errMsg))
-        }
-        return Result.success(Proxy(proxyType, InetSocketAddress.createUnresolved(host, port)))
+        val proxy = ProxySupport.parseProxy(trimmed)
+            ?: return Result.failure(IllegalArgumentException("代理格式无效，请使用 http://host:port 或 socks5://host:port"))
+        return Result.success(proxy)
     }
 
     /** 校验并规范化自定义镜像前缀：仅允许 https://，空串表示未启用 */
@@ -152,13 +154,23 @@ object AppUpdate {
     }
 
     internal fun buildClientForConfig(baseClient: OkHttpClient, config: UpdateConfig): Result<OkHttpClient> {
-        val proxy = validateProxyUrl(config.proxyUrl).getOrElse { return Result.failure(it) }
-        val configured = if (proxy != null) {
-            baseClient.newBuilder().proxy(proxy).build()
-        } else {
-            baseClient
+        val effectiveProxyUrl = ProxySupport.resolveProxyUrl(config.proxyUrl, config.globalProxyUrl)
+        val proxy = validateProxyUrl(effectiveProxyUrl).getOrElse { return Result.failure(it) }
+        val builder = baseClient.newBuilder().followSslRedirects(false)
+        if (proxy != null) {
+            builder.proxy(proxy)
         }
-        return Result.success(configured)
+        return Result.success(builder.build())
+    }
+
+    private suspend fun resolveGlobalProxySafely(): String = runCatching {
+        cn.adgry.maling.MaLingApp.instance.settingsRepo.settings.first().globalProxyUrl
+    }.getOrDefault("")
+
+    private suspend fun withGlobalProxyFallback(config: UpdateConfig): UpdateConfig {
+        if (config.proxyUrl.isNotBlank() || config.globalProxyUrl.isNotBlank()) return config
+        val globalProxy = resolveGlobalProxySafely()
+        return if (globalProxy.isNotBlank()) config.copy(globalProxyUrl = globalProxy) else config
     }
 
     /** 比较远端 tag 与当前版本号（支持 v 前缀、多位数段与 SemVer 预发布段） */
@@ -263,12 +275,13 @@ object AppUpdate {
         }.getOrDefault(false)
     }
 
-    /** 检查 GitHub 最新 Release（支持应用内代理配置） */
+    /** 检查 GitHub 最新 Release（支持更新专属代理并自动回退全局代理） */
     suspend fun checkLatest(
         currentVersion: String = BuildConfig.VERSION_NAME,
         config: UpdateConfig = UpdateConfig(),
     ): CheckResult {
-        val client = buildClientForConfig(metadataClient, config).getOrElse { err ->
+        val effectiveConfig = withGlobalProxyFallback(config)
+        val client = buildClientForConfig(metadataClient, effectiveConfig).getOrElse { err ->
             return CheckResult.Error(err.message ?: "代理配置无效")
         }
         return checkLatestFromUrl(AppConfig.RELEASE_API_URL, currentVersion, client)
@@ -280,13 +293,14 @@ object AppUpdate {
         client: OkHttpClient = metadataClient,
     ): CheckResult = withContext(Dispatchers.IO) {
         try {
+            val safeClient = secureClient(client)
             val req = Request.Builder()
                 .url(apiUrl)
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "${AppConfig.USER_AGENT_PREFIX}/$currentVersion")
                 .get()
                 .build()
-            AppUpdateDownloader.executeCancellable(client, req) { resp ->
+            AppUpdateDownloader.executeCancellable(safeClient, req) { resp ->
                 when {
                     resp.code == 404 -> CheckResult.Error("暂未发布可用版本")
                     resp.code == 403 || resp.code == 429 ->
@@ -329,7 +343,8 @@ object AppUpdate {
         config: UpdateConfig,
         onProgress: suspend (DownloadProgress) -> Unit,
     ): Result<File> {
-        val configuredClient = buildClientForConfig(downloadClient, config).getOrElse {
+        val effectiveConfig = withGlobalProxyFallback(config)
+        val configuredClient = buildClientForConfig(downloadClient, effectiveConfig).getOrElse {
             return Result.failure(it)
         }
         val apkUrl = info.apkUrl?.trim().takeIf { !it.isNullOrEmpty() }
@@ -341,7 +356,7 @@ object AppUpdate {
         if (shaUrl.isNotEmpty() && !shaUrl.startsWith("https://", ignoreCase = true)) {
             return Result.failure(SecurityException("仅支持通过 HTTPS 下载安装包"))
         }
-        AppUpdateDownloader.buildCandidateSources(apkUrl, shaUrl.ifEmpty { null }, config).getOrElse {
+        AppUpdateDownloader.buildCandidateSources(apkUrl, shaUrl.ifEmpty { null }, effectiveConfig).getOrElse {
             return Result.failure(it)
         }
         val sanitizedInfo = info.copy(apkUrl = apkUrl, sha256Url = shaUrl.ifEmpty { null })
@@ -349,7 +364,7 @@ object AppUpdate {
             updatesDir = File(context.cacheDir, "updates"),
             info = sanitizedInfo,
             client = configuredClient,
-            config = config,
+            config = effectiveConfig,
             applyProxy = false,
             onProgress = onProgress,
         )
@@ -375,10 +390,11 @@ object AppUpdate {
     ): Result<File> {
         val apkUrl = info.apkUrl?.takeIf { it.isNotBlank() }
             ?: return Result.failure(IllegalStateException("当前版本未提供安装包，请使用浏览器查看 Release"))
-        val effectiveClient = if (applyProxy && config.proxyUrl.isNotBlank()) {
+        val effectiveProxyUrl = ProxySupport.resolveProxyUrl(config.proxyUrl, config.globalProxyUrl)
+        val effectiveClient = if (applyProxy && effectiveProxyUrl.isNotBlank()) {
             buildClientForConfig(client, config).getOrElse { return Result.failure(it) }
         } else {
-            client
+            secureClient(client)
         }
         val candidates = AppUpdateDownloader.buildCandidateSources(apkUrl, info.sha256Url, config).getOrElse {
             return Result.failure(it)

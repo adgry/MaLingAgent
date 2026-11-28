@@ -4,32 +4,122 @@ import android.content.Context
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
-/** 会话持久化：filesDir/sessions/<id>.json，一个会话一个文件 */
-class SessionRepo(private val context: Context) {
+/** 会话持久化：filesDir/sessions/<id>.json，一个会话一个文件（按会话加锁 + 原子落盘） */
+class SessionRepo private constructor(
+    private val dirProvider: () -> File,
+) {
+    constructor(context: Context) : this({ File(context.filesDir, "sessions").apply { mkdirs() } })
+
+    internal constructor(sessionsDir: File) : this({ sessionsDir.apply { mkdirs() } })
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
-    private val dir: File get() = File(context.filesDir, "sessions").apply { mkdirs() }
+    private val dir: File get() = dirProvider()
+    private val sessionLocks = ConcurrentHashMap<String, ReentrantLock>()
 
-    fun list(): List<ChatSession> =
-        dir.listFiles { f -> f.extension == "json" }
-            ?.mapNotNull { runCatching { json.decodeFromString<ChatSession>(it.readText()) }.getOrNull() }
-            ?.sortedByDescending { it.updatedAt }
-            ?: emptyList()
+    private fun lockFor(id: String): ReentrantLock =
+        sessionLocks.computeIfAbsent(id) { ReentrantLock() }
 
-    fun get(id: String): ChatSession? =
-        File(dir, "$id.json").takeIf { it.exists() }?.let {
-            runCatching { json.decodeFromString<ChatSession>(it.readText()) }.getOrNull()
-        }
-
-    fun save(session: ChatSession) {
-        File(dir, "${session.id}.json").writeText(json.encodeToString(ChatSession.serializer(), session))
+    private fun safeFileForId(id: String): File {
+        require(isValidSessionId(id)) { "非法会话 ID：$id" }
+        val base = dir.canonicalFile
+        val target = File(base, "$id.json")
+        require(target.canonicalPath.startsWith(base.path + File.separator)) { "非法会话文件路径" }
+        return target
     }
 
-    fun delete(id: String) { File(dir, "$id.json").delete() }
+    /** 列出所有会话：置顶会话在前，再按 updatedAt 倒序 */
+    fun list(): List<ChatSession> =
+        dir.listFiles { f -> f.isFile && f.extension == "json" }
+            ?.mapNotNull { file ->
+                val id = file.nameWithoutExtension
+                if (!isValidSessionId(id)) return@mapNotNull null
+                lockFor(id).withLock {
+                    runCatching { json.decodeFromString<ChatSession>(file.readText(Charsets.UTF_8)) }.getOrNull()
+                }
+            }
+            ?.sortedWith(compareByDescending<ChatSession> { it.pinned }.thenByDescending { it.updatedAt })
+            ?: emptyList()
+
+    /** 搜索会话（按标题或消息内容模糊匹配，保持置顶优先排序） */
+    fun search(query: String): List<ChatSession> {
+        val q = query.trim()
+        if (q.isEmpty()) return list()
+        return list().filter { s ->
+            s.title.contains(q, ignoreCase = true) ||
+                s.messages.any { m -> m.content.contains(q, ignoreCase = true) }
+        }
+    }
+
+    fun get(id: String): ChatSession? {
+        if (!isValidSessionId(id)) return null
+        return lockFor(id).withLock {
+            val file = runCatching { safeFileForId(id) }.getOrNull() ?: return null
+            file.takeIf { it.isFile }?.let {
+                runCatching { json.decodeFromString<ChatSession>(it.readText(Charsets.UTF_8)) }.getOrNull()
+            }
+        }
+    }
+
+    fun save(session: ChatSession) {
+        val target = safeFileForId(session.id)
+        val payload = json.encodeToString(ChatSession.serializer(), session)
+        lockFor(session.id).withLock {
+            atomicWrite(target, payload)
+        }
+    }
+
+    fun delete(id: String) {
+        if (!isValidSessionId(id)) return
+        lockFor(id).withLock {
+            runCatching { safeFileForId(id).delete() }
+        }
+    }
 
     fun newSession(): ChatSession {
         val s = ChatSession(id = UUID.randomUUID().toString())
         save(s)
         return s
+    }
+
+    private fun atomicWrite(target: File, payload: String) {
+        val parent = target.parentFile?.apply { mkdirs() } ?: dir
+        val tmp = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            tmp.outputStream().use { fos ->
+                fos.write(payload.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(target)) {
+                if (target.exists()) {
+                    val bak = File(parent, ".${target.name}.bak")
+                    bak.delete()
+                    if (target.renameTo(bak)) {
+                        if (tmp.renameTo(target)) {
+                            bak.delete()
+                        } else {
+                            bak.renameTo(target)
+                            target.writeText(payload, Charsets.UTF_8)
+                        }
+                    } else {
+                        target.writeText(payload, Charsets.UTF_8)
+                    }
+                } else {
+                    target.writeText(payload, Charsets.UTF_8)
+                }
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    companion object {
+        private val VALID_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
+
+        fun isValidSessionId(id: String): Boolean = VALID_ID_REGEX.matches(id)
     }
 }

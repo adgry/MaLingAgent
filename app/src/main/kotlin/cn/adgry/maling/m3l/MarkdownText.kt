@@ -1,7 +1,13 @@
 package cn.adgry.maling.m3l
 
+import android.annotation.SuppressLint
+import android.graphics.Typeface
+import android.text.Spanned
 import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.util.TypedValue
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.widget.TextView
 import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.runtime.Composable
@@ -18,13 +24,14 @@ import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
 import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
-import io.noties.markwon.ext.tables.TablePlugin
 import io.noties.markwon.ext.tasklist.TaskListPlugin
 import io.noties.markwon.html.HtmlPlugin
 import io.noties.markwon.image.coil.CoilImagesPlugin
 import io.noties.markwon.linkify.LinkifyPlugin
+import kotlin.math.hypot
 
-/** Android text adapter with explicit styling; no Material theme or controls. */
+/** Android text adapter with explicit styling; uses in-app dark state rather than system uiMode. */
+@SuppressLint("ClickableViewAccessibility")
 @Composable
 internal fun MarkdownText(
     markdown: String,
@@ -35,7 +42,9 @@ internal fun MarkdownText(
     style: TextStyle,
     isTextSelectable: Boolean,
     afterSetMarkdown: (TextView) -> Unit,
-    isDarkTheme: Boolean = (androidx.compose.ui.platform.LocalConfiguration.current.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES,
+    typeface: Typeface? = null,
+    styleKey: Any? = null,
+    isDarkTheme: Boolean = LocalCodeBlockDark.current,
 ) {
     val context = LocalContext.current
     val linkHandler = LocalMarkdownLinkHandler.current
@@ -45,7 +54,6 @@ internal fun MarkdownText(
     val markwon = remember(context, linkColor, linkifyMask, linkHandler, isDarkTheme) {
         Markwon.builder(context)
             .usePlugin(StrikethroughPlugin.create())
-            .usePlugin(TablePlugin.create(context))
             .usePlugin(HtmlPlugin.create())
             .usePlugin(LinkifyPlugin.create(linkifyMask))
             .usePlugin(TaskListPlugin.create(context))
@@ -58,10 +66,8 @@ internal fun MarkdownText(
                 override fun configureTheme(builder: MarkwonTheme.Builder) {
                     builder.linkColor(linkColor.toArgb())
                     builder.headingBreakHeight(0)
-                    // GitHub 式代码块：浅色 #F6F8FA / 深色 #0D1117
-                    val isDark = isDarkTheme
-                    val codeBg = if (isDark) 0xFF0D1117.toInt() else 0xFFF6F8FA.toInt()
-                    val codeFg = if (isDark) 0xFFC9D1D9.toInt() else 0xFF24292F.toInt()
+                    val codeBg = if (isDarkTheme) 0xFF0D1117.toInt() else 0xFFF6F8FA.toInt()
+                    val codeFg = if (isDarkTheme) 0xFFC9D1D9.toInt() else 0xFF24292F.toInt()
                     builder.codeBackgroundColor(codeBg)
                     builder.codeTextColor(codeFg)
                     builder.codeBlockBackgroundColor(codeBg)
@@ -73,24 +79,75 @@ internal fun MarkdownText(
     AndroidView(
         modifier = modifier,
         factory = { viewContext ->
+            val touchSlop = ViewConfiguration.get(viewContext).scaledTouchSlop.toFloat()
+            var downX = 0f
+            var downY = 0f
             TextView(viewContext).apply {
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 includeFontPadding = false
+                // Handle link taps cleanly even when setTextIsSelectable(true) is active,
+                // without clobbering ArrowKeyMovementMethod with LinkMovementMethod.
+                setOnTouchListener { v, event ->
+                    val tv = v as? TextView ?: return@setOnTouchListener false
+                    if (!tv.isTextSelectable) return@setOnTouchListener false
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = event.x
+                            downY = event.y
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            if (hypot(event.x - downX, event.y - downY) <= touchSlop &&
+                                !tv.hasSelection()
+                            ) {
+                                val text = tv.text as? Spanned ?: return@setOnTouchListener false
+                                val layout = tv.layout ?: return@setOnTouchListener false
+                                val x = (event.x - tv.totalPaddingLeft + tv.scrollX).toInt()
+                                val y = (event.y - tv.totalPaddingTop + tv.scrollY).toInt()
+                                val line = layout.getLineForVertical(y)
+                                val offset = layout.getOffsetForHorizontal(line, x.toFloat())
+                                val links = text.getSpans(offset, offset, ClickableSpan::class.java)
+                                if (links.isNotEmpty()) {
+                                    links[0].onClick(tv)
+                                    return@setOnTouchListener true
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
             }
         },
         update = { view ->
-            view.setTextColor(style.color.toArgb())
-            view.setLinkTextColor(linkColor.toArgb())
-            view.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
-            view.setLineSpacing((lineHeightPx - view.paint.fontSpacing).coerceAtLeast(0f), 1f)
-            view.highlightColor = textSelectionColors.backgroundColor.toArgb()
-            view.setTextIsSelectable(isTextSelectable)
-            view.movementMethod = LinkMovementMethod.getInstance()
-            if (view.tag != (markdown to markwon)) {
-                markwon.setMarkdown(view, markdown)
-                view.tag = markdown to markwon
+            val targetColor = style.color.toArgb()
+            if (view.currentTextColor != targetColor) view.setTextColor(targetColor)
+            val targetLink = linkColor.toArgb()
+            if (view.linkTextColors?.defaultColor != targetLink) view.setLinkTextColor(targetLink)
+            if (view.textSize != textSizePx) {
+                view.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
             }
-            afterSetMarkdown(view)
+            val targetExtra = (lineHeightPx - view.paint.fontSpacing).coerceAtLeast(0f)
+            if (view.lineSpacingExtra != targetExtra) {
+                view.setLineSpacing(targetExtra, 1f)
+            }
+            view.highlightColor = textSelectionColors.backgroundColor.toArgb()
+            if (view.isTextSelectable != isTextSelectable) {
+                view.setTextIsSelectable(isTextSelectable)
+                if (!isTextSelectable) {
+                    view.movementMethod = LinkMovementMethod.getInstance()
+                }
+            } else if (!isTextSelectable && view.movementMethod !is LinkMovementMethod) {
+                view.movementMethod = LinkMovementMethod.getInstance()
+            }
+            val desiredTypeface = typeface ?: Typeface.DEFAULT
+            if (view.typeface != desiredTypeface) {
+                view.typeface = desiredTypeface
+            }
+            val renderKey = Triple(markdown, markwon, styleKey)
+            if (view.tag != renderKey) {
+                markwon.setMarkdown(view, markdown)
+                afterSetMarkdown(view)
+                view.tag = renderKey
+            }
         }
     )
 }

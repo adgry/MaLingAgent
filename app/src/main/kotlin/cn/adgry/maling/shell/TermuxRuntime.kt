@@ -1,7 +1,10 @@
 package cn.adgry.maling.shell
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import java.io.File
+import java.nio.file.Files
 
 /**
  * Termux 原生沙盒（双保险架构）：
@@ -28,97 +31,95 @@ object TermuxRuntime {
     fun bash(context: Context): File = File(prefix(context), "bin/bash")
 
     fun isReady(context: Context): Boolean =
-        // 三通道任一可执行即就绪：assets busybox_static / bootstrap zip 自带 bin/busybox / bin/bash
-        // （v0.4.1 状态卡误报根因：只查 busybox_static，自愈重解压后 zip 版 busybox 在但 static 版被 wipe）
         (busybox(context).isFile && busybox(context).canExecute()) ||
             File(prefix(context), "bin/busybox").let { it.isFile && it.canExecute() } ||
             bash(context).let { it.isFile && it.canExecute() }
 
+    /** 解压并赋权 busybox + musl loader 三件套（幂等，防止 staleBootstrap 清理后丢失） */
+    private fun ensureBusyboxBundle(context: Context) {
+        val usr = prefix(context)
+        val bb = busybox(context)
+        val mDir = muslDir(context)
+        mDir.mkdirs()
+        File(usr, "bin").mkdirs()
+        if (!bb.isFile) {
+            context.assets.open("busybox").use { i -> bb.outputStream().use { o -> i.copyTo(o) } }
+        }
+        bb.setExecutable(true, false)
+        for (n in listOf("ld-musl-aarch64.so.1", "libc.musl-aarch64.so.1")) {
+            val f = File(mDir, n)
+            if (!f.isFile) {
+                context.assets.open("busybox_lib/$n").use { i -> f.outputStream().use { o -> i.copyTo(o) } }
+            }
+            f.setExecutable(true, false)
+        }
+    }
+
     @Synchronized
     fun ensure(context: Context): Boolean {
-        if (ready) return true
+        if (ready && isReady(context)) return true
         val usr = prefix(context)
         val marker = File(usr.parentFile, ".installed")
         try {
-            // ---- 1. busybox 三件套（零依赖主 shell） ----
-            val bb = busybox(context)
-            val mDir = muslDir(context)
-            mDir.mkdirs()
-            File(usr, "bin").mkdirs()
-            if (!bb.isFile) {
-                context.assets.open("busybox").use { i -> bb.outputStream().use { o -> i.copyTo(o) } }
-            }
-            bb.setExecutable(true, false)
-            for (n in listOf("ld-musl-aarch64.so.1", "libc.musl-aarch64.so.1")) {
-                val f = File(mDir, n)
-                if (!f.isFile) {
-                    context.assets.open("busybox_lib/$n").use { i -> f.outputStream().use { o -> i.copyTo(o) } }
-                }
-                f.setExecutable(true, false)
-            }
-            if (!isReady(context)) {
-                lastError = "busybox 解压失败"
-                return false
-            }
-            // ---- 2. bootstrap 完整环境（可失败，不阻塞 busybox） ----
-            // 版本化 marker：bootstrap-1 时代的 repairBootstrap 有 ELF 误写 bug（188 个二进制被 UTF-8 round-trip 损坏，
-            // bash 报 "ELF: inaccessible or not found"），版本不匹配时清空重解压自愈
+            // 先检测旧版损坏 bootstrap 并清理，避免后面刚解压的 busybox/musl-lib 被 deleteRecursively 清空
             val staleBootstrap = marker.exists() && marker.readText().trim() != "bootstrap-2"
             if (staleBootstrap) {
                 cn.adgry.maling.util.DebugLog.w("Termux", "bootstrap v1 detected (corrupted ELF by old repairBootstrap) — wiping and re-extracting")
                 usr.deleteRecursively()
                 marker.delete()
                 File(usr.parentFile, ".bootstrap-fixed").delete()
+                File(usr.parentFile, ".bootstrap-fixed-2").delete()
             }
+
+            // ---- 1. busybox 三件套（零依赖主 shell） ----
+            ensureBusyboxBundle(context)
+            if (!isReady(context)) {
+                lastError = "busybox 解压失败"
+                return false
+            }
+
+            // ---- 2. bootstrap 完整环境（可失败，不阻塞 busybox） ----
             if (!marker.exists() && !bash(context).isFile) {
                 try {
                     val tmp = File(context.cacheDir, "bootstrap.zip")
                     context.assets.open("termux-bootstrap.zip").use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
+                    val usrCanon = usr.canonicalPath.trimEnd(File.separatorChar)
                     java.util.zip.ZipFile(tmp).use { zf ->
                         val entries = zf.entries()
                         while (entries.hasMoreElements()) {
                             val e = entries.nextElement()
-                            val out = File(usr, e.name)
+                            val cleanName = e.name.replace('\\', '/').trimStart('/')
+                            if (cleanName.isEmpty() || cleanName.split('/').any { it == ".." }) continue
+                            val out = File(usr, cleanName)
+                            val outCanon = runCatching { out.canonicalPath }.getOrNull() ?: continue
+                            if (outCanon != usrCanon && !outCanon.startsWith(usrCanon + File.separator)) continue
                             if (e.isDirectory) {
                                 out.mkdirs()
                             } else {
                                 out.parentFile?.mkdirs()
                                 if (!out.exists()) {
                                     zf.getInputStream(e).use { i -> out.outputStream().use { o -> i.copyTo(o) } }
-                                    // 权限：SDK ZipEntry 不暴露 unix mode；统一可读，可执行由 repairBootstrap 规则化 chmod
                                     out.setReadable(true, false)
                                 }
                             }
                         }
                     }
-                    // bin 全可执行 + bin/sh 指向 busybox（稳妥 shell）
                     File(usr, "bin").listFiles()?.forEach { if (it.isFile) it.setExecutable(true, false) }
                     tmp.delete()
                     marker.writeText("bootstrap-2")
-                } catch (e: Exception) {
-                    // bash 工具链失败不致命（busybox 已可用）；但若刚做过 staleBootstrap 清空，需兜底恢复 busybox 三件套
-                    runCatching {
-                        val bb = busybox(context)
-                        if (!bb.isFile) context.assets.open("busybox").use { i -> bb.outputStream().use { o -> i.copyTo(o) } }
-                        bb.setExecutable(true, false)
-                        val mDir = muslDir(context)
-                        mDir.mkdirs()
-                        for (n in listOf("ld-musl-aarch64.so.1", "libc.musl-aarch64.so.1")) {
-                            val f = File(mDir, n)
-                            if (!f.isFile) context.assets.open("busybox_lib/$n").use { i -> f.outputStream().use { o -> i.copyTo(o) } }
-                            f.setExecutable(true, false)
-                        }
-                    }
+                } catch (_: Exception) {
                     if (bash(context).isFile) bash(context).setExecutable(true, false)
+                } finally {
+                    // 无论 bootstrap 成功或失败都再次确保 busybox 三件套完好
+                    runCatching { ensureBusyboxBundle(context) }
                 }
             }
             repairSymlinks(context)
-            // 搬迁修复：shebang/路径硬编码、apt 配置与骨架、GPG keyring、断链（幂等，含从 Termux app 目录搬迁来的旧环境）
             runCatching { repairBootstrap(context, usr) }
                 .onFailure { cn.adgry.maling.util.DebugLog.e("Termux", "repairBootstrap failed", it) }
-            ready = true
-            lastError = ""
-            return true
+            ready = isReady(context)
+            lastError = if (ready) "" else "busybox 与 bash 均不可执行"
+            return ready
         } catch (e: Exception) {
             lastError = "初始化异常: ${e.message}"
             return false
@@ -126,13 +127,13 @@ object TermuxRuntime {
     }
 
     /**
-     * 搬迁修复（装机诊断 33 项问题的 app 侧固化，幂等）：
-     * - shebang/正文硬编码 /data/data/com.termux → 实际 prefix（bad interpreter 根因）
-     * - 权限保底：bin、lib/apt/methods、libexec 全可执行（apt methods 600 根因）
-     * - apt.conf 全 Dir 覆盖（官方二进制默认前缀指向 com.termux）+ sources.list
-     * - var/lib/apt、var/lib/dpkg、var/cache/apt 骨架（status/arch 等）
-     * - GPG keyring 从 assets/termux-extra 落地（apt update NO_PUBKEY 根因）
-     * - 断链修复 bzcmp/bzless/zipinfo
+     * 搬迁修复（幂等）：
+     * - shebang/正文硬编码 /data/data/com.termux → 实际 prefix
+     * - 权限保底：bin、lib/apt/methods、libexec 全可执行
+     * - apt.conf 与 sources.list（首次写入，不覆盖用户自定义源配置）
+     * - var/lib/apt、var/lib/dpkg、var/cache/apt 骨架
+     * - GPG keyring 从 assets/termux-extra 落地
+     * - 断链修复 bzcmp→bzdiff、bzless→bzmore、zipinfo→unzip（使用正确目标名与绝对链接路径）
      */
     private fun repairBootstrap(context: Context, usr: File) {
         val fixedMark = File(usr.parentFile, ".bootstrap-fixed-2")
@@ -147,9 +148,8 @@ object TermuxRuntime {
                 if (!dir.isDirectory) return@forEach
                 dir.walkTopDown().forEach { f ->
                     if (!f.isFile || f.length() > 2_000_000) return@forEach
-                    if (java.nio.file.Files.isSymbolicLink(f.toPath())) return@forEach
+                    if (Files.isSymbolicLink(f.toPath())) return@forEach
                     runCatching {
-                        // ELF 二进制绝不 readText/writeText：UTF-8 round-trip 会把非法字节替换成 U+FFFD，字节级损坏
                         val head = ByteArray(4)
                         val isElf = f.inputStream().use { ins ->
                             val n = ins.read(head)
@@ -173,30 +173,38 @@ object TermuxRuntime {
             dir.walkTopDown().filter { it.isFile }.forEach { it.setExecutable(true, false) }
         }
 
-        // 3) apt.conf（官方 apt/dpkg 二进制编译前缀=com.termux，必须全量覆盖 Dir）
+        // 3) apt.conf 与 sources.list：仅在缺失或前缀变化时初始化，保留用户自定义修改
         val aptEtc = File(usr, "etc/apt").apply { mkdirs() }
-        File(aptEtc, "apt.conf").writeText(
-            "Acquire::Languages \"none\";\n" +
-            "APT::Get::Install-Recommends \"false\";\n" +
-            "APT::Sandbox::User \"root\";\n" +
-            "Dir::State \"$p/var/lib/apt\";\n" +
-            "Dir::State::status \"$p/var/lib/dpkg/status\";\n" +
-            "Dir::Cache \"$p/var/cache/apt\";\n" +
-            "Dir::Etc \"$p/etc/apt\";\n" +
-            "Dir::Etc::main \"$p/etc/apt/apt.conf\";\n" +
-            "Dir::Etc::parts \"$p/etc/apt/apt.conf.d\";\n" +
-            "Dir::Etc::sourceparts \"$p/etc/apt/sources.list.d\";\n" +
-            "Dir::Etc::sourcelist \"$p/etc/apt/sources.list\";\n" +
-            "Dir::Bin::methods \"$p/lib/apt/methods\";\n" +
-            "Dir::Bin::dpkg \"$p/bin/dpkg\";\n" +
-            "Dir::Bin::gzip \"$p/bin/gzip\";\n" +
-            "Dir::Bin::tar \"$p/bin/tar\";\n" +
-            "Dir::Bin::apt-key \"$p/bin/apt-key\";\n" +
-            "Dir::Bin::gpgv \"$p/bin/gpgv\";\n" +
-            "Dir::Bin::gpg \"$p/bin/gpg\";\n" +
-            "DPkg::Options { \"--root=$p\"; \"--admindir=$p/var/lib/dpkg\"; \"--log=$p/var/log/dpkg.log\"; };\n"
-        )
-        File(aptEtc, "sources.list").writeText("deb https://packages.termux.dev/apt/termux-main stable main\n")
+        val aptConfFile = File(aptEtc, "apt.conf")
+        val needWriteAptConf = !aptConfFile.exists() || !fixedMark.exists() ||
+            !runCatching { aptConfFile.readText().contains(p) }.getOrDefault(false)
+        if (needWriteAptConf) {
+            aptConfFile.writeText(
+                "Acquire::Languages \"none\";\n" +
+                    "APT::Get::Install-Recommends \"false\";\n" +
+                    "APT::Sandbox::User \"root\";\n" +
+                    "Dir::State \"$p/var/lib/apt\";\n" +
+                    "Dir::State::status \"$p/var/lib/dpkg/status\";\n" +
+                    "Dir::Cache \"$p/var/cache/apt\";\n" +
+                    "Dir::Etc \"$p/etc/apt\";\n" +
+                    "Dir::Etc::main \"$p/etc/apt/apt.conf\";\n" +
+                    "Dir::Etc::parts \"$p/etc/apt/apt.conf.d\";\n" +
+                    "Dir::Etc::sourceparts \"$p/etc/apt/sources.list.d\";\n" +
+                    "Dir::Etc::sourcelist \"$p/etc/apt/sources.list\";\n" +
+                    "Dir::Bin::methods \"$p/lib/apt/methods\";\n" +
+                    "Dir::Bin::dpkg \"$p/bin/dpkg\";\n" +
+                    "Dir::Bin::gzip \"$p/bin/gzip\";\n" +
+                    "Dir::Bin::tar \"$p/bin/tar\";\n" +
+                    "Dir::Bin::apt-key \"$p/bin/apt-key\";\n" +
+                    "Dir::Bin::gpgv \"$p/bin/gpgv\";\n" +
+                    "Dir::Bin::gpg \"$p/bin/gpg\";\n" +
+                    "DPkg::Options { \"--root=$p\"; \"--admindir=$p/var/lib/dpkg\"; \"--log=$p/var/log/dpkg.log\"; };\n",
+            )
+        }
+        val sourcesListFile = File(aptEtc, "sources.list")
+        if (!sourcesListFile.exists()) {
+            sourcesListFile.writeText("deb https://packages.termux.dev/apt/termux-main stable main\n")
+        }
 
         // 4) dpkg / apt 目录骨架
         listOf(
@@ -220,15 +228,20 @@ object TermuxRuntime {
             }
         }
 
-        // 6) 断链修复：bzcmp→bzdiff、bzless→bzmore、zipinfo→unzip
+        // 6) 断链修复：使用相对同目录目标名 + 绝对链接路径（修原 Os.symlink("bin/bzdiff", "bin/bzcmp") EROFS + 错目标 bug）
         listOf("bin/bzdiff" to "bin/bzcmp", "bin/bzmore" to "bin/bzless", "bin/unzip" to "bin/zipinfo").forEach { (src, ln) ->
-            val target = File(usr, src); val link = File(usr, ln)
-            if (target.isFile && !java.nio.file.Files.isSymbolicLink(link.toPath())) {
-                runCatching { if (link.exists()) link.delete(); android.system.Os.symlink(src, ln) }
+            val target = File(usr, src)
+            val link = File(usr, ln)
+            if (target.isFile && !Files.isSymbolicLink(link.toPath())) {
+                runCatching {
+                    if (link.exists()) link.delete()
+                    link.parentFile?.mkdirs()
+                    android.system.Os.symlink(target.name, link.absolutePath)
+                }
             }
         }
 
-        fixedMark.writeText("fixed-1 scripts=$fixedScripts")
+        fixedMark.writeText("fixed-2 scripts=$fixedScripts")
         cn.adgry.maling.util.DebugLog.i("Termux", "repairBootstrap done scripts=$fixedScripts")
     }
 
@@ -238,6 +251,7 @@ object TermuxRuntime {
         if (File(usr, "lib/libreadline.so.8").exists()) return 0
         if (!bash(context).isFile) return 0
         var created = 0
+        val usrCanon = usr.canonicalPath.trimEnd(File.separatorChar)
         runCatching {
             java.util.zip.ZipInputStream(context.assets.open("termux-bootstrap.zip").buffered()).use { zin ->
                 var entry = zin.nextEntry
@@ -247,12 +261,16 @@ object TermuxRuntime {
                             val idx = line.indexOf('←')
                             if (idx <= 0) return@forEach
                             val target = line.substring(0, idx)
-                            val link = File(usr, line.substring(idx + 1))
-                            if (java.nio.file.Files.isSymbolicLink(link.toPath())) return@forEach
+                            val relLink = line.substring(idx + 1).replace('\\', '/').trimStart('/')
+                            if (relLink.isEmpty() || relLink.split('/').any { it == ".." }) return@forEach
+                            val link = File(usr, relLink)
+                            val linkParentCanon = runCatching { link.parentFile?.canonicalPath }.getOrNull() ?: return@forEach
+                            if (linkParentCanon != usrCanon && !linkParentCanon.startsWith(usrCanon + File.separator)) return@forEach
+                            if (Files.isSymbolicLink(link.toPath())) return@forEach
                             if (link.isFile && link.length() == 0L) link.delete()
                             if (link.exists()) return@forEach
                             link.parentFile?.mkdirs()
-                            runCatching { android.system.Os.symlink(target, link.path); created++ }
+                            runCatching { android.system.Os.symlink(target, link.absolutePath); created++ }
                         }
                         break
                     }
@@ -266,16 +284,13 @@ object TermuxRuntime {
 
     /** bash 可跑则提示（可选） */
     fun bashReady(context: Context): Boolean = runCatching {
-        val p = exec(context, "command -v bash >/dev/null && bash -c 'echo ok'", 8)
+        val p = execBlocking(context, "command -v bash >/dev/null && bash -c 'echo ok'", 8)
         p.contains("ok")
     }.getOrDefault(false)
 
     /** bash 通道在本机不可用（ROM 禁 exec 应用数据目录二进制）：进程级缓存，避免每次调用重复撞墙 */
     @Volatile private var bashBlockedByRom = false
 
-    /** 执行（busybox ash 为主 shell）；forceBusybox=true 跳过 bash 通道（失败自动回退时用） */
-    /** v0.4.9 proot 可用性探测（进程级缓存）：真跑 proot 挂 termux 前缀执行 true，
-     *  exit 0=可用；159(SIGSYS)/139(SIGSEGV)=ROM 禁 ptrace。--version 不触发 ptrace 测不出 */
     @Volatile private var prootOk: Boolean? = null
     private val prootProbeLock = Any()
     private fun prootTmpDir(context: Context): File =
@@ -296,6 +311,52 @@ object TermuxRuntime {
         ) + probeArgs
     }
 
+    /** 构建 proot 包装执行 argv（直传 ProcessBuilder，彻底消除含空格/引号工作区路径注入与断链，bash 缺失时走 ld-musl+busybox） */
+    internal fun buildProotWrapCommand(
+        prootPath: String,
+        usrPath: String,
+        workspacePath: String,
+        workDir: String,
+        bashPath: String?,
+        loaderPath: String,
+        busyboxPath: String,
+        wrappedCommand: String,
+    ): List<String> = buildList {
+        add(prootPath)
+        add("-b"); add("$usrPath:/data/data/com.termux/files/usr")
+        add("-b"); add("/dev")
+        add("-b"); add("/proc")
+        add("-b"); add("$workspacePath:/workspace")
+        add("-w"); add(workDir)
+        if (!bashPath.isNullOrBlank()) {
+            add(bashPath)
+            add("-c")
+            add(wrappedCommand)
+        } else {
+            add(loaderPath)
+            add(busyboxPath)
+            add("sh")
+            add("-c")
+            add(wrappedCommand)
+        }
+    }
+
+    private fun ensureHomeWorkspaceLink(homeDir: File, workspacePath: String) {
+        runCatching {
+            homeDir.mkdirs()
+            val link = File(homeDir, "workspace")
+            val linkPath = link.toPath()
+            if (Files.isSymbolicLink(linkPath)) {
+                val cur = runCatching { Files.readSymbolicLink(linkPath).toString() }.getOrNull()
+                if (cur == workspacePath) return
+                Files.deleteIfExists(linkPath)
+            } else if (link.exists()) {
+                return
+            }
+            android.system.Os.symlink(workspacePath, link.absolutePath)
+        }
+    }
+
     private fun prootUsable(context: Context): Boolean {
         prootOk?.let { return it }
         return synchronized(prootProbeLock) {
@@ -313,28 +374,32 @@ object TermuxRuntime {
                         environment()["PROOT_LOADER"] = loaderPath
                         environment()["LD_LIBRARY_PATH"] = libs
                     }.start()
-                val drainOut = StringBuilder()
-                val readerThread = Thread {
-                    try {
-                        p.inputStream.bufferedReader().forEachLine { line ->
-                            synchronized(drainOut) {
-                                if (drainOut.length < 2000) drainOut.appendLine(line)
+                try {
+                    val drainOut = StringBuilder()
+                    val readerThread = Thread {
+                        try {
+                            p.inputStream.bufferedReader().forEachLine { line ->
+                                synchronized(drainOut) {
+                                    if (drainOut.length < 2000) drainOut.appendLine(line)
+                                }
                             }
+                        } catch (_: java.io.InterruptedIOException) {
+                        } catch (_: java.io.IOException) {
                         }
-                    } catch (_: java.io.InterruptedIOException) {
-                    } catch (_: java.io.IOException) {
+                    }.apply {
+                        isDaemon = true
+                        start()
                     }
-                }.apply {
-                    isDaemon = true
-                    start()
+                    val done = p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)
+                    if (!done) {
+                        p.destroyForcibly()
+                        p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    readerThread.join(500)
+                    done && p.exitValue() == 0
+                } finally {
+                    if (p.isAlive) p.destroyForcibly()
                 }
-                val done = p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)
-                if (!done) {
-                    p.destroyForcibly()
-                    p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
-                }
-                readerThread.join(500)
-                done && p.exitValue() == 0
             }.getOrDefault(false)
             prootOk = ok
             cn.adgry.maling.util.DebugLog.i("Termux", "proot probe: ${if (ok) "OK" else "BLOCKED (ROM 禁 ptrace?)"}")
@@ -357,41 +422,61 @@ object TermuxRuntime {
             rawOutput.contains(bashPath)
     }
 
-    fun exec(context: Context, command: String, timeoutSec: Long = 30, cwd: String? = null, forceBusybox: Boolean = false): String {
+    suspend fun exec(
+        context: Context,
+        command: String,
+        timeoutSec: Long = 30,
+        cwd: String? = null,
+        forceBusybox: Boolean = false,
+        stdin: String? = null,
+    ): String = runInterruptible(Dispatchers.IO) {
+        execBlocking(context, command, timeoutSec, cwd, forceBusybox, stdin)
+    }
+
+    private fun execBlocking(
+        context: Context,
+        command: String,
+        timeoutSec: Long = 30,
+        cwd: String? = null,
+        forceBusybox: Boolean = false,
+        stdin: String? = null,
+    ): String {
         if (!ensure(context)) return "ERROR(termux): 引擎未就绪（$lastError）"
         val usr = prefix(context)
         val loader = File(muslDir(context), "ld-musl-aarch64.so.1").absolutePath
         val bb = busybox(context).absolutePath
         val ws = cn.adgry.maling.tools.BuiltinTools.workspaceRoot().absolutePath
         val workDir = if (cwd != null && File(cwd).isDirectory()) cwd else ws
-        val wrapped = "cd '$workDir' 2>/dev/null; $command"
-        // v0.4.8 修 Termux APT 编译期硬编码路径：Termux 官方二进制前缀 /data/data/com.termux 是
-        // 编译期写死的（dpkg status db、apt methods 全按它找）——直接跑必挂 "Unable to determine
-        // a suitable packaging system type"。apt/dpkg 系命令套 proot -b 把 guest 路径绑到真前缀
-        // （Operit 同款方案），一次解决 apt/dpkg/pkg 全家
+        val wrapped = "cd ${ShellAccess.shellQuote(workDir)} 2>/dev/null; $command"
         val aptLike = Regex("\\b(apt|apt-get|apt-cache|dpkg|pkg)\\b").containsMatchIn(command)
         var useProotWrap = false
         if (aptLike) {
             runCatching { PRootUbuntu.ensureProotBinaries(context) }
             val prootBin = File(context.filesDir, "proot-bin/proot")
-            // v0.4.9：proot 二进制存在 ≠ 可用——vivo 类 ROM seccomp 禁 ptrace，proot 被 SIGSYS 杀
-            // （装机实锤 exit=159）。真跑一次探测（进程级缓存），失败则不包装（直跑虽败但错误可读）
             useProotWrap = prootBin.exists() && prootUsable(context)
             if (!useProotWrap) cn.adgry.maling.util.DebugLog.w("Termux", "apt 命令但 proot 不可用（二进制缺失或 ROM 禁 ptrace），直跑")
         }
+        var process: Process? = null
         return try {
-            // bash 优先（bionic：系统 linker + env；Operit 同款方式）
             val bash = File(usr, "bin/bash")
-            val usingBash = !useProotWrap && !forceBusybox && !bashBlockedByRom &&
+            val bashUsable = !forceBusybox && !bashBlockedByRom &&
                 bash.exists() && File(usr, "lib/libreadline.so.8").exists()
+            val usingBash = !useProotWrap && bashUsable
             val pb = when {
                 useProotWrap -> {
-                    // proot 包装：guest 里 /data/data/com.termux/files/usr → 真 $usr，编译期路径全部自愈
                     val proot = File(context.filesDir, "proot-bin/proot").absolutePath
-                    val inner = wrapped.replace("'", "'\\''")
-                    ProcessBuilder(loader, bb, "sh", "-c",
-                        proot + " -b " + usr.absolutePath + ":/data/data/com.termux/files/usr -b /dev -b /proc -b " + ws + ":/workspace" +
-                            " -w '" + workDir + "' " + (bash.takeIf { it.exists() }?.absolutePath ?: (bb + " sh")) + " -c '" + inner + "'")
+                    ProcessBuilder(
+                        buildProotWrapCommand(
+                            prootPath = proot,
+                            usrPath = usr.absolutePath,
+                            workspacePath = ws,
+                            workDir = workDir,
+                            bashPath = if (bashUsable) bash.absolutePath else null,
+                            loaderPath = loader,
+                            busyboxPath = bb,
+                            wrappedCommand = wrapped,
+                        ),
+                    )
                 }
                 usingBash ->
                     ProcessBuilder(bash.absolutePath, "-c", wrapped)
@@ -400,23 +485,21 @@ object TermuxRuntime {
                     ProcessBuilder(loader, bb, "sh", "-c", wrapped)
                 }
             }
+            val homeDir = File(usr, "home")
+            ensureHomeWorkspaceLink(homeDir, ws)
             pb.redirectErrorStream(true).apply {
                 val env = environment()
                 env["PATH"] = File(usr, "bin").absolutePath + ":/system/bin:/system/xbin"
-                // PREFIX：Termux 程序（pkg/apt/proot 等）定位自身前缀的惯例变量（装机实测模型被迫手工 export 的根因）
                 env["PREFIX"] = usr.absolutePath
-                // proot-bin 前置：直接运行 proot 二进制无需手工补库
                 env["LD_LIBRARY_PATH"] = File(context.filesDir, "proot-bin").absolutePath + ":" + File(usr, "lib").absolutePath
                 env["PROOT_TMP_DIR"] = prootTmpDir(context).absolutePath
                 if (useProotWrap) {
                     runCatching { env["PROOT_LOADER"] = PRootUbuntu.ensureProotLoader(context).absolutePath }
                 }
-                env["HOME"] = File(usr, "home").absolutePath
-                File(usr, "home").mkdirs()
+                env["HOME"] = homeDir.absolutePath
                 env["TMPDIR"] = File(usr, "tmp").apply { mkdirs() }.absolutePath
                 env["LANG"] = "en_US.UTF-8"
                 env["TERM"] = "xterm-256color"
-                // HTTPS 证书（curl/wget/git 在 Termux 前缀下必须显式指定 CA）
                 val cert = File(usr, "etc/tls/cert.pem")
                 if (cert.isFile) {
                     env["CURL_CA_BUNDLE"] = cert.absolutePath
@@ -429,15 +512,22 @@ object TermuxRuntime {
                 if (shouldFallbackToBusybox(usingBash = usingBash, forceBusybox = forceBusybox, launchError = e)) {
                     bashBlockedByRom = true
                     cn.adgry.maling.util.DebugLog.w("Termux", "bash launch IOException (${e.message}) — caching and retrying via busybox loader")
-                    return exec(context, command, timeoutSec, cwd, forceBusybox = true)
+                    return execBlocking(context, command, timeoutSec, cwd, forceBusybox = true, stdin = stdin)
                 }
                 throw e
             }
-            // 独立读线程 + 带超时 waitFor：withTimeoutOrNull 无法中断阻塞的 readLine，协程超时在这里是假的
+            process = p
+            if (stdin != null) {
+                Thread {
+                    runCatching {
+                        p.outputStream.use { it.write(stdin.toByteArray(Charsets.UTF_8)) }
+                    }
+                }.apply { isDaemon = true; start() }
+            } else {
+                runCatching { p.outputStream.close() }
+            }
             val out = StringBuilder()
             val t = Thread {
-                // 进程被超时 destroyForcibly 时读流中断（InterruptedIOException/Stream closed）是正常收尾，
-                // 绝不上抛 uncaughtHandler（装机实测 Thread-15 崩溃根因）
                 try {
                     p.inputStream.bufferedReader().forEachLine { line ->
                         synchronized(out) { if (out.length < 100_000) out.appendLine(line) }
@@ -447,7 +537,8 @@ object TermuxRuntime {
                 } catch (_: Throwable) {
                 }
             }
-            t.isDaemon = true; t.start()
+            t.isDaemon = true
+            t.start()
             val done = p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
             if (!done) {
                 p.destroyForcibly()
@@ -456,16 +547,26 @@ object TermuxRuntime {
             }
             val code = p.exitValue()
             t.join(500)
-            // 空输出不重跑命令（重复副作用），带 exit code 让模型明确命令已完成
             val raw = synchronized(out) { out.toString() }.ifBlank { "(exit=$code，无标准输出)" }
-            // Android 10+ 部分 ROM（ColorOS 16 实测）禁止 exec 应用数据目录二进制：bash 本体被 toybox 兜底解释为脚本，
-            // 输出 "…/bash[1]: ELF…: inaccessible or not found"。缓存死因并改走 busybox（musl loader）通道重试一次
             if (shouldFallbackToBusybox(usingBash = usingBash, forceBusybox = forceBusybox, rawOutput = raw, bashPath = bash.absolutePath)) {
                 bashBlockedByRom = true
                 cn.adgry.maling.util.DebugLog.w("Termux", "bash blocked by ROM (exec of app-data binary denied) — caching and retrying via busybox loader")
-                return exec(context, command, timeoutSec, cwd, forceBusybox = true)
+                return execBlocking(context, command, timeoutSec, cwd, forceBusybox = true, stdin = stdin)
             }
             raw
-        } catch (e: Exception) { "ERROR(termux): ${e.message}" }
+        } catch (e: InterruptedException) {
+            process?.destroyForcibly()
+            Thread.currentThread().interrupt()
+            throw e
+        } catch (e: Exception) {
+            "ERROR(termux): ${e.message}"
+        } finally {
+            process?.let { proc ->
+                if (proc.isAlive) {
+                    proc.destroyForcibly()
+                    runCatching { proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) }
+                }
+            }
+        }
     }
 }

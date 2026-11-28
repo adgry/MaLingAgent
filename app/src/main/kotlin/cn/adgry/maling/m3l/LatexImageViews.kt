@@ -1,13 +1,14 @@
 package cn.adgry.maling.m3l
 
 import android.annotation.SuppressLint
-import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.method.LinkMovementMethod
-import android.graphics.Canvas
-import android.graphics.Paint
 import android.text.style.ReplacementSpan
+import android.text.util.Linkify
 import android.util.TypedValue
 import android.view.Gravity
 import android.widget.TextView
@@ -32,20 +33,23 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import io.noties.markwon.Markwon
 import io.noties.markwon.AbstractMarkwonPlugin
+import io.noties.markwon.Markwon
 import io.noties.markwon.MarkwonConfiguration
 import io.noties.markwon.core.MarkwonTheme
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
+import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
+import io.noties.markwon.html.HtmlPlugin
+import io.noties.markwon.linkify.LinkifyPlugin
 import kotlin.math.roundToInt
 
 private const val LatexTextSizeSp = 18f
 
-private data class InlineFormula(
+internal data class InlineFormula(
     val token: String,
     val latex: String
 )
@@ -127,14 +131,22 @@ internal fun LatexBlockImage(
 internal fun LatexInlineLine(
     line: String,
     textColor: Color,
+    compact: Boolean = false,
     onWidthMeasured: ((Float) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val theme = LocalMarkdownRendererTheme.current
+    val isDarkTheme = LocalCodeBlockDark.current
     val textSizePx = with(density) { 15.sp.toPx() }
     val latexTextSizePx = with(density) { LatexTextSizeSp.sp.toPx() }
     val colorArgb = textColor.toArgb()
+    val linkColorArgb = theme.primary.toArgb()
+    val inlineCodeBg = theme.primary.copy(alpha = 0.15f).toArgb()
+    val currentFam = androidx.compose.material3.LocalTextStyle.current.fontFamily
+    val resolvedTypeface = rememberResolvedTypeface(currentFam)
+
     val tokenized = remember(line) { tokenizeInlineLatex(line) }
     val results by produceState<List<LatexRenderResult?>>(
         initialValue = List(tokenized.second.size) { null },
@@ -159,22 +171,31 @@ internal fun LatexInlineLine(
         }
     }
     val linkHandler = LocalMarkdownLinkHandler.current
-    val markwon = remember(context, linkHandler) {
+    val markwon = remember(context, linkHandler, linkColorArgb, isDarkTheme) {
         Markwon.builder(context)
+            .usePlugin(StrikethroughPlugin.create())
+            .usePlugin(HtmlPlugin.create())
+            .usePlugin(LinkifyPlugin.create(Linkify.WEB_URLS or Linkify.EMAIL_ADDRESSES))
             .usePlugin(object : AbstractMarkwonPlugin() {
                 override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
                     builder.linkResolver { _, link -> linkHandler?.invoke(link) }
                 }
 
                 override fun configureTheme(builder: MarkwonTheme.Builder) {
+                    builder.linkColor(linkColorArgb)
                     builder.headingBreakHeight(0)
+                    val codeBg = if (isDarkTheme) 0xFF0D1117.toInt() else 0xFFF6F8FA.toInt()
+                    val codeFg = if (isDarkTheme) 0xFFC9D1D9.toInt() else 0xFF24292F.toInt()
+                    builder.codeBackgroundColor(codeBg)
+                    builder.codeTextColor(codeFg)
                 }
             })
             .build()
     }
     val minInlineVerticalPaddingPx = with(density) { 2.dp.roundToPx() }
-    val spanned = remember(tokenized, results, colorArgb, minInlineVerticalPaddingPx) {
-        val builder = SpannableStringBuilder(markwon.toMarkdown(tokenized.first))
+    val spanned = remember(tokenized, results, colorArgb, minInlineVerticalPaddingPx, markwon) {
+        val normalizedProse = normalizeEscapedEmphasis(normalizeHtmlToMarkdown(tokenized.first))
+        val builder = SpannableStringBuilder(markwon.toMarkdown(normalizedProse))
         tokenized.second.forEachIndexed { index, formula ->
             val result = results.getOrNull(index)
             val start = builder.indexOf(formula.token)
@@ -193,85 +214,61 @@ internal fun LatexInlineLine(
         }
         builder
     }
+    val selectable = !compact
 
     AndroidView(
         factory = { viewContext ->
             TextView(viewContext).apply {
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 setTextColor(colorArgb)
+                setLinkTextColor(linkColorArgb)
                 setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
                 setLineSpacing(0f, 1f)
                 gravity = Gravity.START
-                movementMethod = LinkMovementMethod.getInstance()
-                setTextIsSelectable(true)
+                setTextIsSelectable(selectable)
+                if (!selectable) movementMethod = LinkMovementMethod.getInstance()
                 includeFontPadding = false
             }
         },
         update = { textView ->
-            textView.setTextColor(colorArgb)
-            textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
-            textView.text = spanned
+            if (textView.currentTextColor != colorArgb) textView.setTextColor(colorArgb)
+            if (textView.linkTextColors?.defaultColor != linkColorArgb) textView.setLinkTextColor(linkColorArgb)
+            if (textView.textSize != textSizePx) textView.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
+            val desiredTypeface = resolvedTypeface ?: Typeface.DEFAULT
+            if (textView.typeface != desiredTypeface) textView.typeface = desiredTypeface
+            if (textView.isTextSelectable != selectable) {
+                textView.setTextIsSelectable(selectable)
+                if (!selectable) textView.movementMethod = LinkMovementMethod.getInstance()
+            }
+            val key = Triple(spanned, inlineCodeBg, linkColorArgb)
+            if (textView.tag != key) {
+                textView.text = spanned
+                applyInlineCodeStyle(textView, inlineCodeBg, linkColorArgb)
+                textView.tag = key
+            }
         },
         modifier = modifier.fillMaxWidth()
     )
 }
 
-private fun tokenizeInlineLatex(line: String): Pair<String, List<InlineFormula>> {
+/**
+ * Reuses [parseInlineMath] so inline LaTeX tokenization obeys the exact same Pandoc currency
+ * and code-span exclusion rules as [splitContent].
+ */
+internal fun tokenizeInlineLatex(line: String): Pair<String, List<InlineFormula>> {
+    val parts = parseInlineMath(line) ?: return line to emptyList()
     val output = StringBuilder(line.length)
     val formulas = mutableListOf<InlineFormula>()
-    var cursor = 0
-    while (cursor < line.length) {
-        if (line[cursor] == '`') {
-            val ticks = line.substring(cursor).takeWhile { it == '`' }.length
-            val delimiter = "`".repeat(ticks)
-            val closing = line.indexOf(delimiter, cursor + ticks)
-            val end = if (closing >= 0) closing + ticks else line.length
-            output.append(line, cursor, end)
-            cursor = end
-            continue
+    parts.forEach { part ->
+        if (part.isMath) {
+            val token = "LTXINLINE${formulas.size}TOKEN"
+            formulas += InlineFormula(token, part.content.trim())
+            output.append(token)
+        } else {
+            output.append(part.content)
         }
-        val delimiter = when {
-            line.startsWith("\\(", cursor) && !isEscapedLatex(line, cursor) -> "\\)" to "\\("
-            line[cursor] == '$' && !line.startsWith("$$", cursor) && !isEscapedLatex(line, cursor) -> "$" to "$"
-            else -> null
-        }
-        if (delimiter == null) {
-            output.append(line[cursor++])
-            continue
-        }
-        val contentStart = cursor + delimiter.second.length
-        val closing = findLatexDelimiter(line, delimiter.first, contentStart)
-        if (closing < 0) {
-            output.append(line[cursor++])
-            continue
-        }
-        val token = "LTXINLINE${formulas.size}TOKEN"
-        formulas += InlineFormula(token, line.substring(contentStart, closing).trim())
-        output.append(token)
-        cursor = closing + delimiter.first.length
     }
     return output.toString() to formulas
-}
-
-private fun findLatexDelimiter(text: String, delimiter: String, start: Int): Int {
-    var cursor = start
-    while (cursor <= text.length - delimiter.length) {
-        val index = text.indexOf(delimiter, cursor)
-        if (index < 0) return -1
-        if (!isEscapedLatex(text, index)) return index
-        cursor = index + delimiter.length
-    }
-    return -1
-}
-
-private fun isEscapedLatex(text: String, index: Int): Boolean {
-    var slashCount = 0
-    var cursor = index - 1
-    while (cursor >= 0 && text[cursor] == '\\') {
-        slashCount++
-        cursor--
-    }
-    return slashCount % 2 != 0
 }
 
 private class LatexReplacementSpan(

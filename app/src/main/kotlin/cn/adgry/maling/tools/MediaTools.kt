@@ -6,6 +6,8 @@ import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.provider.MediaClient
 import cn.adgry.maling.provider.VideoStatus
 import cn.adgry.maling.util.JsonArg
+import cn.adgry.maling.util.ProxySupport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -16,7 +18,11 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 生图与视频工具：结果保存到工作区 generated 目录，工具结果以 FILE: 行携带相对路径 */
 object MediaTools {
@@ -24,6 +30,7 @@ object MediaTools {
     private const val POLL_WINDOW_MS = 120_000L
     private val submitted = ConcurrentHashMap<String, Long>()
     private val finished = ConcurrentHashMap<String, List<String>>()
+    private val videoSeq = AtomicInteger(0)
 
     private fun prop(type: String, desc: String): JsonObject = buildJsonObject { put("type", type); put("description", desc) }
 
@@ -33,18 +40,35 @@ object MediaTools {
         put("required", buildJsonArray { required.forEach { add(JsonPrimitive(it)) } })
     }
 
-    private suspend fun pickProvider(video: Boolean): ProviderConfig? {
+    private suspend fun pickProviderAndProxy(video: Boolean): Pair<ProviderConfig?, String> {
         val s = MaLingApp.instance.settingsRepo.settings.first()
         val c = s.providers.filter { it.enabled && (if (video) it.videoModel else it.imageModel).isNotBlank() }
-        return c.firstOrNull { it.isDefault } ?: c.firstOrNull()
+        val p = c.firstOrNull { it.isDefault } ?: c.firstOrNull()
+        return p to s.globalProxyUrl
     }
 
     private fun fileLines(paths: List<String>): String = paths.joinToString("\n") { "FILE:$it" }
 
     private fun fail(p: ProviderConfig?, e: Throwable): String {
         var m = e.message ?: e.toString()
-        if (p != null && p.apiKey.isNotBlank()) m = m.replace(p.apiKey, "***")
+        if (p != null) {
+            if (p.apiKey.isNotBlank()) m = m.replace(p.apiKey, "***")
+            p.apiKeys.forEach { entry ->
+                if (entry.key.isNotBlank()) m = m.replace(entry.key, "***")
+            }
+        }
         return "ERROR: $m"
+    }
+
+    private fun nextVideoFile(): File {
+        val d = MediaStore.dir()
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        var f: File
+        do {
+            f = File(d, "$stamp-v${videoSeq.incrementAndGet()}.mp4")
+        } while (f.exists())
+        check(BuiltinTools.isPathInside(f, d)) { "路径越界" }
+        return f
     }
 
     val imageGenerate = ToolDef(
@@ -61,18 +85,26 @@ object MediaTools {
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val prompt = JsonArg.string(args, "prompt")?.takeIf { it.isNotBlank() } ?: return@ToolDef "ERROR: 缺少 prompt"
-        val p = pickProvider(false) ?: return@ToolDef "ERROR: 当前提供商未配置生图模型，请到提供商设置中填写"
+        val (p, globalProxy) = pickProviderAndProxy(false)
+        if (p == null) return@ToolDef "ERROR: 当前提供商未配置生图模型，请到提供商设置中填写"
         val size = JsonArg.string(args, "size")?.takeIf { Regex("\\d{3,4}x\\d{3,4}").matches(it) } ?: "1024x1024"
         val n = (JsonArg.int(args, "n") ?: 1).coerceIn(1, 4)
         try {
-            MediaClient.generateImages(p, prompt, size, n).fold(
+            MediaClient.generateImages(p, prompt, size, n, globalProxyUrl = globalProxy).fold(
                 onSuccess = { list ->
                     val paths = withContext(Dispatchers.IO) { list.map { MediaStore.rel(MediaStore.save(it, "png")) } }
                     "已生成 ${paths.size} 张图片，保存在工作区 generated 目录：\n" + fileLines(paths)
                 },
-                onFailure = { fail(p, it) },
+                onFailure = {
+                    if (it is CancellationException) throw it
+                    fail(p, it)
+                },
             )
-        } catch (e: Exception) { fail(p, e) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            fail(p, e)
+        }
     }
 
     val videoGenerate = ToolDef(
@@ -89,47 +121,66 @@ object MediaTools {
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val prompt = JsonArg.string(args, "prompt")?.takeIf { it.isNotBlank() } ?: return@ToolDef "ERROR: 缺少 prompt"
-        val p = pickProvider(true) ?: return@ToolDef "ERROR: 当前提供商未配置视频模型，请到提供商设置中填写"
+        val (p, globalProxy) = pickProviderAndProxy(true)
+        if (p == null) return@ToolDef "ERROR: 当前提供商未配置视频模型，请到提供商设置中填写"
         val imgPath = JsonArg.string(args, "image_path")?.takeIf { it.isNotBlank() }
         try {
             val imgB64 = if (imgPath != null) {
-                val root = BuiltinTools.workspaceRoot().canonicalFile
-                val f = File(root, imgPath.removePrefix("./")).canonicalFile
-                if (!f.path.startsWith(root.path + File.separator) || !f.isFile) return@ToolDef "ERROR: image_path 必须是工作区内的图片文件"
+                val wsRoot = BuiltinTools.workspaceRoot().canonicalFile
+                val f = File(wsRoot, imgPath.removePrefix("./")).canonicalFile
+                if (!BuiltinTools.isPathInside(f, wsRoot) || !f.isFile) return@ToolDef "ERROR: image_path 必须是工作区内的图片文件"
                 if (f.length() > 10L * 1024 * 1024) return@ToolDef "ERROR: 参考图片超过 10MB"
                 withContext(Dispatchers.IO) { java.util.Base64.getEncoder().encodeToString(f.readBytes()) }
             } else null
-            MediaClient.submitVideo(p, prompt, imgB64, JsonArg.int(args, "duration")).fold(
+            MediaClient.submitVideo(p, prompt, imgB64, JsonArg.int(args, "duration"), globalProxyUrl = globalProxy).fold(
                 onSuccess = { id ->
                     submitted[id] = System.currentTimeMillis()
                     "视频任务已提交，task_id=$id。请调用 video_status 查询进度，成功后会自动保存视频"
                 },
-                onFailure = { fail(p, it) },
+                onFailure = {
+                    if (it is CancellationException) throw it
+                    fail(p, it)
+                },
             )
-        } catch (e: Exception) { fail(p, e) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            fail(p, e)
+        }
     }
 
     val videoStatus = ToolDef(
         name = "video_status",
-        description = "查询视频任务状态；任务成功时下载视频保存到工作区 generated 目录并返回路径。单次调用最多等待 2 分钟，未完成可稍后再调用",
+        description = "查询视频任务状态；任务成功时流式下载视频保存到工作区 generated 目录并返回路径。单次调用最多等待 2 分钟，未完成可稍后再调用",
         parameters = schema(listOf("task_id"), mapOf("task_id" to prop("string", "video_generate 返回的任务 ID"))),
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val id = JsonArg.string(args, "task_id")?.takeIf { it.isNotBlank() } ?: return@ToolDef "ERROR: 缺少 task_id"
         finished[id]?.let { return@ToolDef "视频已保存（task_id=$id）：\n" + fileLines(it) }
-        val p = pickProvider(true) ?: return@ToolDef "ERROR: 当前提供商未配置视频模型，请到提供商设置中填写"
+        val (p, globalProxy) = pickProviderAndProxy(true)
+        if (p == null) return@ToolDef "ERROR: 当前提供商未配置视频模型，请到提供商设置中填写"
         val start = submitted.getOrPut(id) { System.currentTimeMillis() }
         try {
             val deadline = System.currentTimeMillis() + POLL_WINDOW_MS
             var last = VideoStatus.PENDING
             while (true) {
                 if (System.currentTimeMillis() - start > VIDEO_TIMEOUT_MS) return@ToolDef "ERROR: 视频任务超过 10 分钟仍未完成，已超时。task_id=$id，可稍后再次调用 video_status"
-                val t = MediaClient.queryVideo(p, id).getOrElse { return@ToolDef fail(p, it) }
+                val t = MediaClient.queryVideo(p, id, globalProxyUrl = globalProxy).getOrElse {
+                    if (it is CancellationException) throw it
+                    return@ToolDef fail(p, it)
+                }
                 last = t.status
                 when (t.status) {
                     VideoStatus.SUCCEEDED -> {
-                        val bytes = MediaClient.download(t.videoUrl!!).getOrElse { return@ToolDef "ERROR: 视频下载失败：${it.message}；远程地址：${t.videoUrl}" }
-                        val path = withContext(Dispatchers.IO) { MediaStore.rel(MediaStore.save(bytes, "mp4")) }
+                        val videoUrl = t.videoUrl?.takeIf { it.isNotBlank() }
+                            ?: return@ToolDef "ERROR: 视频任务已完成但未返回下载地址（task_id=$id）"
+                        val resolvedProxy = ProxySupport.resolveProxyUrl(p.proxyUrl, globalProxy)
+                        val dest = withContext(Dispatchers.IO) { nextVideoFile() }
+                        val saved = MediaClient.downloadToFile(videoUrl, dest, proxyUrl = resolvedProxy).getOrElse {
+                            if (it is CancellationException) throw it
+                            return@ToolDef "ERROR: 视频下载失败：${it.message}；远程地址：$videoUrl"
+                        }
+                        val path = MediaStore.rel(saved)
                         finished[id] = listOf(path)
                         return@ToolDef "视频已保存：\n" + fileLines(listOf(path))
                     }
@@ -140,7 +191,11 @@ object MediaTools {
                 delay(5000)
             }
             "任务仍在处理中（状态 $last，task_id=$id），请稍后再次调用 video_status"
-        } catch (e: Exception) { fail(p, e) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            fail(p, e)
+        }
     }
 
     val all = listOf(imageGenerate, videoGenerate, videoStatus)

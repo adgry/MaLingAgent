@@ -2,22 +2,34 @@ package cn.adgry.maling.agent
 
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.KeyRotator
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
 import cn.adgry.maling.provider.ChatTurn
-import cn.adgry.maling.provider.LlmClient
+import cn.adgry.maling.provider.ImagePart
+import cn.adgry.maling.provider.McpClient
 import cn.adgry.maling.provider.ModelRegistry
 import cn.adgry.maling.provider.ProviderGateway
 import cn.adgry.maling.provider.StreamEvent
 import cn.adgry.maling.provider.streamPost
 import cn.adgry.maling.tools.BuiltinTools
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.coroutineContext
 
 /** Agent 引擎：LLM → 工具调用 → 结果回填 → 循环，直到最终回答（Claude Code 式） */
 class AgentEngine(
@@ -26,7 +38,8 @@ class AgentEngine(
     /** 审批回调：UI 弹出卡片，用户决定后回调（挂起等待） */
     private val requestApproval: suspend (ApprovalRequest) -> Boolean,
 ) {
-    val engineSessionAllows: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    val engineSessionAllows: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+
     sealed interface UiEvent {
         data class Error(val message: String) : UiEvent
         data class Finished(val sessionId: String) : UiEvent
@@ -34,73 +47,106 @@ class AgentEngine(
 
     val events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
+    /** 单轮流式状态（保持跨行稳定，防止 thinkingMs 随正文输出持续膨胀） */
+    internal class StreamTurnState(
+        val text: StringBuilder = StringBuilder(),
+        val think: StringBuilder = StringBuilder(),
+        val toolAgg: LinkedHashMap<Int, Triple<String, String, StringBuilder>> = LinkedHashMap(),
+        var thinkStartAt: Long = 0L,
+        var thinkingMs: Long = 0L,
+        var thinkSettled: Boolean = false,
+    ) {
+        fun reset() {
+            text.clear()
+            think.clear()
+            toolAgg.clear()
+            thinkStartAt = 0L
+            thinkingMs = 0L
+            thinkSettled = false
+        }
+    }
+
     private fun ChatSession.patch(id: String, transform: (Message) -> Message): ChatSession =
         copy(messages = messages.map { if (it.id == id) transform(it) else it }, updatedAt = System.currentTimeMillis())
 
     /** 流式消费：处理一行 SSE，更新聚合缓冲 */
-    private fun onLine(
+    internal fun onLine(
         provider: cn.adgry.maling.data.ProviderConfig,
         line: String,
-        text: StringBuilder,
-        think: StringBuilder,
-        toolAgg: LinkedHashMap<Int, Triple<String, String, StringBuilder>>,
+        state: StreamTurnState,
         assistantId: String,
         currentRef: ChatSession,
         onUpdate: (ChatSession) -> Unit,
         onUsage: (Long, Long, Long) -> Unit = { _, _, _ -> },
         onFirstDelta: () -> Unit = {},
+        nowProvider: () -> Long = { System.currentTimeMillis() },
     ): ChatSession {
         var current = currentRef
-        var thinkStart = 0L
         ProviderGateway.parseSseLine(provider, line).forEach { ev ->
             when (ev) {
                 is StreamEvent.Usage -> onUsage(ev.inputTokens, ev.outputTokens, ev.cachedTokens)
                 is StreamEvent.Delta -> {
                     onFirstDelta()
-                    val prevMsg = current.messages.firstOrNull { it.id == assistantId }
-                    val startAt = prevMsg?.thinkStartAt ?: 0L
-                    if (startAt > 0) {
-                        var settleMs = System.currentTimeMillis() - startAt
-                        if (settleMs < 0 || settleMs > 3_600_000L) settleMs = 0
-                        current = current.patch(assistantId) { it.copy(thinkingMs = settleMs) }
-                    } else if (think.isNotEmpty() && thinkStart > 0) {
-                        var settleMs = System.currentTimeMillis() - thinkStart
-                        if (settleMs in 1..3_600_000L) current = current.patch(assistantId) { it.copy(thinkingMs = settleMs) }
+                    // 仅在思考阶段首次切入正文时结算一次 thinkingMs，后续正文 token 不再覆盖
+                    if (state.thinkStartAt > 0L && !state.thinkSettled) {
+                        val ms = (nowProvider() - state.thinkStartAt).coerceIn(0L, 3_600_000L)
+                        state.thinkingMs = ms
+                        state.thinkSettled = true
                     }
-                    text.append(ev.text)
-                    current = current.patch(assistantId) { it.copy(content = text.toString()) }
+                    state.text.append(ev.text)
+                    current = current.patch(assistantId) {
+                        it.copy(
+                            content = state.text.toString(),
+                            thinkingMs = if (state.thinkStartAt > 0L) state.thinkingMs else it.thinkingMs,
+                        )
+                    }
                     onUpdate(current)
                 }
                 is StreamEvent.Reasoning -> {
-                    val now = System.currentTimeMillis()
-                    if (thinkStart == 0L) thinkStart = now
-                    think.append(ev.text)
-                    val prevStart = current.messages.firstOrNull { it.id == assistantId }?.thinkStartAt ?: 0L
-                    val startAt = if (prevStart > 0) prevStart else thinkStart
-                    var ms = now - startAt
-                    if (ms < 0 || ms > 3_600_000L) ms = 0
-                    current = current.patch(assistantId) { it.copy(thinking = think.toString(), thinkingMs = ms, thinkStartAt = startAt) }
+                    if (ev.text.isEmpty()) return@forEach
+                    val now = nowProvider()
+                    if (state.thinkStartAt == 0L) state.thinkStartAt = now
+                    state.think.append(ev.text)
+                    if (!state.thinkSettled) {
+                        state.thinkingMs = (now - state.thinkStartAt).coerceIn(0L, 3_600_000L)
+                    }
+                    current = current.patch(assistantId) {
+                        it.copy(
+                            thinking = state.think.toString(),
+                            thinkingMs = state.thinkingMs,
+                            thinkStartAt = state.thinkStartAt,
+                        )
+                    }
                     onUpdate(current)
                 }
                 is StreamEvent.ToolCallDelta -> {
+                    if (state.thinkStartAt > 0L && !state.thinkSettled) {
+                        state.thinkingMs = (nowProvider() - state.thinkStartAt).coerceIn(0L, 3_600_000L)
+                        state.thinkSettled = true
+                    }
                     // index 缺失时（负值）按 id 变化划分不同的工具调用
                     val key = if (ev.index >= 0) ev.index else {
-                        val lastKey = toolAgg.keys.lastOrNull()
-                        val lastId = lastKey?.let { toolAgg[it]?.first }
+                        val lastKey = state.toolAgg.keys.lastOrNull()
+                        val lastId = lastKey?.let { state.toolAgg[it]?.first }
                         if (lastKey == null) 0 else if (ev.id != null && ev.id != lastId) lastKey + 1 else lastKey
                     }
-                    val ex = toolAgg[key]
-                    toolAgg[key] = Triple(
+                    val ex = state.toolAgg[key]
+                    state.toolAgg[key] = Triple(
                         ev.id ?: ex?.first ?: "call_${assistantId.take(8)}_$key",
                         ev.name ?: ex?.second ?: "",
                         StringBuilder(ex?.third ?: "").append(ev.argsFragment),
                     )
                     // 工具调用增量到达即写入消息，界面立刻显示工具卡片（不再等整条流结束）
-                    val liveCalls = toolAgg.values.filter { it.second.isNotBlank() }.map {
+                    val liveCalls = state.toolAgg.values.filter { it.second.isNotBlank() }.map {
                         ToolCall(id = it.first, name = it.second, argsJson = it.third.toString().ifBlank { "{}" })
                     }
                     if (liveCalls.isNotEmpty()) {
-                        current = current.patch(assistantId) { it.copy(toolCalls = liveCalls) }
+                        current = current.patch(assistantId) {
+                            it.copy(
+                                toolCalls = liveCalls,
+                                thinkingMs = if (state.thinkStartAt > 0L) state.thinkingMs else it.thinkingMs,
+                            )
+                        }
                         onUpdate(current)
                     }
                 }
@@ -108,7 +154,7 @@ class AgentEngine(
                     current = current.patch(assistantId) { it.copy(thinkingSignature = (it.thinkingSignature ?: "") + ev.signature) }
                 }
                 is StreamEvent.Done -> Unit
-                is StreamEvent.Error -> throw RuntimeException(ev.throwable.message ?: "stream error")
+                is StreamEvent.Error -> throw RuntimeException(ev.throwable.message ?: "stream error", ev.throwable)
             }
         }
         return current
@@ -122,16 +168,20 @@ class AgentEngine(
         val chatModels = provider.enabledModels.filter { ModelRegistry.isChatModel(it) }
         val model = session.modelId?.takeIf { chatModels.contains(it) }
             ?: chatModels.firstOrNull()
-            ?: run { events.emit(UiEvent.Error("该提供商没有可用的聊天模型（生图与视频模型不能作为聊天主模型）")); return }
+            ?: run { events.emit(UiEvent.Error("该提供商没有可用的聊天模型（生图、视频及其他非聊天模型不能作为聊天主模型）")); return }
 
-        // MCP 工具拉取（启用中的服务器，单服务器 8s 超时保护）
+        // MCP 工具拉取（启用中的服务器，单服务器 8s 超时保护，透传全局代理）
         val mcpTools = s.mcpServers.filter { it.enabled }.flatMap { cfg ->
-            runCatching {
-                kotlinx.coroutines.withTimeoutOrNull(8000) {
-                    val sid = cn.adgry.maling.provider.McpClient.initialize(cfg).getOrNull()
-                    cn.adgry.maling.provider.McpClient.listTools(cfg, sid).getOrDefault(emptyList())
+            try {
+                withTimeoutOrNull(8000L) {
+                    val sid = McpClient.initialize(cfg, s.globalProxyUrl).getOrNull()
+                    McpClient.listTools(cfg, sid, s.globalProxyUrl).getOrDefault(emptyList())
                 } ?: emptyList()
-            }.getOrDefault(emptyList())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                emptyList()
+            }
         }
         val toolDefs = BuiltinTools.all.filter { s.enabledTools.contains(it.name) } +
             cn.adgry.maling.tools.AdvancedFsTools.all.filter { s.enabledTools.contains(it.name) } +
@@ -143,17 +193,22 @@ class AgentEngine(
                     name = "mcp_${mt.serverId.take(8)}_${mt.name}",
                     description = "[MCP:${mt.serverName}] ${mt.description.ifBlank { mt.name }}",
                     parameters = runCatching {
-                        kotlinx.serialization.json.Json.parseToJsonElement(mt.inputSchema) as? JsonObject
+                        Json.parseToJsonElement(mt.inputSchema) as? JsonObject
                     }.getOrNull() ?: buildJsonObject { put("type", "object"); put("properties", buildJsonObject {}) },
                 ) { argsJson ->
-                    val cfg = s.mcpServers.firstOrNull { it.id == mt.serverId }
+                    val curSettings = settings()
+                    val cfg = curSettings.mcpServers.firstOrNull { it.id == mt.serverId }
                         ?: return@ToolDef "ERROR: MCP 服务器已移除"
-                    val sid = runCatching {
-                        kotlinx.coroutines.withTimeoutOrNull(8000) {
-                            cn.adgry.maling.provider.McpClient.initialize(cfg).getOrNull()
+                    val sid = try {
+                        withTimeoutOrNull(8000L) {
+                            McpClient.initialize(cfg, curSettings.globalProxyUrl).getOrNull()
                         }
-                    }.getOrNull()
-                    cn.adgry.maling.provider.McpClient.callTool(cfg, mt.name, argsJson, sid)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    McpClient.callTool(cfg, mt.name, argsJson, sid, curSettings.globalProxyUrl)
                 }
             } +
             BuiltinTools.pluginTools(plugins())
@@ -164,177 +219,260 @@ class AgentEngine(
                 put("parameters", t.parameters)
             }
         }
-        // 提示词优先级：会话角色卡设定 > 全局自定义（设置页导入/编辑）> 内置默认（破甲版默认走内置破甲）
+
+        // 提示词优先级：会话角色卡/会话自定义设定 > 全局自定义（设置页导入/编辑）> 内置默认
         val builtinPrompt = builtinSystemPrompt(s.jianshangMode)
-        val basePrompt = session.systemPrompt ?: s.customSystemPrompt.ifBlank { builtinPrompt }
-        val skillSection = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                val repo = cn.adgry.maling.data.SkillRepo(cn.adgry.maling.tools.BuiltinTools.appContext())
+        val basePrompt = session.systemPrompt?.takeIf { it.isNotBlank() } ?: s.customSystemPrompt.ifBlank { builtinPrompt }
+        val skillSection = withContext(Dispatchers.IO) {
+            try {
+                val repo = cn.adgry.maling.data.SkillRepo(BuiltinTools.appContext())
                 val list = repo.list().filter { it.enabled }
                 if (list.isEmpty()) "" else "\n\n已安装技能（调用 skill_read 工具获取某个技能的详细用法）：\n" +
                     list.joinToString("\n") { "- ${it.name}: ${it.description.take(120)}" }
-            }.getOrDefault("")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                ""
+            }
         }
-        var systemPrompt = basePrompt + skillSection
-        // 角色卡/会话内 system 消息（如角色设定）拼进系统提示（修复角色卡提示词无法注入）
-        val extraSys = session.messages.filter { it.role == "system" && it.content.isNotBlank() }.joinToString("\n\n") { it.content }
-        if (extraSys.isNotBlank()) systemPrompt += "\n\n" + extraSys
-        if (session.webSearch) {
-            systemPrompt += "\n\n联网搜索模式已开启：对时效性问题，先用 http_request 工具搜索（可用 https://www.bing.com/search?q=... 或 https://duckduckgo.com/html/?q=... 抓取结果页并引用来源），综合搜索结果回答。"
-        }
-        // 安全边界最后附加（最高优先级收尾）：无论默认/自定义/角色卡提示词，开关开启即生效
-        if (s.safetyBoundary) systemPrompt += "\n\n" + SAFETY_BOUNDARY
+        val memorySection = if (s.autoInjectMemory) {
+            withContext(Dispatchers.IO) {
+                try {
+                    loadMemoryContext(File(BuiltinTools.appContext().filesDir, "memory"), MAX_MEMORY_INJECT_BYTES)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    ""
+                }
+            }
+        } else ""
+
+        val extraSys = session.messages
+            .filter { it.role == "system" && it.content.isNotBlank() }
+            .joinToString("\n\n") { it.content }
+
+        val systemPrompt = buildEffectiveSystemPrompt(
+            basePrompt = basePrompt,
+            skillSection = skillSection,
+            memorySection = memorySection,
+            extraSessionSystem = extraSys,
+            sessionSummary = session.summary,
+            webSearch = session.webSearch,
+            safetyBoundary = s.safetyBoundary,
+        )
+
         val effort = if (session.deepThink) "high" else s.reasoningEffort
+        val httpClient = ProviderGateway.httpClient(provider, s.globalProxyUrl)
 
         var current = session
         var lastToolSig = ""
         var loopStreak = 0
-        val t0 = System.currentTimeMillis()
+        val runStartMs = System.currentTimeMillis()
         try {
             var steps = 0
             // maxAgentSteps <= 0 表示不限步数
             while (s.maxAgentSteps <= 0 || steps < s.maxAgentSteps) {
+                coroutineContext.ensureActive()
                 steps++
                 // 软熔断①：墙钟超时——不限步模式下防无限跑
-                if (steps > 1 && System.currentTimeMillis() - t0 > s.agentWallClockMin * 60_000L) {
+                if (steps > 1 && System.currentTimeMillis() - runStartMs > s.agentWallClockMin * 60_000L) {
                     events.emit(UiEvent.Error("任务已运行 ${s.agentWallClockMin} 分钟（墙钟上限），已停止。可在设置中调整"))
                     events.emit(UiEvent.Finished(current.id))
                     return
                 }
 
-                // ---- 1. 流式调 LLM ----
-                var turns = buildList {
+                // ---- 1. 构造出站上下文（遵守 contextBoundaryMsgId + 安全配对工具调用 + 自动压缩）----
+                val visibleMessages = filterMessagesByContextBoundary(current.messages, current.contextBoundaryMsgId)
+                val rawTurns = buildList {
                     add(ChatTurn("system", systemPrompt))
-                    current.messages.forEach { m ->
+                    visibleMessages.forEach { m ->
                         when (m.role) {
                             "user" -> {
                                 val c = (m.llmContent ?: m.content)
                                 // 视觉模型：把随消息发送的图片读成 base64 附带；非视觉模型仅保留文本中的图片提示
-                                val imgs = if (m.imagePaths.isNotEmpty() && cn.adgry.maling.provider.ModelRegistry.lookup(model).vision) {
-                                    m.imagePaths.mapNotNull { rel ->
-                                        runCatching {
-                                            val root = BuiltinTools.workspaceRoot().canonicalFile
-                                            val f = java.io.File(root, rel).canonicalFile
-                                            if (!f.path.startsWith(root.path + java.io.File.separator) || !f.isFile || f.length() > 8L * 1024 * 1024) return@runCatching null
-                                            val mime = when (f.extension.lowercase()) { "png" -> "image/png"; "webp" -> "image/webp"; else -> "image/jpeg" }
-                                            cn.adgry.maling.provider.ImagePart(mime, java.util.Base64.getEncoder().encodeToString(f.readBytes()))
-                                        }.getOrNull()
+                                val imgs = if (m.imagePaths.isNotEmpty() && ModelRegistry.lookup(model).vision) {
+                                    withContext(Dispatchers.IO) {
+                                        m.imagePaths.mapNotNull { rel ->
+                                            try {
+                                                val root = BuiltinTools.workspaceRoot().canonicalFile
+                                                val f = File(root, rel).canonicalFile
+                                                if (!f.path.startsWith(root.path + File.separator) || !f.isFile || f.length() > 8L * 1024 * 1024) return@mapNotNull null
+                                                val mime = when (f.extension.lowercase()) {
+                                                    "png" -> "image/png"
+                                                    "webp" -> "image/webp"
+                                                    else -> "image/jpeg"
+                                                }
+                                                ImagePart(mime, java.util.Base64.getEncoder().encodeToString(f.readBytes()))
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (_: Throwable) {
+                                                null
+                                            }
+                                        }
                                     }
                                 } else emptyList()
                                 if (c.isNotBlank() || imgs.isNotEmpty()) add(ChatTurn("user", c, images = imgs))
                             }
-                            "assistant" -> if (m.content.isNotBlank() || m.toolCalls.isNotEmpty()) add(ChatTurn("assistant", m.content, m.toolCalls, thinking = m.thinking, thinkingSignature = m.thinkingSignature))
-                            "tool" -> if (m.toolCallId != null) add(ChatTurn("tool", m.toolResult ?: "(空)", toolCallId = m.toolCallId, name = m.toolName))
+                            "assistant" -> if (m.content.isNotBlank() || m.toolCalls.isNotEmpty()) {
+                                add(ChatTurn("assistant", m.content, m.toolCalls, thinking = m.thinking, thinkingSignature = m.thinkingSignature))
+                            }
+                            "tool" -> if (m.toolCallId != null) {
+                                add(ChatTurn("tool", m.toolResult ?: "(空)", toolCallId = m.toolCallId, name = m.toolName))
+                            }
                         }
                     }
                 }
-                // 自动压缩：按会话上下文档位（覆盖或模型上限）的 20% 触发（提前压缩防溢出）
+                var turns = sanitizeTurns(rawTurns)
+
+                // 自动压缩：按会话上下文档位（覆盖或模型上限）的 20% 触发，绝不拆散 assistant(toolCalls)+tool 对
                 if (s.autoCompact) {
-                    val ctxLimit = (session.contextOverride.takeIf { it > 0 }
-                        ?: cn.adgry.maling.provider.ModelRegistry.lookup(model).contextLength
+                    val ctxLimit = (current.contextOverride.takeIf { it > 0 }
+                        ?: ModelRegistry.lookup(model).contextLength
                         ?: 128_000)
                     val estTokens = turns.sumOf { (it.content.length / 2.5 + it.toolCalls.size * 50).toLong() }
-                    if (estTokens > (ctxLimit * 0.2).toLong() && turns.size > 8) {
-                        val keepHead = 2
-                        val keepTail = 6
-                        val dropped = turns.subList(keepHead, turns.size - keepTail)
-                        // taixu 式失败记忆：ERROR 工具结果全量保留（agent 不重复踩坑）
-                        val failures = dropped.filter { it.role == "tool" && it.content.startsWith("ERROR") }
-                        val summary = buildString {
-                            append("（前文摘要：以下为较早对话的压缩记录）\n")
-                            dropped.forEach { t ->
-                                when (t.role) {
-                                    "user" -> append("[用户] ").append(t.content.take(120)).append("\n")
-                                    "assistant" -> append("[AI] ").append(t.content.take(150)).append("\n")
-                                    "tool" -> append("[工具 ").append(t.name ?: "").append("] ").append((t.content).take(80)).append("\n")
-                                }
-                            }
-                            if (failures.isNotEmpty()) {
-                                append("\n（失败记录——注意规避同类错误）\n")
-                                failures.forEach { t ->
-                                    append("[工具 ").append(t.name ?: "").append("] ")
-                                        .append(t.content.take(400)).append("\n")
-                                }
-                            }
-                        }
-                        turns = turns.subList(0, keepHead) +
-                            listOf(ChatTurn("user", summary), ChatTurn("assistant", "（已了解前文摘要，继续）")) +
-                            turns.subList(turns.size - keepTail, turns.size)
+                    if (estTokens > (ctxLimit * 0.2).toLong()) {
+                        turns = compactTurnsSafe(turns, keepHeadGroups = 2, keepTailGroups = 4)
                     }
                 }
 
-                // rikkahub 式能力判定：无 TOOL 能力的已知模型不携带 tools（防 400）
+                // 无 TOOL 能力的已知模型不携带 tools（防 400）
                 val supportsTools = ModelRegistry.supportsTools(model)
                 val effectiveSchemas = if (supportsTools) toolSchemas else emptyList()
 
-                val assistantId = java.util.UUID.randomUUID().toString()
-                current = current.copy(messages = current.messages + Message(
-                    id = assistantId, role = "assistant", model = model, timestamp = System.currentTimeMillis(),
-                ))
+                val assistantId = UUID.randomUUID().toString()
+                current = current.copy(
+                    messages = current.messages + Message(
+                        id = assistantId,
+                        role = "assistant",
+                        model = model,
+                        timestamp = System.currentTimeMillis(),
+                    )
+                )
                 onUpdate(current)
 
-                val text = StringBuilder()
-                val think = StringBuilder()
-                val toolAgg = LinkedHashMap<Int, Triple<String, String, StringBuilder>>()
-                var inTok = 0L; var outTok = 0L; var cacheTok = 0L
+                val streamState = StreamTurnState()
+                var inTok = 0L
+                var outTok = 0L
+                var cacheTok = 0L
                 var firstTokMs = 0L
-                val t0 = System.currentTimeMillis()
+                var turnT0 = System.currentTimeMillis()
 
-                var request = ProviderGateway.chatRequest(provider, model, systemPrompt, turns, effectiveSchemas, stream = true, reasoningEffort = effort)
+                fun buildRequest(toolsList: List<JsonObject>, effortVal: String): Pair<okhttp3.Request, String> {
+                    val req = ProviderGateway.chatRequest(
+                        p = provider,
+                        model = model,
+                        systemPrompt = systemPrompt,
+                        turns = turns,
+                        tools = toolsList,
+                        stream = true,
+                        reasoningEffort = effortVal,
+                        temperature = current.temperature,
+                        topP = current.topP,
+                        maxTokens = current.maxTokens,
+                    )
+                    return req to KeyRotator.lastKey(provider)
+                }
 
                 fun consume(line: String): ChatSession {
                     val t = System.currentTimeMillis()
-                    if (firstTokMs == 0L && text.isNotEmpty()) firstTokMs = t - t0
-                    return onLine(provider, line, text, think, toolAgg, assistantId, current, onUpdate,
+                    if (firstTokMs == 0L && streamState.text.isNotEmpty()) firstTokMs = t - turnT0
+                    return onLine(
+                        provider = provider,
+                        line = line,
+                        state = streamState,
+                        assistantId = assistantId,
+                        currentRef = current,
+                        onUpdate = onUpdate,
                         onUsage = { i, o, c -> inTok += i; outTok += o; cacheTok += c },
-                        onFirstDelta = { if (firstTokMs == 0L) firstTokMs = System.currentTimeMillis() - t0 })
+                        onFirstDelta = { if (firstTokMs == 0L) firstTokMs = System.currentTimeMillis() - turnT0 },
+                    )
                 }
 
-                // 请求：HTTP 400 且带 tools 时降级去掉 tools 重试一次；其他失败最多重试 2 次，仍失败则明确报错终止
+                // 请求与重试：429 冷却旧 Key 后重建请求换新 Key；400 按 thinking/reasoning → tools 顺序降级
                 var attempt = 0
                 var toolsDropped = effectiveSchemas.isEmpty()
-                // thinking 降级：中转站/新模型（如 claude-sonnet-5-5）只认 adaptive thinking 或拒绝旧式
-                // thinking 参数——400 且报错含 thinking 时去掉 reasoningEffort 重试（装机实测 2026-11-15）
                 var eff = effort
                 var thinkingDropped = false
+                var (request, usedKey) = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
+
                 while (true) {
-                    val r = runCatching { streamPost(LlmClient, request) { line -> current = consume(line) } }
+                    coroutineContext.ensureActive()
+                    val r = try {
+                        streamPost(httpClient, request) { line -> current = consume(line) }
+                        Result.success(Unit)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        Result.failure<Unit>(e)
+                    }
                     if (r.isSuccess) {
-                        // SSE 汇总诊断（装机排查"思考完不输出正文"）：content=0 且 toolCalls=0 说明模型/网关确实没发正文
-                        cn.adgry.maling.util.DebugLog.i("LLM", "turn done: content=${text.length}ch thinking=${think.length}ch toolCalls=${toolAgg.size} model=$model tools=${effectiveSchemas.size}")
+                        cn.adgry.maling.util.DebugLog.i(
+                            "LLM",
+                            "turn done: content=${streamState.text.length}ch thinking=${streamState.think.length}ch toolCalls=${streamState.toolAgg.size} model=$model tools=${if (toolsDropped) 0 else effectiveSchemas.size}",
+                        )
                         break
                     }
+                    // 关键防丢字：先检查协程是否已被用户取消，已取消绝不清空已流出的正文/思考内容
+                    coroutineContext.ensureActive()
                     val err = r.exceptionOrNull()!!
                     if (err is CancellationException) throw err
+                    if (err.cause is CancellationException) throw err.cause as CancellationException
+
                     val msg = err.message ?: err.toString()
                     cn.adgry.maling.util.DebugLog.w("Agent", "request failed attempt=${attempt + 1} model=$model toolsDropped=$toolsDropped: $msg", err)
-                    // v0.4.10 Key 轮转：429/超限 → 当前 key 冷却 60s，下次请求自动换 key 重发
-                    if (msg.contains("HTTP 429") || msg.contains("rate") || msg.contains("Too Many", ignoreCase = true)) {
-                        cn.adgry.maling.data.KeyRotator.reportLimit(provider, cn.adgry.maling.data.KeyRotator.lastKey(provider))
-                        cn.adgry.maling.util.DebugLog.i("Agent", "rate limited — key cooled, rotating")
+
+                    val isRateLimit = msg.contains("HTTP 429") ||
+                        msg.contains("rate", ignoreCase = true) ||
+                        msg.contains("Too Many", ignoreCase = true)
+                    if (isRateLimit) {
+                        KeyRotator.reportLimit(provider, usedKey)
+                        cn.adgry.maling.util.DebugLog.i("Agent", "rate limited — key cooled, rebuilding request with rotated key")
                     }
-                    // 丢弃半截流式缓冲，避免重试后内容重复
-                    text.clear(); think.clear(); toolAgg.clear()
-                    current = current.patch(assistantId) { it.copy(content = "", thinking = null, thinkingSignature = null, toolCalls = emptyList()) }
+
+                    // 丢弃半截流式缓冲并重置计数，避免重试后内容与统计叠加
+                    streamState.reset()
+                    inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L
+                    turnT0 = System.currentTimeMillis()
+                    current = current.patch(assistantId) {
+                        it.copy(
+                            content = "",
+                            thinking = null,
+                            thinkingSignature = null,
+                            thinkingMs = 0L,
+                            thinkStartAt = 0L,
+                            toolCalls = emptyList(),
+                        )
+                    }
                     onUpdate(current)
-                    if (!thinkingDropped && eff.isNotBlank() && msg.contains("HTTP 400") && msg.contains("thinking")) {
+
+                    if (!thinkingDropped && eff.isNotBlank() && msg.contains("HTTP 400") &&
+                        (msg.contains("thinking", ignoreCase = true) || msg.contains("reasoning", ignoreCase = true))
+                    ) {
                         thinkingDropped = true
                         eff = ""
-                        cn.adgry.maling.util.DebugLog.w("Agent", "dropping thinking param for $model (400) and retrying")
-                        request = ProviderGateway.chatRequest(provider, model, systemPrompt, turns, effectiveSchemas, stream = true, reasoningEffort = "")
+                        cn.adgry.maling.util.DebugLog.w("Agent", "dropping thinking/reasoning param for $model (400) and retrying")
+                        val rebuilt = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
+                        request = rebuilt.first
+                        usedKey = rebuilt.second
                         continue
                     }
                     if (!toolsDropped && msg.contains("HTTP 400")) {
                         toolsDropped = true
-                        request = ProviderGateway.chatRequest(provider, model, systemPrompt, turns, emptyList(), stream = true, reasoningEffort = eff)
+                        val rebuilt = buildRequest(emptyList(), eff)
+                        request = rebuilt.first
+                        usedKey = rebuilt.second
                         continue
                     }
                     attempt++
                     if (attempt > 2) throw RuntimeException("请求失败，已重试 2 次：$msg")
                     kotlinx.coroutines.delay(1000L * attempt)
+                    // 重建请求：确保 429 冷却切换后的新 Key（或最新状态）生效
+                    val rebuilt = buildRequest(if (toolsDropped) emptyList() else effectiveSchemas, eff)
+                    request = rebuilt.first
+                    usedKey = rebuilt.second
                 }
 
-                val toolCalls = toolAgg.values.filter { it.second.isNotBlank() }.map {
+                val toolCalls = streamState.toolAgg.values.filter { it.second.isNotBlank() }.map {
                     ToolCall(id = it.first, name = it.second, argsJson = it.third.toString().ifBlank { "{}" })
                 }
 
@@ -344,7 +482,7 @@ class AgentEngine(
                 lastToolSig = sig
                 if (loopStreak >= 5) {
                     events.emit(UiEvent.Error("连续 ${loopStreak + 1} 轮执行完全相同的工具调用（疑似死循环），已自动停止。可换种思路或调整任务描述"))
-                    current = current.patch(assistantId) { it.copy(content = text.toString().ifBlank { "(死循环熔断)" }) }
+                    current = current.patch(assistantId) { it.copy(content = streamState.text.toString().ifBlank { "(死循环熔断)" }) }
                     onUpdate(current)
                     events.emit(UiEvent.Finished(current.id))
                     return
@@ -352,73 +490,95 @@ class AgentEngine(
 
                 if (toolCalls.isEmpty()) {
                     // 最终回答
-                    current = current.patch(assistantId) { it.copy(
-                        content = text.toString().ifBlank { "(空回复)" },
-                        inputTokens = inTok, outputTokens = outTok, cachedTokens = cacheTok,
-                        firstTokenMs = firstTokMs, totalMs = System.currentTimeMillis() - t0,
-                    ) }
+                    current = current.patch(assistantId) {
+                        it.copy(
+                            content = streamState.text.toString().ifBlank { "(空回复)" },
+                            inputTokens = inTok,
+                            outputTokens = outTok,
+                            cachedTokens = cacheTok,
+                            firstTokenMs = firstTokMs,
+                            totalMs = System.currentTimeMillis() - turnT0,
+                        )
+                    }
                     onUpdate(current)
                     events.emit(UiEvent.Finished(current.id))
                     return
                 }
 
-                current = current.patch(assistantId) { it.copy(
-                    content = text.toString(), toolCalls = toolCalls,
-                    inputTokens = inTok, outputTokens = outTok, cachedTokens = cacheTok,
-                    firstTokenMs = firstTokMs, totalMs = System.currentTimeMillis() - t0,
-                ) }
-                // v0.4.7 全链路取证：收尾 patch 后的消息字段快照（装机排查"空壳消息"——
-                // turn done 有 thinking/toolCalls 但 UI 全空的最后一块拼图）
+                current = current.patch(assistantId) {
+                    it.copy(
+                        content = streamState.text.toString(),
+                        toolCalls = toolCalls,
+                        inputTokens = inTok,
+                        outputTokens = outTok,
+                        cachedTokens = cacheTok,
+                        firstTokenMs = firstTokMs,
+                        totalMs = System.currentTimeMillis() - turnT0,
+                    )
+                }
                 current.messages.lastOrNull { it.id == assistantId }?.let { m ->
-                    cn.adgry.maling.util.DebugLog.i("Turn", "settle msg=$assistantId content=${m.content.length}ch thinking=${m.thinking?.length ?: 0}ch tools=${m.toolCalls.size} outTok=${m.outputTokens} msgsInSession=${current.messages.size}")
+                    cn.adgry.maling.util.DebugLog.i(
+                        "Turn",
+                        "settle msg=$assistantId content=${m.content.length}ch thinking=${m.thinking?.length ?: 0}ch tools=${m.toolCalls.size} outTok=${m.outputTokens} msgsInSession=${current.messages.size}",
+                    )
                 }
                 onUpdate(current)
 
                 // ---- 2. 执行工具 ----
                 for (tc in toolCalls) {
+                    coroutineContext.ensureActive()
                     val def = toolDefs.find { it.name == tc.name }
-                    val toolMsgId = java.util.UUID.randomUUID().toString()
+                    val toolMsgId = UUID.randomUUID().toString()
                     if (def == null) {
-                        current = current.copy(messages = current.messages + Message(
-                            id = toolMsgId, role = "tool", toolCallId = tc.id, toolName = tc.name,
-                            toolResult = "ERROR: 未知工具 ${tc.name}", toolStatus = ToolStatus.ERROR,
-                            timestamp = System.currentTimeMillis(),
-                        ))
+                        current = current.copy(
+                            messages = current.messages + Message(
+                                id = toolMsgId,
+                                role = "tool",
+                                toolCallId = tc.id,
+                                toolName = tc.name,
+                                toolResult = "ERROR: 未知工具 ${tc.name}",
+                                toolStatus = ToolStatus.ERROR,
+                                timestamp = System.currentTimeMillis(),
+                            )
+                        )
                         onUpdate(current)
                         continue
                     }
-                    // 审批判定：用户已"总是允许"的直接放行；否则高危必审、fs_write 沙箱外必审
-                    // P0 审计修复：fs_write 沙箱判定改为解析 path 后 canonical 包含判断（防 content 绕过 / 相对路径误报）
+                    // P0-3 修复：fs_write 豁免严格限定在规范化 workspaceRoot 目录内，绝不豁免整个 filesDir（防覆写 datastore/plugins）
                     val fsWriteOutside = tc.name == "fs_write" && run {
                         val p = cn.adgry.maling.util.JsonArg.string(tc.argsJson, "path") ?: ""
-                        val resolved = if (p.startsWith("/")) java.io.File(p)
-                                       else java.io.File(BuiltinTools.workspaceRoot(), p.removePrefix("./"))
-                        val canon = runCatching { resolved.canonicalPath }.getOrDefault(resolved.absolutePath)
-                        val wsCanon = runCatching { BuiltinTools.workspaceRoot().canonicalPath }.getOrDefault(BuiltinTools.workspaceRoot().absolutePath)
-                        val filesCanon = runCatching { BuiltinTools.appContext().filesDir.canonicalPath }.getOrDefault(BuiltinTools.appContext().filesDir.absolutePath)
-                        !canon.startsWith("$wsCanon/") && canon != wsCanon && !canon.startsWith("$filesCanon/")
+                        isPathOutsideWorkspace(p, BuiltinTools.workspaceRoot())
                     }
                     val decision = PermissionResolver.resolve(def, s, engineSessionAllows, fsWriteOutside)
                     if (decision.level == PermissionLevel.FORBID) {
-                        current = current.copy(messages = current.messages + Message(
-                            id = toolMsgId, role = "tool", toolCallId = tc.id, toolName = tc.name,
-                            toolResult = "ERROR: ${decision.reason}", toolStatus = ToolStatus.DENIED,
-                            timestamp = System.currentTimeMillis(),
-                        ))
+                        current = current.copy(
+                            messages = current.messages + Message(
+                                id = toolMsgId,
+                                role = "tool",
+                                toolCallId = tc.id,
+                                toolName = tc.name,
+                                toolResult = "ERROR: ${decision.reason}",
+                                toolStatus = ToolStatus.DENIED,
+                                timestamp = System.currentTimeMillis(),
+                            )
+                        )
                         onUpdate(current)
                         continue
                     }
                     val needApproval = decision.level == PermissionLevel.ASK
-                    // 先落一条工具消息：需审批时为 AWAITING_APPROVAL，否则直接 RUNNING
-                    current = current.copy(messages = current.messages + Message(
-                        id = toolMsgId, role = "tool", toolCallId = tc.id, toolName = tc.name,
-                        toolStatus = if (needApproval) ToolStatus.AWAITING_APPROVAL else ToolStatus.RUNNING,
-                        timestamp = System.currentTimeMillis(),
-                    ))
+                    current = current.copy(
+                        messages = current.messages + Message(
+                            id = toolMsgId,
+                            role = "tool",
+                            toolCallId = tc.id,
+                            toolName = tc.name,
+                            toolStatus = if (needApproval) ToolStatus.AWAITING_APPROVAL else ToolStatus.RUNNING,
+                            timestamp = System.currentTimeMillis(),
+                        )
+                    )
                     onUpdate(current)
                     if (needApproval) {
-                        val reason = decision.reason
-                        val granted = requestApproval(ApprovalRequest(tc, reason) { true })
+                        val granted = requestApproval(ApprovalRequest(tc, decision.reason) { true })
                         if (!granted) {
                             current = current.patch(toolMsgId) {
                                 it.copy(toolResult = "用户拒绝执行该操作", toolStatus = ToolStatus.DENIED)
@@ -431,7 +591,6 @@ class AgentEngine(
                     }
                     val toolT0 = System.currentTimeMillis()
                     cn.adgry.maling.util.DebugLog.i("Tool", "start ${tc.name} id=${tc.id} args=${tc.argsJson.take(300)}")
-                    // v0.4.7 OpenManus 虚拟屏：工具执行实时推送终端活动流（linux_exec 显示完整命令）
                     runCatching {
                         val cmdLine = if (tc.name.contains("exec") || tc.name.contains("shell")) {
                             val c = cn.adgry.maling.util.JsonArg.string(tc.argsJson, "command")
@@ -440,17 +599,26 @@ class AgentEngine(
                         } else "\$ ${tc.name} ${tc.argsJson.take(60)}"
                         cn.adgry.maling.data.TerminalFeed.push(cmdLine)
                     }
-                    val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        runCatching { def.execute(tc.argsJson) }
+                    // P0-5 修复：工具执行中不得吞掉 CancellationException
+                    val result = try {
+                        withContext(Dispatchers.IO) { def.execute(tc.argsJson) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        cn.adgry.maling.util.DebugLog.e("Tool", "exception in ${tc.name} id=${tc.id}", e)
+                        "ERROR: ${e.message}"
                     }
-                        .getOrElse {
-                            cn.adgry.maling.util.DebugLog.e("Tool", "exception in ${tc.name} id=${tc.id}", it)
-                            "ERROR: ${it.message}"
-                        }
-                    cn.adgry.maling.util.DebugLog.i("Tool", "end ${tc.name} id=${tc.id} cost=${System.currentTimeMillis() - toolT0}ms error=${result.startsWith("ERROR")} resultLen=${result.length} head=${result.take(200)}")
+                    cn.adgry.maling.util.DebugLog.i(
+                        "Tool",
+                        "end ${tc.name} id=${tc.id} cost=${System.currentTimeMillis() - toolT0}ms error=${result.startsWith("ERROR")} resultLen=${result.length} head=${result.take(200)}",
+                    )
                     runCatching { cn.adgry.maling.data.TerminalFeed.pushBlock(result, if (result.startsWith("ERROR")) 6 else 10) }
                     current = current.patch(toolMsgId) {
-                        it.copy(toolResult = result, toolStatus = if (result.startsWith("ERROR")) ToolStatus.ERROR else ToolStatus.DONE, toolMs = System.currentTimeMillis() - toolT0)
+                        it.copy(
+                            toolResult = result,
+                            toolStatus = if (result.startsWith("ERROR")) ToolStatus.ERROR else ToolStatus.DONE,
+                            toolMs = System.currentTimeMillis() - toolT0,
+                        )
                     }
                     onUpdate(current)
                 }
@@ -458,23 +626,29 @@ class AgentEngine(
             }
             events.emit(UiEvent.Error("已达到最大步数 ${s.maxAgentSteps}，执行已停止，可在设置中调整"))
         } catch (e: CancellationException) {
-            // 中断收尾：运行中/待审批的工具消息标记已中断，并给没有结果的工具调用补写结果，保证下一轮请求结构合法
+            // 中断收尾：保留已流出的部分正文，仅将未完成工具补齐为「已中断」以维持下轮请求合法，随后重新抛出 CancellationException
             val answered = current.messages.filter { it.role == "tool" }.mapNotNull { it.toolCallId }.toSet()
             val patched = current.messages.map { m ->
-                if (m.role == "tool" && (m.toolStatus == ToolStatus.RUNNING || m.toolStatus == ToolStatus.AWAITING_APPROVAL))
+                if (m.role == "tool" && (m.toolStatus == ToolStatus.RUNNING || m.toolStatus == ToolStatus.AWAITING_APPROVAL)) {
                     m.copy(toolStatus = ToolStatus.ERROR, toolResult = "已中断")
-                else m
+                } else m
             }
             val missing = patched.filter { it.role == "assistant" }.flatMap { it.toolCalls }
                 .filter { it.id !in answered }
                 .map { tc ->
                     Message(
-                        id = java.util.UUID.randomUUID().toString(), role = "tool", toolCallId = tc.id, toolName = tc.name,
-                        toolResult = "已中断", toolStatus = ToolStatus.ERROR, timestamp = System.currentTimeMillis(),
+                        id = UUID.randomUUID().toString(),
+                        role = "tool",
+                        toolCallId = tc.id,
+                        toolName = tc.name,
+                        toolResult = "已中断",
+                        toolStatus = ToolStatus.ERROR,
+                        timestamp = System.currentTimeMillis(),
                     )
                 }
             current = current.copy(messages = patched + missing)
             onUpdate(current)
+            throw e
         } catch (e: Exception) {
             cn.adgry.maling.util.DebugLog.e("Agent", "run aborted: ${e.message}", e)
             events.emit(UiEvent.Error(e.message ?: e.toString()))
@@ -483,18 +657,269 @@ class AgentEngine(
     }
 
     companion object {
-        private const val SANDBOX_MARK = "/data/user/0/cn.adgry.maling"
+        internal const val MAX_MEMORY_INJECT_BYTES = 4096
+
+        /** P0-3：判定目标路径是否越出规范化 workspaceRoot 目录（绝不豁免 filesDir 根或同前缀兄弟目录） */
+        internal fun isPathOutsideWorkspace(path: String, workspaceRoot: File): Boolean {
+            val p = path.trim()
+            val wsCanon = runCatching { workspaceRoot.canonicalPath }.getOrDefault(workspaceRoot.absolutePath)
+                .trimEnd(File.separatorChar)
+            val resolved = if (p.startsWith("/")) File(p) else File(workspaceRoot, p.removePrefix("./"))
+            val canon = runCatching { resolved.canonicalPath }.getOrDefault(resolved.absolutePath)
+            return canon != wsCanon && !canon.startsWith(wsCanon + File.separator)
+        }
+
+        /** B2：若设置了 contextBoundaryMsgId 且存在于消息列表中，仅截取该消息之后的对话发送给 LLM */
+        internal fun filterMessagesByContextBoundary(messages: List<Message>, boundaryMsgId: String?): List<Message> {
+            if (boundaryMsgId.isNullOrBlank()) return messages
+            val idx = messages.indexOfFirst { it.id == boundaryMsgId }
+            if (idx < 0) return messages
+            return messages.subList(idx + 1, messages.size)
+        }
+
+        /** A1：读取 filesDir/memory 下已保存的记忆文件（按最近修改排序，总大小严格限制在 maxBytes 字节内） */
+        internal fun loadMemoryContext(memoryDir: File, maxBytes: Int = MAX_MEMORY_INJECT_BYTES): String {
+            if (!memoryDir.isDirectory || maxBytes <= 0) return ""
+            val files = memoryDir.listFiles { f -> f.isFile && f.extension.equals("md", ignoreCase = true) && !f.name.startsWith(".") }
+                ?.sortedWith(compareByDescending<File> { it.lastModified() }.thenBy { it.name })
+                ?: return ""
+            if (files.isEmpty()) return ""
+            val header = "\n\n【长期记忆（自动注入，可用 memory_save/memory_read 维护）】\n"
+            val sb = StringBuilder()
+            var usedBytes = 0
+            for (f in files) {
+                val content = runCatching { f.readText(Charsets.UTF_8).trim() }.getOrNull() ?: continue
+                if (content.isEmpty()) continue
+                val entry = "### ${f.nameWithoutExtension}\n$content\n\n"
+                val entryBytes = entry.toByteArray(Charsets.UTF_8).size
+                if (usedBytes + entryBytes <= maxBytes) {
+                    sb.append(entry)
+                    usedBytes += entryBytes
+                } else {
+                    val remaining = maxBytes - usedBytes
+                    if (remaining > 64) {
+                        val title = "### ${f.nameWithoutExtension}\n"
+                        val titleBytes = title.toByteArray(Charsets.UTF_8).size
+                        val avail = remaining - titleBytes - 8
+                        if (avail > 16) {
+                            sb.append(title).append(truncateUtf8(content, avail)).append("…\n")
+                        }
+                    }
+                    break
+                }
+            }
+            val body = sb.toString().trim()
+            return if (body.isEmpty()) "" else header + body
+        }
+
+        private fun truncateUtf8(text: String, maxBytes: Int): String {
+            if (maxBytes <= 0) return ""
+            val sb = StringBuilder()
+            var bytes = 0
+            for (ch in text) {
+                val b = ch.toString().toByteArray(Charsets.UTF_8).size
+                if (bytes + b > maxBytes) break
+                sb.append(ch)
+                bytes += b
+            }
+            return sb.toString()
+        }
+
+        /** 组装完整系统提示词（包含基础提示词、技能、记忆、角色卡/会话 system、前文摘要、联网指引、安全边界） */
+        internal fun buildEffectiveSystemPrompt(
+            basePrompt: String,
+            skillSection: String = "",
+            memorySection: String = "",
+            extraSessionSystem: String = "",
+            sessionSummary: String? = null,
+            webSearch: Boolean = false,
+            safetyBoundary: Boolean = false,
+        ): String = buildString {
+            append(basePrompt)
+            if (skillSection.isNotBlank()) append(skillSection)
+            if (memorySection.isNotBlank()) append(memorySection)
+            if (extraSessionSystem.isNotBlank()) append("\n\n").append(extraSessionSystem)
+            if (!sessionSummary.isNullOrBlank()) {
+                append("\n\n【历史对话摘要】\n").append(sessionSummary.trim())
+            }
+            if (webSearch) {
+                append("\n\n联网搜索模式已开启：对需要最新资讯、实时数据或外部资料的问题，优先调用 web_search 工具搜索，必要时结合 http_request / browser_render 抓取详情页并引用来源链接，综合结果回答。")
+            }
+            if (safetyBoundary) {
+                append("\n\n").append(SAFETY_BOUNDARY)
+            }
+        }
+
+        /**
+         * 将对话轮次切分为不可拆分的原子组：
+         * - assistant(toolCalls 非空) 与紧随其后的匹配 tool 结果合并为同一组；
+         * - 缺失的 tool 结果自动补占位，孤立的 tool 消息自动丢弃，彻底杜绝 OpenAI/Anthropic HTTP 400。
+         */
+        internal fun groupTurnAtoms(conversationTurns: List<ChatTurn>): List<List<ChatTurn>> {
+            val groups = mutableListOf<List<ChatTurn>>()
+            var i = 0
+            while (i < conversationTurns.size) {
+                val t = conversationTurns[i]
+                when {
+                    t.role == "assistant" && t.toolCalls.isNotEmpty() -> {
+                        val expectedIds = t.toolCalls.map { it.id }.toSet()
+                        val matchedTools = LinkedHashMap<String, ChatTurn>()
+                        var j = i + 1
+                        while (j < conversationTurns.size && conversationTurns[j].role == "tool") {
+                            val toolTurn = conversationTurns[j]
+                            val tid = toolTurn.toolCallId
+                            if (tid != null && tid in expectedIds && tid !in matchedTools) {
+                                matchedTools[tid] = toolTurn
+                            }
+                            j++
+                        }
+                        val atom = mutableListOf<ChatTurn>()
+                        atom.add(t)
+                        t.toolCalls.forEach { tc ->
+                            atom.add(
+                                matchedTools[tc.id] ?: ChatTurn(
+                                    role = "tool",
+                                    content = "(工具结果缺失)",
+                                    toolCallId = tc.id,
+                                    name = tc.name,
+                                )
+                            )
+                        }
+                        groups.add(atom)
+                        i = j
+                    }
+                    t.role == "tool" -> {
+                        // 孤立的 tool 轮次（无对应 assistant.toolCalls）：直接丢弃，防止 400
+                        i++
+                    }
+                    else -> {
+                        groups.add(listOf(t))
+                        i++
+                    }
+                }
+            }
+            return groups
+        }
+
+        /** 清洗出站轮次：保留 system 轮次，保证对话轮次内无孤立 tool 且每个 tool_call 均有配对结果 */
+        internal fun sanitizeTurns(turns: List<ChatTurn>): List<ChatTurn> {
+            val systemTurns = turns.filter { it.role == "system" }
+            val convTurns = turns.filter { it.role != "system" }
+            return systemTurns + groupTurnAtoms(convTurns).flatten()
+        }
+
+        /**
+         * 安全自动压缩：仅在原子组边界切分，绝不将 assistant(toolCalls) 与其 tool 结果拆开。
+         * 失败工具输出（ERROR 开头）会在摘要中重点保留。
+         */
+        internal fun compactTurnsSafe(
+            turns: List<ChatTurn>,
+            keepHeadGroups: Int = 2,
+            keepTailGroups: Int = 4,
+        ): List<ChatTurn> {
+            val systemTurns = turns.filter { it.role == "system" }
+            val convTurns = turns.filter { it.role != "system" }
+            val groups = groupTurnAtoms(convTurns)
+            if (groups.size <= keepHeadGroups + keepTailGroups + 1) {
+                return systemTurns + groups.flatten()
+            }
+            val head = groups.take(keepHeadGroups).flatten()
+            val tail = groups.takeLast(keepTailGroups).flatten()
+            val dropped = groups.subList(keepHeadGroups, groups.size - keepTailGroups).flatten()
+            val failures = dropped.filter { it.role == "tool" && it.content.startsWith("ERROR") }
+            val summary = buildString {
+                append("（前文摘要：以下为较早对话的压缩记录）\n")
+                dropped.forEach { t ->
+                    when (t.role) {
+                        "user" -> append("[用户] ").append(t.content.take(120)).append("\n")
+                        "assistant" -> {
+                            if (t.content.isNotBlank()) append("[AI] ").append(t.content.take(150)).append("\n")
+                            if (t.toolCalls.isNotEmpty()) append("[AI调用工具] ").append(t.toolCalls.joinToString(",") { it.name }).append("\n")
+                        }
+                        "tool" -> append("[工具 ").append(t.name ?: "").append("] ").append(t.content.take(80)).append("\n")
+                    }
+                }
+                if (failures.isNotEmpty()) {
+                    append("\n（失败记录——注意规避同类错误）\n")
+                    failures.forEach { t ->
+                        append("[工具 ").append(t.name ?: "").append("] ").append(t.content.take(400)).append("\n")
+                    }
+                }
+            }
+            return systemTurns +
+                head +
+                listOf(ChatTurn("user", summary), ChatTurn("assistant", "（已了解前文摘要，继续）")) +
+                tail
+        }
+
+        /**
+         * 面向 ChatSession.messages 的安全压缩（供 /compact 与手动压缩按钮调用）：
+         * 保留所有 system 消息，按原子组保留头部与尾部，不拆散工具调用对，返回 (保留消息列表, 压缩摘要)。
+         */
+        internal fun compactMessagesSafe(
+            messages: List<Message>,
+            keepHeadGroups: Int = 2,
+            keepTailGroups: Int = 4,
+        ): Pair<List<Message>, String>? {
+            val systemMsgs = messages.filter { it.role == "system" }
+            val convMsgs = messages.filter { it.role != "system" }
+            val groups = mutableListOf<List<Message>>()
+            var i = 0
+            while (i < convMsgs.size) {
+                val m = convMsgs[i]
+                if (m.role == "assistant" && m.toolCalls.isNotEmpty()) {
+                    val expectedIds = m.toolCalls.map { it.id }.toSet()
+                    val atom = mutableListOf(m)
+                    var j = i + 1
+                    while (j < convMsgs.size && convMsgs[j].role == "tool") {
+                        val tm = convMsgs[j]
+                        if (tm.toolCallId == null || tm.toolCallId in expectedIds) {
+                            atom.add(tm)
+                        }
+                        j++
+                    }
+                    groups.add(atom)
+                    i = j
+                } else if (m.role == "tool") {
+                    // 孤立 tool 消息跳过
+                    i++
+                } else {
+                    groups.add(listOf(m))
+                    i++
+                }
+            }
+            if (groups.size <= keepHeadGroups + keepTailGroups) return null
+            val head = groups.take(keepHeadGroups).flatten()
+            val tail = groups.takeLast(keepTailGroups).flatten()
+            val dropped = groups.subList(keepHeadGroups, groups.size - keepTailGroups).flatten()
+            val summary = buildString {
+                append("（前文摘要：较早对话已压缩）\n")
+                dropped.forEach { m ->
+                    when (m.role) {
+                        "user" -> append("[用户] ").append(m.content.take(120)).append("\n")
+                        "assistant" -> {
+                            if (m.content.isNotBlank()) append("[AI] ").append(m.content.take(150)).append("\n")
+                            if (m.toolCalls.isNotEmpty()) append("[AI调用工具] ").append(m.toolCalls.joinToString(",") { it.name }).append("\n")
+                        }
+                        "tool" -> append("[工具 ").append(m.toolName ?: "").append("] ").append((m.toolResult ?: "").take(80)).append("\n")
+                    }
+                }
+            }
+            return (systemMsgs + head + tail) to summary
+        }
     }
 }
 
-/** 自定义工具（用户 shell 模板）→ ToolDef */
+private fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+
+/** 自定义工具（用户 shell 模板）→ ToolDef（所有模板参数经 POSIX 单引号转义防命令注入） */
 private fun customToolDefs(defs: List<cn.adgry.maling.data.CustomToolDef>): List<ToolDef> =
     defs.filter { it.enabled }.map { ct ->
         val schema = runCatching {
-            kotlinx.serialization.json.Json.parseToJsonElement(ct.parameters) as? JsonObject
-        }.getOrNull() ?: kotlinx.serialization.json.buildJsonObject {
-            put("type", kotlinx.serialization.json.JsonPrimitive("object"))
-            put("properties", kotlinx.serialization.json.buildJsonObject {})
+            Json.parseToJsonElement(ct.parameters) as? JsonObject
+        }.getOrNull() ?: buildJsonObject {
+            put("type", JsonPrimitive("object"))
+            put("properties", buildJsonObject {})
         }
         ToolDef(
             name = ct.name,
@@ -502,8 +927,10 @@ private fun customToolDefs(defs: List<cn.adgry.maling.data.CustomToolDef>): List
             parameters = schema,
             risk = ToolDef.Risk.MEDIUM,
         ) { argsJson ->
-            val cmd = ct.command.replace(Regex("\\{\\{(\\w+)\\}\\}")) { m ->
-                cn.adgry.maling.util.JsonArg.string(argsJson, m.groupValues[1]) ?: ""
+            val cmd = ct.command.replace(Regex("\"\\{\\{(\\w+)\\}\\}\"|'\\{\\{(\\w+)\\}\\}'|\\{\\{(\\w+)\\}\\}")) { m ->
+                val key = m.groupValues[1].ifEmpty { m.groupValues[2].ifEmpty { m.groupValues[3] } }
+                val raw = cn.adgry.maling.util.JsonArg.string(argsJson, key) ?: ""
+                shellQuote(raw)
             }
             cn.adgry.maling.shell.ShellAccess.exec(cmd).take(15000)
         }

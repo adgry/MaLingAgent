@@ -1,8 +1,9 @@
 package cn.adgry.maling.m3l
 
+import android.graphics.Typeface
 import android.text.util.Linkify
-import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -15,7 +16,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -42,6 +46,25 @@ val LocalMarkdownRendererTheme = compositionLocalOf {
 val LocalMarkdownLinkHandler = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
 @Composable
+internal fun rememberResolvedTypeface(fontFamily: FontFamily?): Typeface? {
+    val resolver = LocalFontFamilyResolver.current
+    val state = remember(fontFamily, resolver) {
+        if (fontFamily == null) null
+        else runCatching { resolver.resolve(fontFamily) }.getOrNull()
+    }
+    val resolved = state?.value as? Typeface
+    if (resolved != null) return resolved
+    return remember(fontFamily) {
+        when (fontFamily) {
+            FontFamily.Serif -> Typeface.SERIF
+            FontFamily.Monospace -> Typeface.MONOSPACE
+            FontFamily.SansSerif -> Typeface.SANS_SERIF
+            else -> null
+        }
+    }
+}
+
+@Composable
 fun MixedMarkdownLatex(
     text: String,
     textColor: Color,
@@ -51,6 +74,7 @@ fun MixedMarkdownLatex(
     modifier: Modifier = Modifier
 ) {
     val theme = LocalMarkdownRendererTheme.current
+    val isDarkTheme = LocalCodeBlockDark.current
     val inlineCodeBackground by rememberUpdatedState(theme.primary.copy(alpha = 0.15f).toArgb())
     val inlineCodeText by rememberUpdatedState(theme.primary.toArgb())
     val markdownLinkColor = theme.primary
@@ -73,19 +97,14 @@ fun MixedMarkdownLatex(
             delay(90)
         }
     }
-    // FontFamily→Typeface（AndroidView 需；fam 在 Composable 上下文取，remember 只做映射）
+    // FontFamily -> Typeface (handles built-in variable/serif/mono AND imported custom fonts)
     val currentFam = androidx.compose.material3.LocalTextStyle.current.fontFamily
-    val resolvedTypeface: android.graphics.Typeface? = androidx.compose.runtime.remember(currentFam) {
-        when (currentFam) {
-            androidx.compose.ui.text.font.FontFamily.Serif -> android.graphics.Typeface.SERIF
-            androidx.compose.ui.text.font.FontFamily.Monospace -> android.graphics.Typeface.MONOSPACE
-            androidx.compose.ui.text.font.FontFamily.SansSerif -> android.graphics.Typeface.SANS_SERIF
-            else -> null
-        }
-    }
+    val resolvedTypeface = rememberResolvedTypeface(currentFam)
+
+    // Split raw markdown BEFORE HTML normalization so fenced code blocks and inline code are never altered.
     val segments by remember(renderedText) {
         derivedStateOf {
-            splitContent(normalizeHtmlToMarkdown(renderedText), allowUnclosedCodeFence = true)
+            splitContent(renderedText, allowUnclosedCodeFence = true)
         }
     }
 
@@ -96,9 +115,9 @@ fun MixedMarkdownLatex(
             when (segment.type) {
                 ContentType.MARKDOWN -> {
                     val markdown = remember(segment.content) {
-                        normalizeEscapedEmphasis(segment.content)
+                        normalizeEscapedEmphasis(normalizeHtmlToMarkdown(segment.content))
                     }
-                    key(markdownLinkColor, textColor) {
+                    key(markdownLinkColor, textColor, isDarkTheme) {
                         MarkdownText(
                             markdown = markdown,
                             modifier = Modifier.fillMaxWidth(),
@@ -109,12 +128,14 @@ fun MixedMarkdownLatex(
                                 color = textColor,
                                 fontSize = 15.sp,
                                 lineHeight = 22.sp,
-                                fontFamily = androidx.compose.material3.LocalTextStyle.current.fontFamily,  // 跟随主题对话字体
+                                fontFamily = currentFam,
                             ),
-                            isTextSelectable = true,
+                            isTextSelectable = !compact,
+                            typeface = resolvedTypeface,
+                            styleKey = Triple(inlineCodeBackground, inlineCodeText, resolvedTypeface),
+                            isDarkTheme = isDarkTheme,
                             afterSetMarkdown = { textView ->
-                                // 字体真修：Typeface 已在外层解析
-                                textView.setTypeface(resolvedTypeface ?: android.graphics.Typeface.DEFAULT)
+                                textView.typeface = resolvedTypeface ?: Typeface.DEFAULT
                                 applyInlineCodeStyle(
                                     textView,
                                     inlineCodeBackground,
@@ -148,6 +169,7 @@ fun MixedMarkdownLatex(
                     LatexInlineLine(
                         line = segment.content,
                         textColor = textColor,
+                        compact = compact,
                         onWidthMeasured = onLatexWidthMeasured
                     )
                 }
@@ -215,6 +237,7 @@ private fun MarkdownTableView(
     textColor: Color
 ) {
     val theme = LocalMarkdownRendererTheme.current
+    val fontScale = LocalDensity.current.fontScale.coerceIn(0.8f, 2.2f)
     val rows = remember(markdown) {
         markdown.lineSequence()
             .map { it.removeSuffix("\r").trim() }
@@ -233,7 +256,7 @@ private fun MarkdownTableView(
     val tableShape = RoundedCornerShape(10.dp)
     val borderColor = theme.outlineVariant.copy(alpha = 0.58f)
     val headerColor = theme.primary.copy(alpha = 0.12f)
-    val maxColumnCount = rows.maxOf { it.size }
+    val maxColumnCount = rows.maxOf { it.size }.coerceAtLeast(1)
     val renderedFormulaWidths = remember(markdown) { mutableStateMapOf<Int, Float>() }
     val columnWidths = List(maxColumnCount) { columnIndex ->
         val widestCell = rows.fold(0) { widest, row ->
@@ -243,7 +266,9 @@ private fun MarkdownTableView(
             }
             maxOf(widest, cellWidth)
         }
-        val estimatedWidth = (widestCell + 28).coerceIn(96, 260).dp
+        val minCol = (96f * fontScale).toInt()
+        val maxCol = (280f * fontScale).toInt()
+        val estimatedWidth = ((widestCell * fontScale).toInt() + 28).coerceIn(minCol, maxCol).dp
         val renderedWidth = (renderedFormulaWidths[columnIndex] ?: 0f).dp + 28.dp
         maxOf(estimatedWidth, renderedWidth)
     }
@@ -262,7 +287,9 @@ private fun MarkdownTableView(
         ) {
             rows.forEachIndexed { rowIndex, cells ->
                 Row(modifier = Modifier.height(IntrinsicSize.Min)) {
-                    cells.forEachIndexed { columnIndex, cell ->
+                    // Pad ragged rows to maxColumnCount so table borders stay aligned.
+                    for (columnIndex in 0 until maxColumnCount) {
+                        val cell = cells.getOrNull(columnIndex).orEmpty()
                         Box(
                             modifier = Modifier
                                 .then(if (maxColumnCount == 1) Modifier.fillMaxWidth() else Modifier.width(columnWidths[columnIndex]))
@@ -272,19 +299,22 @@ private fun MarkdownTableView(
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                             contentAlignment = Alignment.CenterStart
                         ) {
-                            MixedMarkdownLatex(
-                                text = cell.replace("\\|", "|").let {
-                                    if (rowIndex == 0 && !it.startsWith("**")) "**$it**" else it
-                                },
-                                textColor = textColor,
-                                compact = true,
-                                onLatexWidthMeasured = { width ->
-                                    val previous = renderedFormulaWidths[columnIndex] ?: 0f
-                                    if (width > previous) {
-                                        renderedFormulaWidths[columnIndex] = width
+                            val cellText = cell.replace("\\|", "|").let {
+                                if (rowIndex == 0 && it.isNotBlank() && !it.startsWith("**")) "**$it**" else it
+                            }
+                            if (cellText.isNotEmpty()) {
+                                MixedMarkdownLatex(
+                                    text = cellText,
+                                    textColor = textColor,
+                                    compact = true,
+                                    onLatexWidthMeasured = { width ->
+                                        val previous = renderedFormulaWidths[columnIndex] ?: 0f
+                                        if (width > previous) {
+                                            renderedFormulaWidths[columnIndex] = width
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }

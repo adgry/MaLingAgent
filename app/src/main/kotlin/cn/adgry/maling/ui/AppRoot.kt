@@ -1,13 +1,17 @@
 package cn.adgry.maling.ui
 
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Settings
@@ -18,29 +22,40 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.ui.screens.ChatScreen
+import cn.adgry.maling.ui.screens.ExtensionsScreen
 import cn.adgry.maling.ui.screens.PluginsScreen
 import cn.adgry.maling.ui.screens.ProvidersScreen
 import cn.adgry.maling.ui.screens.SettingsScreen
+import cn.adgry.maling.ui.screens.TerminalScreen
+import cn.adgry.maling.ui.screens.WorkspaceScreen
+import cn.adgry.maling.util.DebugLog
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector)
 
@@ -56,191 +71,175 @@ fun AppRoot(vm: AppViewModel) {
             Tab("settings", "设置", Icons.Filled.Settings),
         )
     }
-    var tabIdx by remember { mutableIntStateOf(0) }
     val nav = rememberNavController()
-    // ===== 完整响应式断点（Material3 WindowSizeClass 手写版）=====
-    // compact <600dp：手机单栏  medium 600-840dp：底部导航  expanded ≥840dp：左侧常驻 NavigationRail
-    var isExpanded by remember { mutableStateOf(false) }
-    var isMedium by remember { mutableStateOf(false) }
+    val backStackEntry by nav.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route ?: "chat"
+    val currentTabIdx = tabs.indexOfFirst { it.route == currentRoute }
+
     val snackbar = remember { SnackbarHostState() }
     val settings by vm.settings.collectAsState(initial = AppSettings())
     val theme = settings.theme
+    val latestTheme by rememberUpdatedState(theme)
 
-    fun navigate(i: Int) {
-        // v0.4.6 重写（装机日志实锤：点"对话"先闪 settings 再进 chat，0.8s 双跳）：
-        // 原 popUpTo+restoreState 在栈有中间页时恢复出意外中间态。改为 popBackStack 优先——
-        // 栈中有目标直接弹回（一次到位不经中间页闪烁），没有才 navigate 压栈。
-        val route = tabs[i].route
-        val currentRoute = nav.currentDestination?.route
-        cn.adgry.maling.util.DebugLog.i("Nav", "navigate tab=$route fromTabIdx=$tabIdx fromRoute=$currentRoute")
-        if (currentRoute == route) {
-            cn.adgry.maling.util.DebugLog.i("Nav", "navigate skipped (already at $route)")
-            return
-        }
-        tabIdx = i
+    val cfg = LocalConfiguration.current
+    val isExpanded = cfg.screenWidthDp >= 840
+    val uiScale = theme.uiScale.takeIf { it in 0.7f..1.6f } ?: 1.0f
+
+    // B3: FLAG_KEEP_SCREEN_ON is managed exclusively in MainActivity.kt to avoid duplicate window mutations.
+
+    fun navigateToRoute(route: String) {
+        val activeRoute = nav.currentDestination?.route
+        DebugLog.i("Nav", "navigate route=$route fromRoute=$activeRoute")
+        if (activeRoute == route) return
         if (nav.popBackStack(route, inclusive = false)) {
-            cn.adgry.maling.util.DebugLog.i("Nav", "popped back to $route")
+            DebugLog.i("Nav", "popped back to $route")
             return
         }
         nav.navigate(route) { launchSingleTop = true }
     }
 
-    // 断点检测（LocalConfiguration 尺寸变化重算）
-    val cfg = androidx.compose.ui.platform.LocalConfiguration.current
-    isExpanded = cfg.screenWidthDp >= 840
-    isMedium = cfg.screenWidthDp >= 600
+    fun navigateBackToChat() {
+        if (!nav.popBackStack()) {
+            navigateToRoute("chat")
+        }
+    }
 
     LaunchedEffect(Unit) {
-        vm.toast.collect { msg -> msg?.let { snackbar.showSnackbar(it); vm.toast.value = null } }
+        vm.toast.collect { msg ->
+            if (msg != null) {
+                vm.toast.value = null
+                snackbar.currentSnackbarData?.dismiss()
+                snackbar.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+            }
+        }
     }
-    // 页面跳转请求（沉浸模式设置出口等）
+
+    // 页面跳转请求（使用 rememberUpdatedState，避免捕获过期的 theme 状态）
     LaunchedEffect(Unit) {
         vm.navRequest.collect { req ->
             if (req != null) {
-                cn.adgry.maling.util.DebugLog.i("Nav", "navRequest=$req (tabIdx=$tabIdx route=${nav.currentDestination?.route})")
-                val immersiveNow = theme.immersive || theme.navPosition == "immersive"
-                when {
-                    req == "back" -> runCatching { nav.popBackStack() }
-                    req == "terminal" -> runCatching { nav.navigate("terminal") { launchSingleTop = true } }
-                    req in listOf("stats", "about", "skills", "theme", "tools") -> {
-                        // 设置子页：跳设置页（tab 或路由）并请求对应子页
+                DebugLog.i("Nav", "navRequest=$req route=${nav.currentDestination?.route} navPos=${latestTheme.navPosition}")
+                when (req) {
+                    "back" -> runCatching {
+                        if (!nav.popBackStack()) navigateToRoute("chat")
+                    }
+                    "terminal" -> runCatching { nav.navigate("terminal") { launchSingleTop = true } }
+                    "stats", "about", "skills", "theme", "tools", "prompt", "proxy" -> {
                         vm.settingsPageRequest.value = req
-                        if (immersiveNow) runCatching { nav.navigate("settings") { launchSingleTop = true } }
-                        else { val i = tabs.indexOfFirst { it.route == "settings" }; if (i >= 0) navigate(i) }
+                        navigateToRoute("settings")
                     }
-                    else -> {
-                        if (immersiveNow) runCatching { nav.navigate(req) { launchSingleTop = true } }
-                        else {
-                            val i = tabs.indexOfFirst { it.route == req }
-                            if (i >= 0) navigate(i)
-                        }
-                    }
+                    else -> runCatching { navigateToRoute(req) }
                 }
                 vm.navRequest.value = null
             }
         }
     }
+
     LaunchedEffect(Unit) {
         if (vm.activeSession.value == null) {
             vm.sessions.value.firstOrNull()?.let { vm.openSession(it.id) } ?: vm.openSession(null)
         }
     }
 
-    // 目的地变化同步 tabIdx（系统返回键退出页面后防止索引失同步——"设置只能打开一次"的根因）
-    androidx.compose.runtime.DisposableEffect(nav) {
-        val listener = androidx.navigation.NavController.OnDestinationChangedListener { _, destination, _ ->
-            val i = tabs.indexOfFirst { it.route == destination.route }
-            if (i >= 0) tabIdx = i
-            cn.adgry.maling.util.DebugLog.i("Nav", "destination changed -> ${destination.route} (tabIdx=$tabIdx)")
-        }
-        nav.addOnDestinationChangedListener(listener)
-        onDispose { nav.removeOnDestinationChangedListener(listener) }
+    // 导航栏显示规则：
+    // - terminal 始终隐藏导航栏，保持全屏终端输入区
+    // - immersive 模式仅在 chat 页隐藏导航栏；其它页面显示导航栏并提供顶栏返回，确保插件/扩展始终可达
+    val isImmersiveMode = theme.immersive || theme.navPosition == "immersive"
+    val showNav = currentRoute != "terminal" && !(isImmersiveMode && currentRoute == "chat")
+    val showRail = showNav && (theme.navPosition == "rail" || isExpanded)
+    val showBottomBar = showNav && !showRail
+    val alwaysShowBottomLabels = cfg.screenWidthDp >= 380 && uiScale <= 1.15f
+    val backAction: (() -> Unit)? = if (isImmersiveMode && currentRoute != "chat") {
+        { navigateBackToChat() }
+    } else {
+        null
     }
-    // 沉浸模式逃生：一旦当前页不是 chat（如跳设置），立即恢复导航
-    val showNav = !(theme.immersive && tabs[tabIdx].route == "chat" && nav.currentDestination?.route == "chat")
 
-    // v0.4.7 比例缩放：全局字号系数（手机小屏 0.85 / 标准 1.0 / 平板 1.15 / 大屏 1.3），dp 不变只缩字体
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    androidx.compose.runtime.CompositionLocalProvider(
-        androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(
-            density.density, density.fontScale * (settings.theme.uiScale.takeIf { it in 0.7f..1.6f } ?: 1.0f),
-        ),
+    val density = LocalDensity.current
+    CompositionLocalProvider(
+        LocalDensity provides Density(density.density, density.fontScale * uiScale),
     ) {
-    Surface(color = MaterialTheme.colorScheme.background) {
-        when {
-            // 完整响应式：expanded（≥840dp）自动切左侧常驻 NavigationRail，手动 rail 设置同样生效
-            (theme.navPosition == "rail" || isExpanded) && showNav -> {
-                // 左侧导航栏（横屏/平板友好，可隐藏底栏）
-                Row(Modifier.padding()) {
+        Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+            // Single hoisted NavHost inside one adaptive layout shell: switching nav mode / theme /
+            // orientation NEVER destroys NavHost or resets the user's current screen/subpage.
+            Row(Modifier.fillMaxSize()) {
+                if (showRail) {
                     NavigationRail(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     ) {
                         tabs.forEachIndexed { i, t ->
                             NavigationRailItem(
-                                selected = tabIdx == i,
-                                onClick = { navigate(i) },
+                                selected = currentTabIdx == i,
+                                onClick = { navigateToRoute(t.route) },
                                 icon = { Icon(t.icon, contentDescription = t.label) },
-                                label = { Text(t.label) },
+                                label = {
+                                    Text(
+                                        t.label,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                             )
                         }
                     }
+                }
+                Box(Modifier.weight(1f).fillMaxHeight()) {
                     Scaffold(
-                        snackbarHost = { SnackbarHost(snackbar) },
-                        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
+                        modifier = Modifier.fillMaxSize(),
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        bottomBar = {
+                            if (showBottomBar) {
+                                NavigationBar {
+                                    tabs.forEachIndexed { i, t ->
+                                        NavigationBarItem(
+                                            selected = currentTabIdx == i,
+                                            onClick = { navigateToRoute(t.route) },
+                                            alwaysShowLabel = alwaysShowBottomLabels,
+                                            icon = { Icon(t.icon, contentDescription = t.label) },
+                                            label = {
+                                                Text(
+                                                    t.label,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        },
                     ) { padding ->
                         NavHost(
                             navController = nav,
                             startDestination = "chat",
-                            modifier = Modifier.padding(padding),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(padding)
+                                .consumeWindowInsets(padding),
                         ) {
                             composable("chat") { ChatScreen(vm) }
-                            composable("workspace") { cn.adgry.maling.ui.screens.WorkspaceScreen(vm) }
-                            composable("providers") { ProvidersScreen(vm) }
-                            composable("plugins") { PluginsScreen(vm) }
-                            composable("extensions") { cn.adgry.maling.ui.screens.ExtensionsScreen(vm) }
-                            composable("settings") { SettingsScreen(vm) }
-                            composable("terminal") { cn.adgry.maling.ui.screens.TerminalScreen(vm) }
+                            composable("workspace") { WorkspaceScreen(vm, onBack = backAction) }
+                            composable("providers") { ProvidersScreen(vm, onBack = backAction) }
+                            composable("plugins") { PluginsScreen(vm, onBack = backAction) }
+                            composable("extensions") { ExtensionsScreen(vm, onBack = backAction) }
+                            composable("settings") { SettingsScreen(vm, onBack = backAction) }
+                            composable("terminal") { TerminalScreen(vm) }
                         }
                     }
-                }
-            }
-            theme.navPosition == "immersive" || !showNav -> {
-                // 沉浸模式：无导航栏，仅对话（从设置进出）
-                Scaffold(
-                    snackbarHost = { SnackbarHost(snackbar) },
-                    contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
-                ) { padding ->
-                    NavHost(
-                        navController = nav,
-                        startDestination = "chat",
-                        modifier = Modifier.padding(padding),
-                    ) {
-                        composable("chat") { ChatScreen(vm) }
-                        composable("workspace") { cn.adgry.maling.ui.screens.WorkspaceScreen(vm) }
-                        composable("providers") { ProvidersScreen(vm) }
-                        composable("plugins") { PluginsScreen(vm) }
-                        composable("extensions") { cn.adgry.maling.ui.screens.ExtensionsScreen(vm) }
-                        composable("settings") { SettingsScreen(vm) }
-                            composable("terminal") { cn.adgry.maling.ui.screens.TerminalScreen(vm) }
-                    }
-                }
-            }
-            else -> {
-                // 响应式：expanded=左侧常驻 NavigationRail / medium+compact=底部导航
-                Scaffold(
-                    snackbarHost = { SnackbarHost(snackbar) },
-                    contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
-                    bottomBar = {
-                        if (showNav && !isExpanded) {
-                            NavigationBar {
-                                tabs.forEachIndexed { i, t ->
-                                    NavigationBarItem(
-                                        selected = tabIdx == i,
-                                        onClick = { navigate(i) },
-                                        icon = { Icon(t.icon, contentDescription = t.label) },
-                                        label = { Text(t.label) },
-                                    )
-                                }
-                            }
-                        }
-                    },
-                ) { padding ->
-                    NavHost(
-                        navController = nav,
-                        startDestination = "chat",
-                        modifier = Modifier.padding(padding),
-                    ) {
-                        composable("chat") { ChatScreen(vm) }
-                        composable("workspace") { cn.adgry.maling.ui.screens.WorkspaceScreen(vm) }
-                        composable("providers") { ProvidersScreen(vm) }
-                        composable("plugins") { PluginsScreen(vm) }
-                        composable("extensions") { cn.adgry.maling.ui.screens.ExtensionsScreen(vm) }
-                        composable("settings") { SettingsScreen(vm) }
-                            composable("terminal") { cn.adgry.maling.ui.screens.TerminalScreen(vm) }
-                    }
+
+                    // Top-anchored Snackbar overlay: never covers or slices the bottom Chat Input Bar.
+                    SnackbarHost(
+                        hostState = snackbar,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 64.dp, start = 16.dp, end = 16.dp),
+                    )
                 }
             }
         }
-    }
     }
 }

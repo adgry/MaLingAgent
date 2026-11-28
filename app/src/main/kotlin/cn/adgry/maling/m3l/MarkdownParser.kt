@@ -20,7 +20,7 @@ data class ContentSegment(
 
 private data class MarkdownFence(val marker: Char, val length: Int, val info: String?)
 
-private data class InlineMathPart(val content: String, val isMath: Boolean)
+internal data class InlineMathPart(val content: String, val isMath: Boolean)
 
 private fun markdownFenceAt(line: String): MarkdownFence? {
     val indent = line.takeWhile { it == ' ' }.length
@@ -90,13 +90,7 @@ private fun findUnescaped(text: String, target: String, start: Int): Int {
     while (index <= text.length - target.length) {
         val found = text.indexOf(target, index)
         if (found < 0) return -1
-        var slashCount = 0
-        var cursor = found - 1
-        while (cursor >= 0 && text[cursor] == '\\') {
-            slashCount++
-            cursor--
-        }
-        if (slashCount % 2 == 0) return found
+        if (!isEscaped(text, found)) return found
         index = found + target.length
     }
     return -1
@@ -112,7 +106,29 @@ private fun isEscaped(text: String, index: Int): Boolean {
     return slashCount % 2 != 0
 }
 
-private fun parseInlineMath(line: String): List<InlineMathPart>? {
+private val CURRENCY_PROSE_PREFIX = Regex("^\\d[\\d,.]*\\s+[A-Za-z\\u4e00-\\u9fff]{2,}")
+
+/**
+ * Pandoc-style boundary checks for single-dollar inline math `$ ... $`.
+ * Rejects currency expressions such as `$10 to $20`, `$10-$20`, `USD $5, $8`
+ * while preserving genuine formulas like `$x + y = z$`, `$E = mc^2$`, `$\frac{1}{2}$`.
+ */
+internal fun isValidInlineDollarSpan(line: String, openIndex: Int, closeIndex: Int): Boolean {
+    if (closeIndex <= openIndex + 1) return false
+    if (openIndex > 0 && line[openIndex - 1] == '$') return false
+    if (closeIndex + 1 < line.length && line[closeIndex + 1] == '$') return false
+    val inner = line.substring(openIndex + 1, closeIndex)
+    if (inner.isEmpty()) return false
+    // Pandoc rule: no whitespace right after opening `$`, nor right before closing `$`.
+    if (inner.first().isWhitespace() || inner.last().isWhitespace()) return false
+    // Pandoc rule: closing `$` cannot be immediately followed by an ASCII digit (e.g. `$10-$20`).
+    if (closeIndex + 1 < line.length && line[closeIndex + 1] in '0'..'9') return false
+    // Reject currency prose like `$10 to` or `$50 USD` if another `$` follows.
+    if (CURRENCY_PROSE_PREFIX.containsMatchIn(inner)) return false
+    return true
+}
+
+internal fun parseInlineMath(line: String): List<InlineMathPart>? {
     val parts = mutableListOf<InlineMathPart>()
     var plainStart = 0
     var cursor = 0
@@ -130,29 +146,51 @@ private fun parseInlineMath(line: String): List<InlineMathPart>? {
             continue
         }
 
-        val delimiter = when {
-            line.startsWith("\\(", cursor) && !isEscaped(line, cursor) -> "\\(" to "\\)"
-            line[cursor] == '$' && !line.startsWith("$$", cursor) && !isEscaped(line, cursor) -> "$" to "$"
-            else -> null
-        }
-        if (delimiter == null) {
+        val isParen = line.startsWith("\\(", cursor) && !isEscaped(line, cursor)
+        val isDollar = !isParen &&
+            line[cursor] == '$' &&
+            !line.startsWith("$$", cursor) &&
+            !isEscaped(line, cursor) &&
+            (cursor == 0 || line[cursor - 1] != '$')
+
+        if (!isParen && !isDollar) {
             cursor++
             continue
         }
 
-        val closing = findUnescaped(line, delimiter.second, cursor + delimiter.first.length)
-        if (closing < 0) {
-            cursor += delimiter.first.length
-            continue
+        if (isParen) {
+            val closing = findUnescaped(line, "\\)", cursor + 2)
+            if (closing < 0) {
+                cursor += 2
+                continue
+            }
+            val inner = line.substring(cursor + 2, closing)
+            if (inner.isBlank()) {
+                cursor = closing + 2
+                continue
+            }
+            appendText(cursor)
+            parts += InlineMathPart(inner, true)
+            foundMath = true
+            cursor = closing + 2
+            plainStart = cursor
+        } else {
+            // Must not be followed immediately by whitespace
+            if (cursor + 1 >= line.length || line[cursor + 1].isWhitespace()) {
+                cursor++
+                continue
+            }
+            val closing = findUnescaped(line, "$", cursor + 1)
+            if (closing < 0 || !isValidInlineDollarSpan(line, cursor, closing)) {
+                cursor++
+                continue
+            }
+            appendText(cursor)
+            parts += InlineMathPart(line.substring(cursor + 1, closing), true)
+            foundMath = true
+            cursor = closing + 1
+            plainStart = cursor
         }
-        appendText(cursor)
-        parts += InlineMathPart(
-            line.substring(cursor + delimiter.first.length, closing),
-            true
-        )
-        foundMath = true
-        cursor = closing + delimiter.second.length
-        plainStart = cursor
     }
     appendText(line.length)
     return parts.takeIf { foundMath }
@@ -342,12 +380,8 @@ fun splitContent(text: String, allowUnclosedCodeFence: Boolean = false): List<Co
                 cursor = nextLineStart(text, closingEnd)
                 plainStart = cursor
                 continue
-            } else if (allowUnclosedCodeFence) {
-                appendMarkdown(cursor)
-                cursor = text.length
-                plainStart = cursor
-                continue
             }
+            // If unclosed during streaming, leave it in plain markdown preview rather than silently dropping it.
         } else if (trimmedOpeningLine.startsWith("\$\$") && trimmedOpeningLine.endsWith("\$\$") && trimmedOpeningLine.length > 4) {
             appendMarkdown(cursor)
             segments.add(ContentSegment(ContentType.LATEX_BLOCK, trimmedOpeningLine.substring(2, trimmedOpeningLine.length - 2)))
@@ -372,12 +406,13 @@ fun splitContent(text: String, allowUnclosedCodeFence: Boolean = false): List<Co
 private fun isMarkdownTableRow(line: String): Boolean =
     line.isNotBlank() && line.count { it == '|' } >= 1
 
-private val TABLE_DELIMITER_CELL = Regex("^:?-{3,}:?$")
+private val TABLE_DELIMITER_CELL = Regex("^:?-{1,}:?$")
 
 internal fun isMarkdownTableDelimiter(line: String): Boolean {
-    if ('|' !in line) return false
-    val cells = line.trim().trim('|').split('|').map { it.trim() }
-    return cells.all { it.matches(TABLE_DELIMITER_CELL) }
+    val trimmed = line.trim()
+    if ('|' !in trimmed) return false
+    val cells = trimmed.removePrefix("|").removeSuffix("|").split('|').map { it.trim() }
+    return cells.isNotEmpty() && cells.all { it.matches(TABLE_DELIMITER_CELL) }
 }
 
 private fun markdownLineStart(text: String, lineIndex: Int): Int {
@@ -389,6 +424,8 @@ private fun markdownLineStart(text: String, lineIndex: Int): Int {
     }
     return offset
 }
+
+private val PARTIAL_CURRENCY_REGEX = Regex("^\\$\\d[\\d,.]*(?:\\s|$)")
 
 private fun unclosedMathStart(line: String): Int? {
     var cursor = 0
@@ -404,7 +441,9 @@ private fun unclosedMathStart(line: String): Int? {
             line.startsWith("$$", cursor) && !isEscaped(line, cursor) -> "$$" to "$$"
             line.startsWith("\\[", cursor) && !isEscaped(line, cursor) -> "\\[" to "\\]"
             line.startsWith("\\(", cursor) && !isEscaped(line, cursor) -> "\\(" to "\\)"
-            line[cursor] == '$' && !isEscaped(line, cursor) -> "$" to "$"
+            line[cursor] == '$' && !isEscaped(line, cursor) &&
+                (cursor + 1 < line.length && !line[cursor + 1].isWhitespace()) &&
+                !PARTIAL_CURRENCY_REGEX.containsMatchIn(line.substring(cursor)) -> "$" to "$"
             else -> null
         }
         if (delimiter == null) {
@@ -413,6 +452,10 @@ private fun unclosedMathStart(line: String): Int? {
         }
         val closing = findUnescaped(line, delimiter.second, cursor + delimiter.first.length)
         if (closing < 0) return cursor
+        if (delimiter.first == "$" && !isValidInlineDollarSpan(line, cursor, closing)) {
+            cursor++
+            continue
+        }
         cursor = closing + delimiter.second.length
     }
     return null
@@ -454,9 +497,11 @@ internal fun stabilizeStreamingMarkdown(text: String): String {
         val tableStillOpen =
             isMarkdownTableRow(completedLines[headerIndex]) &&
                 completedRows.all(::isMarkdownTableRow) &&
-                (partialLine.isEmpty() || isMarkdownTableRow(partialLine))
+                partialLine.isNotEmpty() &&
+                isMarkdownTableRow(partialLine)
+        // Keep completed rows visible while streaming; only hold back the in-progress partial row.
         if (tableStillOpen) {
-            return text.substring(0, markdownLineStart(text, headerIndex))
+            return text.substring(0, lastLineBreak)
         }
     }
 
@@ -464,7 +509,8 @@ internal fun stabilizeStreamingMarkdown(text: String): String {
     if (
         isMarkdownTableRow(lastCompletedLine) &&
         partialLine.contains('|') &&
-        partialLine.contains('-')
+        partialLine.contains('-') &&
+        !isMarkdownTableDelimiter(partialLine)
     ) {
         val headerStart = text.lastIndexOf('\n', lastLineBreak - 1).let { it + 1 }
         return text.substring(0, headerStart)
@@ -473,12 +519,69 @@ internal fun stabilizeStreamingMarkdown(text: String): String {
     return text
 }
 
-internal fun normalizeHtmlToMarkdown(html: String): String = processBlockquotes(html)
+/**
+ * Normalizes simple structural HTML tags in Markdown prose while strictly preserving:
+ * - fenced code blocks (``` / ~~~)
+ * - inline code spans (`...`)
+ * - programming generics (`List<String>`, `Map<K, V>`)
+ * - C/C++ includes (`#include <iostream>`)
+ * - comparison expressions (`a < b && c > d`)
+ */
+internal fun normalizeHtmlToMarkdown(html: String): String {
+    val out = StringBuilder(html.length)
+    var cursor = 0
+    val proseBuf = StringBuilder()
+
+    fun flushProse() {
+        if (proseBuf.isNotEmpty()) {
+            out.append(processBlockquotesPreservingCode(proseBuf.toString()))
+            proseBuf.clear()
+        }
+    }
+
+    while (cursor < html.length) {
+        val lineEndIdx = lineEnd(html, cursor)
+        val line = html.substring(cursor, lineEndIdx).removeSuffix("\r")
+        val fence = markdownFenceAt(line)
+        if (fence != null) {
+            flushProse()
+            val nextStart = nextLineStart(html, lineEndIdx)
+            var search = nextStart
+            var blockEnd = html.length
+            while (search < html.length) {
+                val candEnd = lineEnd(html, search)
+                val cand = html.substring(search, candEnd).removeSuffix("\r")
+                if (isClosingFence(cand, fence)) {
+                    blockEnd = nextLineStart(html, candEnd)
+                    break
+                }
+                search = nextLineStart(html, candEnd)
+            }
+            out.append(html, cursor, blockEnd)
+            cursor = blockEnd
+            continue
+        }
+        val next = nextLineStart(html, lineEndIdx)
+        proseBuf.append(html, cursor, next)
+        cursor = next
+    }
+    flushProse()
+    return out.toString()
+}
 
 private val htmlBrRegex = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
-private val htmlPOpenRegex = Regex("<p[^>]*>", RegexOption.IGNORE_CASE)
-private val htmlPCloseRegex = Regex("</p>", RegexOption.IGNORE_CASE)
-private val htmlAllowedTagRegex = Regex("<(?!/?(?:b|strong|i|em|u|s|del|mark|span|br)\\b)[^>]+>", RegexOption.IGNORE_CASE)
+private val htmlPOpenRegex = Regex("<p(?:\\s+[^<>]*)?>", RegexOption.IGNORE_CASE)
+private val htmlPCloseRegex = Regex("</p\\s*>", RegexOption.IGNORE_CASE)
+private val htmlCommentRegex = Regex("<!--[\\s\\S]*?-->")
+// Strictly match known structural/unsupported HTML tags only — NEVER generics like List<String>,
+// Map<K, V>, #include <iostream>, or comparisons like a < b && c > d.
+private val htmlStrippableTagRegex = Regex(
+    "(?<![A-Za-z0-9_])</?(?:div|section|article|header|footer|nav|aside|main|figure|figcaption|" +
+        "details|summary|center|font|html|head|body|meta|link|style|script|iframe|form|input|" +
+        "button|label|select|option|textarea|table|thead|tbody|tfoot|tr|td|th|dl|dt|dd|hr|abbr|" +
+        "cite|time|address|canvas|video|audio|source)(?:\\s+[^<>]*)?/?>",
+    RegexOption.IGNORE_CASE
+)
 private val htmlEntityRegex = Regex("&(lt|gt|amp|quot|apos|nbsp|#39|#x27);", RegexOption.IGNORE_CASE)
 private val htmlBlankRunRegex = Regex("\n{3,}")
 
@@ -492,14 +595,63 @@ private fun decodeHtmlEntity(match: MatchResult): String = when (match.value.low
     else -> match.value
 }
 
-private fun htmlInlineToMarkdown(html: String): String {
+private fun htmlInlineToMarkdownPlain(html: String): String {
     return html
+        .replace(htmlCommentRegex, "")
         .replace(htmlBrRegex, "\n")
         .replace(htmlPOpenRegex, "")
         .replace(htmlPCloseRegex, "\n\n")
-        .replace(htmlAllowedTagRegex, "")
+        .replace(htmlStrippableTagRegex, "")
         .replace(htmlEntityRegex, ::decodeHtmlEntity)
         .replace(htmlBlankRunRegex, "\n\n")
+}
+
+/** Applies HTML inline normalization only outside inline code spans (`...`). */
+private fun htmlInlineToMarkdown(text: String): String {
+    if ('`' !in text) return htmlInlineToMarkdownPlain(text)
+    val sb = StringBuilder(text.length)
+    var cursor = 0
+    var plainStart = 0
+    while (cursor < text.length) {
+        if (text[cursor] == '`') {
+            if (cursor > plainStart) {
+                sb.append(htmlInlineToMarkdownPlain(text.substring(plainStart, cursor)))
+            }
+            val ticks = text.substring(cursor).takeWhile { it == '`' }.length
+            val delimiter = "`".repeat(ticks)
+            val closing = text.indexOf(delimiter, cursor + ticks)
+            val end = if (closing >= 0) closing + ticks else text.length
+            sb.append(text, cursor, end)
+            cursor = end
+            plainStart = end
+            continue
+        }
+        cursor++
+    }
+    if (plainStart < text.length) {
+        sb.append(htmlInlineToMarkdownPlain(text.substring(plainStart)))
+    }
+    return sb.toString()
+}
+
+private fun findBlockquoteOpenOutsideCode(text: String, fromIndex: Int): Int {
+    var cursor = fromIndex
+    while (cursor < text.length) {
+        if (text[cursor] == '`') {
+            val ticks = text.substring(cursor).takeWhile { it == '`' }.length
+            val closing = text.indexOf("`".repeat(ticks), cursor + ticks)
+            cursor = if (closing >= 0) closing + ticks else text.length
+            continue
+        }
+        if (text.regionMatches(cursor, "<blockquote", 0, "<blockquote".length, ignoreCase = true)) {
+            val after = cursor + "<blockquote".length
+            if (after >= text.length || text[after] == '>' || text[after].isWhitespace()) {
+                return cursor
+            }
+        }
+        cursor++
+    }
+    return -1
 }
 
 private fun findBlockquoteOpenEnd(html: String, openStart: Int): Int {
@@ -522,7 +674,7 @@ private fun extractBlockquoteContent(html: String, startAt: Int): Pair<String, I
     var depth = 1
     var i = startAt
     while (i < html.length) {
-        val nextOpen = html.indexOf("<blockquote", i, ignoreCase = true)
+        val nextOpen = findBlockquoteOpenOutsideCode(html, i)
         val nextClose = html.indexOf("</blockquote>", i, ignoreCase = true)
         if (nextClose < 0) return html.substring(startAt) to html.length
         if (nextOpen >= 0 && nextOpen < nextClose) {
@@ -539,28 +691,7 @@ private fun extractBlockquoteContent(html: String, startAt: Int): Pair<String, I
     return html.substring(startAt) to html.length
 }
 
-private fun normalizeTagNewlines(html: String): String {
-    val sb = StringBuilder(html.length)
-    var inTag = false
-    var i = 0
-    while (i < html.length) {
-        val c = html[i]
-        if (
-            c == '<' &&
-            i + 1 < html.length &&
-            html[i + 1].let { it == '/' || it == '!' || it == '?' || it.isLetter() }
-        ) {
-            inTag = true
-        }
-        sb.append(if (inTag && (c == '\n' || c == '\r')) ' ' else c)
-        if (c == '>') inTag = false
-        i++
-    }
-    return sb.toString()
-}
-
-private fun processBlockquotes(html: String, level: Int = 0): String {
-    val normalized = normalizeTagNewlines(html)
+private fun processBlockquotesPreservingCode(html: String, level: Int = 0): String {
     val sb = StringBuilder()
     var i = 0
 
@@ -572,24 +703,24 @@ private fun processBlockquotes(html: String, level: Int = 0): String {
         val prefix = "> ".repeat(level)
         text.lineSequence().forEach { line ->
             sb.append(prefix)
-            if (!line.isBlank()) sb.append(line)
+            if (line.isNotBlank()) sb.append(line)
             sb.append('\n')
         }
     }
 
-    while (i < normalized.length) {
-        val openStart = normalized.indexOf("<blockquote", i, ignoreCase = true)
+    while (i < html.length) {
+        val openStart = findBlockquoteOpenOutsideCode(html, i)
         if (openStart < 0) {
-            appendWithPrefix(htmlInlineToMarkdown(normalized.substring(i)))
+            appendWithPrefix(htmlInlineToMarkdown(html.substring(i)))
             break
         }
         if (openStart > i) {
-            appendWithPrefix(htmlInlineToMarkdown(normalized.substring(i, openStart)))
+            appendWithPrefix(htmlInlineToMarkdown(html.substring(i, openStart)))
         }
-        val openEnd = findBlockquoteOpenEnd(normalized, openStart)
-        val (content, closeEnd) = extractBlockquoteContent(normalized, openEnd)
-        sb.append(processBlockquotes(content, level + 1))
+        val openEnd = findBlockquoteOpenEnd(html, openStart)
+        val (content, closeEnd) = extractBlockquoteContent(html, openEnd)
+        sb.append(processBlockquotesPreservingCode(content, level + 1))
         i = closeEnd
     }
-    return sb.toString().trimEnd()
+    return if (level == 0) sb.toString() else sb.toString().trimEnd()
 }

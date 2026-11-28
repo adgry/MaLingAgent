@@ -26,6 +26,16 @@ object LatexBitmapRenderer {
         override fun sizeOf(key: String, value: LatexRenderResult): Int = value.bitmap.byteCount
     }
 
+    /**
+     * Converts pixel size (which already includes Compose density * fontScale * uiScale) into the
+     * SP argument expected by [TeXFormula.TeXIconBuilder.setSize], avoiding double application of
+     * system `fontScale`.
+     */
+    internal fun computeTeXSizeSp(textSizePx: Float, density: Float, systemFontScale: Float): Float {
+        val denom = (density * systemFontScale.coerceAtLeast(0.5f)).coerceAtLeast(0.5f)
+        return textSizePx / denom
+    }
+
     suspend fun render(
         context: Context,
         latex: String,
@@ -36,7 +46,8 @@ object LatexBitmapRenderer {
         val normalized = normalizeLatex(latex)
         if (normalized.isBlank()) return@withContext null
         val density = context.resources.displayMetrics.density
-        val key = "$textColor:${textSizePx.roundToInt()}:$displayMode:${normalized.hashCode()}:${normalized.length}"
+        val systemFontScale = context.resources.configuration.fontScale.takeIf { it > 0f } ?: 1f
+        val key = "$textColor:${textSizePx.roundToInt()}:$displayMode:$normalized"
         cache.get(key)?.let { return@withContext it }
 
         synchronized(renderLock) {
@@ -46,7 +57,7 @@ object LatexBitmapRenderer {
             }
             AjLatexMath.setColor(textColor)
             val formula = runCatching { TeXFormula(normalized) }.getOrNull() ?: return@withContext null
-            val textSizeSp = textSizePx / density
+            val textSizeSp = computeTeXSizeSp(textSizePx, density, systemFontScale)
             val style = if (displayMode) TeXConstants.STYLE_DISPLAY else TeXConstants.STYLE_TEXT
             val icon = formula.createTeXIcon(style, textSizeSp)
             icon.setInsets(Insets(0, 0, 0, 0))

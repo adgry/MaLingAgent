@@ -1,9 +1,6 @@
 package cn.adgry.maling
 
 import android.app.Application
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -11,17 +8,37 @@ import androidx.lifecycle.viewModelScope
 import cn.adgry.maling.agent.AgentEngine
 import cn.adgry.maling.agent.ApprovalRequest
 import cn.adgry.maling.data.AppSettings
+import cn.adgry.maling.data.CharacterCard
+import cn.adgry.maling.data.CharacterRepo
 import cn.adgry.maling.data.ChatSession
+import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.PluginManifest
+import cn.adgry.maling.data.PromptTemplate
 import cn.adgry.maling.data.ProviderConfig
-import cn.adgry.maling.data.SessionRepo
 import cn.adgry.maling.data.WorkspaceRepo
-import cn.adgry.maling.data.ToolStatus
+import cn.adgry.maling.provider.MediaClient
+import cn.adgry.maling.provider.ModelKind
+import cn.adgry.maling.provider.ModelRegistry
+import cn.adgry.maling.tools.BuiltinTools
+import cn.adgry.maling.util.DebugLog
+import cn.adgry.maling.util.ProxySupport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 
@@ -35,26 +52,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     val settings = appCtx.settingsRepo.settings
 
+    private val exportJson = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
+
     private val _plugins = MutableStateFlow<List<PluginManifest>>(emptyList())
     val plugins: StateFlow<List<PluginManifest>> = _plugins
-    fun reloadPlugins() { _plugins.value = pluginRepo.list() }
+    fun reloadPlugins() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _plugins.value = runCatching { pluginRepo.list() }.getOrDefault(emptyList())
+        }
+    }
 
     private val _sessions = MutableStateFlow<List<ChatSession>>(emptyList())
     val sessions: StateFlow<List<ChatSession>> = _sessions
-    fun reloadSessions() { _sessions.value = sessionRepo.list() }
+    fun reloadSessions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
+        }
+    }
 
     private val _activeSession = MutableStateFlow<ChatSession?>(null)
     val activeSession: StateFlow<ChatSession?> = _activeSession
 
-    var runningJob: Job? = null
+    @Volatile var runningJob: Job? = null
+    @Volatile private var runningSessionId: String? = null
     val isRunning = MutableStateFlow(false)
 
-    // 会话写盘代数：用户对会话的主动修改 +1；引擎写盘前校验，代数不匹配则丢弃。
-    // 根因修复：停止/中断后的引擎旧消息集异步落盘，会覆盖用户已删除或回退的状态（消息复活）
+    // 会话写盘代数与删除集：用户主动修改/删除后 +1；引擎与异步写盘在校验不匹配时直接丢弃（防消息/已删会话复活）
     private val sessionGen = ConcurrentHashMap<String, Long>()
-    private fun bumpGen(id: String) { sessionGen.merge(id, 1L, Long::plus) }
+    private val deletedSessions = ConcurrentHashMap.newKeySet<String>()
+    private val sessionSaveLocks = ConcurrentHashMap<String, Mutex>()
 
-    // 引擎只拥有 messages；元数据（模型/上下文/开关/标题）以 UI 当前值优先，防运行中修改被回滚
+    private fun bumpGen(id: String): Long = sessionGen.merge(id, 1L, Long::plus) ?: 1L
+    private fun saveLockFor(id: String): Mutex = sessionSaveLocks.computeIfAbsent(id) { Mutex() }
+
+    private fun sortSessions(list: List<ChatSession>): List<ChatSession> =
+        list.sortedWith(compareByDescending<ChatSession> { it.pinned }.thenByDescending { it.updatedAt })
+
+    private fun updateSessionsCache(session: ChatSession) {
+        if (deletedSessions.contains(session.id)) return
+        val cur = _sessions.value.filter { it.id != session.id }
+        _sessions.value = sortSessions(cur + session)
+    }
+
+    // 引擎只拥有 messages；元数据（模型/上下文/开关/标题/采样参数/边界/置顶/摘要）以 UI 当前值优先
     private fun mergeMeta(base: ChatSession, from: ChatSession?): ChatSession {
         val cur = from ?: return base
         return base.copy(
@@ -64,16 +104,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             providerId = cur.providerId,
             modelId = cur.modelId,
             title = cur.title,
+            pinned = cur.pinned,
+            temperature = cur.temperature,
+            topP = cur.topP,
+            maxTokens = cur.maxTokens,
+            systemPrompt = cur.systemPrompt,
+            contextBoundaryMsgId = cur.contextBoundaryMsgId,
+            summary = cur.summary,
         )
     }
 
     val toast = MutableStateFlow<String?>(null)
-    val navRequest = MutableStateFlow<String?>(null)   // "settings" 等页面跳转请求
+    val navRequest = MutableStateFlow<String?>(null)           // "settings" 等页面跳转请求
     val settingsPageRequest = MutableStateFlow<String?>(null)  // 设置内子页跳转（stats 等）
 
     // 审批：挂起等待 UI 回调
     private val approvalWaiters = ConcurrentHashMap<String, (Boolean) -> Unit>()
-    private val _pendingApproval = MutableStateFlow<Pair<ApprovalRequest, String>?>(null) // request + message about
+    private val _pendingApproval = MutableStateFlow<Pair<ApprovalRequest, String>?>(null)
     val pendingApproval: StateFlow<Pair<ApprovalRequest, String>?> = _pendingApproval
 
     val engine = AgentEngine(
@@ -83,29 +130,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     // 最新设置快照（供非挂起上下文读取）
-    private var latestSettings = AppSettings()
+    @Volatile private var latestSettings = AppSettings()
 
     init {
-        runCatching { cn.adgry.maling.data.CharacterRepo.init(getApplication()) }
+        runCatching { CharacterRepo.init(getApplication()) }
         viewModelScope.launch {
             settings.collect {
                 latestSettings = it
-                // 模型能力手动覆盖灌入注册表（ModelRegistry.lookup 全局生效）
-                runCatching { cn.adgry.maling.provider.ModelRegistry.setOverrides(it.modelCaps) }
+                // 模型能力手动覆盖灌入注册表（大小写不敏感不可变快照）
+                runCatching { ModelRegistry.setOverrides(it.modelCaps) }
             }
         }
-        // 旧审批模式与 toolPerms 一次性迁移到新权限字段（须先于设置读取生效）
+        // 旧审批模式与历史字段一次性迁移
         viewModelScope.launch {
             runCatching { settingsRepo.migratePermissionsIfNeeded() }
-            // 生图/视频工具名并入旧用户已持久化的 enabledTools（一次性）
             runCatching { settingsRepo.migrateMediaToolsIfNeeded() }
-            // 导航默认切沉浸模式（v0.3.4，一次性）
             runCatching { settingsRepo.migrateNavImmersiveIfNeeded() }
-            // 破甲版：第一次升级时关闭安全边界（一次性）
             runCatching { settingsRepo.migrateJianshangModeIfNeeded() }
         }
+        // 首屏初始化会话列表供 AppRoot 立即恢复上次会话；插件列表走后台 IO
+        _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
         reloadPlugins()
-        reloadSessions()
         viewModelScope.launch {
             engine.events.collect { ev ->
                 when (ev) {
@@ -117,22 +162,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openSession(id: String?) {
-        val s = id?.let { sessionRepo.get(it) } ?: sessionRepo.newSession()
-        if (id == null && pendingContext > 0) {
-            val withCtx = s.copy(contextOverride = pendingContext)
-            saveSessionBg(withCtx)
-            pendingContext = 0
-            _activeSession.value = withCtx
-        } else {
+        if (id == null) {
+            val s = ChatSession(
+                id = UUID.randomUUID().toString(),
+                contextOverride = if (pendingContext > 0) pendingContext else 0,
+            )
+            if (pendingContext > 0) pendingContext = 0
+            deletedSessions.remove(s.id)
+            bumpGen(s.id)
             _activeSession.value = s
+            updateSessionsCache(s)
+            saveSessionBg(s, refreshList = true)
+            return
         }
-        reloadSessions()
+        deletedSessions.remove(id)
+        val cached = _sessions.value.firstOrNull { it.id == id }
+        if (cached != null) {
+            _activeSession.value = cached
+            reloadSessions()
+        } else {
+            viewModelScope.launch {
+                val loaded = withContext(Dispatchers.IO) { sessionRepo.get(id) }
+                val target = loaded ?: ChatSession(id = UUID.randomUUID().toString()).also { saveSessionBg(it, refreshList = true) }
+                _activeSession.value = target
+                updateSessionsCache(target)
+            }
+        }
     }
 
-    // 流式节流：80ms 合并 UI 更新（防 token 级全列表重组 → OOM/卡死闪退）
-    // v0.4.7 修：消息数变化（新消息/新工具结果/轮次收尾）强制立即透传——防尾帧丢在 80ms 窗口内
+    // 流式节流：80ms 合并 UI 更新（防 token 级全列表重组）；消息数变化强制立即透传
     @Volatile private var lastUiEmit = 0L
-    private fun throttledUpdate(session: cn.adgry.maling.data.ChatSession, force: Boolean = false) {
+    private fun throttledUpdate(session: ChatSession, force: Boolean = false) {
         val now = System.currentTimeMillis()
         val msgCountChanged = session.messages.size != _activeSession.value?.messages?.size
         if (force || msgCountChanged || now - lastUiEmit > 80) {
@@ -141,34 +201,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun send(text: String) {
-        val session = _activeSession.value ?: sessionRepo.newSession().also { _activeSession.value = it }
-        if (text.isBlank() || isRunning.value) return
-        // @引用 → 附件内容注入（LLM 侧带文件正文，UI 展示保持原文）
-        val display = text.trim()
-        var llmContent: String? = null
+    /** IO 线程展开消息里的 @工作区文件 引用（支持根目录文件名与子目录相对路径 @dir/file） */
+    private suspend fun expandMentions(display: String): Pair<String?, List<String>> = withContext(Dispatchers.IO) {
+        val mentions = Regex("@([\\w\\u4e00-\\u9fa5./\\-]+)").findAll(display).map { it.groupValues[1].trimEnd('.', ',', ';', ')') }.filter { it.isNotBlank() }.toList()
+        if (mentions.isEmpty()) return@withContext (null to emptyList())
+        val rootEntries = runCatching { workspaceRepo.list() }.getOrDefault(emptyList())
+        val sb = StringBuilder(display)
         val imagePaths = mutableListOf<String>()
-        val mentions = Regex("@([\\w\\u4e00-\\u9fa5.\\-]+)").findAll(display).map { it.groupValues[1] }.toList()
-        if (mentions.isNotEmpty()) {
-            val sb = StringBuilder(display)
-            for (name in mentions.distinct()) {
-                val entry = workspaceRepo.list().firstOrNull { it.name.equals(name, ignoreCase = true) } ?: continue
-                if (!entry.isDir && entry.file.extension.lowercase() in setOf("png", "jpg", "jpeg", "webp")) {
-                    imagePaths += entry.relativePath
-                    sb.append("\n\n[图片 ").append(entry.name).append("]")
-                } else if (workspaceRepo.isTextFile(entry)) {
-                    sb.append("\n\n[附件 ").append(entry.name).append("]\n")
-                        .append(WorkspaceRepo.textPreview(entry.file, 15000))
-                } else {
-                    sb.append("\n\n[附件 ").append(entry.name).append("]（二进制文件，大小 ")
-                        .append(workspaceRepo.formatSize(entry.size)).append("，可用工具按相对路径访问）")
-                }
+        var matchedAny = false
+        for (name in mentions.distinct()) {
+            val entry = rootEntries.firstOrNull {
+                it.relativePath.equals(name, ignoreCase = true) || it.name.equals(name, ignoreCase = true)
+            } ?: run {
+                val f = runCatching { workspaceRepo.resolve(name) }.getOrNull()
+                if (f != null && f.isFile && f != workspaceRepo.root) {
+                    val rel = runCatching { f.canonicalFile.relativeTo(workspaceRepo.root.canonicalFile).path }.getOrDefault(f.name)
+                    WorkspaceRepo.Entry(
+                        file = f,
+                        name = f.name,
+                        size = f.length(),
+                        modified = f.lastModified(),
+                        isDir = false,
+                        relativePath = rel,
+                    )
+                } else null
+            } ?: continue
+            matchedAny = true
+            if (!entry.isDir && entry.file.extension.lowercase() in setOf("png", "jpg", "jpeg", "webp")) {
+                imagePaths += entry.relativePath
+                sb.append("\n\n[图片 ").append(entry.name).append("]")
+            } else if (workspaceRepo.isTextFile(entry)) {
+                sb.append("\n\n[附件 ").append(entry.name).append("]\n")
+                    .append(WorkspaceRepo.textPreview(entry.file, 15000))
+            } else {
+                sb.append("\n\n[附件 ").append(entry.name).append("]（二进制文件，大小 ")
+                    .append(workspaceRepo.formatSize(entry.size)).append("，可用工具按相对路径访问）")
             }
-            llmContent = sb.toString()
         }
-        val userMsg = cn.adgry.maling.data.Message(
-            id = java.util.UUID.randomUUID().toString(),
-            role = "user", content = display, llmContent = llmContent, imagePaths = imagePaths.toList(),
+        if (matchedAny) (sb.toString() to imagePaths.toList()) else (null to emptyList())
+    }
+
+    fun send(text: String) {
+        val display = text.trim()
+        if (display.isEmpty() || isRunning.value) return
+        val active = _activeSession.value
+        val hasProvider = latestSettings.providers.any { it.enabled && (it.enabledModels.isNotEmpty() || !active?.modelId.isNullOrBlank()) }
+        if (!hasProvider) {
+            toast.value = "未配置可用 API 提供商，请先到「提供商」页添加并启用模型"
+            return
+        }
+        val session = active ?: ChatSession(id = UUID.randomUUID().toString()).also {
+            _activeSession.value = it
+            updateSessionsCache(it)
+        }
+        val userMsg = Message(
+            id = UUID.randomUUID().toString(),
+            role = "user",
+            content = display,
             timestamp = System.currentTimeMillis(),
         )
         val updated = session.copy(
@@ -176,78 +265,134 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             title = if (session.title == "新会话") display.take(20) else session.title,
             updatedAt = System.currentTimeMillis(),
         )
+        deletedSessions.remove(updated.id)
         _activeSession.value = updated
+        updateSessionsCache(updated)
         bumpGen(updated.id)
         saveSessionBg(updated)
-        // v0.4.2 生图模型直通：主界面选中生图模型时发提示词直接出图，不占 agent 循环（装机反馈"生图模型选不到"）
-        val mProvider = latestSettings.providers.find { it.id == session.providerId }
+        dispatchSession(updated, display, expandMentionsForMsgId = if (display.contains('@')) userMsg.id else null)
+    }
+
+    /** 统一路由：按当前选中模型类型决定走媒体直通还是 Agent 循环（供 send / resend / editAndResend / regenerateWithModel 共用） */
+    private fun dispatchSession(
+        session: ChatSession,
+        promptText: String,
+        expandMentionsForMsgId: String? = null,
+    ) {
+        val mProvider = latestSettings.providers.find { it.id == session.providerId && it.enabled }
             ?: latestSettings.providers.firstOrNull { it.enabled }
-        val mModelId = session.modelId ?: mProvider?.enabledModels?.firstOrNull { cn.adgry.maling.provider.ModelRegistry.isChatModel(it) }
-        if (mProvider != null && mModelId != null && cn.adgry.maling.provider.ModelRegistry.kindOf(mModelId) != cn.adgry.maling.provider.ModelKind.CHAT) {
-            sendMediaDirect(updated, mProvider, mModelId, display)
-        } else {
-            startAgent(updated)
+        val mModelId = session.modelId ?: mProvider?.enabledModels?.firstOrNull { ModelRegistry.isChatModel(it) }
+        val kind = mModelId?.let { ModelRegistry.kindOf(it) } ?: ModelKind.CHAT
+        when {
+            mProvider != null && mModelId != null && (kind == ModelKind.IMAGE || kind == ModelKind.VIDEO) ->
+                sendMediaDirect(session, mProvider, mModelId, promptText)
+            mProvider != null && mModelId != null && kind == ModelKind.OTHER ->
+                toast.value = "当前模型（$mModelId）为非聊天模型，请切换聊天或生图模型"
+            else ->
+                startAgent(session, expandMentionsForMsgId)
         }
     }
 
-    /** 生图/视频模型直通：prompt → MediaClient → 图片落工作区 → 消息带图返回 */
-    private fun sendMediaDirect(session: cn.adgry.maling.data.ChatSession, provider: cn.adgry.maling.data.ProviderConfig, modelId: String, display: String) {
-        isRunning.value = true
-        viewModelScope.launch {
+    /** 生图/视频模型直通：绑定 runningJob，可被 stop() / deleteSession() 取消，不破坏新任务的 isRunning */
+    private fun sendMediaDirect(
+        session: ChatSession,
+        provider: ProviderConfig,
+        modelId: String,
+        display: String,
+    ) {
+        val startGen = sessionGen[session.id] ?: 0L
+        lateinit var myJob: Job
+        myJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val reply: cn.adgry.maling.data.Message = if (cn.adgry.maling.provider.ModelRegistry.kindOf(modelId) == cn.adgry.maling.provider.ModelKind.VIDEO) {
-                    cn.adgry.maling.data.Message(
-                        id = java.util.UUID.randomUUID().toString(), role = "assistant", model = modelId,
-                        content = "当前是视频模型（$modelId）。视频生成请用 image_generate 工具的 video 模式，或换选聊天/生图模型。",
+                val reply: Message = if (ModelRegistry.kindOf(modelId) == ModelKind.VIDEO) {
+                    Message(
+                        id = UUID.randomUUID().toString(),
+                        role = "assistant",
+                        model = modelId,
+                        content = "当前是视频模型（$modelId）。视频生成请用 video_generate 工具，或换选聊天/生图模型。",
                         timestamp = System.currentTimeMillis(),
                     )
                 } else {
-                    cn.adgry.maling.provider.MediaClient.generateImages(provider.copy(imageModel = modelId), display, "1024x1024", 1)
+                    val globalProxy = latestSettings.globalProxyUrl
+                    MediaClient.generateImages(provider.copy(imageModel = modelId), display, "1024x1024", 1, globalProxy)
                         .mapCatching { imgs ->
-                            val paths = imgs.mapIndexed { i, bytes ->
-                                val name = "gen_" + System.currentTimeMillis() + (if (imgs.size > 1) "_$i" else "") + ".png"
-                                java.io.File(workspaceRepo.root, name).writeBytes(bytes)
-                                name
+                            val paths = withContext(Dispatchers.IO) {
+                                imgs.mapIndexed { i, bytes ->
+                                    val name = "gen_" + System.currentTimeMillis() + (if (imgs.size > 1) "_$i" else "") + ".png"
+                                    File(workspaceRepo.root, name).writeBytes(bytes)
+                                    name
+                                }
                             }
-                            cn.adgry.maling.data.Message(
-                                id = java.util.UUID.randomUUID().toString(), role = "assistant", model = modelId,
+                            Message(
+                                id = UUID.randomUUID().toString(),
+                                role = "assistant",
+                                model = modelId,
                                 content = "已生成 ${paths.size} 张图片（已存工作区）：\n" + paths.joinToString("\n"),
                                 imagePaths = paths,
                                 timestamp = System.currentTimeMillis(),
                             )
                         }
                         .getOrElse { e ->
-                            cn.adgry.maling.util.DebugLog.e("Media", "generate direct failed model=$modelId", e)
-                            cn.adgry.maling.data.Message(
-                                id = java.util.UUID.randomUUID().toString(), role = "assistant", model = modelId,
+                            if (e is CancellationException) throw e
+                            DebugLog.e("Media", "generate direct failed model=$modelId", e)
+                            Message(
+                                id = UUID.randomUUID().toString(),
+                                role = "assistant",
+                                model = modelId,
                                 content = "生图失败：${e.message}",
                                 timestamp = System.currentTimeMillis(),
                             )
                         }
                 }
-                val updated = session.copy(messages = session.messages + reply, updatedAt = System.currentTimeMillis())
-                if (_activeSession.value?.id == updated.id) _activeSession.value = updated
-                saveSessionBg(updated)
+                val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
+                if (genClean) {
+                    val base = mergeMeta(session, _activeSession.value?.takeIf { it.id == session.id })
+                    val updated = base.copy(messages = base.messages + reply, updatedAt = System.currentTimeMillis())
+                    if (_activeSession.value?.id == updated.id) _activeSession.value = updated
+                    updateSessionsCache(updated)
+                    saveSessionBg(updated)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } finally {
-                isRunning.value = false
+                if (runningJob === myJob) {
+                    runningJob = null
+                    runningSessionId = null
+                    isRunning.value = false
+                }
             }
         }
+        runningJob = myJob
+        runningSessionId = session.id
+        isRunning.value = true
+        myJob.start()
     }
 
-    /** 重发：截断该提问之后的所有消息（含回答），保留提问本身重新生成——不再追加重复提问 */
+    /** 重发：截断该提问之后的所有消息（含回答），保留提问本身重新生成（含媒体直通路由） */
     fun resendFrom(msgId: String) {
         val s = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，稍后重发"; return }
         val idx = s.messages.indexOfFirst { it.id == msgId && it.role == "user" }
         if (idx < 0) return
-        val rewound = s.copy(messages = s.messages.take(idx + 1), updatedAt = System.currentTimeMillis())
+        val kept = s.messages.take(idx + 1)
+        val rewound = s.copy(
+            messages = kept,
+            contextBoundaryMsgId = s.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
+            updatedAt = System.currentTimeMillis(),
+        )
         bumpGen(rewound.id)
         _activeSession.value = rewound
+        updateSessionsCache(rewound)
         saveSessionBg(rewound)
-        startAgent(rewound)
+        val targetMsg = kept.last()
+        dispatchSession(
+            rewound,
+            targetMsg.content,
+            expandMentionsForMsgId = if (targetMsg.llmContent == null && targetMsg.content.contains('@')) targetMsg.id else null,
+        )
     }
 
-    /** 从 assistant 消息重新生成：回退到其前面最近的 user 提问重发（AI 消息操作栏"重发"原为死按钮） */
+    /** 从 assistant 消息重新生成：回退到其前面最近的 user 提问重发 */
     fun regenerateFrom(msgId: String) {
         val s = _activeSession.value ?: return
         if (isRunning.value) { toast.value = "回复进行中，稍后重试"; return }
@@ -258,304 +403,633 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         resendFrom(s.messages[userIdx].id)
     }
 
-    private fun startAgent(session: ChatSession) {
-        isRunning.value = true
+    /** S1：仅编辑消息文本（不触发重新发送） */
+    fun editMessageOnly(msgId: String, newContent: String) {
+        val cur = _activeSession.value ?: return
+        val trimmed = newContent.trim()
+        if (trimmed.isEmpty()) return
+        if (isRunning.value) stop()
+        if (cur.messages.none { it.id == msgId }) return
+        val updated = cur.copy(
+            messages = cur.messages.map { m ->
+                if (m.id == msgId) {
+                    if (m.role == "user") m.copy(content = trimmed, llmContent = null)
+                    else m.copy(content = trimmed)
+                } else m
+            },
+            updatedAt = System.currentTimeMillis(),
+        )
+        bumpGen(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+    }
+
+    /** S1：编辑用户消息并截断后续历史重新发送 */
+    fun editAndResend(msgId: String, newContent: String) {
+        val s = _activeSession.value ?: return
+        val trimmed = newContent.trim()
+        if (trimmed.isEmpty()) return
+        if (isRunning.value) { toast.value = "回复进行中，稍后重发"; return }
+        val idx = s.messages.indexOfFirst { it.id == msgId && it.role == "user" }
+        if (idx < 0) return
+        val edited = s.messages[idx].copy(
+            content = trimmed,
+            llmContent = null,
+            imagePaths = emptyList(),
+            timestamp = System.currentTimeMillis(),
+        )
+        val kept = s.messages.take(idx) + edited
+        val rewound = s.copy(
+            messages = kept,
+            contextBoundaryMsgId = s.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
+            updatedAt = System.currentTimeMillis(),
+        )
+        bumpGen(rewound.id)
+        _activeSession.value = rewound
+        updateSessionsCache(rewound)
+        saveSessionBg(rewound)
+        dispatchSession(rewound, trimmed, expandMentionsForMsgId = if (trimmed.contains('@')) edited.id else null)
+    }
+
+    /** S1：从任意消息分叉出新会话（克隆至 msgId，标题追加 " (分支)" 并自动切换） */
+    fun forkSessionFrom(msgId: String) {
+        val cur = _activeSession.value ?: return
+        val idx = cur.messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val kept = cur.messages.take(idx + 1)
+        val now = System.currentTimeMillis()
+        val forked = cur.copy(
+            id = UUID.randomUUID().toString(),
+            title = "${cur.title.ifBlank { "新会话" }} (分支)",
+            messages = kept,
+            createdAt = now,
+            updatedAt = now,
+            pinned = false,
+            contextBoundaryMsgId = cur.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
+        )
+        deletedSessions.remove(forked.id)
+        bumpGen(forked.id)
+        _activeSession.value = forked
+        updateSessionsCache(forked)
+        saveSessionBg(forked, refreshList = true)
+        toast.value = "已创建会话分支"
+    }
+
+    /** B4：换模型重答（切换指定 providerId/modelId 并从对应提问重新生成） */
+    fun regenerateWithModel(msgId: String, providerId: String, modelId: String) {
+        val s = _activeSession.value ?: return
+        if (isRunning.value) { toast.value = "回复进行中，稍后重试"; return }
+        val idx = s.messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val userIdx = if (s.messages[idx].role == "user") idx else s.messages.subList(0, idx).indexOfLast { it.role == "user" }
+        if (userIdx < 0) { toast.value = "前面没有可重发的提问"; return }
+        val kept = s.messages.take(userIdx + 1)
+        val updated = s.copy(
+            providerId = providerId,
+            modelId = modelId,
+            messages = kept,
+            contextBoundaryMsgId = s.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
+            updatedAt = System.currentTimeMillis(),
+        )
+        bumpGen(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+        val targetMsg = kept.last()
+        dispatchSession(
+            updated,
+            targetMsg.content,
+            expandMentionsForMsgId = if (targetMsg.llmContent == null && targetMsg.content.contains('@')) targetMsg.id else null,
+        )
+    }
+
+    private fun startAgent(session: ChatSession, expandMentionsForMsgId: String? = null) {
         val startGen = sessionGen[session.id] ?: 0L
-        runningJob = viewModelScope.launch {
+        lateinit var myJob: Job
+        myJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             var lastSave = 0L
             var finalSession = session
+            var wasCancelled = false
             try {
-                engine.run(session) { s ->
+                // 若含 @引用，在 IO 线程展开工作区附件内容，不阻塞主线程
+                if (expandMentionsForMsgId != null) {
+                    val target = finalSession.messages.firstOrNull { it.id == expandMentionsForMsgId }
+                    if (target != null) {
+                        val (expandedLlm, imgPaths) = expandMentions(target.content)
+                        if (expandedLlm != null || imgPaths.isNotEmpty()) {
+                            finalSession = finalSession.copy(
+                                messages = finalSession.messages.map { m ->
+                                    if (m.id == expandMentionsForMsgId) m.copy(llmContent = expandedLlm, imagePaths = imgPaths) else m
+                                }
+                            )
+                            val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
+                            if (genClean && _activeSession.value?.id == session.id) {
+                                _activeSession.value = mergeMeta(finalSession, _activeSession.value)
+                            }
+                        }
+                    }
+                }
+                engine.run(finalSession) { s ->
                     val merged = mergeMeta(s, _activeSession.value?.takeIf { it.id == s.id })
                     finalSession = merged
-                    // 代数守卫：用户已删除/回退/重发过本会话时，引擎的旧消息集不再覆盖 UI 与磁盘
-                    val genClean = sessionGen[session.id] == startGen
-                    // 会话守卫：用户已切走时不覆写当前会话（引擎后台继续跑并存盘）
+                    val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                     val stillActive = _activeSession.value?.id == session.id
-                    // UI 节流 80ms：防 token 级全列表重组（聊久卡死/闪退根因）
                     if (stillActive && genClean) throttledUpdate(merged)
-                    // 节流存盘：流式期间最多 1 次/秒，防每 token 写盘卡顿
                     val now = System.currentTimeMillis()
-                    if (now - lastSave > 1000 && genClean) {
+                    if (now - lastSave > 1000L && genClean) {
                         lastSave = now
                         saveSessionBg(merged)
                     }
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // v0.4.7：取消异常必须重新抛出（吞掉会破坏结构化并发，stop 后协程状态错乱）
+            } catch (e: CancellationException) {
+                wasCancelled = true
                 throw e
             } catch (e: Exception) {
-                // 请求失败明示（不再静默——模型收到失败结果会自主重试造成连环请求）
                 toast.value = "请求失败: " + (e.message ?: "未知错误").take(80)
             } finally {
-                isRunning.value = false
-                _pendingApproval.value = null
-                // 停止后旧任务写回复活根修：finally 写盘前校验代数——用户若已删除/回退/重发，
-                // 引擎持有的旧消息集直接丢弃，不覆盖用户状态
-                val genClean = sessionGen[session.id] == startGen
+                // P0-5 修复：仅当当前任务仍是活跃 runningJob 时才清理运行态，避免 Stop→Send 后旧任务覆写新任务状态
+                if (runningJob === myJob) {
+                    runningJob = null
+                    runningSessionId = null
+                    isRunning.value = false
+                    _pendingApproval.value = null
+                }
+                val genClean = sessionGen[session.id] == startGen && !deletedSessions.contains(session.id)
                 if (genClean) {
                     finalSession = mergeMeta(finalSession, _activeSession.value?.takeIf { it.id == finalSession.id })
-                    // 空回复兜底：末条 assistant 无正文/无工具/无思考时补提示（修"空回复"）
-                    runCatching {
-                        val last = finalSession.messages.lastOrNull { it.role == "assistant" }
-                        if (last != null && last.content.isBlank() && last.toolCalls.isEmpty() && last.thinking.isNullOrBlank() && last.toolResult.isNullOrBlank()) {
-                            val fixed = last.copy(content = "（模型未返回正文：可能被截断或接口异常，请重试或换模型）")
-                            finalSession = finalSession.copy(messages = finalSession.messages.map { if (it.id == last.id) fixed else it })
+                    if (wasCancelled) {
+                        // 用户主动停止：保留已流出的部分文本；若首 token 前即停止（纯空壳消息）则移除空壳，不写入误导性报错
+                        val last = finalSession.messages.lastOrNull()
+                        if (last != null && last.role == "assistant" &&
+                            last.content.isBlank() && last.toolCalls.isEmpty() &&
+                            last.thinking.isNullOrBlank() && last.toolResult.isNullOrBlank()
+                        ) {
+                            finalSession = finalSession.copy(messages = finalSession.messages.dropLast(1))
+                        }
+                    } else {
+                        // 非取消场景的空回复兜底
+                        runCatching {
+                            val last = finalSession.messages.lastOrNull { it.role == "assistant" }
+                            if (last != null && last.content.isBlank() && last.toolCalls.isEmpty() &&
+                                last.thinking.isNullOrBlank() && last.toolResult.isNullOrBlank()
+                            ) {
+                                val fixed = last.copy(content = "（模型未返回正文：可能被截断或接口异常，请重试或换模型）")
+                                finalSession = finalSession.copy(messages = finalSession.messages.map { if (it.id == last.id) fixed else it })
+                            }
                         }
                     }
-                    // 回退/截断根修：用引擎返回的最终会话直接刷新 UI（不再从磁盘读滞后版本覆盖内存）
                     if (_activeSession.value?.id == finalSession.id) {
                         _activeSession.value = finalSession
-                        lastUiEmit = 0
+                        lastUiEmit = 0L
                     }
-                    // 结束必存最终态（先存盘，UI 已是最新）
+                    updateSessionsCache(finalSession)
                     saveSessionBg(finalSession)
                 }
             }
         }
+        runningJob = myJob
+        runningSessionId = session.id
+        isRunning.value = true
+        myJob.start()
     }
 
     fun stop() {
-        runningJob?.cancel()
+        val job = runningJob
         runningJob = null
+        runningSessionId = null
+        job?.cancel()
         _pendingApproval.value = null
         isRunning.value = false
-        // 会话结束：清工具会话授权（下次新会话重新审批）
+        // 会话结束：清工具会话授权（下次重新审批）
         engine.engineSessionAllows.clear()
     }
 
-    private fun saveSessionBg(s: ChatSession) {
-        viewModelScope.launch { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { sessionRepo.save(s) } }
+    /** 串行化异步落盘（按 sessionId 互斥锁防并发撕裂，校验代数与删除标记防已删会话复活） */
+    private fun saveSessionBg(s: ChatSession, refreshList: Boolean = false) {
+        val expectedGen = sessionGen[s.id] ?: 0L
+        viewModelScope.launch(Dispatchers.IO) {
+            saveLockFor(s.id).withLock {
+                if (deletedSessions.contains(s.id)) return@withLock
+                if ((sessionGen[s.id] ?: 0L) != expectedGen) return@withLock
+                runCatching { sessionRepo.save(s) }
+            }
+            if (refreshList) {
+                _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
+            }
+        }
     }
 
     fun clearActiveSession() {
         val cur = _activeSession.value ?: return
         if (isRunning.value) stop()
-        val cleared = cur.copy(messages = emptyList())
+        val cleared = cur.copy(messages = emptyList(), contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
         bumpGen(cleared.id)
         _activeSession.value = cleared
+        updateSessionsCache(cleared)
         saveSessionBg(cleared)
     }
 
     @Volatile var pendingContext: Int = 0
-    val chatScrollMap = java.util.concurrent.ConcurrentHashMap<String, Int>()
-
+    val chatScrollMap = ConcurrentHashMap<String, Int>()
 
     fun clearMessages() {
         val cur = _activeSession.value ?: return
         if (isRunning.value) stop()
-        val cleared = cur.copy(messages = emptyList(), summary = null)
+        val cleared = cur.copy(messages = emptyList(), summary = null, contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
         bumpGen(cleared.id)
         _activeSession.value = cleared
+        updateSessionsCache(cleared)
         saveSessionBg(cleared)
     }
 
+    /** P1-3：安全压缩（按工具调用原子组切分，绝不拆散 assistant+tool 对，且写入的 summary 会由 AgentEngine 注入上下文） */
     fun compactNow() {
         val cur = _activeSession.value ?: return
-        val msgs = cur.messages
-        if (msgs.size < 6) return
-        val keepHead = 2
-        val keepTail = 4
-        val dropped = msgs.subList(keepHead, msgs.size - keepTail)
-        val summary = buildString {
-            append("（前文摘要：较早对话已压缩）\n")
-            dropped.forEach { m ->
-                when (m.role) {
-                    "user" -> append("[用户] ").append(m.content.take(120)).append("\n")
-                    "assistant" -> append("[AI] ").append(m.content.take(150)).append("\n")
-                    "tool" -> append("[工具 ").append(m.toolName ?: "").append("] ").append((m.toolResult ?: "").take(80)).append("\n")
-                }
-            }
+        if (isRunning.value) { toast.value = "回复进行中，请先停止再压缩"; return }
+        val res = AgentEngine.compactMessagesSafe(cur.messages, keepHeadGroups = 2, keepTailGroups = 4)
+        if (res == null) {
+            toast.value = "会话太短，无需压缩"
+            return
         }
-        val kept = msgs.subList(0, keepHead) + msgs.subList(msgs.size - keepTail, msgs.size)
-        val compacted = cur.copy(messages = kept, summary = summary)
+        val (kept, summary) = res
+        val combinedSummary = listOfNotNull(cur.summary?.takeIf { it.isNotBlank() }, summary).joinToString("\n\n")
+        val compacted = cur.copy(
+            messages = kept,
+            summary = combinedSummary,
+            contextBoundaryMsgId = cur.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
+            updatedAt = System.currentTimeMillis(),
+        )
         bumpGen(compacted.id)
         _activeSession.value = compacted
+        updateSessionsCache(compacted)
         saveSessionBg(compacted)
+        toast.value = "已安全压缩上下文并生成摘要"
     }
 
     fun exportSession() {
         val cur = _activeSession.value ?: return
-        val md = buildString {
-            append("# ${cur.title.ifBlank { "会话" }}\n\n")
-            cur.messages.filter { it.role != "tool" }.forEach { m ->
-                append(if (m.role == "user") "**我：**\n" else "**AI：**\n")
-                append(m.content).append("\n\n")
+        val md = exportSessionMarkdown(cur.id)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val ws = BuiltinTools.workspaceRoot()
+                File(ws, "session-${cur.id.take(6)}.md").writeText(md)
             }
         }
-        val ws = cn.adgry.maling.tools.BuiltinTools.workspaceRoot()
-        java.io.File(ws, "session-${cur.id.take(6)}.md").writeText(md)
     }
+
+    /** A2：导出指定会话为 Markdown 文本 */
+    fun exportSessionMarkdown(sessionId: String): String {
+        val target = findSession(sessionId) ?: return ""
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+        return buildString {
+            append("# ").append(target.title.ifBlank { "会话" }).append("\n\n")
+            append("> 导出时间：").append(fmt.format(Date()))
+            target.modelId?.takeIf { it.isNotBlank() }?.let { append(" · 模型：").append(it) }
+            append("\n\n")
+            if (!target.summary.isNullOrBlank()) {
+                append("## 历史摘要\n\n").append(target.summary.trim()).append("\n\n---\n\n")
+            }
+            target.messages.filter { it.role != "tool" && it.role != "system" }.forEach { m ->
+                val speaker = if (m.role == "user") "**用户**" else "**AI**"
+                append(speaker)
+                if (m.timestamp > 0L) append("（").append(fmt.format(Date(m.timestamp))).append("）")
+                append("：\n\n")
+                if (!m.thinking.isNullOrBlank()) {
+                    append("<details>\n<summary>思考过程</summary>\n\n")
+                    append(m.thinking.trim()).append("\n\n</details>\n\n")
+                }
+                append(m.content).append("\n\n")
+                if (target.contextBoundaryMsgId == m.id) {
+                    append("---\n*（新上下文分割线）*\n---\n\n")
+                }
+            }
+        }
+    }
+
+    /** A2：导出指定会话为格式化 JSON */
+    fun exportSessionJson(sessionId: String): String {
+        val target = findSession(sessionId) ?: return ""
+        return exportJson.encodeToString(ChatSession.serializer(), target)
+    }
+
+    private fun findSession(sessionId: String): ChatSession? =
+        _activeSession.value?.takeIf { it.id == sessionId }
+            ?: _sessions.value.firstOrNull { it.id == sessionId }
+            ?: runCatching { sessionRepo.get(sessionId) }.getOrNull()
 
     fun appendLocalNotice(text: String) {
         val cur = _activeSession.value ?: return
-        val withNotice = cur.copy(messages = cur.messages + cn.adgry.maling.data.Message(
-            id = java.util.UUID.randomUUID().toString(),
-            role = "assistant",
-            content = text,
-            model = "local",
-            timestamp = System.currentTimeMillis(),
-        ))
+        val withNotice = cur.copy(
+            messages = cur.messages + Message(
+                id = UUID.randomUUID().toString(),
+                role = "assistant",
+                content = text,
+                model = "local",
+                timestamp = System.currentTimeMillis(),
+            ),
+            updatedAt = System.currentTimeMillis(),
+        )
         bumpGen(withNotice.id)
         _activeSession.value = withNotice
+        updateSessionsCache(withNotice)
         saveSessionBg(withNotice)
     }
 
     fun setSessionContext(ctx: Int) {
         val cur = _activeSession.value
         if (cur == null) {
-            // 会话未创建：挂起，新会话继承
             pendingContext = ctx
             return
         }
-        val updated = cur.copy(contextOverride = ctx)
+        val updated = cur.copy(contextOverride = ctx, updatedAt = System.currentTimeMillis())
         _activeSession.value = updated
+        updateSessionsCache(updated)
         saveSessionBg(updated)
     }
 
     fun toggleSessionFlag(flag: String) {
         val cur = _activeSession.value ?: return
         val updated = when (flag) {
-            "deepThink" -> cur.copy(deepThink = !cur.deepThink)
-            "webSearch" -> cur.copy(webSearch = !cur.webSearch)
+            "deepThink" -> cur.copy(deepThink = !cur.deepThink, updatedAt = System.currentTimeMillis())
+            "webSearch" -> cur.copy(webSearch = !cur.webSearch, updatedAt = System.currentTimeMillis())
             else -> return
         }
         _activeSession.value = updated
+        updateSessionsCache(updated)
         saveSessionBg(updated)
     }
 
     fun updateSessionModel(providerId: String, modelId: String) {
         val cur = _activeSession.value ?: return
-        val updated = cur.copy(providerId = providerId, modelId = modelId)
+        val updated = cur.copy(providerId = providerId, modelId = modelId, updatedAt = System.currentTimeMillis())
         _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+    }
+
+    /** B1：更新当前会话采样参数（temperature / topP / maxTokens）与会话级系统提示词 */
+    fun updateSessionParams(
+        temperature: Float? = null,
+        topP: Float? = null,
+        maxTokens: Int? = null,
+        systemPrompt: String? = null,
+        clearSystemPrompt: Boolean = false,
+    ) {
+        val cur = _activeSession.value ?: return
+        val nextPrompt = when {
+            clearSystemPrompt -> null
+            systemPrompt != null -> systemPrompt.trim().ifBlank { null }
+            else -> cur.systemPrompt
+        }
+        val updated = cur.copy(
+            temperature = temperature,
+            topP = topP,
+            maxTokens = maxTokens?.takeIf { it > 0 },
+            systemPrompt = nextPrompt,
+            updatedAt = System.currentTimeMillis(),
+        )
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+    }
+
+    /** B2：可逆上下文分割线——插入后仅将分割线之后的消息发给 LLM，历史仍保留在界面与磁盘 */
+    fun insertContextBoundary() {
+        val cur = _activeSession.value ?: return
+        val lastId = cur.messages.lastOrNull { it.role != "system" }?.id
+        if (lastId == null) {
+            toast.value = "当前暂无对话消息"
+            return
+        }
+        val updated = cur.copy(contextBoundaryMsgId = lastId, updatedAt = System.currentTimeMillis())
+        bumpGen(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+        toast.value = "已开启新上下文（上方消息不计入后续对话）"
+    }
+
+    /** B2：撤销上下文分割线，恢复完整历史上下文 */
+    fun clearContextBoundary() {
+        val cur = _activeSession.value ?: return
+        if (cur.contextBoundaryMsgId == null) return
+        val updated = cur.copy(contextBoundaryMsgId = null, updatedAt = System.currentTimeMillis())
+        bumpGen(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+        toast.value = "已撤销上下文分割线"
+    }
+
+    /** B2：编辑/清空会话压缩摘要 */
+    fun updateSessionSummary(summary: String?) {
+        val cur = _activeSession.value ?: return
+        val updated = cur.copy(summary = summary?.trim()?.ifBlank { null }, updatedAt = System.currentTimeMillis())
+        bumpGen(updated.id)
+        _activeSession.value = updated
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+    }
+
+    /** S2：重命名会话 */
+    fun renameSession(sessionId: String, newTitle: String) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) return
+        val target = findSession(sessionId) ?: return
+        val updated = target.copy(title = trimmed, updatedAt = System.currentTimeMillis())
+        if (_activeSession.value?.id == sessionId) {
+            _activeSession.value = updated
+        }
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+    }
+
+    /** S2：置顶/取消置顶会话（置顶会话自动排在抽屉顶部） */
+    fun togglePinSession(sessionId: String) {
+        val target = findSession(sessionId) ?: return
+        val updated = target.copy(pinned = !target.pinned)
+        if (_activeSession.value?.id == sessionId) {
+            _activeSession.value = updated
+        }
+        updateSessionsCache(updated)
         saveSessionBg(updated)
     }
 
     fun getPreferences(): android.content.SharedPreferences =
-        getApplication<android.app.Application>().getSharedPreferences("maling_stats", android.content.Context.MODE_PRIVATE)
+        getApplication<Application>().getSharedPreferences("maling_stats", android.content.Context.MODE_PRIVATE)
 
+    /** P1-3：手动压缩（保持工具调用配对合法，生成摘要并同步写入 session.summary） */
     fun compactSessionNow() {
         val s = _activeSession.value ?: return
-        val msgs = s.messages
-        if (msgs.size <= 8) { toast.value = "会话太短，无需压缩"; return }
-        val keepHead = 2
-        val keepTail = 6
-        val sb = StringBuilder("（前文摘要：手动压缩于 " + java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date()) + "）\n")
-        msgs.drop(keepHead).dropLast(keepTail).forEach { m ->
-            when (m.role) {
-                "user" -> sb.append("[用户] ").append(m.content.take(120)).append("\n")
-                "assistant" -> sb.append("[AI] ").append(m.content.take(150)).append("\n")
-                "tool" -> sb.append("[工具 ").append(m.toolName ?: "").append("] ").append((m.toolResult ?: "").take(80)).append("\n")
-            }
+        if (isRunning.value) { toast.value = "回复进行中，请先停止再压缩"; return }
+        val res = AgentEngine.compactMessagesSafe(s.messages, keepHeadGroups = 2, keepTailGroups = 6)
+        if (res == null) {
+            toast.value = "会话太短，无需压缩"
+            return
         }
-        val compacted = s.copy(messages = msgs.take(keepHead) + listOf(
-            cn.adgry.maling.data.Message(id = java.util.UUID.randomUUID().toString(), role = "user", content = sb.toString(), timestamp = System.currentTimeMillis()),
-            cn.adgry.maling.data.Message(id = java.util.UUID.randomUUID().toString(), role = "assistant", content = "（已了解前文摘要，继续）", timestamp = System.currentTimeMillis()),
-        ) + msgs.takeLast(keepTail), updatedAt = System.currentTimeMillis())
+        val (kept, summary) = res
+        val stamped = "（前文摘要：手动压缩于 ${SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date())}）\n" +
+            summary.removePrefix("（前文摘要：较早对话已压缩）\n")
+        val combinedSummary = listOfNotNull(s.summary?.takeIf { it.isNotBlank() }, stamped).joinToString("\n\n")
+        val compacted = s.copy(
+            messages = kept,
+            summary = combinedSummary,
+            contextBoundaryMsgId = s.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
+            updatedAt = System.currentTimeMillis(),
+        )
         bumpGen(compacted.id)
         _activeSession.value = compacted
-        saveSessionBg(compacted); viewModelScope.launch { reloadSessions() }
-        toast.value = "已压缩：保留头 2 尾 6 + 摘要"
+        updateSessionsCache(compacted)
+        saveSessionBg(compacted, refreshList = true)
+        toast.value = "已安全压缩：摘要将自动注入后续对话"
     }
 
-    // 角色卡开聊（Operit 式：设定→system，开场白→assistant 首条）
-    fun startWithCharacter(c: cn.adgry.maling.data.CharacterCard) {
-        val sys = buildString {
-            append("你将扮演角色：").append(c.name).append("\n")
-            if (c.description.isNotBlank()) append("【角色设定】\n").append(c.description).append("\n")
-            if (c.personality.isNotBlank()) append("【性格】\n").append(c.personality).append("\n")
-            if (c.scenario.isNotBlank()) append("【场景】\n").append(c.scenario).append("\n")
-            if (c.systemPrompt.isNotBlank()) append("【系统指令】\n").append(c.systemPrompt).append("\n")
-            if (c.postHistoryInstructions.isNotBlank()) append("【持续指令】\n").append(c.postHistoryInstructions).append("\n")
-        }
-        val s = sessionRepo.newSession()
+    // 角色卡开聊（设定→system，开场白→assistant 首条）
+    fun startWithCharacter(c: CharacterCard) {
+        val now = System.currentTimeMillis()
         var msgs = buildList {
-            add(cn.adgry.maling.data.Message(
-                id = java.util.UUID.randomUUID().toString(), role = "system", content = sys,
-                timestamp = System.currentTimeMillis()))
-            if (c.firstMes.isNotBlank()) add(cn.adgry.maling.data.Message(
-                id = java.util.UUID.randomUUID().toString(), role = "assistant", content = c.firstMes,
-                timestamp = System.currentTimeMillis()))
+            val sys = buildString {
+                append("你将扮演角色：").append(c.name).append("\n")
+                if (c.description.isNotBlank()) append("【角色设定】\n").append(c.description).append("\n")
+                if (c.personality.isNotBlank()) append("【性格】\n").append(c.personality).append("\n")
+                if (c.scenario.isNotBlank()) append("【场景】\n").append(c.scenario).append("\n")
+                if (c.systemPrompt.isNotBlank()) append("【系统指令】\n").append(c.systemPrompt).append("\n")
+                if (c.postHistoryInstructions.isNotBlank()) append("【持续指令】\n").append(c.postHistoryInstructions).append("\n")
+            }
+            add(Message(id = UUID.randomUUID().toString(), role = "system", content = sys, timestamp = now))
+            if (c.firstMes.isNotBlank()) {
+                add(Message(id = UUID.randomUUID().toString(), role = "assistant", content = c.firstMes, timestamp = now))
+            }
         }
-        // 世界书：触发关键词（keys 命中用户输入时注入）——开场即注入全部 enabled 条目（Operit 式常驻）
         val book = c.characterBook
         if (book != null && book.entries.isNotEmpty()) {
             val lore = book.entries.filter { it.enabled }.joinToString("\n") { "【lore】" + it.content }
-            if (lore.isNotBlank()) msgs = msgs + listOf(cn.adgry.maling.data.Message(
-                id = java.util.UUID.randomUUID().toString(), role = "system", content = lore,
-                timestamp = System.currentTimeMillis()))
+            if (lore.isNotBlank()) {
+                msgs = msgs + Message(id = UUID.randomUUID().toString(), role = "system", content = lore, timestamp = now)
+            }
         }
-        val withChar = s.copy(title = "角色 · " + c.name, messages = msgs)
-        saveSessionBg(withChar)
+        val withChar = ChatSession(
+            id = UUID.randomUUID().toString(),
+            title = "角色 · " + c.name,
+            messages = msgs,
+            createdAt = now,
+            updatedAt = now,
+        )
+        deletedSessions.remove(withChar.id)
+        bumpGen(withChar.id)
         _activeSession.value = withChar
-        reloadSessions()
+        updateSessionsCache(withChar)
+        saveSessionBg(withChar, refreshList = true)
     }
 
-    fun updateCharacter(old: cn.adgry.maling.data.CharacterCard, new: cn.adgry.maling.data.CharacterCard): Boolean {
-        cn.adgry.maling.data.CharacterRepo.delete(old.name)
-        return cn.adgry.maling.data.CharacterRepo.save(new)
+    /** 先保存新卡再删旧名，防保存失败导致角色卡丢失（P1-10） */
+    fun updateCharacter(old: CharacterCard, new: CharacterCard): Boolean {
+        val saved = CharacterRepo.save(new)
+        if (saved && old.name != new.name) {
+            CharacterRepo.delete(old.name)
+        }
+        return saved
     }
 
     fun importCharacter(jsonText: String): Boolean {
-        val c = cn.adgry.maling.data.CharacterRepo.importFromJson(jsonText) ?: return false
-        return cn.adgry.maling.data.CharacterRepo.save(c)
+        val c = CharacterRepo.importFromJson(jsonText) ?: return false
+        return CharacterRepo.save(c)
     }
 
     fun rewindTo(msgId: String) {
         val s = _activeSession.value ?: return
-        if (isRunning.value) stop()   // 用户接管会话：终止引擎，防停止后旧消息集异步写回复活
+        if (isRunning.value) stop()
         val idx = s.messages.indexOfFirst { it.id == msgId }
         if (idx < 0) return
-        val kept = s.messages.take(idx)  // 回退到这里：删该消息及之后全部
-        val rewound = s.copy(messages = kept, updatedAt = System.currentTimeMillis())
+        val kept = s.messages.take(idx)
+        val rewound = s.copy(
+            messages = kept,
+            contextBoundaryMsgId = s.contextBoundaryMsgId?.takeIf { bid -> kept.any { it.id == bid } },
+            updatedAt = System.currentTimeMillis(),
+        )
         bumpGen(rewound.id)
         _activeSession.value = rewound
-        saveSessionBg(rewound); viewModelScope.launch { reloadSessions() }
+        updateSessionsCache(rewound)
+        saveSessionBg(rewound, refreshList = true)
     }
 
     fun deleteMessage(msgId: String) {
         val cur = _activeSession.value ?: return
         if (isRunning.value) stop()
-        val updated = cur.copy(messages = cur.messages.filter { it.id != msgId })
+        val kept = cur.messages.filter { it.id != msgId }
+        val updated = cur.copy(
+            messages = kept,
+            contextBoundaryMsgId = cur.contextBoundaryMsgId?.takeIf { it != msgId },
+            updatedAt = System.currentTimeMillis(),
+        )
         bumpGen(updated.id)
         _activeSession.value = updated
+        updateSessionsCache(updated)
         saveSessionBg(updated)
     }
 
+    /** P0-4：删除会话前标记已删、递增代数并取消该会话上运行中的任务，杜绝已删会话复活 */
     fun deleteSession(id: String) {
-        sessionRepo.delete(id)
-        if (_activeSession.value?.id == id) _activeSession.value = null
-        reloadSessions()
+        deletedSessions.add(id)
+        bumpGen(id)
+        if (runningSessionId == id) {
+            stop()
+        }
+        if (_activeSession.value?.id == id) {
+            _activeSession.value = null
+        }
+        _sessions.value = _sessions.value.filter { it.id != id }
+        viewModelScope.launch(Dispatchers.IO) {
+            saveLockFor(id).withLock {
+                runCatching { sessionRepo.delete(id) }
+            }
+            _sessions.value = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
+        }
+    }
+
+    /** P0-4 / S2：支持 Snackbar Undo 撤销删除会话 */
+    fun restoreDeletedSession(session: ChatSession) {
+        deletedSessions.remove(session.id)
+        bumpGen(session.id)
+        _activeSession.value = session
+        updateSessionsCache(session)
+        saveSessionBg(session, refreshList = true)
     }
 
     // ============ 审批 ============
     private suspend fun awaitApproval(req: ApprovalRequest): Boolean =
         suspendCancellableCoroutine { cont ->
             approvalWaiters[req.toolCall.id] = { granted ->
-                cont.resume(granted)
+                if (cont.isActive) cont.resume(granted)
             }
-            _pendingApproval.value = req to (latestSettings.providers.find { p -> p.id == _activeSession.value?.providerId }?.name ?: "")
-            cont.invokeOnCancellation { approvalWaiters.remove(req.toolCall.id); _pendingApproval.value = null }
+            val providerName = latestSettings.providers.find { p -> p.id == _activeSession.value?.providerId }?.name ?: ""
+            _pendingApproval.value = req to providerName
+            cont.invokeOnCancellation {
+                approvalWaiters.remove(req.toolCall.id)
+                if (_pendingApproval.value?.first?.toolCall?.id == req.toolCall.id) {
+                    _pendingApproval.value = null
+                }
+            }
         }
 
     fun respondApproval(granted: Boolean, always: Boolean = false) {
         val pending = _pendingApproval.value ?: return
         if (granted && always) {
             val toolName = pending.first.toolCall.name
-            // P0 审计修复：仅本会话内记住（引擎内存集合，重启/新会话失效），不再永久写入 DataStore
+            // 仅本会话内记住（引擎内存集合，重启/停止后失效），不永久写入 DataStore
             engine.engineSessionAllows.add(toolName)
         }
         approvalWaiters.remove(pending.first.toolCall.id)?.invoke(granted)
         _pendingApproval.value = null
     }
 
-    // ============ 提供商操作 ============
+    // ============ 提供商与设置操作 ============
     fun upsertProvider(p: ProviderConfig) {
         viewModelScope.launch {
             settingsRepo.update { s ->
                 val exists = s.providers.any { it.id == p.id }
                 val list = if (exists) s.providers.map { if (it.id == p.id) p else it } else s.providers + p
-                // 默认提供商唯一
                 val fixed = if (p.isDefault) list.map { it.copy(isDefault = it.id == p.id) } else list
                 s.copy(providers = fixed)
             }
@@ -572,6 +1046,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             settingsRepo.update { s -> s.copy(providers = s.providers.map { it.copy(isDefault = it.id == id) }) }
         }
+    }
+
+    /** S5：更新全局代理地址（经 ProxySupport 校验，支持空串清空） */
+    fun updateGlobalProxy(proxyUrl: String) {
+        val trimmed = proxyUrl.trim()
+        val err = ProxySupport.validateProxyUrl(trimmed)
+        if (err != null) {
+            toast.value = err
+            return
+        }
+        saveSettings { it.copy(globalProxyUrl = trimmed) }
+        toast.value = if (trimmed.isEmpty()) "已清除全局代理" else "全局代理已保存"
+    }
+
+    /** B3：任务运行期间保持屏幕常亮开关 */
+    fun updateKeepScreenOn(enabled: Boolean) {
+        saveSettings { it.copy(keepScreenOnWhileRunning = enabled) }
+    }
+
+    /** A1：自动注入长期记忆开关 */
+    fun updateAutoInjectMemory(enabled: Boolean) {
+        saveSettings { it.copy(autoInjectMemory = enabled) }
+    }
+
+    /** S4：保存提示词模板列表 */
+    fun savePromptTemplates(templates: List<PromptTemplate>) {
+        saveSettings { it.copy(promptTemplates = templates) }
     }
 
     fun saveSettings(transform: (AppSettings) -> AppSettings) {

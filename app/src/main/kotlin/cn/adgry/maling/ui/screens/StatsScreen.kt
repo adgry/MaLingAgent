@@ -1,27 +1,66 @@
 package cn.adgry.maling.ui.screens
 
+import android.content.Context
 import androidx.compose.foundation.background
-import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.text.SimpleDateFormat
+import cn.adgry.maling.AppViewModel
+import cn.adgry.maling.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.temporal.TemporalAdjusters
 import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 import java.util.TreeMap
 
@@ -43,7 +82,7 @@ data class FullStats(
 ) {
     val totalTokens get() = inputTokens + outputTokens
     val cacheHitRate: Int get() = if (inputTokens > 0) (cachedTokens * 100 / inputTokens).toInt() else 0
-    val freshInput get() = inputTokens - cachedTokens
+    val freshInput get() = (inputTokens - cachedTokens).coerceAtLeast(0L)
 }
 
 data class DayUsage(
@@ -78,21 +117,35 @@ private fun modelPrice(model: String): Pair<Double, Double>? = when {
     else -> null
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun StatsScreen(vm: cn.adgry.maling.AppViewModel, onBack: () -> Unit) {
+fun StatsScreen(
+    vm: AppViewModel,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    showTopBar: Boolean = false,
+) {
+    val context = LocalContext.current
+    val sessionsFlow by vm.sessions.collectAsState()
+    val activeSessionFlow by vm.activeSession.collectAsState()
     var stats by remember { mutableStateOf<FullStats?>(null) }
-    var period by remember { mutableStateOf(4) }  // 0日 1周 2月 3年 4累计
+    var period by remember { mutableIntStateOf(4) } // 0日 1周 2月 3年 4累计
 
-    LaunchedEffect(vm.sessions.value.size, vm.activeSession.value?.messages?.size) {
-        stats = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    // Read-only: MaLingApp.onCreate() increments launch_count ONCE per cold start in "stats" prefs.
+    val launches = remember(context) {
+        context.getSharedPreferences("stats", Context.MODE_PRIVATE).getInt("launch_count", 1).coerceAtLeast(1)
+    }
+
+    LaunchedEffect(sessionsFlow.size, activeSessionFlow?.messages?.size) {
+        stats = withContext(Dispatchers.IO) {
             val sessions = vm.sessionRepo.list()
             val byDay = TreeMap<Long, DayUsage>()
             val byModel = HashMap<String, ModelUsage>()
             var total = 0
             sessions.forEach { s ->
                 s.messages.forEach { m ->
-                    if (m.inputTokens + m.outputTokens == 0L && m.role != "user") return@forEach
+                    val hasTokens = m.inputTokens + m.outputTokens > 0L
+                    if (!hasTokens && m.role != "user") return@forEach
                     total++
                     val c = Calendar.getInstance()
                     c.timeInMillis = if (m.timestamp > 0) m.timestamp else s.updatedAt
@@ -105,167 +158,243 @@ fun StatsScreen(vm: cn.adgry.maling.AppViewModel, onBack: () -> Unit) {
                         cached = day.cached + m.cachedTokens,
                         requests = day.requests + if (m.outputTokens > 0) 1 else 0,
                     )
-                    val mu = byModel.getOrPut(m.model ?: "未知") { ModelUsage() }
-                    byModel[m.model ?: "未知"] = mu.copy(
-                        input = mu.input + m.inputTokens,
-                        output = mu.output + m.outputTokens,
-                        requests = mu.requests + if (m.outputTokens > 0) 1 else 0,
-                    )
+                    if (hasTokens) {
+                        val modelName = m.model?.takeIf { it.isNotBlank() } ?: "未知"
+                        val mu = byModel.getOrPut(modelName) { ModelUsage() }
+                        byModel[modelName] = mu.copy(
+                            input = mu.input + m.inputTokens,
+                            output = mu.output + m.outputTokens,
+                            requests = mu.requests + if (m.outputTokens > 0) 1 else 0,
+                        )
+                    }
                 }
             }
-            // 连续天数
-            val days = byDay.keys.sortedDescending()
+
+            // Active usage days (days with actual AI replies/tokens — consistent with 7-day active count)
+            val activeDaySet = byDay.filterValues { it.requests > 0 || (it.input + it.output) > 0L }.keys
+            val activeDaysDesc = activeDaySet.sortedDescending()
             var cur = 0
-            val today = Calendar.getInstance()
-            val tKey = today.get(Calendar.YEAR) * 10000L + (today.get(Calendar.MONTH) + 1) * 100 + today.get(Calendar.DAY_OF_MONTH)
-            if (days.isNotEmpty()) {
-                var probe = tKey
-                if (days[0] == probe || days[0] == prevDayKey(tKey)) {
-                    if (days[0] == prevDayKey(tKey)) probe = tKey
-                    while (byDay.containsKey(probe)) { cur++; probe = prevDayKey(probe) }
+            val todayCal = Calendar.getInstance()
+            val tKey = todayCal.get(Calendar.YEAR) * 10000L +
+                (todayCal.get(Calendar.MONTH) + 1) * 100 +
+                todayCal.get(Calendar.DAY_OF_MONTH)
+            if (activeDaysDesc.isNotEmpty()) {
+                val yesterdayKey = prevDayKey(tKey)
+                var probe = when (activeDaysDesc[0]) {
+                    tKey -> tKey
+                    yesterdayKey -> yesterdayKey
+                    else -> -1L
+                }
+                while (probe > 0L && activeDaySet.contains(probe)) {
+                    cur++
+                    probe = prevDayKey(probe)
                 }
             }
-            var maxS = 0; var run = 0; var prev = -1L
-            days.sorted().forEach { d ->
-                run = if (prev > 0 && d == nextDayKey(prev)) run + 1 else 1
+
+            var maxS = 0
+            var run = 0
+            var prev = -1L
+            activeDaySet.sorted().forEach { d ->
+                run = if (prev > 0L && d == nextDayKey(prev)) run + 1 else 1
                 if (run > maxS) maxS = run
                 prev = d
             }
-            var inTok = 0L; var outTok = 0L; var cacheTok = 0L; var tools = 0
-            byDay.values.forEach { inTok += it.input; outTok += it.output; cacheTok += it.cached }
+
+            var inTok = 0L
+            var outTok = 0L
+            var cacheTok = 0L
+            var tools = 0
+            byDay.values.forEach {
+                inTok += it.input
+                outTok += it.output
+                cacheTok += it.cached
+            }
             var peak = 0L
-            byDay.values.forEach { val t = it.input + it.output; if (t > peak) peak = t }
-            sessions.forEach { s -> s.messages.forEach { m -> tools += m.toolCalls.size + if (m.role == "tool") 1 else 0 } }
+            byDay.values.forEach {
+                val t = it.input + it.output
+                if (t > peak) peak = t
+            }
+            sessions.forEach { s ->
+                s.messages.forEach { m -> tools += m.toolCalls.size + if (m.role == "tool") 1 else 0 }
+            }
             FullStats(byDay, byModel, total, sessions.size, inTok, outTok, cacheTok, peak, cur, maxS, tools)
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("使用统计") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
-                    }
-                },
-            )
-        },
-    ) { padding ->
+    @Composable
+    fun Body(bodyModifier: Modifier) {
         val st = stats
         if (st == null) {
-            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+            Box(bodyModifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
-            return@Scaffold
+            return
         }
-        // 周期过滤
+
         val periodDays = when (period) { 0 -> 1; 1 -> 7; 2 -> 30; 3 -> 365; else -> -1 }
         val filtered = if (periodDays < 0) st.byDay else {
             val cal = Calendar.getInstance()
-            st.byDay.filter { (k, _) ->
-                cal.timeInMillis = System.currentTimeMillis()
-                cal.add(Calendar.DAY_OF_YEAR, -periodDays)
-                val from = cal.get(Calendar.YEAR) * 10000L + (cal.get(Calendar.MONTH) + 1) * 100 + cal.get(Calendar.DAY_OF_MONTH)
-                k >= from
-            }
+            cal.add(Calendar.DAY_OF_YEAR, -(periodDays - 1))
+            val from = cal.get(Calendar.YEAR) * 10000L + (cal.get(Calendar.MONTH) + 1) * 100 + cal.get(Calendar.DAY_OF_MONTH)
+            st.byDay.filterKeys { k -> k >= from }
         }
         val fIn = filtered.values.sumOf { it.input }
         val fOut = filtered.values.sumOf { it.output }
         val fCached = filtered.values.sumOf { it.cached }
         val fReq = filtered.values.sumOf { it.requests }
-        val fCost = filtered.entries.sumOf { (k, _) -> 0.0 } + run {
-            // 按模型估算（周期内粗算：模型总额 × 周期占比）
+        val fCost = run {
             val ratio = if (st.totalTokens > 0) (fIn + fOut).toDouble() / st.totalTokens else 0.0
             st.byModel.entries.mapNotNull { (model, u) ->
                 val price = modelPrice(model) ?: return@mapNotNull null
                 (u.input / 1e6 * price.first + u.output / 1e6 * price.second) * ratio
             }.sum()
         }
+        val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
         Column(
-            Modifier
+            bodyModifier
                 .fillMaxSize()
-                .padding(padding)
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 周期选择
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            // 周期选择（支持横向滚动防窄屏溢出）
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 listOf("每日", "每周", "每月", "每年", "累计").forEachIndexed { i, label ->
-                    FilterChip(selected = period == i, onClick = { period = i }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+                    FilterChip(
+                        selected = period == i,
+                        onClick = { period = i },
+                        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                    )
                 }
             }
+
             // 总览卡
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text("Token 使用", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f))
+                    Text(
+                        "Token 使用",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                    )
                     Row(verticalAlignment = Alignment.Bottom) {
-                        Text(fmtTok(fIn + fOut), style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
-                        Text("  tokens", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f))
+                        Text(
+                            fmtTok(fIn + fOut),
+                            style = MaterialTheme.typography.displaySmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            "  tokens",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f),
+                        )
                     }
+                    Spacer(Modifier.height(6.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         StatSmall("请求", "$fReq")
                         StatSmall("工具调用", "${st.toolCalls}")
                         StatSmall("缓存命中", if (fIn > 0) "${fCached * 100 / fIn}%" else "-")
                     }
-                    if (fCost > 0) {
+                    if (fCost > 0.0) {
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            "周期费用 ≈ ${"%.2f".format(fCost)}（按公开价目估算）",
+                            "周期费用 ≈ $${String.format(Locale.US, "%.2f", fCost)}（按公开价目估算）",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
                         )
                     }
                 }
             }
-            // 缓存节省 + 输出
+
+            // 缓存节省 + 输出（跟随当前所选周期）
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Card(Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) {
-                    Text("缓存节省", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(fmtTok(st.cachedTokens), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color(0xFF9E9E24))
-                } }
-                Card(Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) {
-                    Text("累计输出", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(fmtTok(st.outputTokens), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color(0xFFEA8600))
-                } }
-            }
-            // 连续/峰值
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Card(Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) {
-                    Text("当前连续", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("${st.curStreak} 天", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                } }
-                Card(Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) {
-                    Text("最长连续", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("${st.maxStreak} 天", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                } }
-                Card(Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) {
-                    Text("单日峰值", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(fmtTok(st.peakDayTokens), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.tertiary)
-                } }
-            }
-            // Token 构成（堆叠条）
-            Card {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text("Token 构成", style = MaterialTheme.typography.titleSmall)
-                    Spacer(Modifier.padding(6.dp))
-                    val totalF = (fIn + fOut).coerceAtLeast(1)
-                    val pFresh = (st.freshInputOf(fIn, fCached) * 100 / totalF).toInt().coerceIn(0, 100)
-                    val pCache = (fCached * 100 / totalF).toInt().coerceIn(0, 100)
-                    val pOut = (fOut * 100 / totalF).toInt().coerceIn(0, 100)
-                    Row(Modifier.fillMaxWidth().height(14.dp).clip0()) {
-                        Box(Modifier.weight(pFresh.coerceAtLeast(1).toFloat()).fillMaxHeight().background(Color(0xFF4285F4)))
-                        Box(Modifier.weight(pCache.coerceAtLeast(1).toFloat()).fillMaxHeight().background(Color(0xFF9E9E24)))
-                        Box(Modifier.weight(pOut.coerceAtLeast(1).toFloat()).fillMaxHeight().background(Color(0xFFEA8600)))
+                Card(Modifier.weight(1f)) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("缓存节省", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(fmtTok(fCached), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color(0xFF9E9E24))
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        LegendDot(Color(0xFF4285F4), "未缓存输入 ${fmtTok(fIn - fCached)}")
-                        LegendDot(Color(0xFF9E9E24), "缓存读取 ${fmtTok(fCached)}")
-                        LegendDot(Color(0xFFEA8600), "输出 ${fmtTok(fOut)}")
+                }
+                Card(Modifier.weight(1f)) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("周期输出", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(fmtTok(fOut), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color(0xFFEA8600))
                     }
                 }
             }
+
+            // 连续/峰值
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Card(Modifier.weight(1f)) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("当前连续", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${st.curStreak} 天", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                Card(Modifier.weight(1f)) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("最长连续", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${st.maxStreak} 天", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Card(Modifier.weight(1f)) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("单日峰值", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(fmtTok(st.peakDayTokens), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.tertiary)
+                    }
+                }
+            }
+
+            // Token 构成（0 token 显示干净空态而非 100% 3色条）
+            Card {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("Token 构成", style = MaterialTheme.typography.titleSmall)
+                    Spacer(Modifier.height(8.dp))
+                    val totalF = fIn + fOut
+                    if (totalF <= 0L) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(14.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "当前周期暂无 Token 消耗记录",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        val fresh = st.freshInputOf(fIn, fCached)
+                        Row(Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(7.dp))) {
+                            if (fresh > 0L) {
+                                Box(Modifier.weight(fresh.toFloat()).fillMaxHeight().background(Color(0xFF4285F4)))
+                            }
+                            if (fCached > 0L) {
+                                Box(Modifier.weight(fCached.toFloat()).fillMaxHeight().background(Color(0xFF9E9E24)))
+                            }
+                            if (fOut > 0L) {
+                                Box(Modifier.weight(fOut.toFloat()).fillMaxHeight().background(Color(0xFFEA8600)))
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            LegendDot(Color(0xFF4285F4), "未缓存输入 ${fmtTok(fresh)}")
+                            LegendDot(Color(0xFF9E9E24), "缓存读取 ${fmtTok(fCached)}")
+                            LegendDot(Color(0xFFEA8600), "输出 ${fmtTok(fOut)}")
+                        }
+                    }
+                }
+            }
+
             // 最近 7 天统计
             Card {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
@@ -275,21 +404,24 @@ fun StatsScreen(vm: cn.adgry.maling.AppViewModel, onBack: () -> Unit) {
                         val c = Calendar.getInstance().apply { timeInMillis = cal.timeInMillis }
                         c.add(Calendar.DAY_OF_YEAR, d)
                         val key = c.get(Calendar.YEAR) * 10000L + (c.get(Calendar.MONTH) + 1) * 100 + c.get(Calendar.DAY_OF_MONTH)
-                        st.byDay[key]?.let { (it.input + it.output).toInt() } ?: 0
+                        val u = st.byDay[key]
+                        val toks = (u?.input ?: 0L) + (u?.output ?: 0L)
+                        val active = (u?.requests ?: 0) > 0 || toks > 0L
+                        toks to active
                     }
+                    val maxV = (last7.maxOfOrNull { it.first } ?: 1L).coerceAtLeast(1L)
                     Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.Bottom) {
-                        last7.forEachIndexed { i, v ->
-                            val maxV = (last7.max() ?: 1).coerceAtLeast(1)
+                        last7.forEachIndexed { i, (v, _) ->
                             Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                                 Box(
                                     Modifier
                                         .fillMaxWidth(0.62f)
-                                        .height((v.toFloat() / maxV * 34).coerceAtLeast(3f).dp)
+                                        .height((v.toFloat() / maxV * 34f).coerceAtLeast(3f).dp)
                                         .background(
-                                            if (v > 0) MaterialTheme.colorScheme.primary.copy(alpha = 0.4f + 0.6f * v / maxV)
-                                            else MaterialTheme.colorScheme.surfaceVariant,
-                                            RoundedCornerShape(4.dp)
-                                        )
+                                            if (v > 0L) MaterialTheme.colorScheme.primary.copy(alpha = 0.4f + 0.6f * v / maxV)
+                                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.4f else 0.55f),
+                                            RoundedCornerShape(4.dp),
+                                        ),
                                 )
                                 Spacer(Modifier.height(2.dp))
                                 Text(
@@ -301,10 +433,15 @@ fun StatsScreen(vm: cn.adgry.maling.AppViewModel, onBack: () -> Unit) {
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text("最近 7 天 ${(last7.sum() / 1000)}k tokens · 活跃 ${last7.count { it > 0 }} 天", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "最近 7 天 ${fmtTok(last7.sumOf { it.first })} tokens · 活跃 ${last7.count { it.second }} 天",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
-            // 活跃日历（近 14 周）
+
+            // 活跃热力图（近 53 周）
             Card {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -312,57 +449,90 @@ fun StatsScreen(vm: cn.adgry.maling.AppViewModel, onBack: () -> Unit) {
                         Spacer(Modifier.weight(1f))
                         Text("近 1 年", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Spacer(Modifier.padding(6.dp))
-                    // ===== rikkahub ChatHeatmap 照搬：LocalDate key + 53 周 + 分位数 + 月/周标签 + 图例 =====
-                    val today = java.time.LocalDate.now()
-                    val startSunday = today.with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.SUNDAY)).minusWeeks(52)
+                    Spacer(Modifier.height(8.dp))
+                    val today = LocalDate.now()
+                    val startSunday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY)).minusWeeks(52)
                     val numWeeks = 53
-                    val byLocalDate = HashMap<java.time.LocalDate, Int>()
-                    st.byDay.forEach { (k, u) ->
-                        runCatching {
-                            val y = (k / 10000).toInt(); val mo = ((k / 100) % 100).toInt(); val d = (k % 100).toInt()
-                            byLocalDate[java.time.LocalDate.of(y, mo, d)] = u.messages
+                    val byLocalDate = remember(st.byDay) {
+                        HashMap<LocalDate, Int>().apply {
+                            st.byDay.forEach { (k, u) ->
+                                runCatching {
+                                    val y = (k / 10000).toInt()
+                                    val mo = ((k / 100) % 100).toInt()
+                                    val d = (k % 100).toInt()
+                                    this[LocalDate.of(y, mo, d)] = u.messages
+                                }
+                            }
                         }
                     }
                     val activeCounts = byLocalDate.values.filter { it > 0 }.sorted()
                     val q1 = activeCounts.getOrElse((activeCounts.size * 0.25).toInt()) { 1 }
                     val q2 = activeCounts.getOrElse((activeCounts.size * 0.50).toInt()) { 2 }
                     val q3 = activeCounts.getOrElse((activeCounts.size * 0.75).toInt()) { 3 }
-                    val cellSize = 11.dp; val cellSpacing = 2.dp
-                    @Composable fun heatCell(alpha: Float) {
-                        val color = when {
-                            alpha < 0f -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
-                            alpha == 0f -> MaterialTheme.colorScheme.surfaceVariant
-                            else -> MaterialTheme.colorScheme.primary.copy(alpha = alpha)
-                        }
-                        Box(Modifier.size(cellSize).clip(MaterialTheme.shapes.extraSmall).background(color))
+                    val cellSize = 11.dp
+                    val cellSpacing = 2.dp
+                    val colStep = cellSize + cellSpacing
+                    val emptyCellColor = if (isDark) {
+                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.52f)
                     }
+                    val futureCellColor = emptyCellColor.copy(alpha = 0.30f)
+
+                    // Build distinct, non-overlapping month labels positioned cleanly across week columns
+                    val monthLabels = remember(startSunday) {
+                        val list = mutableListOf<Pair<Int, String>>()
+                        var lastWeekIdx = -4
+                        for (weekIdx in 0 until numWeeks) {
+                            val weekStart = startSunday.plusDays((weekIdx * 7).toLong())
+                            val firstOfMonth = (0..6).map { weekStart.plusDays(it.toLong()) }.firstOrNull { it.dayOfMonth == 1 }
+                            if (firstOfMonth != null && weekIdx - lastWeekIdx >= 3) {
+                                val label = if (firstOfMonth.monthValue == 1) {
+                                    "${firstOfMonth.year}"
+                                } else {
+                                    "${firstOfMonth.monthValue}月"
+                                }
+                                list += weekIdx to label
+                                lastWeekIdx = weekIdx
+                            }
+                        }
+                        list
+                    }
+
                     val scrollState = rememberScrollState(initial = Int.MAX_VALUE)
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Column(Modifier.width(12.dp), verticalArrangement = Arrangement.spacedBy(cellSpacing)) {
-                            Spacer(Modifier.height(14.dp))
+                        Column(Modifier.width(14.dp), verticalArrangement = Arrangement.spacedBy(cellSpacing)) {
+                            Spacer(Modifier.height(16.dp))
                             listOf("", "一", "", "三", "", "五", "").forEach { label ->
                                 Box(Modifier.size(cellSize), contentAlignment = Alignment.Center) {
-                                    if (label.isNotEmpty()) Text(label, style = MaterialTheme.typography.labelSmall, fontSize = MaterialTheme.typography.labelSmall.fontSize * 0.7f, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    if (label.isNotEmpty()) {
+                                        Text(
+                                            label,
+                                            fontSize = 9.sp,
+                                            lineHeight = 10.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                             }
                         }
                         Column(Modifier.horizontalScroll(scrollState), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(cellSpacing)) {
-                                for (weekIdx in 0 until numWeeks) {
-                                    val weekStart = startSunday.plusDays((weekIdx * 7).toLong())
-                                    val labelDate = (0..6).map { weekStart.plusDays(it.toLong()) }.firstOrNull { it.dayOfMonth == 1 }
-                                    Box(Modifier.width(cellSize).height(14.dp), contentAlignment = Alignment.BottomStart) {
-                                        if (labelDate != null) {
-                                            Text(
-                                                if (labelDate.monthValue == 1) labelDate.year.toString()
-                                                else labelDate.month.getDisplayName(java.time.format.TextStyle.SHORT, Locale.getDefault()),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontSize = MaterialTheme.typography.labelSmall.fontSize * 0.75f,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
-                                            )
-                                        }
-                                    }
+                            // Unclipped month header strip using horizontal offsets
+                            Box(
+                                Modifier
+                                    .width(colStep * numWeeks + 24.dp)
+                                    .height(16.dp),
+                            ) {
+                                monthLabels.forEach { (weekIdx, text) ->
+                                    Text(
+                                        text = text,
+                                        fontSize = 10.sp,
+                                        lineHeight = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.offset(x = colStep * weekIdx),
+                                    )
                                 }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(cellSpacing)) {
@@ -372,61 +542,87 @@ fun StatsScreen(vm: cn.adgry.maling.AppViewModel, onBack: () -> Unit) {
                                             val date = startSunday.plusDays((weekIdx * 7 + dow).toLong())
                                             val isFuture = date.isAfter(today)
                                             val count = if (isFuture) 0 else (byLocalDate[date] ?: 0)
-                                            val alpha = when {
-                                                isFuture -> -1f
-                                                count == 0 -> 0f
-                                                count <= q1 -> 0.25f
-                                                count <= q2 -> 0.5f
-                                                count <= q3 -> 0.75f
-                                                else -> 1f
+                                            val color = when {
+                                                isFuture -> futureCellColor
+                                                count == 0 -> emptyCellColor
+                                                count <= q1 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                                                count <= q2 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.52f)
+                                                count <= q3 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.76f)
+                                                else -> MaterialTheme.colorScheme.primary
                                             }
-                                            heatCell(alpha)
+                                            Box(Modifier.size(cellSize).clip(RoundedCornerShape(2.5.dp)).background(color))
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text("少", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        listOf(0f, 0.25f, 0.5f, 0.75f, 1f).forEach { a -> Box(Modifier.size(10.dp).clip(MaterialTheme.shapes.extraSmall).background(if (a == 0f) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.primary.copy(alpha = a))) }
+                        listOf(0f, 0.28f, 0.52f, 0.76f, 1f).forEach { a ->
+                            Box(
+                                Modifier
+                                    .size(10.dp)
+                                    .clip(RoundedCornerShape(2.5.dp))
+                                    .background(if (a == 0f) emptyCellColor else MaterialTheme.colorScheme.primary.copy(alpha = a)),
+                            )
+                        }
                         Text("多", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
+
             // 模型累计排行
             Card {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Text("模型累计", style = MaterialTheme.typography.titleSmall)
-                    Spacer(Modifier.padding(6.dp))
+                    Spacer(Modifier.height(6.dp))
                     val models = st.byModel.entries.sortedByDescending { it.value.input + it.value.output }.take(10)
-                    val maxTok = (models.firstOrNull()?.let { it.value.input + it.value.output } ?: 1L).coerceAtLeast(1)
-                    models.forEach { (model, u) ->
-                        val tok = u.input + u.output
-                        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                            Row(Modifier.fillMaxWidth()) {
-                                Text(model.substringAfterLast('/'), style = MaterialTheme.typography.labelSmall, fontFamily = Mono, maxLines = 1, modifier = Modifier.weight(1f))
-                                Text("${fmtTok(tok)} · ${u.requests}次", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (models.isEmpty()) {
+                        Text("暂无模型调用记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        val maxTok = (models.firstOrNull()?.let { it.value.input + it.value.output } ?: 1L).coerceAtLeast(1L)
+                        models.forEach { (model, u) ->
+                            val tok = u.input + u.output
+                            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                Row(Modifier.fillMaxWidth()) {
+                                    Text(
+                                        model.substringAfterLast('/'),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = Mono,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        "${fmtTok(tok)} · ${u.requests}次",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth((tok.toFloat() / maxTok).coerceIn(0.02f, 1f))
+                                        .height(6.dp)
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), RoundedCornerShape(3.dp)),
+                                )
                             }
-                            Box(
-                                Modifier
-                                    .fillMaxWidth(tok.toFloat() / maxTok)
-                                    .height(6.dp)
-                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f), RoundedCornerShape(3.dp))
-                            )
                         }
                     }
                 }
             }
+
             // 设备与应用信息
             Card {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Text("设备信息", style = MaterialTheme.typography.titleSmall)
-                    Spacer(Modifier.padding(4.dp))
-                    val sp = vm.getPreferences()
-                    val launches = sp.getInt("launch_count", 0) + 1
-                    sp.edit().putInt("launch_count", launches).apply()
-                    InfoRow("应用版本", "v${cn.adgry.maling.BuildConfig.VERSION_NAME} (${cn.adgry.maling.BuildConfig.VERSION_CODE})")
+                    Spacer(Modifier.height(4.dp))
+                    InfoRow("应用版本", "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
                     InfoRow("启动次数", "$launches 次")
                     InfoRow("会话总数", "${st.totalSessions} 个")
                     InfoRow("设备", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
@@ -434,8 +630,28 @@ fun StatsScreen(vm: cn.adgry.maling.AppViewModel, onBack: () -> Unit) {
                     InfoRow("架构", android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "-")
                 }
             }
-            Spacer(Modifier.padding(20.dp))
+            Spacer(Modifier.height(20.dp))
         }
+    }
+
+    if (showTopBar) {
+        Scaffold(
+            modifier = modifier,
+            topBar = {
+                TopAppBar(
+                    title = { Text("使用统计") },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+                        }
+                    },
+                )
+            },
+        ) { padding ->
+            Body(Modifier.padding(padding))
+        }
+    } else {
+        Body(modifier)
     }
 }
 
@@ -447,14 +663,13 @@ private fun InfoRow(label: String, value: String) {
     }
 }
 
-private fun FullStats.freshInputOf(fIn: Long, fCached: Long) = (fIn - fCached).coerceAtLeast(0)
-private fun Modifier.clip0(): Modifier = this
+private fun FullStats.freshInputOf(fIn: Long, fCached: Long) = (fIn - fCached).coerceAtLeast(0L)
 
 @Composable
 private fun StatSmall(label: String, value: String) {
     Column(Modifier.padding(vertical = 2.dp)) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f))
-        Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f))
+        Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
     }
 }
 
@@ -467,21 +682,21 @@ private fun LegendDot(color: Color, text: String) {
 }
 
 private fun fmtTok(n: Long): String = when {
-    n >= 1_000_000 -> "%.1fM".format(n / 1e6)
-    n >= 1_000 -> "%.1fk".format(n / 1e3)
+    n >= 1_000_000 -> String.format(Locale.US, "%.1fM", n / 1e6)
+    n >= 1_000 -> String.format(Locale.US, "%.1fk", n / 1e3)
     else -> "$n"
 }
 
 private fun prevDayKey(key: Long): Long {
     val c = Calendar.getInstance()
-    c.set(key.toString().substring(0, 4).toInt(), key.toString().substring(4, 6).toInt() - 1, key.toString().substring(6, 8).toInt())
+    c.set((key / 10000).toInt(), ((key / 100) % 100).toInt() - 1, (key % 100).toInt())
     c.add(Calendar.DAY_OF_YEAR, -1)
     return c.get(Calendar.YEAR) * 10000L + (c.get(Calendar.MONTH) + 1) * 100 + c.get(Calendar.DAY_OF_MONTH)
 }
 
 private fun nextDayKey(key: Long): Long {
     val c = Calendar.getInstance()
-    c.set(key.toString().substring(0, 4).toInt(), key.toString().substring(4, 6).toInt() - 1, key.toString().substring(6, 8).toInt())
+    c.set((key / 10000).toInt(), ((key / 100) % 100).toInt() - 1, (key % 100).toInt())
     c.add(Calendar.DAY_OF_YEAR, 1)
     return c.get(Calendar.YEAR) * 10000L + (c.get(Calendar.MONTH) + 1) * 100 + c.get(Calendar.DAY_OF_MONTH)
 }

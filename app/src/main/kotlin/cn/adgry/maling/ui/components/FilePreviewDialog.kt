@@ -21,6 +21,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,6 +46,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -54,6 +56,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -62,22 +65,26 @@ import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.TextSnippet
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Slideshow
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -100,6 +107,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -116,6 +124,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
@@ -129,6 +138,7 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -143,7 +153,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import cn.adgry.maling.m3l.CodeBlockPalette
 import cn.adgry.maling.m3l.LocalCodeBlockDark
 import cn.adgry.maling.m3l.LocalCodeBlockHeader
@@ -152,6 +164,7 @@ import cn.adgry.maling.m3l.LocalMarkdownRendererTheme
 import cn.adgry.maling.m3l.MarkdownRendererTheme
 import cn.adgry.maling.m3l.MixedMarkdownLatex
 import cn.adgry.maling.m3l.darkPaletteForTheme
+import cn.adgry.maling.m3l.highlightCodeLinesForLanguage
 import cn.adgry.maling.m3l.lightPaletteForTheme
 import cn.adgry.maling.preview.ConvertedHtml
 import cn.adgry.maling.preview.DocxToHtmlConverter
@@ -408,7 +421,8 @@ internal suspend fun openWithExternalAppSuspend(context: Context, file: File) {
 }
 
 /**
- * 全屏多格式文件预览弹窗：支持 HTML 沙箱、离线 Office、Markdown、PDF 分页、可缩放图片及源码/Diff 视图。
+ * 全屏多格式文件预览弹窗：支持 HTML 沙箱、离线 Office、Markdown、PDF 分页、可缩放图片、
+ * 源码/Diff 视图以及内置文本/代码编辑器模式。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -418,6 +432,8 @@ fun FilePreviewDialog(
     relativePath: String,
     codeTheme: String = "github",
     onCopyRef: (() -> Unit)? = null,
+    onSendToChat: (() -> Unit)? = null,
+    onSaveText: (suspend (String) -> Result<Unit>)? = null,
     onDelete: (() -> Unit)? = null,
     onClose: () -> Unit,
 ) {
@@ -425,13 +441,17 @@ fun FilePreviewDialog(
     val scope = rememberCoroutineScope()
     val darkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
-    var previewType by remember(file.absolutePath, file.lastModified(), file.length()) {
+    var reloadTick by remember(file.absolutePath) { mutableIntStateOf(0) }
+    var fileSizeBytes by remember(file.absolutePath, reloadTick) { mutableStateOf(file.length()) }
+
+    var previewType by remember(file.absolutePath, file.lastModified(), reloadTick) {
         mutableStateOf(FilePreviewClassifier.classify(file))
     }
-    LaunchedEffect(file.absolutePath, file.lastModified(), file.length()) {
+    LaunchedEffect(file.absolutePath, file.lastModified(), reloadTick) {
+        fileSizeBytes = withContext(Dispatchers.IO) { file.length() }
         val shouldProbeSample = file.isFile && (
             previewType == FilePreviewType.PLAIN_TEXT ||
-                (previewType == FilePreviewType.BINARY && file.length() > 4096L)
+                (previewType == FilePreviewType.BINARY && fileSizeBytes > 4096L)
             )
         if (shouldProbeSample) {
             val refined = withContext(Dispatchers.IO) {
@@ -444,22 +464,92 @@ fun FilePreviewDialog(
         }
     }
 
-    var showSource by remember(file.absolutePath, file.lastModified(), previewType) {
-        mutableStateOf(false)
-    }
+    var showSource by remember(file.absolutePath, reloadTick, previewType) { mutableStateOf(false) }
     var showOverflow by remember { mutableStateOf(false) }
     var isOpeningExternal by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+
+    // S3 Built-in Editor state
+    val isEditableType = previewType in setOf(
+        FilePreviewType.CODE,
+        FilePreviewType.PLAIN_TEXT,
+        FilePreviewType.MARKDOWN,
+        FilePreviewType.HTML,
+        FilePreviewType.CSV,
+        FilePreviewType.DIFF,
+    )
+    val canEdit = onSaveText != null && isEditableType && fileSizeBytes <= 1_000_000L
+    var isEditing by remember(file.absolutePath) { mutableStateOf(false) }
+    var editorInitial by remember(file.absolutePath) { mutableStateOf("") }
+    var editorText by remember(file.absolutePath) { mutableStateOf("") }
+    var editorLoading by remember(file.absolutePath) { mutableStateOf(false) }
+    var editorSaving by remember(file.absolutePath) { mutableStateOf(false) }
+    var showDiscardConfirm by remember { mutableStateOf(false) }
+    var closeAfterDiscard by remember { mutableStateOf(false) }
+    val isDirty = isEditing && editorText != editorInitial
+
+    fun enterEditMode() {
+        if (!canEdit || editorLoading) return
+        editorLoading = true
+        scope.launch {
+            val content = withContext(Dispatchers.IO) {
+                runCatching { file.readText(Charsets.UTF_8) }
+            }
+            editorLoading = false
+            content.onSuccess { raw ->
+                editorInitial = raw
+                editorText = raw
+                isEditing = true
+            }.onFailure { err ->
+                Toast.makeText(context, "读取文件失败：${err.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun requestExitEdit(closeDialogAfter: Boolean = false) {
+        if (isDirty) {
+            closeAfterDiscard = closeDialogAfter
+            showDiscardConfirm = true
+        } else {
+            isEditing = false
+            if (closeDialogAfter) onClose()
+        }
+    }
+
+    fun saveEditor() {
+        val saver = onSaveText ?: return
+        if (editorSaving) return
+        editorSaving = true
+        val contentToSave = editorText
+        scope.launch {
+            val res = runCatching { saver(contentToSave) }.getOrElse { Result.failure(it) }
+            editorSaving = false
+            res.onSuccess {
+                editorInitial = contentToSave
+                isEditing = false
+                reloadTick++
+                Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "保存失败：${err.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     val badge = remember(previewType, file.extension) {
         previewBadgeStyle(previewType, file.extension)
     }
-    val supportsSourceToggle = FilePreviewClassifier.supportsSourceToggle(previewType)
-    val subtitleText = remember(badge.label, file.length(), relativePath) {
-        val sizeText = formatPreviewFileSize(file.length())
-        if (relativePath.isNotBlank() && relativePath != file.name) {
-            "${badge.label} · $sizeText · $relativePath"
+    val supportsSourceToggle = !isEditing && FilePreviewClassifier.supportsSourceToggle(previewType)
+    val subtitleText = remember(badge.label, fileSizeBytes, relativePath, isEditing, isDirty, editorText) {
+        if (isEditing) {
+            val linesCount = editorText.count { it == '\n' } + 1
+            "编辑中 · $linesCount 行 · ${editorText.length} 字" + if (isDirty) " · 未保存" else ""
         } else {
-            "${badge.label} · $sizeText"
+            val sizeText = formatPreviewFileSize(fileSizeBytes)
+            if (relativePath.isNotBlank() && relativePath != file.name) {
+                "${badge.label} · $sizeText · $relativePath"
+            } else {
+                "${badge.label} · $sizeText"
+            }
         }
     }
 
@@ -477,9 +567,30 @@ fun FilePreviewDialog(
     }
 
     Dialog(
-        onDismissRequest = onClose,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        onDismissRequest = {
+            if (isEditing) requestExitEdit(closeDialogAfter = true) else onClose()
+        },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        // Match Dialog system bar icons & eliminate dark grey scrim behind Light-mode bars (#13 P0-7)
+        val dialogView = LocalView.current
+        SideEffect {
+            val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+            if (dialogWindow != null) {
+                dialogWindow.setDimAmount(0f)
+                val controller = WindowCompat.getInsetsController(dialogWindow, dialogView)
+                controller.isAppearanceLightStatusBars = !darkTheme
+                controller.isAppearanceLightNavigationBars = !darkTheme
+            }
+        }
+
+        BackHandler(enabled = isEditing) {
+            requestExitEdit(closeDialogAfter = false)
+        }
+
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,
@@ -489,7 +600,9 @@ fun FilePreviewDialog(
                 topBar = {
                     TopAppBar(
                         navigationIcon = {
-                            IconButton(onClick = onClose) {
+                            IconButton(onClick = {
+                                if (isEditing) requestExitEdit(closeDialogAfter = false) else onClose()
+                            }) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                             }
                         },
@@ -504,79 +617,119 @@ fun FilePreviewDialog(
                                 Text(
                                     text = subtitleText,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (isDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         },
                         actions = {
-                            if (supportsSourceToggle) {
+                            if (isEditing) {
                                 TextButton(
-                                    onClick = { showSource = !showSource },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    onClick = { requestExitEdit(closeDialogAfter = false) },
+                                    enabled = !editorSaving,
+                                ) { Text("取消") }
+                                TextButton(
+                                    onClick = { saveEditor() },
+                                    enabled = !editorSaving,
                                 ) {
-                                    Icon(
-                                        imageVector = if (showSource) Icons.Filled.Visibility else Icons.Filled.Code,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        text = if (showSource) "渲染" else "源码",
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = triggerExternalOpen,
-                                enabled = !isOpeningExternal,
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "用其他应用打开")
-                            }
-                            if (onCopyRef != null || onDelete != null) {
-                                Box {
-                                    IconButton(onClick = { showOverflow = true }) {
-                                        Icon(Icons.Filled.MoreVert, contentDescription = "更多操作")
+                                    if (editorSaving) {
+                                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Filled.Save, null, Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("保存")
                                     }
-                                    DropdownMenu(
-                                        expanded = showOverflow,
-                                        onDismissRequest = { showOverflow = false },
+                                }
+                            } else {
+                                if (canEdit) {
+                                    TextButton(
+                                        onClick = { enterEditMode() },
+                                        enabled = !editorLoading,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                     ) {
-                                        DropdownMenuItem(
-                                            text = { Text("用其他应用打开") },
-                                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp)) },
-                                            onClick = {
-                                                showOverflow = false
-                                                triggerExternalOpen()
-                                            },
+                                        Icon(Icons.Filled.Edit, null, Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("编辑", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                                if (supportsSourceToggle) {
+                                    TextButton(
+                                        onClick = { showSource = !showSource },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (showSource) Icons.Filled.Visibility else Icons.Filled.Code,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
                                         )
-                                        if (onCopyRef != null) {
-                                            DropdownMenuItem(
-                                                text = { Text("复制引用") },
-                                                leadingIcon = { Icon(Icons.Filled.ContentCopy, null, Modifier.size(18.dp)) },
-                                                onClick = {
-                                                    showOverflow = false
-                                                    onCopyRef()
-                                                },
-                                            )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = if (showSource) "渲染" else "源码",
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = triggerExternalOpen,
+                                    enabled = !isOpeningExternal,
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "用其他应用打开")
+                                }
+                                if (onCopyRef != null || onSendToChat != null || onDelete != null) {
+                                    Box {
+                                        IconButton(onClick = { showOverflow = true }) {
+                                            Icon(Icons.Filled.MoreVert, contentDescription = "更多操作")
                                         }
-                                        if (onDelete != null) {
+                                        DropdownMenu(
+                                            expanded = showOverflow,
+                                            onDismissRequest = { showOverflow = false },
+                                        ) {
+                                            if (onSendToChat != null) {
+                                                DropdownMenuItem(
+                                                    text = { Text("发送到对话 (@文件)") },
+                                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Send, null, Modifier.size(18.dp)) },
+                                                    onClick = {
+                                                        showOverflow = false
+                                                        onSendToChat()
+                                                    },
+                                                )
+                                            }
                                             DropdownMenuItem(
-                                                text = { Text("删除", color = MaterialTheme.colorScheme.error) },
-                                                leadingIcon = {
-                                                    Icon(
-                                                        Icons.Filled.Delete,
-                                                        null,
-                                                        Modifier.size(18.dp),
-                                                        tint = MaterialTheme.colorScheme.error,
-                                                    )
-                                                },
+                                                text = { Text("用其他应用打开") },
+                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp)) },
                                                 onClick = {
                                                     showOverflow = false
-                                                    onDelete()
+                                                    triggerExternalOpen()
                                                 },
                                             )
+                                            if (onCopyRef != null) {
+                                                DropdownMenuItem(
+                                                    text = { Text("复制引用") },
+                                                    leadingIcon = { Icon(Icons.Filled.ContentCopy, null, Modifier.size(18.dp)) },
+                                                    onClick = {
+                                                        showOverflow = false
+                                                        onCopyRef()
+                                                    },
+                                                )
+                                            }
+                                            if (onDelete != null) {
+                                                DropdownMenuItem(
+                                                    text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            Icons.Filled.Delete,
+                                                            null,
+                                                            Modifier.size(18.dp),
+                                                            tint = MaterialTheme.colorScheme.error,
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        showOverflow = false
+                                                        confirmDelete = true
+                                                    },
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -591,12 +744,57 @@ fun FilePreviewDialog(
                         .padding(innerPadding),
                 ) {
                     when {
+                        isEditing -> {
+                            val palette = remember(codeTheme, darkTheme) {
+                                if (darkTheme) darkPaletteForTheme(codeTheme) else lightPaletteForTheme(codeTheme)
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(palette.background)
+                                    .imePadding(),
+                            ) {
+                                BasicTextField(
+                                    value = editorText,
+                                    onValueChange = { editorText = it },
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 13.sp,
+                                        lineHeight = 20.sp,
+                                        color = palette.text,
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    decorationBox = { innerTextField ->
+                                        Box(Modifier.fillMaxWidth()) {
+                                            if (editorText.isEmpty()) {
+                                                Text(
+                                                    "在此输入文件内容…",
+                                                    style = MaterialTheme.typography.bodySmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 13.sp,
+                                                    ),
+                                                    color = palette.muted,
+                                                )
+                                            }
+                                            innerTextField()
+                                        }
+                                    },
+                                )
+                            }
+                        }
                         showSource && supportsSourceToggle -> {
                             TextAndCodePreviewContent(
                                 file = file,
+                                reloadTick = reloadTick,
                                 previewType = FilePreviewType.CODE,
                                 codeTheme = codeTheme,
                                 darkTheme = darkTheme,
+                                onEdit = if (canEdit) ({ enterEditMode() }) else null,
                                 onOpenExternal = triggerExternalOpen,
                             )
                         }
@@ -604,6 +802,8 @@ fun FilePreviewDialog(
                             HtmlPreviewContent(
                                 file = file,
                                 workspaceRoot = workspaceRoot,
+                                reloadTick = reloadTick,
+                                darkTheme = darkTheme,
                                 onOpenExternal = triggerExternalOpen,
                             )
                         }
@@ -613,6 +813,7 @@ fun FilePreviewDialog(
                         previewType == FilePreviewType.PPTX -> {
                             OfflineOfficePreviewContent(
                                 file = file,
+                                reloadTick = reloadTick,
                                 previewType = previewType,
                                 darkTheme = darkTheme,
                                 onOpenExternal = triggerExternalOpen,
@@ -621,8 +822,10 @@ fun FilePreviewDialog(
                         previewType == FilePreviewType.MARKDOWN -> {
                             MarkdownPreviewContent(
                                 file = file,
+                                reloadTick = reloadTick,
                                 codeTheme = codeTheme,
                                 darkTheme = darkTheme,
+                                onEdit = if (canEdit) ({ enterEditMode() }) else null,
                                 onOpenExternal = triggerExternalOpen,
                             )
                         }
@@ -643,9 +846,11 @@ fun FilePreviewDialog(
                         previewType == FilePreviewType.PLAIN_TEXT -> {
                             TextAndCodePreviewContent(
                                 file = file,
+                                reloadTick = reloadTick,
                                 previewType = previewType,
                                 codeTheme = codeTheme,
                                 darkTheme = darkTheme,
+                                onEdit = if (canEdit) ({ enterEditMode() }) else null,
                                 onOpenExternal = triggerExternalOpen,
                             )
                         }
@@ -674,6 +879,49 @@ fun FilePreviewDialog(
                     }
                 }
             }
+        }
+
+        if (showDiscardConfirm) {
+            AlertDialog(
+                onDismissRequest = {
+                    showDiscardConfirm = false
+                    closeAfterDiscard = false
+                },
+                title = { Text("放弃未保存更改？") },
+                text = { Text("当前编辑内容尚未保存，退出后修改将会丢失。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val shouldClose = closeAfterDiscard
+                        showDiscardConfirm = false
+                        closeAfterDiscard = false
+                        isEditing = false
+                        if (shouldClose) onClose()
+                    }) { Text("放弃更改", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        showDiscardConfirm = false
+                        closeAfterDiscard = false
+                    }) { Text("继续编辑") }
+                },
+            )
+        }
+
+        if (confirmDelete && onDelete != null) {
+            AlertDialog(
+                onDismissRequest = { confirmDelete = false },
+                title = { Text("删除文件") },
+                text = { Text("确定要删除「${file.name}」吗？此操作无法撤销。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmDelete = false
+                        onDelete()
+                    }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+                },
+            )
         }
     }
 }
@@ -769,6 +1017,8 @@ fun WorkspaceFileChips(
 private fun HtmlPreviewContent(
     file: File,
     workspaceRoot: File,
+    reloadTick: Int,
+    darkTheme: Boolean,
     onOpenExternal: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -784,15 +1034,16 @@ private fun HtmlPreviewContent(
         return
     }
 
-    var progress by remember(virtualUrl, file.lastModified()) { mutableIntStateOf(0) }
-    var loadError by remember(virtualUrl, file.lastModified()) { mutableStateOf<String?>(null) }
+    var progress by remember(virtualUrl, file.lastModified(), reloadTick) { mutableIntStateOf(0) }
+    var loadError by remember(virtualUrl, file.lastModified(), reloadTick) { mutableStateOf<String?>(null) }
 
-    val webView = remember(virtualUrl, file.lastModified()) {
+    val webView = remember(virtualUrl, file.lastModified(), reloadTick, darkTheme) {
         WebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            setBackgroundColor(if (darkTheme) 0xFF0F172A.toInt() else 0xFFFFFFFF.toInt())
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -902,16 +1153,17 @@ private sealed interface OfficeRenderState {
 @Composable
 private fun OfflineOfficePreviewContent(
     file: File,
+    reloadTick: Int,
     previewType: FilePreviewType,
     darkTheme: Boolean,
     onOpenExternal: () -> Unit,
 ) {
     val context = LocalContext.current
-    var renderState by remember(file.absolutePath, file.lastModified(), darkTheme, previewType) {
+    var renderState by remember(file.absolutePath, file.lastModified(), reloadTick, darkTheme, previewType) {
         mutableStateOf<OfficeRenderState>(OfficeRenderState.Loading)
     }
 
-    LaunchedEffect(file.absolutePath, file.lastModified(), darkTheme, previewType) {
+    LaunchedEffect(file.absolutePath, file.lastModified(), reloadTick, darkTheme, previewType) {
         renderState = OfficeRenderState.Loading
         val result = withContext(Dispatchers.IO) {
             when (previewType) {
@@ -1016,18 +1268,53 @@ private fun OfflineOfficePreviewContent(
 @Composable
 private fun MarkdownPreviewContent(
     file: File,
+    reloadTick: Int,
     codeTheme: String,
     darkTheme: Boolean,
+    onEdit: (() -> Unit)?,
     onOpenExternal: () -> Unit,
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    val textState by loadPreviewTextState(file)
+    val textState by loadPreviewTextState(file, reloadTick)
 
     when (val state = textState) {
         TextLoadUiState.Loading -> LoadingPreviewIndicator("正在读取 Markdown…")
         is TextLoadUiState.Error -> PreviewFallbackCard(state.message, onOpenExternal)
         is TextLoadUiState.Ready -> {
+            if (state.text.isEmpty()) {
+                EmptyFilePlaceholder(fileName = file.name, onEdit = onEdit)
+                return
+            }
+            val codeHeader: @Composable (cn.adgry.maling.m3l.CodeBlockContent) -> Unit = remember(clipboard, context) {
+                { block ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = block.language.ifBlank { "code" },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("code", block.code)))
+                                    Toast.makeText(context, "已复制代码", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        ) {
+                            Text("复制", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
             Column(Modifier.fillMaxSize()) {
                 if (state.textTruncated) {
                     TruncationInfoBanner("文档超过 ${MAX_PREVIEW_TEXT_CHARS / 1000}K 字符，已截断显示前段内容")
@@ -1040,31 +1327,7 @@ private fun MarkdownPreviewContent(
                         surface = MaterialTheme.colorScheme.surfaceContainerLow,
                         outlineVariant = MaterialTheme.colorScheme.outlineVariant,
                     ),
-                    LocalCodeBlockHeader provides { block ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = block.language.ifBlank { "code" },
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = {
-                                    scope.launch {
-                                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("code", block.code)))
-                                    }
-                                },
-                            ) {
-                                Text("复制", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    },
+                    LocalCodeBlockHeader provides codeHeader,
                 ) {
                     Column(
                         modifier = Modifier
@@ -1473,28 +1736,46 @@ private fun ImagePreviewContent(
                     .onSizeChanged { containerSize = it }
                     .pointerInput(state.bitmap) {
                         detectTapGestures(
-                            onDoubleTap = {
+                            onDoubleTap = { tapOffset ->
                                 if (scale > 1.05f) {
                                     scale = 1f
                                     offset = Offset.Zero
                                 } else {
-                                    scale = 2.5f
+                                    val targetScale = 2.5f
+                                    val centerX = containerSize.width / 2f
+                                    val centerY = containerSize.height / 2f
+                                    val maxX = (containerSize.width * (targetScale - 1f)) / 2f
+                                    val maxY = (containerSize.height * (targetScale - 1f)) / 2f
+                                    val focalX = (centerX - tapOffset.x) * (targetScale - 1f)
+                                    val focalY = (centerY - tapOffset.y) * (targetScale - 1f)
+                                    scale = targetScale
+                                    offset = Offset(
+                                        x = focalX.coerceIn(-maxX, maxX),
+                                        y = focalY.coerceIn(-maxY, maxY),
+                                    )
                                 }
                             },
                         )
                     }
                     .pointerInput(state.bitmap) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val newScale = (scale * zoom).coerceIn(1f, 5f)
-                            scale = newScale
-                            offset = if (newScale <= 1.01f) {
-                                Offset.Zero
+                        detectTransformGestures { centroid, pan, zoom, _ ->
+                            val oldScale = scale
+                            val newScale = (oldScale * zoom).coerceIn(1f, 5f)
+                            if (newScale <= 1.01f) {
+                                scale = 1f
+                                offset = Offset.Zero
                             } else {
+                                val scaleRatio = newScale / oldScale
+                                val centerX = containerSize.width / 2f
+                                val centerY = containerSize.height / 2f
                                 val maxX = (containerSize.width * (newScale - 1f)) / 2f
                                 val maxY = (containerSize.height * (newScale - 1f)) / 2f
-                                Offset(
-                                    x = (offset.x + pan.x).coerceIn(-maxX, maxX),
-                                    y = (offset.y + pan.y).coerceIn(-maxY, maxY),
+                                val nextX = (offset.x - (centroid.x - centerX)) * scaleRatio + (centroid.x - centerX) + pan.x
+                                val nextY = (offset.y - (centroid.y - centerY)) * scaleRatio + (centroid.y - centerY) + pan.y
+                                scale = newScale
+                                offset = Offset(
+                                    x = nextX.coerceIn(-maxX, maxX),
+                                    y = nextY.coerceIn(-maxY, maxY),
                                 )
                             }
                         }
@@ -1552,12 +1833,16 @@ private sealed interface TextLoadUiState {
 }
 
 @Composable
-private fun loadPreviewTextState(file: File): androidx.compose.runtime.State<TextLoadUiState> =
+private fun loadPreviewTextState(
+    file: File,
+    reloadTick: Int = 0,
+): androidx.compose.runtime.State<TextLoadUiState> =
     produceState<TextLoadUiState>(
         initialValue = TextLoadUiState.Loading,
         file.absolutePath,
         file.lastModified(),
         file.length(),
+        reloadTick,
     ) {
         value = withContext(Dispatchers.IO) {
             runCatching {
@@ -1597,21 +1882,71 @@ private fun loadPreviewTextState(file: File): androidx.compose.runtime.State<Tex
     }
 
 @Composable
+private fun EmptyFilePlaceholder(
+    fileName: String,
+    onEdit: (() -> Unit)?,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.TextSnippet,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier.size(48.dp),
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "此文件当前为空（0 B）",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = fileName,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontFamily = FontFamily.Monospace,
+            )
+            if (onEdit != null) {
+                Spacer(Modifier.height(16.dp))
+                Button(onClick = onEdit) {
+                    Icon(Icons.Filled.Edit, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("开始编辑")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun TextAndCodePreviewContent(
     file: File,
+    reloadTick: Int,
     previewType: FilePreviewType,
     codeTheme: String,
     darkTheme: Boolean,
+    onEdit: (() -> Unit)?,
     onOpenExternal: () -> Unit,
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    val textState by loadPreviewTextState(file)
+    val textState by loadPreviewTextState(file, reloadTick)
 
     when (val state = textState) {
         TextLoadUiState.Loading -> LoadingPreviewIndicator("正在读取文件内容…")
         is TextLoadUiState.Error -> PreviewFallbackCard(state.message, onOpenExternal)
         is TextLoadUiState.Ready -> {
+            if (state.text.isEmpty()) {
+                EmptyFilePlaceholder(fileName = file.name, onEdit = onEdit)
+                return
+            }
             Column(Modifier.fillMaxSize()) {
                 if (state.textTruncated || state.linesTruncated) {
                     TruncationInfoBanner("文件内容较长，已截断至安全预览上限")
@@ -1631,6 +1966,7 @@ private fun TextAndCodePreviewContent(
                         val langLabel = remember(file.extension) {
                             file.extension.uppercase(Locale.ROOT).ifBlank { "CODE" }
                         }
+                        var softWrap by remember { mutableStateOf(false) }
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -1660,6 +1996,16 @@ private fun TextAndCodePreviewContent(
                                     )
                                     Spacer(Modifier.width(10.dp))
                                     Text(
+                                        text = if (softWrap) "不换行" else "换行",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .clickable { softWrap = !softWrap }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
                                         text = "复制",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
@@ -1668,6 +2014,7 @@ private fun TextAndCodePreviewContent(
                                             .clickable {
                                                 scope.launch {
                                                     clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("code", state.text)))
+                                                    Toast.makeText(context, "已复制全文", Toast.LENGTH_SHORT).show()
                                                 }
                                             }
                                             .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -1677,7 +2024,11 @@ private fun TextAndCodePreviewContent(
                             HorizontalDivider(color = palette.muted.copy(alpha = 0.2f))
                             CodeLinesViewer(
                                 lines = state.lines,
+                                extension = file.extension,
+                                codeTheme = codeTheme,
+                                darkTheme = darkTheme,
                                 palette = palette,
+                                softWrap = softWrap,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth(),
@@ -1712,47 +2063,53 @@ private fun DiffLinesViewer(
     val hunkFg = if (darkTheme) Color(0xFF79C0FF) else Color(0xFF0969DA)
     val metaFg = MaterialTheme.colorScheme.onSurfaceVariant
     val normalFg = MaterialTheme.colorScheme.onSurface
+    val hScroll = rememberScrollState()
 
-    LazyColumn(
-        modifier = modifier.background(MaterialTheme.colorScheme.surface),
-        contentPadding = PaddingValues(vertical = 6.dp),
-    ) {
-        itemsIndexed(lines) { index, line ->
-            val (bg, fg) = when {
-                line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") ->
-                    Color.Transparent to metaFg
-                line.startsWith("+") -> addBg to addFg
-                line.startsWith("-") -> delBg to delFg
-                line.startsWith("@@") -> hunkBg to hunkFg
-                else -> Color.Transparent to normalFg
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(bg)
-                    .padding(horizontal = 8.dp, vertical = 1.dp),
-            ) {
-                Text(
-                    text = "${index + 1}",
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                    ),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                    textAlign = TextAlign.End,
+    SelectionContainer {
+        LazyColumn(
+            modifier = modifier.background(MaterialTheme.colorScheme.surface),
+            contentPadding = PaddingValues(vertical = 6.dp),
+        ) {
+            itemsIndexed(lines) { index, line ->
+                val (bg, fg) = when {
+                    line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") ->
+                        Color.Transparent to metaFg
+                    line.startsWith("+") -> addBg to addFg
+                    line.startsWith("-") -> delBg to delFg
+                    line.startsWith("@@") -> hunkBg to hunkFg
+                    else -> Color.Transparent to normalFg
+                }
+                Row(
                     modifier = Modifier
-                        .width(40.dp)
-                        .padding(end = 8.dp),
-                )
-                Text(
-                    text = line.ifEmpty { " " },
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                    ),
-                    color = fg,
-                    modifier = Modifier.weight(1f),
-                )
+                        .fillMaxWidth()
+                        .background(bg)
+                        .padding(horizontal = 8.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = "${index + 1}",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        textAlign = TextAlign.End,
+                        modifier = Modifier
+                            .width(40.dp)
+                            .padding(end = 8.dp),
+                    )
+                    Text(
+                        text = line.ifEmpty { " " },
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                        ),
+                        color = fg,
+                        softWrap = false,
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(hScroll),
+                    )
+                }
             }
         }
     }
@@ -1761,9 +2118,15 @@ private fun DiffLinesViewer(
 @Composable
 private fun CodeLinesViewer(
     lines: List<String>,
+    extension: String,
+    codeTheme: String,
+    darkTheme: Boolean,
     palette: CodeBlockPalette,
+    softWrap: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val hScroll = rememberScrollState()
     val gutterBg = remember(palette.background) {
         if (palette.background.luminance() < 0.5f) {
             Color(0xFF010409)
@@ -1771,37 +2134,56 @@ private fun CodeLinesViewer(
             palette.muted.copy(alpha = 0.08f)
         }
     }
-    LazyColumn(
-        modifier = modifier.background(palette.background),
-        contentPadding = PaddingValues(vertical = 6.dp),
+    val tmHighlighted by produceState<List<AnnotatedString>?>(
+        initialValue = null,
+        lines,
+        extension,
+        codeTheme,
+        darkTheme,
     ) {
-        itemsIndexed(lines) { index, line ->
-            val highlighted = remember(line, palette) { highlightCodeLine(line, palette) }
-            Row(Modifier.fillMaxWidth()) {
-                Text(
-                    text = "${index + 1}",
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                    ),
-                    color = palette.muted,
-                    textAlign = TextAlign.End,
-                    modifier = Modifier
-                        .width(46.dp)
-                        .background(gutterBg)
-                        .padding(horizontal = 6.dp, vertical = 1.dp),
-                )
-                Text(
-                    text = highlighted,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        color = palette.text,
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
-                )
+        value = if (extension.isNotBlank() && lines.size <= 1500) {
+            highlightCodeLinesForLanguage(lines, extension, darkTheme, codeTheme, context.applicationContext)
+        } else {
+            null
+        }
+    }
+
+    SelectionContainer {
+        LazyColumn(
+            modifier = modifier.background(palette.background),
+            contentPadding = PaddingValues(vertical = 6.dp),
+        ) {
+            itemsIndexed(lines) { index, line ->
+                val highlighted = tmHighlighted?.getOrNull(index)
+                    ?: remember(line, palette) { highlightCodeLine(line, palette) }
+                Row(Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "${index + 1}",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                        ),
+                        color = palette.muted,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier
+                            .width(46.dp)
+                            .background(gutterBg)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                    Text(
+                        text = highlighted.ifEmpty { AnnotatedString(" ") },
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = palette.text,
+                        ),
+                        softWrap = softWrap,
+                        modifier = Modifier
+                            .weight(1f)
+                            .then(if (softWrap) Modifier else Modifier.horizontalScroll(hScroll))
+                            .padding(start = 8.dp, end = 10.dp, top = 1.dp, bottom = 1.dp),
+                    )
+                }
             }
         }
     }

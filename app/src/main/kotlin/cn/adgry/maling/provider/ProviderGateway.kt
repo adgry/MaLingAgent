@@ -4,49 +4,92 @@ import cn.adgry.maling.data.ModelTestResult
 import cn.adgry.maling.data.ProviderConfig
 import cn.adgry.maling.data.ProviderType
 import cn.adgry.maling.util.DebugLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 /** 提供商网关：统一入口，按类型路由；网络读取统一在 IO 线程执行 */
 object ProviderGateway {
 
-    suspend fun listModels(p: ProviderConfig): List<String> = withContext(Dispatchers.IO) {
+    fun httpClient(p: ProviderConfig, globalProxyUrl: String = ""): OkHttpClient =
+        llmClientFor(p, globalProxyUrl)
+
+    suspend fun listModels(p: ProviderConfig, globalProxyUrl: String = ""): List<String> = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
         DebugLog.i("Provider", "listModels start name=${p.name} type=${p.type} url=${p.baseUrl}")
-        runCatching {
-            when (p.type) {
-                ProviderType.OPENAI_COMPAT -> OpenAiCompatProvider.listModels(p)
-                ProviderType.ANTHROPIC -> AnthropicProvider.listModels(p)
-                ProviderType.OLLAMA -> OllamaProvider.listModels(p)
+        try {
+            val models = when (p.type) {
+                ProviderType.OPENAI_COMPAT -> OpenAiCompatProvider.listModels(p, globalProxyUrl)
+                ProviderType.ANTHROPIC -> AnthropicProvider.listModels(p, globalProxyUrl)
+                ProviderType.OLLAMA -> OllamaProvider.listModels(p, globalProxyUrl)
             }
-        }.onSuccess {
-            DebugLog.i("Provider", "listModels ok name=${p.name} count=${it.size} cost=${System.currentTimeMillis() - t0}ms")
-        }.onFailure {
-            DebugLog.e("Provider", "listModels failed name=${p.name} cost=${System.currentTimeMillis() - t0}ms", it)
-        }.getOrThrow()
+            DebugLog.i("Provider", "listModels ok name=${p.name} count=${models.size} cost=${System.currentTimeMillis() - t0}ms")
+            models
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            DebugLog.e("Provider", "listModels failed name=${p.name} cost=${System.currentTimeMillis() - t0}ms", e)
+            throw e
+        }
     }
 
-    suspend fun testModel(p: ProviderConfig, model: String): ModelTestResult = withContext(Dispatchers.IO) {
+    /** 协议感知的连接测试：OpenAI 测 /models、Anthropic 测 /v1/models、Ollama 测 /api/tags */
+    suspend fun testConnection(p: ProviderConfig, globalProxyUrl: String = ""): Result<String> = withContext(Dispatchers.IO) {
+        val t0 = System.currentTimeMillis()
+        DebugLog.i("Provider", "testConnection start name=${p.name} type=${p.type} url=${p.baseUrl}")
+        try {
+            val res = when (p.type) {
+                ProviderType.OPENAI_COMPAT -> OpenAiCompatProvider.testConnection(p, globalProxyUrl)
+                ProviderType.ANTHROPIC -> AnthropicProvider.testConnection(p, globalProxyUrl)
+                ProviderType.OLLAMA -> OllamaProvider.testConnection(p, globalProxyUrl)
+            }
+            res.onSuccess {
+                DebugLog.i("Provider", "testConnection ok name=${p.name} detail=$it cost=${System.currentTimeMillis() - t0}ms")
+            }.onFailure {
+                DebugLog.e("Provider", "testConnection failed name=${p.name} cost=${System.currentTimeMillis() - t0}ms", it)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        }
+    }
+
+    suspend fun testModel(p: ProviderConfig, model: String, globalProxyUrl: String = ""): ModelTestResult = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
         DebugLog.i("Provider", "testModel start name=${p.name} type=${p.type} model=$model")
-        runCatching {
-            when (p.type) {
-                ProviderType.OPENAI_COMPAT -> OpenAiCompatProvider.testModel(p, model)
-                ProviderType.ANTHROPIC -> AnthropicProvider.testModel(p, model)
-                ProviderType.OLLAMA -> OllamaProvider.testModel(p, model)
+        try {
+            val result = when (p.type) {
+                ProviderType.OPENAI_COMPAT -> OpenAiCompatProvider.testModel(p, model, globalProxyUrl)
+                ProviderType.ANTHROPIC -> AnthropicProvider.testModel(p, model, globalProxyUrl)
+                ProviderType.OLLAMA -> OllamaProvider.testModel(p, model, globalProxyUrl)
             }
-        }.onSuccess {
-            DebugLog.i("Provider", "testModel done name=${p.name} model=$model result=$it cost=${System.currentTimeMillis() - t0}ms")
-        }.onFailure {
-            DebugLog.e("Provider", "testModel failed name=${p.name} model=$model cost=${System.currentTimeMillis() - t0}ms", it)
-        }.getOrThrow()
+            DebugLog.i("Provider", "testModel done name=${p.name} model=$model result=$result cost=${System.currentTimeMillis() - t0}ms")
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            DebugLog.e("Provider", "testModel failed name=${p.name} model=$model cost=${System.currentTimeMillis() - t0}ms", e)
+            throw e
+        }
     }
 
-    fun chatRequest(p: ProviderConfig, model: String, systemPrompt: String, turns: List<ChatTurn>, tools: List<JsonObject>, stream: Boolean, reasoningEffort: String = "") = when (p.type) {
-        ProviderType.OPENAI_COMPAT -> OpenAiCompatProvider.chatRequest(p, model, turns, tools, stream, reasoningEffort)
-        ProviderType.ANTHROPIC -> AnthropicProvider.chatRequest(p, model, systemPrompt, turns, tools, stream, reasoningEffort)
-        ProviderType.OLLAMA -> OllamaProvider.chatRequest(p, model, turns, tools, stream)
+    fun chatRequest(
+        p: ProviderConfig,
+        model: String,
+        systemPrompt: String,
+        turns: List<ChatTurn>,
+        tools: List<JsonObject>,
+        stream: Boolean,
+        reasoningEffort: String = "",
+        temperature: Float? = null,
+        topP: Float? = null,
+        maxTokens: Int? = null,
+    ): Request = when (p.type) {
+        ProviderType.OPENAI_COMPAT -> OpenAiCompatProvider.chatRequest(p, model, turns, tools, stream, reasoningEffort, temperature, topP, maxTokens)
+        ProviderType.ANTHROPIC -> AnthropicProvider.chatRequest(p, model, systemPrompt, turns, tools, stream, reasoningEffort, temperature, topP, maxTokens)
+        ProviderType.OLLAMA -> OllamaProvider.chatRequest(p, model, turns, tools, stream, reasoningEffort, temperature, topP, maxTokens)
     }
 
     fun parseSseLine(p: ProviderConfig, line: String): List<StreamEvent> = when (p.type) {

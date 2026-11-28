@@ -44,7 +44,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.pow
 
 /** Optional host header. The renderer performs no copy, fullscreen or icon actions. */
-val LocalCodeBlockHeader = staticCompositionLocalOf<(@Composable (CodeBlockContent) -> Unit)?> { null }
+val LocalCodeBlockHeader = compositionLocalOf<(@Composable (CodeBlockContent) -> Unit)?> { null }
 val LocalCodeBlockDark = compositionLocalOf { true }
 
 /** Snapshot for the host toolbar; bounds are read when an action is invoked. */
@@ -63,10 +63,9 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
     val context = LocalContext.current
     val darkCodeBlock = LocalCodeBlockDark.current
     val palette = codeBlockPalette(darkCodeBlock, primaryTint)
-    val lines = code.replace("\r\n", "\n").replace('\r', '\n').split("\n")
+    val lines = remember(code) { code.replace("\r\n", "\n").replace('\r', '\n').split("\n") }
     val fenceLabel = info?.trim()?.substringBefore(' ').orEmpty()
     val normalizedLanguage = normalizeCodeLanguage(fenceLabel)
-    val language = normalizedLanguage.takeIf { hasGrammar(context, it) }
     val isDiff = fenceLabel.equals("diff", true) || normalizedLanguage.equals("diff", true)
     val codeLines = lines
     var blockCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -75,28 +74,31 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
     val maxLineNumberWidth = lineCount.toString().length
     val appContext = context.applicationContext
     val codeHScroll = rememberScrollState()
-    // Diff 渲染：+ 绿 / - 红 / @@ 蓝，其余默认色（不走 TextMate）
-    val diffLines: List<AnnotatedString>? = if (isDiff) codeLines.map { ln ->
-        buildAnnotatedString {
-            when {
-                ln.startsWith("+") -> withStyle(SpanStyle(color = Color(0xFF2EA043))) { append(ln) }
-                ln.startsWith("-") -> withStyle(SpanStyle(color = Color(0xFFD73A49))) { append(ln) }
-                ln.startsWith("@@") -> withStyle(SpanStyle(color = Color(0xFF58A6FF))) { append(ln) }
-                ln.startsWith("+++") || ln.startsWith("---") -> withStyle(SpanStyle(color = Color(0xFF8B949E))) { append(ln) }
-                else -> append(ln)
+    // Diff 渲染：+++/--- 元数据灰 / + 绿 / - 红 / @@ 蓝，其余默认色（不走 TextMate）
+    val diffLines: List<AnnotatedString>? = remember(isDiff, codeLines) {
+        if (!isDiff) null
+        else codeLines.map { ln ->
+            buildAnnotatedString {
+                when {
+                    ln.startsWith("+++") || ln.startsWith("---") -> withStyle(SpanStyle(color = Color(0xFF8B949E))) { append(ln) }
+                    ln.startsWith("+") -> withStyle(SpanStyle(color = Color(0xFF2EA043))) { append(ln) }
+                    ln.startsWith("-") -> withStyle(SpanStyle(color = Color(0xFFD73A49))) { append(ln) }
+                    ln.startsWith("@@") -> withStyle(SpanStyle(color = Color(0xFF58A6FF))) { append(ln) }
+                    else -> append(ln)
+                }
             }
         }
-    } else null
+    }
     val codeTheme = LocalCodeTheme.current
     val highlightedLines by produceState(
         initialValue = diffLines ?: codeLines.map { AnnotatedString(it) },
         codeLines,
-        language,
+        normalizedLanguage,
         darkCodeBlock,
         codeTheme
     ) {
         if (diffLines != null) { value = diffLines; return@produceState }
-        value = highlightCodeLinesAsync(codeLines, language, darkCodeBlock, codeTheme, appContext)
+        value = highlightCodeLinesForLanguage(codeLines, normalizedLanguage, darkCodeBlock, codeTheme, appContext)
     }
 
     val header = LocalCodeBlockHeader.current
@@ -137,15 +139,17 @@ internal fun CodeBlockView(code: String, info: String?, primaryTint: Color = Col
     }
 }
 
-private suspend fun highlightCodeLinesAsync(
+suspend fun highlightCodeLinesForLanguage(
     lines: List<String>,
-    language: String?,
+    languageLabel: String,
     dark: Boolean,
     codeTheme: String,
     context: Context,
 ): List<AnnotatedString> = withContext(Dispatchers.Default) {
+    val normalized = normalizeCodeLanguage(languageLabel)
+    val lang = normalized.takeIf { hasGrammar(context, it) }
     try {
-        highlightCodeLines(lines, language, dark, codeTheme, context)
+        highlightCodeLines(lines, lang, dark, codeTheme, context)
     } catch (error: Throwable) {
         lines.map { AnnotatedString(it) }
     }
@@ -160,12 +164,14 @@ fun CodeBlockBody(
     horizontalState: ScrollState,
     showHorizontalBar: Boolean = true,
     fillHeight: Boolean = false,
+    softWrap: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val hBarVisible by rememberScrollbarVisibility(horizontalState)
     val hBarActive by rememberScrollActivity(horizontalState)
     val numberStyle = codeLineStyle(numberColor)
     val textStyle = codeLineStyle(textColor)
+    val gutterWidth = rememberNumberColumnWidth(maxLineNumberWidth)
     val scrollbarThumb = if (!textColor.isDark()) {
         Color.White.copy(alpha = 0.4f)
     } else {
@@ -183,7 +189,8 @@ fun CodeBlockBody(
                     BasicText(
                         text = (index + 1).toString().padStart(maxLineNumberWidth, ' '),
                         style = numberStyle,
-                        modifier = Modifier.width(numberColumnWidth(maxLineNumberWidth))
+                        maxLines = 1,
+                        modifier = Modifier.width(gutterWidth)
                     )
                 }
                 if (fillHeight) {
@@ -195,26 +202,28 @@ fun CodeBlockBody(
                 modifier = if (fillHeight) Modifier.weight(1f).fillMaxHeight()
                 else Modifier.weight(1f)
             ) {
-                Column(
-                    modifier = Modifier
-                        .horizontalScroll(horizontalState)
-                        .then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.wrapContentHeight())
-                ) {
-                    highlightedLines.forEach { line ->
-                        BasicText(
-                            text = line.ifEmpty { AnnotatedString(" ") },
-                            style = textStyle,
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Column(
                         modifier = Modifier
-                        )
-                    }
-                    if (fillHeight) {
-                        Spacer(Modifier.weight(1f))
+                            .then(if (softWrap) Modifier.fillMaxWidth() else Modifier.horizontalScroll(horizontalState))
+                            .then(if (fillHeight) Modifier.fillMaxHeight() else Modifier.wrapContentHeight())
+                    ) {
+                        highlightedLines.forEach { line ->
+                            BasicText(
+                                text = line.ifEmpty { AnnotatedString(" ") },
+                                style = textStyle,
+                                softWrap = softWrap,
+                            )
+                        }
+                        if (fillHeight) {
+                            Spacer(Modifier.weight(1f))
+                        }
                     }
                 }
             }
         }
 
-        if (showHorizontalBar) {
+        if (showHorizontalBar && !softWrap) {
             CodeHorizontalScrollbar(
                 state = horizontalState,
                 visible = hBarActive && hBarVisible,
@@ -228,8 +237,11 @@ fun CodeBlockBody(
     }
 }
 
-private fun numberColumnWidth(digits: Int): Dp =
-    (CODE_FONT_SIZE.value * 0.62f * digits).dp + CODE_GUTTER
+@Composable
+private fun rememberNumberColumnWidth(digits: Int): Dp {
+    val density = LocalDensity.current
+    return with(density) { (CODE_FONT_SIZE.toPx() * 0.65f * digits.coerceAtLeast(1)).toDp() } + CODE_GUTTER
+}
 
 private fun codeLineStyle(color: Color) = TextStyle(
     color = color,
@@ -335,20 +347,24 @@ private val SCROLLBAR_TRACK_HEIGHT = 5.dp
 private val SCROLLBAR_THUMB = Color(0x66FFFFFF)
 private const val SCROLLBAR_MIN_FRACTION = 0.12f
 
-private fun normalizeCodeLanguage(label: String): String {
+fun normalizeCodeLanguage(label: String): String {
     return when (label.lowercase().substringBefore(' ').trim()) {
         "py", "python3" -> "python"
-        "js", "mjs", "cjs", "node" -> "javascript"
-        "ts", "mts", "cts" -> "typescript"
+        "js", "mjs", "cjs", "node", "jsx" -> "javascript"
+        "ts", "mts", "cts", "tsx" -> "typescript"
         "kt", "kts" -> "kotlin"
-        "c++", "cc", "cxx", "hpp" -> "cpp"
+        "c++", "cc", "cxx", "hpp", "hh" -> "cpp"
+        "h" -> "c"
         "c#", "cs" -> "csharp"
         "golang" -> "go"
         "rs" -> "rust"
-        "sh", "zsh", "shell", "shellscript" -> "shellscript"
-        "bash", "pwsh", "ps1" -> "powershell"
+        "sh", "bash", "zsh", "shell", "shellscript", "fish", "ksh", "ash" -> "shell"
+        "pwsh", "ps1", "powershell" -> "powershell"
         "htm" -> "html"
         "yml" -> "yaml"
+        "jsonc", "json5" -> "json"
+        "svg" -> "xml"
+        "conf", "cfg", "properties" -> "ini"
         "pl", "perl" -> "perl"
         "hs" -> "haskell"
         "ex", "exs" -> "elixir"

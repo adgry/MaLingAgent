@@ -1,5 +1,6 @@
 package cn.adgry.maling.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -7,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,16 +16,25 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -36,116 +47,211 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.adgry.maling.AppViewModel
+import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.WorkspaceRepo
 import cn.adgry.maling.preview.FilePreviewClassifier
 import cn.adgry.maling.ui.components.FilePreviewDialog
+import cn.adgry.maling.ui.components.PreviewBadgeStyle
+import cn.adgry.maling.ui.components.openWithExternalApp
 import cn.adgry.maling.ui.components.previewBadgeStyle
+import cn.adgry.maling.util.ChatDraftBridge
+import cn.adgry.maling.util.ChatDraftPayload
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private enum class WorkspaceSort(val label: String) {
+    NAME("按名称"),
+    MODIFIED("按修改时间"),
+    SIZE("按大小"),
+}
+
+private data class WorkspaceRowItem(
+    val entry: WorkspaceRepo.Entry,
+    val badge: PreviewBadgeStyle?,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun WorkspaceScreen(vm: AppViewModel) {
+fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     val repo = remember { vm.workspaceRepo }
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+
     var currentDir by remember { mutableStateOf("") }
-    var entries by remember { mutableStateOf(repo.list("")) }
+    var searchQuery by remember { mutableStateOf("") }
+    var sortMode by remember { mutableStateOf(WorkspaceSort.NAME) }
+    var rows by remember { mutableStateOf<List<WorkspaceRowItem>>(emptyList()) }
     var preview by remember { mutableStateOf<WorkspaceRepo.Entry?>(null) }
-    var refresh by remember { mutableStateOf(0) }
-    // v0.4.7 修"文件消失"：工作区目录切换（settings.workspaceDir）也要触发重读——
-    // 否则设置里换了根目录，本页仍显示旧目录内容，用户以为文件丢了
-    val wsDir by vm.settings.collectAsState(
-        initial = cn.adgry.maling.data.AppSettings(),
-    )
-    androidx.compose.runtime.LaunchedEffect(currentDir, refresh, wsDir.workspaceDir) {
-        entries = repo.list(currentDir)
+    var renaming by remember { mutableStateOf<WorkspaceRepo.Entry?>(null) }
+    var deleting by remember { mutableStateOf<WorkspaceRepo.Entry?>(null) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var showNewMenu by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showNewFile by remember { mutableStateOf(false) }
+    var showNewDir by remember { mutableStateOf(false) }
+
+    val settings by vm.settings.collectAsState(initial = AppSettings())
+
+    fun goUpDirectory() {
+        val parent = currentDir.substringBeforeLast('/')
+        currentDir = if (parent == currentDir) "" else parent
+    }
+
+    // Subdirectory BackHandler (#7 P1 #24, #13 P0-2)
+    BackHandler(enabled = currentDir.isNotBlank()) {
+        goUpDirectory()
+    }
+
+    // Load directory / search & classify badges off-main-thread
+    LaunchedEffect(currentDir, searchQuery, sortMode, refresh, settings.workspaceDir) {
+        rows = withContext(Dispatchers.IO) {
+            val raw = if (searchQuery.isNotBlank()) {
+                repo.search(searchQuery)
+            } else {
+                repo.list(currentDir)
+            }
+            val comparator = when (sortMode) {
+                WorkspaceSort.NAME -> compareByDescending<WorkspaceRepo.Entry> { it.isDir }
+                    .thenBy { it.name.lowercase() }
+                WorkspaceSort.MODIFIED -> compareByDescending<WorkspaceRepo.Entry> { it.isDir }
+                    .thenByDescending { it.modified }
+                    .thenBy { it.name.lowercase() }
+                WorkspaceSort.SIZE -> compareByDescending<WorkspaceRepo.Entry> { it.isDir }
+                    .thenByDescending { it.size }
+                    .thenBy { it.name.lowercase() }
+            }
+            raw.sortedWith(comparator).map { e ->
+                val badge = if (e.isDir) {
+                    null
+                } else {
+                    val type = FilePreviewClassifier.classify(e.file)
+                    previewBadgeStyle(type, e.file.extension)
+                }
+                WorkspaceRowItem(e, badge)
+            }
+        }
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            repo.import(uri).onSuccess { refresh++ }
+            val targetDir = currentDir
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    repo.import(uri).mapCatching { imported ->
+                        if (targetDir.isNotBlank()) {
+                            repo.move(imported.relativePath, targetDir).getOrElse { imported }
+                        } else {
+                            imported
+                        }
+                    }
+                }
+                res.onSuccess { imported ->
+                    refresh++
+                    vm.toast.value = "已上传：${imported.name}"
+                }.onFailure { err ->
+                    vm.toast.value = "上传失败：${err.message ?: "无法读取文件"}"
+                }
+            }
         }
+    }
+
+    fun sendToChat(entry: WorkspaceRepo.Entry) {
+        ChatDraftBridge.enqueue(ChatDraftPayload(fileRelPaths = listOf(entry.relativePath)))
+        vm.toast.value = "已添加 @${entry.name} 到对话"
+        vm.navRequest.value = "chat"
     }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            // v0.4.11 全屏沉浸式：紧凑 header（44dp）替代 TopAppBar——列表多一屏内容，
-            // 返回按钮仅在子目录显示，手势返回随时可用
-            Surface(
-                color = MaterialTheme.colorScheme.background,
-                shadowElevation = 0.dp,
-            ) {
-                Row(
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                ) {
-                    if (currentDir.isNotBlank()) {
-                        IconButton(onClick = {
-                            val parent = currentDir.substringBeforeLast('/')
-                            currentDir = if (parent == currentDir) "" else parent
-                        }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回", Modifier.size(20.dp)) }
+            TopAppBar(
+                navigationIcon = {
+                    when {
+                        currentDir.isNotBlank() -> IconButton(onClick = { goUpDirectory() }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回上级目录")
+                        }
+                        onBack != null -> IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回对话")
+                        }
                     }
+                },
+                title = {
                     Text(
-                        if (currentDir.isBlank()) "工作区" else currentDir,
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.weight(1f).padding(start = 8.dp),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        text = if (currentDir.isBlank()) "工作区" else currentDir,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    var showNewMenu by remember { mutableStateOf(false) }
-                    var showNewFile by remember { mutableStateOf(false) }
-                    var showNewDir by remember { mutableStateOf(false) }
-                    IconButton(onClick = { showNewMenu = true }) { Icon(Icons.Filled.Add, "新建", Modifier.size(20.dp)) }
-                    DropdownMenu(expanded = showNewMenu, onDismissRequest = { showNewMenu = false }) {
-                        DropdownMenuItem(text = { Text("新建文件") }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.InsertDriveFile, null, Modifier.size(18.dp)) }, onClick = { showNewMenu = false; showNewFile = true })
-                        DropdownMenuItem(text = { Text("新建文件夹") }, leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(18.dp)) }, onClick = { showNewMenu = false; showNewDir = true })
+                },
+                actions = {
+                    IconButton(onClick = { refresh++ }) {
+                        Icon(Icons.Filled.Refresh, "刷新")
                     }
-                    if (showNewFile || showNewDir) {
-                        var name by remember(showNewFile, showNewDir) { mutableStateOf("") }
-                        AlertDialog(
-                            onDismissRequest = { showNewFile = false; showNewDir = false },
-                            title = { Text(if (showNewFile) "新建文件" else "新建文件夹") },
-                            text = {
-                                OutlinedTextField(
-                                    value = name, onValueChange = { name = it },
-                                    label = { Text("名称") },
-                                    singleLine = true,
-                                    supportingText = { Text("在 " + (currentDir.ifBlank { "工作区根目录" }) + " 下创建") },
+                    // Sort menu anchored inside its own Box
+                    Box {
+                        IconButton(onClick = { showSortMenu = true }) {
+                            Icon(Icons.AutoMirrored.Filled.Sort, "排序")
+                        }
+                        DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                            WorkspaceSort.entries.forEach { mode ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (sortMode == mode) "✓ ${mode.label}" else mode.label,
+                                            color = if (sortMode == mode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    },
+                                    onClick = {
+                                        sortMode = mode
+                                        showSortMenu = false
+                                    },
                                 )
-                            },
-                            confirmButton = {
-                                TextButton(onClick = {
-                                    if (name.isNotBlank()) {
-                                        val path = (currentDir.ifBlank { "" }) + (if (currentDir.isNotBlank()) "/" else "") + name.trim()
-                                        val ok = if (showNewFile) repo.createFile(path) else repo.createDir(path)
-                                        if (ok) refresh++ else vm.toast.value = "创建失败（可能已存在）"
-                                    }
-                                    showNewFile = false; showNewDir = false
-                                }) { Text("创建") }
-                            },
-                            dismissButton = { TextButton(onClick = { showNewFile = false; showNewDir = false }) { Text("取消") } },
-                        )
+                            }
+                        }
                     }
-                }
-            }
+                    // `+` DropdownMenu anchored directly inside the Box wrapping the `+` IconButton (#13 P0-7)
+                    Box {
+                        IconButton(onClick = { showNewMenu = true }) {
+                            Icon(Icons.Filled.Add, "新建")
+                        }
+                        DropdownMenu(expanded = showNewMenu, onDismissRequest = { showNewMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("新建文件") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.InsertDriveFile, null, Modifier.size(18.dp)) },
+                                onClick = { showNewMenu = false; showNewFile = true },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("新建文件夹") },
+                                leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(18.dp)) },
+                                onClick = { showNewMenu = false; showNewDir = true },
+                            )
+                        }
+                    }
+                },
+            )
         },
         floatingActionButton = {
             FloatingActionButton(onClick = { picker.launch("*/*") }) {
@@ -153,139 +259,384 @@ fun WorkspaceScreen(vm: AppViewModel) {
             }
         },
     ) { padding ->
-        if (entries.isEmpty()) {
-            Column(Modifier.fillMaxSize().padding(padding).padding(24.dp)) {
-                Text("工作区是空的", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "点右下角上传文件（文档/代码/图片…）。" +
-                        "上传后：\n· 聊天输入栏 📎 可引用文件让 AI 处理\n" +
-                        "· AI 工具用相对路径即可读写（fs_read \"文件名\"）\n" +
-                        "· 高危路径操作仍需你的授权",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        } else {
-            LazyColumn(Modifier.fillMaxSize().padding(padding)) {
-                items(entries, key = { it.relativePath }) { e ->
-                    val badge = if (e.isDir) {
-                        null
-                    } else {
-                        remember(e.file.absolutePath, e.modified, e.size) {
-                            val type = FilePreviewClassifier.classify(e.file)
-                            previewBadgeStyle(type, e.file.extension)
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding),
+        ) {
+            // S3 Search bar + current sort summary
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("搜索工作区文件…") },
+                leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Filled.Close, "清空搜索", Modifier.size(18.dp))
                         }
                     }
-                    ListItem(
-                        headlineContent = {
-                            Text(
-                                e.name,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodyLarge,
-                            )
-                        },
-                        supportingContent = {
-                            if (badge == null) {
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                textStyle = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+
+            if (rows.isEmpty()) {
+                Column(Modifier.fillMaxSize().padding(24.dp)) {
+                    val emptyTitle = when {
+                        searchQuery.isNotBlank() -> "未找到匹配「$searchQuery」的文件"
+                        currentDir.isNotBlank() -> "当前文件夹为空"
+                        else -> "工作区是空的"
+                    }
+                    val emptyBody = when {
+                        searchQuery.isNotBlank() -> "可尝试更换关键词或清空搜索框查看全部文件。"
+                        currentDir.isNotBlank() -> "点击右上角 + 可在此目录下新建文件或文件夹，或点右下角按钮上传文件。"
+                        else -> "点击右下角上传文件（文档/代码/图片…），或点右上角 + 新建文件/文件夹。\n" +
+                            "· 在对话中输入 @ 可自动补全并引用工作区文件\n" +
+                            "· 点击文件右侧菜单可一键「发送到对话」、重命名或在线编辑\n" +
+                            "· AI 工具可直接用相对路径读写工作区文件"
+                    }
+                    Text(emptyTitle, style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        emptyBody,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 88.dp),
+                ) {
+                    items(rows, key = { it.entry.relativePath }) { item ->
+                        val e = item.entry
+                        val badge = item.badge
+                        var itemMenuOpen by remember(e.relativePath) { mutableStateOf(false) }
+
+                        ListItem(
+                            headlineContent = {
                                 Text(
-                                    "目录 · " + repo.formatDate(e.modified),
-                                    style = MaterialTheme.typography.labelSmall,
+                                    e.name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodyLarge,
                                 )
-                            } else {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .background(badge.color.copy(alpha = 0.13f), RoundedCornerShape(4.dp))
-                                            .padding(horizontal = 5.dp, vertical = 1.dp),
-                                    ) {
-                                        Text(
-                                            text = badge.label,
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                            ),
-                                            color = badge.color,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                    }
+                            },
+                            supportingContent = {
+                                if (badge == null) {
                                     Text(
-                                        text = "${repo.formatSize(e.size)} · ${repo.formatDate(e.modified)}",
+                                        buildString {
+                                            append("目录 · ")
+                                            append(repo.formatDate(e.modified))
+                                            if (searchQuery.isNotBlank() && e.relativePath != e.name) {
+                                                append(" · ")
+                                                append(e.relativePath)
+                                            }
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                } else {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .background(badge.color.copy(alpha = 0.13f), RoundedCornerShape(4.dp))
+                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(
+                                                text = badge.label,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                                color = badge.color,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                        Text(
+                                            text = buildString {
+                                                append(repo.formatSize(e.size))
+                                                append(" · ")
+                                                append(repo.formatDate(e.modified))
+                                                if (searchQuery.isNotBlank() && e.relativePath != e.name) {
+                                                    append(" · ")
+                                                    append(e.relativePath)
+                                                }
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
-                            }
-                        },
-                        leadingContent = {
-                            if (badge == null) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .background(
-                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                                            RoundedCornerShape(10.dp),
-                                        ),
-                                ) {
-                                    Icon(
-                                        Icons.Filled.Folder,
-                                        contentDescription = "目录",
-                                        modifier = Modifier.size(22.dp),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
+                            },
+                            leadingContent = {
+                                if (badge == null) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .background(
+                                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                                RoundedCornerShape(10.dp),
+                                            ),
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Folder,
+                                            contentDescription = "目录",
+                                            modifier = Modifier.size(22.dp),
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        )
+                                    }
+                                } else {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .background(badge.color.copy(alpha = 0.14f), RoundedCornerShape(10.dp)),
+                                    ) {
+                                        Icon(
+                                            imageVector = badge.icon,
+                                            contentDescription = badge.label,
+                                            modifier = Modifier.size(22.dp),
+                                            tint = badge.color,
+                                        )
+                                    }
                                 }
-                            } else {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .background(badge.color.copy(alpha = 0.14f), RoundedCornerShape(10.dp)),
-                                ) {
-                                    Icon(
-                                        imageVector = badge.icon,
-                                        contentDescription = badge.label,
-                                        modifier = Modifier.size(22.dp),
-                                        tint = badge.color,
-                                    )
+                            },
+                            trailingContent = {
+                                Box {
+                                    IconButton(onClick = { itemMenuOpen = true }) {
+                                        Icon(Icons.Filled.MoreVert, "更多操作", Modifier.size(20.dp))
+                                    }
+                                    DropdownMenu(
+                                        expanded = itemMenuOpen,
+                                        onDismissRequest = { itemMenuOpen = false },
+                                    ) {
+                                        if (!e.isDir) {
+                                            DropdownMenuItem(
+                                                text = { Text("发送到对话 (@文件)") },
+                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Send, null, Modifier.size(18.dp)) },
+                                                onClick = {
+                                                    itemMenuOpen = false
+                                                    sendToChat(e)
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("复制 @引用") },
+                                                leadingIcon = { Icon(Icons.Filled.ContentCopy, null, Modifier.size(18.dp)) },
+                                                onClick = {
+                                                    itemMenuOpen = false
+                                                    clipboard.setText(AnnotatedString("@${e.relativePath}"))
+                                                    vm.toast.value = "已复制 @${e.relativePath}"
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("用其他应用打开") },
+                                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp)) },
+                                                onClick = {
+                                                    itemMenuOpen = false
+                                                    openWithExternalApp(context, e.file)
+                                                },
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("重命名") },
+                                            leadingIcon = { Icon(Icons.Filled.DriveFileRenameOutline, null, Modifier.size(18.dp)) },
+                                            onClick = {
+                                                itemMenuOpen = false
+                                                renaming = e
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Filled.Delete,
+                                                    null,
+                                                    Modifier.size(18.dp),
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                )
+                                            },
+                                            onClick = {
+                                                itemMenuOpen = false
+                                                deleting = e
+                                            },
+                                        )
+                                    }
                                 }
-                            }
-                        },
-                        trailingContent = {
-                            IconButton(onClick = {
-                                repo.delete(e.relativePath); refresh++
-                            }) { Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp)) }
-                        },
-                        modifier = Modifier.clickable {
-                            if (e.isDir) currentDir = e.relativePath
-                            else preview = e
-                        },
-                    )
+                            },
+                            modifier = Modifier.clickable {
+                                if (e.isDir) {
+                                    searchQuery = ""
+                                    currentDir = e.relativePath
+                                } else {
+                                    preview = e
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
     }
 
-    val clipboard = LocalClipboardManager.current
+    if (showNewFile || showNewDir) {
+        var name by remember(showNewFile, showNewDir) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showNewFile = false; showNewDir = false },
+            title = { Text(if (showNewFile) "新建文件" else "新建文件夹") },
+            text = {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("名称") },
+                    singleLine = true,
+                    supportingText = { Text("在 " + (currentDir.ifBlank { "工作区根目录" }) + " 下创建") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val trimmed = name.trim()
+                    val creatingFile = showNewFile
+                    showNewFile = false
+                    showNewDir = false
+                    if (trimmed.isNotBlank()) {
+                        val path = if (currentDir.isNotBlank()) "$currentDir/$trimmed" else trimmed
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                if (creatingFile) repo.createFile(path) else repo.createDir(path)
+                            }
+                            if (ok) {
+                                refresh++
+                            } else {
+                                vm.toast.value = "创建失败（名称无效或已存在）"
+                            }
+                        }
+                    }
+                }) { Text("创建") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFile = false; showNewDir = false }) { Text("取消") }
+            },
+        )
+    }
+
+    renaming?.let { target ->
+        var newName by remember(target.relativePath) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("重命名") },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("新名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = newName.isNotBlank(),
+                    onClick = {
+                        val clean = newName.trim()
+                        val oldRel = target.relativePath
+                        renaming = null
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) { repo.rename(oldRel, clean) }
+                            res.onSuccess {
+                                refresh++
+                                vm.toast.value = "已重命名为 ${it.name}"
+                            }.onFailure { err ->
+                                vm.toast.value = "重命名失败：${err.message ?: "未知错误"}"
+                            }
+                        }
+                    },
+                ) { Text("确定") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renaming = null }) { Text("取消") }
+            },
+        )
+    }
+
+    deleting?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text(if (target.isDir) "删除文件夹" else "删除文件") },
+            text = {
+                Text(
+                    if (target.isDir) "确定要递归删除文件夹「${target.name}」及其全部内容吗？此操作无法撤销。"
+                    else "确定要删除文件「${target.name}」吗？此操作无法撤销。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val rel = target.relativePath
+                    deleting = null
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) { repo.delete(rel) }
+                        if (ok) {
+                            refresh++
+                            vm.toast.value = "已删除 ${target.name}"
+                        } else {
+                            vm.toast.value = "删除失败"
+                        }
+                    }
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleting = null }) { Text("取消") }
+            },
+        )
+    }
+
     preview?.let { e ->
         FilePreviewDialog(
             file = e.file,
             workspaceRoot = repo.root,
             relativePath = e.relativePath,
-            codeTheme = wsDir.theme.codeTheme,
+            codeTheme = settings.theme.codeTheme,
             onCopyRef = {
-                clipboard.setText(AnnotatedString("@${e.name}"))
-                vm.toast.value = "已复制引用"
+                clipboard.setText(AnnotatedString("@${e.relativePath}"))
+                vm.toast.value = "已复制引用 @${e.relativePath}"
+            },
+            onSendToChat = {
+                preview = null
+                sendToChat(e)
+            },
+            onSaveText = { newContent ->
+                val writeRes = withContext(Dispatchers.IO) {
+                    repo.writeTextFile(e.relativePath, newContent)
+                }
+                writeRes.map { updatedEntry ->
+                    preview = updatedEntry
+                    refresh++
+                    Unit
+                }
             },
             onDelete = {
-                repo.delete(e.relativePath)
+                val rel = e.relativePath
                 preview = null
-                refresh++
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) { repo.delete(rel) }
+                    if (ok) {
+                        refresh++
+                        vm.toast.value = "已删除 ${e.name}"
+                    }
+                }
             },
             onClose = { preview = null },
         )

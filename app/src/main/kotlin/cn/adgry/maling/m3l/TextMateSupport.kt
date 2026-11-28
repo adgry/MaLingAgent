@@ -15,7 +15,6 @@ import dev.textmate.theme.Theme
 import dev.textmate.theme.ThemeReader
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -31,9 +30,32 @@ private object TextMateEngine {
     private val onigLib = JoniOnigLib()
     private val rawCache = LinkedHashMap<String, RawGrammar?>(16, 0.75f, true)
     private val grammars = LinkedHashMap<String, Grammar?>(16, 0.75f, true)
+    @Volatile
+    private var availableGrammarsCache: Set<String>? = null
+
+    fun availableGrammars(context: Context): Set<String> {
+        availableGrammarsCache?.let { return it }
+        return lock.withLock {
+            availableGrammarsCache?.let { return@withLock it }
+            val names = runCatching {
+                context.applicationContext.assets.list(GRAMMAR_ASSET_DIR)
+                    .orEmpty()
+                    .filter { it.endsWith(".tmLanguage.json") }
+                    .map { it.removeSuffix(".tmLanguage.json") }
+                    .toSet()
+            }.getOrDefault(emptySet())
+            availableGrammarsCache = names
+            names
+        }
+    }
+
+    fun hasGrammar(context: Context, language: String): Boolean {
+        if (language.isBlank() || language == "text") return false
+        return language in availableGrammars(context)
+    }
 
     fun grammar(context: Context, language: String): Grammar? = lock.withLock {
-        grammars[language]?.let { return@withLock it }
+        if (grammars.containsKey(language)) return@withLock grammars[language]
         val raw = rawGrammarLocked(context.applicationContext, language)
         val scope = raw?.scopeName ?: "source.$language"
         val loaded = if (raw == null) {
@@ -72,7 +94,7 @@ private object TextMateEngine {
     }
 
     private fun rawGrammarLocked(context: Context, language: String): RawGrammar? {
-        rawCache[language]?.let { return it }
+        if (rawCache.containsKey(language)) return rawCache[language]
         val parsed = try {
             context.assets.open("$GRAMMAR_ASSET_DIR/$language.tmLanguage.json").use { stream ->
                 GrammarReader.readGrammar(stream)
@@ -173,15 +195,8 @@ internal fun codeTokens(grammar: Grammar, lines: List<String>): List<List<CodeTo
 internal fun codeTheme(darkMode: Boolean, palette: CodeBlockPalette): Theme =
     ThemeCache.get(darkMode, palette)
 
-internal fun hasGrammar(context: Context, language: String): Boolean {
-    if (language == "text") return false
-    return try {
-        context.assets.open("$GRAMMAR_ASSET_DIR/$language.tmLanguage.json").close()
-        true
-    } catch (error: Throwable) {
-        false
-    }
-}
+internal fun hasGrammar(context: Context, language: String): Boolean =
+    TextMateEngine.hasGrammar(context, language)
 
 internal fun resolveStyle(theme: Theme, scopes: List<String>): ResolvedStyle? = theme.match(scopes)
 

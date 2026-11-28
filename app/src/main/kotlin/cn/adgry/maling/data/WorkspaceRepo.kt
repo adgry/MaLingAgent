@@ -3,32 +3,69 @@ package cn.adgry.maling.data
 import android.content.Context
 import android.net.Uri
 import java.io.File
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 /**
- * 工作区：应用专属目录 filesDir/workspace
+ * 工作区：应用专属目录 filesDir/workspace（或自定义目录）
  * - 用户上传的文件都存这里，Agent 工具可直接读写
  * - fs_read/fs_write/fs_list 的相对路径自动解析到此处
  */
-class WorkspaceRepo(private val context: Context) {
+class WorkspaceRepo private constructor(
+    private val context: Context?,
+    private val overrideRoot: File?,
+) {
+    constructor(context: Context) : this(context, null)
+
+    internal constructor(rootDir: File) : this(null, rootDir)
 
     val root: File
-        get() = if (cn.adgry.maling.data.WorkspaceConfig.dir.isNotBlank())
-            File(cn.adgry.maling.data.WorkspaceConfig.dir).apply { mkdirs() }
-        else File(context.filesDir, "workspace").apply { mkdirs() }
+        get() = when {
+            overrideRoot != null -> overrideRoot.apply { mkdirs() }
+            cn.adgry.maling.data.WorkspaceConfig.dir.isNotBlank() ->
+                File(cn.adgry.maling.data.WorkspaceConfig.dir).apply { mkdirs() }
+            else -> File(requireNotNull(context).filesDir, "workspace").apply { mkdirs() }
+        }
 
-    /** 相对路径 → 工作区绝对路径（防目录穿越） */
+    private fun isInsideRoot(target: File, rootCanon: File = root.canonicalFile): Boolean {
+        val canon = runCatching { target.canonicalPath }.getOrNull() ?: return false
+        val rootPath = rootCanon.path
+        return canon == rootPath || canon.startsWith(rootPath + File.separator)
+    }
+
+    /** 严格解析工作区子路径（禁止空路径、根目录本身及任何目录穿越） */
+    private fun resolveStrictChild(relPath: String): File? {
+        val trimmed = relPath.trim()
+        if (trimmed.isEmpty() || trimmed.contains('\u0000')) return null
+        val normalized = trimmed.replace('\\', '/')
+        val rootCanon = root.canonicalFile
+        val stripped = normalized.removePrefix("./").trimStart('/')
+        if (stripped.isEmpty()) return null
+        val candidate = File(rootCanon, stripped)
+        val candCanon = runCatching { candidate.canonicalFile }.getOrNull() ?: return null
+        if (candCanon == rootCanon) return null
+        if (!candCanon.path.startsWith(rootCanon.path + File.separator)) return null
+        return candCanon
+    }
+
+    /** 相对路径 → 工作区绝对路径（防同前缀目录穿越） */
     fun resolve(path: String): File {
-        val p = path.removePrefix("./").trimStart('/')
-        val f = File(root, p)
-        return if (f.canonicalPath.startsWith(root.canonicalPath)) f else root
+        val rootCanon = root.canonicalFile
+        val normalized = path.replace('\\', '/').removePrefix("./").trimStart('/')
+        if (normalized.isEmpty()) return rootCanon
+        val f = File(rootCanon, normalized)
+        return if (isInsideRoot(f, rootCanon)) f.canonicalFile else rootCanon
     }
 
     fun isWorkspacePath(path: String): Boolean {
-        val f = File(path)
-        return f.canonicalPath.startsWith(root.canonicalPath)
+        if (path.isBlank()) return false
+        return runCatching { isInsideRoot(File(path)) }.getOrDefault(false)
     }
 
     data class Entry(
@@ -40,54 +77,78 @@ class WorkspaceRepo(private val context: Context) {
         val relativePath: String,
     )
 
+    private fun toEntry(f: File, rootCanon: File = root.canonicalFile): Entry {
+        val canon = runCatching { f.canonicalFile }.getOrDefault(f)
+        val rel = runCatching { canon.relativeTo(rootCanon).path.replace('\\', '/') }.getOrDefault(f.name)
+        return Entry(
+            file = canon,
+            name = canon.name,
+            size = canon.length(),
+            modified = canon.lastModified(),
+            isDir = canon.isDirectory,
+            relativePath = rel,
+        )
+    }
+
     fun list(relPath: String = ""): List<Entry> {
+        val rootCanon = root.canonicalFile
         val dir = resolve(relPath)
-        return dir.listFiles()?.map { f ->
-            Entry(
-                file = f, name = f.name, size = f.length(), modified = f.lastModified(),
-                isDir = f.isDirectory,
-                relativePath = f.relativeTo(root).path,
-            )
-        }?.sortedWith(compareByDescending<Entry> { it.isDir }.thenBy { it.name.lowercase() })
+        return dir.listFiles()?.map { f -> toEntry(f, rootCanon) }
+            ?.sortedWith(compareByDescending<Entry> { it.isDir }.thenBy { it.name.lowercase() })
             ?: emptyList()
     }
 
-    /** 从 SAF URI 导入文件（保留原始文件名，重名自动加后缀） */
+    /** 从 SAF URI 导入文件（清洗原始文件名防穿越，重名自动加后缀） */
     fun import(uri: Uri): Result<Entry> = runCatching {
-        val resolver = context.contentResolver
-        val name = queryName(uri) ?: "file_${System.currentTimeMillis()}"
-        var target = File(root, name)
+        val ctx = requireNotNull(context) { "WorkspaceRepo 缺少 Context" }
+        val resolver = ctx.contentResolver
+        val rawName = queryName(uri)
+        resolver.openInputStream(uri)?.use { input ->
+            importStream(rawName, input).getOrThrow()
+        } ?: throw IllegalStateException("无法读取所选文件")
+    }
+
+    internal fun importStream(rawName: String?, input: InputStream): Result<Entry> = runCatching {
+        val rootCanon = root.canonicalFile
+        val name = sanitizeImportFileName(rawName)
+        var target = File(rootCanon, name)
         var n = 1
         while (target.exists()) {
             val dot = name.lastIndexOf('.')
             val stem = if (dot > 0) name.substring(0, dot) else name
             val ext = if (dot > 0) name.substring(dot) else ""
-            target = File(root, "$stem($n)$ext")
+            target = File(rootCanon, "$stem($n)$ext")
             n++
         }
-        resolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output -> input.copyTo(output) }
-        } ?: throw IllegalStateException("无法读取所选文件")
-        Entry(target, target.name, target.length(), target.lastModified(), false, target.relativeTo(root).path)
+        val targetCanon = target.canonicalFile
+        if (!targetCanon.path.startsWith(rootCanon.path + File.separator)) {
+            throw SecurityException("非法导入文件名：$rawName")
+        }
+        targetCanon.outputStream().use { output -> input.copyTo(output) }
+        toEntry(targetCanon, rootCanon)
     }
 
-    private fun queryName(uri: Uri): String? = runCatching {
-        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
-            val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
-        }
-    }.getOrNull() ?: uri.lastPathSegment
+    private fun queryName(uri: Uri): String? {
+        val ctx = context ?: return uri.lastPathSegment
+        return runCatching {
+            ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment
+    }
 
-    /** 新建文件（自动跳过已存在） */
+    /** 新建文件（自动跳过已存在，防越界） */
     fun createFile(relativePath: String): Boolean = runCatching {
-        val f = resolve(relativePath)
+        val f = resolveStrictChild(relativePath) ?: return false
         f.parentFile?.mkdirs()
         f.createNewFile()
     }.getOrDefault(false)
 
-    /** 新建文件夹 */
+    /** 新建文件夹（防越界） */
     fun createDir(relativePath: String): Boolean = runCatching {
-        resolve(relativePath).mkdirs()
+        val f = resolveStrictChild(relativePath) ?: return false
+        f.mkdirs()
     }.getOrDefault(false)
 
     fun readText(e: Entry): String = e.file.readText()
@@ -95,20 +156,147 @@ class WorkspaceRepo(private val context: Context) {
     fun readImage(e: Entry): android.graphics.Bitmap? =
         android.graphics.BitmapFactory.decodeFile(e.file.absolutePath)
 
-    fun delete(relPath: String): Boolean = resolve(relPath).deleteRecursively()
+    /** 安全删除工作区子文件/子目录：禁止删除空路径、"."、"../" 或工作区根目录本身 */
+    fun delete(relPath: String): Boolean {
+        val target = resolveStrictChild(relPath) ?: return false
+        if (!target.exists()) return false
+        return target.deleteRecursively()
+    }
 
-    fun read(relPath: String): String = resolve(relPath).readText()
+    fun read(relPath: String): String {
+        val target = resolveStrictChild(relPath) ?: throw SecurityException("非法工作区路径：$relPath")
+        return target.readText(Charsets.UTF_8)
+    }
 
     fun write(relPath: String, content: String) {
-        val f = resolve(relPath)
-        f.parentFile?.mkdirs()
-        f.writeText(content)
+        writeTextFile(relPath, content).getOrThrow()
+    }
+
+    /** 安全写入工作区文本文件（供内置文本编辑器保存使用，原子替换，严格校验路径在工作区内） */
+    fun writeTextFile(relPath: String, content: String): Result<Entry> = runCatching {
+        val rootCanon = root.canonicalFile
+        val target = resolveStrictChild(relPath)
+            ?: throw SecurityException("非法工作区路径：$relPath")
+        if (target.isDirectory) {
+            throw IllegalArgumentException("目标路径是目录，无法写入文本：$relPath")
+        }
+        target.parentFile?.let { parent ->
+            if (!isInsideRoot(parent, rootCanon)) {
+                throw SecurityException("目标父目录越界：$relPath")
+            }
+            parent.mkdirs()
+        }
+        val tmp = File(target.parentFile, ".${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            tmp.writeText(content, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(content, Charsets.UTF_8)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+        toEntry(target, rootCanon)
+    }
+
+    /** 重命名工作区内的文件或目录（严格校验源路径与新文件名，防穿越与覆盖已有项） */
+    fun rename(relPath: String, newName: String): Result<Entry> = runCatching {
+        val rootCanon = root.canonicalFile
+        val src = resolveStrictChild(relPath)
+            ?: throw SecurityException("非法工作区路径：$relPath")
+        if (!src.exists()) {
+            throw IllegalArgumentException("文件不存在：$relPath")
+        }
+        val cleanName = newName.trim()
+        if (cleanName.isEmpty() ||
+            cleanName == "." ||
+            cleanName == ".." ||
+            cleanName.contains('/') ||
+            cleanName.contains('\\') ||
+            cleanName.any { it.code < 0x20 || it.code == 0x7F }
+        ) {
+            throw IllegalArgumentException("新名称非法：$newName")
+        }
+        val parent = src.parentFile ?: throw SecurityException("无法确定父目录")
+        val dest = File(parent, cleanName).canonicalFile
+        if (!dest.path.startsWith(rootCanon.path + File.separator)) {
+            throw SecurityException("重命名目标越界：$newName")
+        }
+        if (dest == src) {
+            return@runCatching toEntry(src, rootCanon)
+        }
+        if (dest.exists()) {
+            throw IllegalStateException("目标名称已存在：$cleanName")
+        }
+        if (!src.renameTo(dest)) {
+            throw IllegalStateException("重命名失败")
+        }
+        toEntry(dest, rootCanon)
+    }
+
+    /** 移动工作区内的文件或目录到目标子目录（targetDirRelPath 为空表示工作区根目录） */
+    fun move(relPath: String, targetDirRelPath: String): Result<Entry> = runCatching {
+        val rootCanon = root.canonicalFile
+        val src = resolveStrictChild(relPath)
+            ?: throw SecurityException("非法源路径：$relPath")
+        if (!src.exists()) {
+            throw IllegalArgumentException("源文件不存在：$relPath")
+        }
+        val destDir = if (targetDirRelPath.trim().isEmpty() || targetDirRelPath.trim() == ".") {
+            rootCanon
+        } else {
+            resolveStrictChild(targetDirRelPath)
+                ?: throw SecurityException("非法目标目录：$targetDirRelPath")
+        }
+        if (!destDir.exists() || !destDir.isDirectory) {
+            throw IllegalArgumentException("目标目录不存在：$targetDirRelPath")
+        }
+        if (src.isDirectory && (destDir == src || destDir.path.startsWith(src.path + File.separator))) {
+            throw IllegalArgumentException("不能将目录移动到其自身子目录下")
+        }
+        val dest = File(destDir, src.name).canonicalFile
+        if (!dest.path.startsWith(rootCanon.path + File.separator)) {
+            throw SecurityException("移动目标越界")
+        }
+        if (dest == src) return@runCatching toEntry(src, rootCanon)
+        if (dest.exists()) {
+            throw IllegalStateException("目标目录已存在同名项：${src.name}")
+        }
+        if (!src.renameTo(dest)) {
+            throw IllegalStateException("移动失败")
+        }
+        toEntry(dest, rootCanon)
+    }
+
+    /** 递归搜索工作区文件（按名称或相对路径模糊匹配） */
+    fun search(query: String, maxResults: Int = 200): List<Entry> {
+        val q = query.trim()
+        if (q.isEmpty()) return list()
+        val rootCanon = root.canonicalFile
+        return rootCanon.walkTopDown()
+            .maxDepth(8)
+            .filter { it != rootCanon }
+            .map { toEntry(it, rootCanon) }
+            .filter { it.name.contains(q, ignoreCase = true) || it.relativePath.contains(q, ignoreCase = true) }
+            .sortedWith(compareByDescending<Entry> { it.isDir }.thenBy { it.relativePath.lowercase() })
+            .take(maxResults.coerceAtLeast(1))
+            .toList()
     }
 
     fun isTextFile(entry: Entry): Boolean {
+        if (entry.isDir) return false
         val ext = entry.file.extension.lowercase()
-        return ext in setOf("txt", "md", "json", "xml", "kt", "java", "py", "js", "ts", "csv", "log", "yml", "yaml", "toml", "html", "css", "sh", "gradle", "kts", "properties", "c", "cpp", "h", "go", "rs", "sql", "ini", "conf") ||
-            entry.file.length() < 64 && runCatching { entry.file.readText().all { !it.isWhitespace() || it.code < 128 } }.getOrDefault(false)
+        if (ext in TEXT_EXTENSIONS) return true
+        val len = entry.file.length()
+        if (len <= 0L || len >= 64L) return false
+        return runCatching {
+            val bytes = entry.file.readBytes()
+            if (bytes.any { it == 0.toByte() }) return false
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            val text = decoder.decode(ByteBuffer.wrap(bytes)).toString()
+            text.all { ch -> ch == '\t' || ch == '\n' || ch == '\r' || !Character.isISOControl(ch) }
+        }.getOrDefault(false)
     }
 
     fun formatSize(bytes: Long): String = when {
@@ -120,10 +308,94 @@ class WorkspaceRepo(private val context: Context) {
     fun formatDate(ts: Long): String =
         SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(ts))
 
+    private class BoundedInputStream(
+        input: InputStream,
+        private val maxBytes: Long,
+    ) : FilterInputStream(input) {
+        var bytesRead: Long = 0L
+            private set
+        var hitLimit: Boolean = false
+            private set
+
+        override fun read(): Int {
+            if (bytesRead >= maxBytes) {
+                hitLimit = true
+                return -1
+            }
+            val b = super.read()
+            if (b >= 0) bytesRead++
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val remaining = maxBytes - bytesRead
+            if (remaining <= 0L) {
+                hitLimit = true
+                return -1
+            }
+            val toRead = minOf(len.toLong(), remaining).toInt()
+            val n = super.read(b, off, toRead)
+            if (n > 0) bytesRead += n
+            return n
+        }
+    }
+
     companion object {
-        fun textPreview(file: File, maxChars: Int = 200_000): String = runCatching {
-            val text = file.readText()
-            if (text.length > maxChars) text.take(maxChars) + "\n…(共 ${text.length} 字符，截断预览)" else text
+        const val DEFAULT_MAX_PREVIEW_BYTES = 256 * 1024
+
+        private val TEXT_EXTENSIONS = setOf(
+            "txt", "md", "json", "xml", "kt", "java", "py", "js", "ts", "csv", "log",
+            "yml", "yaml", "toml", "html", "css", "sh", "gradle", "kts", "properties",
+            "c", "cpp", "h", "go", "rs", "sql", "ini", "conf",
+        )
+
+        /** 清洗 SAF 导入文件名：取末段 basename、去除控制字符与非法符号、拒绝空白/./.. */
+        internal fun sanitizeImportFileName(rawName: String?, fallbackTs: Long = System.currentTimeMillis()): String {
+            val noCtrl = rawName.orEmpty().filter { it.code >= 0x20 && it.code != 0x7F }
+            val leaf = noCtrl.replace('\\', '/')
+                .substringAfterLast('/')
+                .let { File(it).name }
+                .trim()
+            if (leaf.isEmpty() || leaf == "." || leaf == ".." || leaf.all { it == '.' }) {
+                return "file_$fallbackTs"
+            }
+            val cleaned = leaf
+                .replace(Regex("[:*?\"<>|]"), "_")
+                .replace("..", "_")
+                .trim()
+            return if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || cleaned.all { it == '.' }) {
+                "file_$fallbackTs"
+            } else {
+                cleaned.take(200)
+            }
+        }
+
+        /** 有界流式文本预览：最多读取 256KB 原始字节与 maxChars 字符，避免大文件 OOM */
+        fun textPreview(file: File, maxChars: Int = 200_000, maxBytes: Int = DEFAULT_MAX_PREVIEW_BYTES): String = runCatching {
+            val safeMaxChars = maxChars.coerceAtLeast(1)
+            val safeMaxBytes = maxBytes.coerceAtLeast(1)
+            val fileLen = file.length()
+            val sb = StringBuilder(minOf(safeMaxChars, 16_384))
+            var truncated = false
+            file.inputStream().buffered().use { raw ->
+                val bounded = BoundedInputStream(raw, safeMaxBytes.toLong())
+                bounded.reader(Charsets.UTF_8).buffered().use { reader ->
+                    val buf = CharArray(8192)
+                    while (sb.length < safeMaxChars) {
+                        val toRead = minOf(buf.size, safeMaxChars - sb.length)
+                        val n = reader.read(buf, 0, toRead)
+                        if (n < 0) break
+                        sb.append(buf, 0, n)
+                    }
+                    if (reader.read() >= 0 || bounded.hitLimit || fileLen > safeMaxBytes) {
+                        truncated = true
+                    }
+                }
+            }
+            if (truncated) {
+                sb.append("\n…(文件较大，仅预览前 ${sb.length} 字符)")
+            }
+            sb.toString()
         }.getOrElse { "（无法预览：${it.message}）" }
     }
 }

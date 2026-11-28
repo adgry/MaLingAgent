@@ -1,8 +1,8 @@
 package cn.adgry.maling.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.sp
  * - 超过 2 行后每多一行，除 bottomEnd 外三个角 -2dp，最低收缩到 12dp
  * - 文字 16sp / 行高 24sp / padding(16,10)，单行总高 44dp
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DynamicBubble(
     text: String,
@@ -30,7 +31,7 @@ fun DynamicBubble(
     backgroundColor: Color = Color(0xFF2C2C2E),
     textColor: Color = Color.White,
     maxLines: Int = Int.MAX_VALUE,
-    onLongClick: () -> Unit = {},
+    onLongClick: (() -> Unit)? = null,
 ) {
     var lineCount by remember { mutableIntStateOf(1) }
 
@@ -39,8 +40,11 @@ fun DynamicBubble(
         contentColor = textColor,
         shape = dynamicBubbleShape(lineCount),
         tonalElevation = 0.dp,
-        modifier = modifier
-            .combinedClickable(onClick = {}, onLongClick = onLongClick),
+        modifier = if (onLongClick != null) {
+            modifier.combinedClickable(onClick = {}, onLongClick = onLongClick)
+        } else {
+            modifier
+        },
     ) {
         Text(
             text = text,

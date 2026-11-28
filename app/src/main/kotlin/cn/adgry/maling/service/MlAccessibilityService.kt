@@ -26,11 +26,23 @@ class MlAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val SCREENSHOT_TIMEOUT_MS = 15_000L
+        internal const val MAX_SNAPSHOT_DEPTH = 40
 
         @Volatile var instance: MlAccessibilityService? = null
             private set
 
         fun isEnabled(): Boolean = instance != null
+
+        /** 按真实屏幕尺寸比例计算滑动起止坐标 (startX, startY, endX, endY)，兼容大屏与分屏小窗 */
+        internal fun computeScrollCoords(widthPx: Int, heightPx: Int, down: Boolean): FloatArray {
+            val w = widthPx.coerceAtLeast(1)
+            val h = heightPx.coerceAtLeast(1)
+            val maxY = (h - 1).coerceAtLeast(1).toFloat()
+            val cx = (w * 0.5f).coerceIn(1f, (w - 1).coerceAtLeast(1).toFloat())
+            val highY = (h * 0.72f).coerceIn(1f, maxY)
+            val lowY = (h * 0.28f).coerceIn(1f, maxY)
+            return if (down) floatArrayOf(cx, highY, cx, lowY) else floatArrayOf(cx, lowY, cx, highY)
+        }
 
         /** 将 AccessibilityService.ERROR_TAKE_SCREENSHOT_* 错误码映射为清晰中文提示 */
         internal fun screenshotErrorMessage(errorCode: Int): String = when (errorCode) {
@@ -156,14 +168,15 @@ class MlAccessibilityService : AccessibilityService() {
             return saveScreenshotToFile(screenshot, destFile)
         }
 
-        /** 屏幕文本快照（前 200 个可交互/文本节点） */
-        fun snapshot(maxNodes: Int = 200): String {
+        /** 屏幕文本快照（前 200 个可交互/文本节点，限制最大递归深度防深层视图栈溢出/ANR） */
+        fun snapshot(maxNodes: Int = 200, maxDepth: Int = MAX_SNAPSHOT_DEPTH): String {
             val svc = instance ?: return "ERROR: 无障碍服务未启用"
             val root = svc.rootInActiveWindow ?: return "(当前窗口无可读取内容)"
+            val depthCap = maxDepth.coerceIn(1, MAX_SNAPSHOT_DEPTH)
             val sb = StringBuilder()
             var count = 0
             fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-                if (node == null || count >= maxNodes) return
+                if (node == null || count >= maxNodes || depth > depthCap) return
                 val text = node.text?.toString()?.trim()
                 val desc = node.contentDescription?.toString()?.trim()
                 val cls = node.className?.toString()?.substringAfterLast('.') ?: ""
@@ -176,7 +189,12 @@ class MlAccessibilityService : AccessibilityService() {
                     sb.appendLine("${" ".repeat(depth.coerceAtMost(4))}[$cls] \"$label\" @(${r.left},${r.top},${r.right},${r.bottom})")
                     count++
                 }
-                for (i in 0 until node.childCount) walk(node.getChild(i), depth + 1)
+                val childCount = runCatching { node.childCount }.getOrDefault(0)
+                for (i in 0 until childCount) {
+                    if (count >= maxNodes) break
+                    val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                    walk(child, depth + 1)
+                }
             }
             walk(root, 0)
             return sb.toString().ifBlank { "(无文本节点)" }
@@ -184,7 +202,10 @@ class MlAccessibilityService : AccessibilityService() {
 
         fun tap(x: Float, y: Float): Boolean {
             val svc = instance ?: return false
-            val path = Path().apply { moveTo(x, y); lineTo(x + 1f, y) }
+            val metrics = svc.resources.displayMetrics
+            val safeX = x.coerceIn(0f, (metrics.widthPixels - 1).coerceAtLeast(1).toFloat())
+            val safeY = y.coerceIn(0f, (metrics.heightPixels - 1).coerceAtLeast(1).toFloat())
+            val path = Path().apply { moveTo(safeX, safeY); lineTo(safeX + 1f, safeY) }
             val gesture = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
                 .build()
@@ -194,14 +215,13 @@ class MlAccessibilityService : AccessibilityService() {
         fun scroll(down: Boolean): Boolean {
             val svc = instance ?: return false
             val metrics = svc.resources.displayMetrics
-            val cx = metrics.widthPixels / 2f
-            val cy = metrics.heightPixels / 2f
+            val coords = computeScrollCoords(metrics.widthPixels, metrics.heightPixels, down)
             val path = Path().apply {
-                moveTo(cx, if (down) cy + 300 else cy - 300)
-                lineTo(cx, if (down) cy - 300 else cy + 300)
+                moveTo(coords[0], coords[1])
+                lineTo(coords[2], coords[3])
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, 250))
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 280))
                 .build()
             return svc.dispatchGesture(gesture, null, Handler(Looper.getMainLooper()))
         }

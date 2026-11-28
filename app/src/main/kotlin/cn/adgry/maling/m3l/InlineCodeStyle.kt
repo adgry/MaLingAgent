@@ -19,50 +19,30 @@ import io.noties.markwon.core.spans.CodeSpan
 import kotlin.math.max
 import kotlin.math.min
 
+/**
+ * Replaces Markwon's exact AST-backed [CodeSpan]s with rounded inline-code pill spans.
+ * Never performs global substring `indexOf` sweeps (which falsely styled unrelated prose words).
+ */
 internal fun applyInlineCodeStyle(
     textView: TextView,
     backgroundColor: Int,
     textColor: Int,
-    sourceMarkdown: String? = null
+    @Suppress("UNUSED_PARAMETER") sourceMarkdown: String? = null
 ) {
     val rendered = textView.text as? Spanned ?: return
     val codeSpans = rendered.getSpans(0, rendered.length, CodeSpan::class.java)
+    if (codeSpans.isEmpty()) return
     val styled = (rendered as? Spannable) ?: SpannableString(rendered)
     codeSpans.forEach { span ->
         val start = styled.getSpanStart(span)
         val end = styled.getSpanEnd(span)
         val flags = styled.getSpanFlags(span)
         styled.removeSpan(span)
-        if (start < end) {
+        if (start in 0 until end) {
             styled.setSpan(
                 RoundedInlineCodeSpan(textView, start, end, backgroundColor, textColor),
                 start, end, flags
             )
-        }
-    }
-
-    // Markwon's table extension can render cell contents without retaining
-    // CodeSpan. Recover those inline-code ranges from the original markdown
-    // so table cells receive the same styling as normal paragraphs.
-    val inlineCodeContents = sourceMarkdown
-        ?.let { INLINE_CODE_PATTERN.findAll(it).map { match -> match.groupValues[1] }.toList() }
-        .orEmpty()
-    inlineCodeContents.forEach { code ->
-        var searchStart = 0
-        while (code.isNotEmpty()) {
-            val start = styled.toString().indexOf(code, searchStart)
-            if (start < 0) break
-            val end = start + code.length
-            val alreadyStyled = styled.getSpans(start, end, RoundedInlineCodeSpan::class.java).isNotEmpty()
-            if (!alreadyStyled) {
-                styled.setSpan(
-                    RoundedInlineCodeSpan(textView, start, end, backgroundColor, textColor),
-                    start,
-                    end,
-                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-            }
-            searchStart = end
         }
     }
     if (styled !== rendered) {
@@ -71,8 +51,6 @@ internal fun applyInlineCodeStyle(
         textView.invalidate()
     }
 }
-
-private val INLINE_CODE_PATTERN = Regex("(?<!`)`([^`\\n]+)`(?!`)")
 
 /** Keep real text spans so long code can wrap and selection/copy retains the original text. */
 private class RoundedInlineCodeSpan(

@@ -29,6 +29,16 @@ object DocxToHtmlConverter {
         "darkgray" to "#475569",
     )
 
+    internal fun contrastTextForHex(hexColor: String): String {
+        val clean = hexColor.removePrefix("#")
+        if (clean.length != 6) return "#0F172A"
+        val r = clean.substring(0, 2).toIntOrNull(16) ?: return "#0F172A"
+        val g = clean.substring(2, 4).toIntOrNull(16) ?: return "#0F172A"
+        val b = clean.substring(4, 6).toIntOrNull(16) ?: return "#0F172A"
+        val lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+        return if (lum < 0.45) "#FFFFFF" else "#0F172A"
+    }
+
     private val HEADING_STYLE_REGEX = Regex("^(?:heading|标题)\\s*([1-6])$", RegexOption.IGNORE_CASE)
 
     private data class ListLevelInfo(val ordered: Boolean)
@@ -326,7 +336,7 @@ object DocxToHtmlConverter {
                 ?.let { OfficeXmlUtils.attr(it, "val", "w")?.lowercase() }
             HIGHLIGHT_COLORS[hlRaw]?.let { bg ->
                 styles.add("background-color:$bg;padding:0 2px;border-radius:2px")
-                if (ctx.darkTheme) styles.add("color:#0F172A")
+                styles.add("color:${contrastTextForHex(bg)}")
             }
 
             val szRaw = OfficeXmlUtils.firstChildByLocalName(rPr, "sz")

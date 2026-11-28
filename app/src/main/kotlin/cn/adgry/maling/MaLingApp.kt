@@ -1,8 +1,6 @@
 package cn.adgry.maling
 
 import android.app.Application
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import cn.adgry.maling.data.PluginRepo
 import cn.adgry.maling.data.SessionRepo
 import cn.adgry.maling.data.SettingsRepo
@@ -11,6 +9,12 @@ import cn.adgry.maling.shell.ShellAccess
 import cn.adgry.maling.shell.SshClient
 import cn.adgry.maling.tools.BuiltinTools
 import cn.adgry.maling.util.CrashHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import java.io.File
 
 class MaLingApp : Application() {
 
@@ -20,6 +24,8 @@ class MaLingApp : Application() {
     lateinit var sessionRepo: SessionRepo
     lateinit var pluginRepo: PluginRepo
     lateinit var workspaceRepo: WorkspaceRepo
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
@@ -31,11 +37,8 @@ class MaLingApp : Application() {
         pluginRepo = PluginRepo(this)
         workspaceRepo = WorkspaceRepo(this)
         BuiltinTools.init(this)
-        seedPlugins()
-        seedSkills()
-        // 工作区目录 + AXS 服务同步
-        // v0.4.7 修"文件消失"：collect 是异步的，冷启动窗口期 WorkspaceConfig.dir 为空 →
-        // 工作区漂移到私有目录。先 runBlocking 同步预热（DataStore 首读 ~10ms），再挂异步 collect
+
+        // 工作区目录 + AXS 服务同步预热
         runCatching {
             val first = kotlinx.coroutines.runBlocking {
                 kotlinx.coroutines.withTimeoutOrNull(1500) { settingsRepo.settings.first() }
@@ -45,7 +48,15 @@ class MaLingApp : Application() {
                 ShellAccess.axsUrl = it.axsUrl
             }
         }
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+
+        // 后台 IO 线程执行：启动计数（每次冷启动 +1）+ 内置插件/技能预置（不阻塞主线程冷启动）
+        appScope.launch {
+            incrementLaunchCount()
+            seedPlugins()
+            seedSkills()
+        }
+
+        appScope.launch {
             settingsRepo.settings.collect { s ->
                 cn.adgry.maling.data.WorkspaceConfig.dir = s.workspaceDir
                 ShellAccess.axsUrl = s.axsUrl
@@ -54,14 +65,23 @@ class MaLingApp : Application() {
         }
     }
 
+    /** 每次应用冷启动在后台递增一次启动次数（StatsScreen 只读此值） */
+    private fun incrementLaunchCount() {
+        runCatching {
+            val sp = getSharedPreferences("stats", MODE_PRIVATE)
+            val next = sp.getInt("launch_count", 0) + 1
+            sp.edit().putInt("launch_count", next).apply()
+        }
+    }
+
     // 首启导入内置插件（assets/plugins/*.json，已存在则跳过）
     private fun seedPlugins() {
-        val marker = java.io.File(filesDir, ".builtin_plugins_v1")
+        val marker = File(filesDir, ".builtin_plugins_v1")
         if (marker.exists()) return
         runCatching {
             assets.list("plugins")?.forEach { name ->
                 runCatching {
-                    val text = assets.open("plugins/" + name).bufferedReader().readText()
+                    val text = assets.open("plugins/$name").bufferedReader().use { it.readText() }
                     pluginRepo.installFromText(text)
                 }
             }
@@ -69,32 +89,40 @@ class MaLingApp : Application() {
         }
     }
 
-    // 首启导入内置技能（assets/skills/*.md，独立 marker 可重复导入新技能）
+    // 按版本 marker 导入内置技能（assets/skills/*.md 与 skills_pack/*.skill，仅版本变更或首次执行）
     private fun seedSkills() {
+        val versionStamp = "${BuildConfig.VERSION_CODE}_${BuildConfig.VERSION_NAME}"
+        val marker = File(filesDir, ".builtin_skills_seeded")
+        if (marker.isFile && runCatching { marker.readText().trim() == versionStamp }.getOrDefault(false)) {
+            return
+        }
         runCatching {
             val repo = cn.adgry.maling.data.SkillRepo(this)
+            val existingNames = repo.list().map { it.name }.toMutableSet()
             assets.list("skills")?.forEach { name ->
                 runCatching {
-                    val text = assets.open("skills/" + name).bufferedReader().readText()
-                    // 同名已装则跳过（用户可能改过）
+                    val text = assets.open("skills/$name").bufferedReader().use { it.readText() }
                     val skillName = Regex("^name:\\s*(.+)$", RegexOption.MULTILINE).find(text)?.groupValues?.get(1)?.trim() ?: return@runCatching
-                    if (repo.list().none { it.name == skillName }) repo.install(text)
+                    if (existingNames.add(skillName)) repo.install(text)
                 }
             }
-            // 破甲技能包（assets/skills_pack/*.skill，zip 内含 SKILL.md + references/scripts + .disabled）
             assets.list("skills_pack")?.forEach { name ->
                 if (!name.endsWith(".skill", ignoreCase = true)) return@forEach
                 runCatching {
                     val expected = name.removeSuffix(".skill")
-                    if (repo.list().any { it.name == expected }) return@runCatching
-                    val tmp = java.io.File(cacheDir, "seed_" + name)
-                    assets.open("skills_pack/$name").use { input ->
-                        tmp.outputStream().use { output -> input.copyTo(output) }
+                    if (!existingNames.add(expected)) return@runCatching
+                    val tmp = File(cacheDir, "seed_$name")
+                    try {
+                        assets.open("skills_pack/$name").use { input ->
+                            tmp.outputStream().use { output -> input.copyTo(output) }
+                        }
+                        repo.installFromZipFile(tmp)
+                    } finally {
+                        tmp.delete()
                     }
-                    repo.installFromZipFile(tmp)
-                    tmp.delete()
                 }
             }
+            marker.writeText(versionStamp)
         }
     }
 }

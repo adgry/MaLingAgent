@@ -1,7 +1,7 @@
 {
   "id": "builtin-ip-info",
   "name": "IP 归属地查询",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "码灵助手内置",
   "description": "查询 IP 地址的归属地与运营商信息（ip-api.com 免费服务）",
   "enabled": true,
@@ -12,7 +12,7 @@
       "parameters": "{\"type\":\"object\",\"properties\":{\"ip\":{\"type\":\"string\",\"description\":\"要查的 IP，留空查本机出口\"}}}",
       "endpoint": {
         "method": "GET",
-        "url": "http://ip-api.com/json/{{ip}}?lang=zh-CN",
+        "url": "http://ip-api.com/json/{{ip}}?lang=zh-CN&fields=status,message,country,regionName,city,isp,org,as,query",
         "headers": {},
         "bodyTemplate": null,
         "resultPath": null

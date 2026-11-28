@@ -39,6 +39,8 @@ data class ProviderConfig(
     val videoResultPath: String = "video_url",
     val videoSuccessValues: List<String> = listOf("succeeded", "success", "completed"),
     val videoFailValues: List<String> = listOf("failed", "error", "cancelled"),
+    val proxyUrl: String = "",
+    val customHeaders: Map<String, String> = emptyMap(),
 ) {
     fun endpoint(): String = baseUrl.trimEnd('/')
 }
@@ -111,6 +113,11 @@ data class ChatSession(
     val webSearch: Boolean = false,     // 会话级联网搜索（注入搜索工具指引）
     val contextOverride: Int = 0,       // 上下文窗口覆盖（0=模型默认）
     val summary: String? = null,        // 压缩摘要
+    val pinned: Boolean = false,
+    val temperature: Float? = null,
+    val topP: Float? = null,
+    val maxTokens: Int? = null,
+    val contextBoundaryMsgId: String? = null,
 )
 
 // ============ 设置 ============
@@ -161,6 +168,10 @@ data class AppSettings(
     val updateProxyUrl: String = "",
     val updateMirrorUrl: String = "",
     val updateSourceMode: String = "auto",
+    val globalProxyUrl: String = "",
+    val keepScreenOnWhileRunning: Boolean = false,
+    val autoInjectMemory: Boolean = true,
+    val promptTemplates: List<PromptTemplate> = emptyList(),
 ) {
     companion object {
         fun defaultTools(): Set<String> = setOf(
@@ -199,6 +210,14 @@ data class ThemePrefsData(
     val aiNick: String = AppConfig.APP_NAME,
     val userAvatar: String = "",           // 头像文件名（filesDir/avatars/）
     val aiAvatar: String = "",
+)
+
+@Serializable
+data class PromptTemplate(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val title: String,
+    val content: String,
+    val category: String = "通用",
 )
 
 // ============ 自定义工具 ============

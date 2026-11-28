@@ -11,6 +11,7 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
@@ -58,8 +59,13 @@ fun DcTheme(
         base.copy(
             background = AMOLED_BG,
             surface = AMOLED_BG,
+            surfaceDim = AMOLED_BG,
             surfaceContainerLowest = AMOLED_BG,
-            surfaceContainerLow = Color(0xFF0A0A0A),
+            surfaceContainerLow = Color(0xFF0A0A0C),
+            surfaceContainer = Color(0xFF121215),
+            surfaceContainerHigh = Color(0xFF1C1C20),
+            surfaceContainerHighest = Color(0xFF26262C),
+            onSurfaceVariant = if (base.onSurfaceVariant.luminance() < 0.45f) Color(0xFFC4C6CE) else base.onSurfaceVariant,
         )
     } else base
 

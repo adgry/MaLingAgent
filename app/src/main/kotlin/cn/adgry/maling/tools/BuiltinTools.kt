@@ -1,5 +1,8 @@
 package cn.adgry.maling.tools
 
+import android.content.Context
+import android.content.Intent
+import android.os.Build
 import cn.adgry.maling.agent.ToolDef
 import cn.adgry.maling.data.PluginManifest
 import cn.adgry.maling.data.PluginTool
@@ -7,8 +10,8 @@ import cn.adgry.maling.plugin.PluginExecutor
 import cn.adgry.maling.service.MlAccessibilityService
 import cn.adgry.maling.shell.ShellAccess
 import cn.adgry.maling.shell.SshClient
-import android.content.Context
-import android.os.Build
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
@@ -24,7 +27,57 @@ object BuiltinTools {
     @Volatile
     var navigateCallback: ((String) -> Unit)? = null
 
+    private val MEMORY_KEY_REGEX = Regex("^[a-zA-Z0-9._\\u4e00-\\u9fff-]+$")
+    private const val MAX_MEMORY_KEY_LEN = 128
+
     private fun obj(block: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit): kotlinx.serialization.json.JsonObject = buildJsonObject(block)
+
+    /** 判断目标路径是否严格位于基准目录内部（使用 canonicalPath + File.separator，杜绝兄弟前缀绕过） */
+    fun isPathInside(target: File, baseDir: File): Boolean {
+        val baseCanon = runCatching { baseDir.canonicalPath }.getOrDefault(baseDir.absolutePath)
+            .trimEnd(File.separatorChar)
+        val targetCanon = runCatching { target.canonicalPath }.getOrDefault(target.absolutePath)
+            .trimEnd(File.separatorChar)
+        if (baseCanon.isEmpty()) return targetCanon.startsWith(File.separator)
+        return targetCanon == baseCanon || targetCanon.startsWith(baseCanon + File.separator)
+    }
+
+    /** 规范化解析相对/绝对路径（绝对路径也做 canonicalPath 归一，杜绝 /workspace/../plugins 逃逸） */
+    fun resolvePath(path: String, wsRoot: File): String {
+        val trimmed = path.trim()
+        val rawFile = if (trimmed.startsWith("/")) {
+            File(trimmed)
+        } else {
+            File(wsRoot, trimmed.removePrefix("./"))
+        }
+        return runCatching { rawFile.canonicalPath }.getOrDefault(rawFile.absolutePath)
+    }
+
+    /** 校验长期记忆键名（白名单字符、禁止路径分隔符与 ..、限制长度 <= 128） */
+    fun validateMemoryKey(rawKey: String?): Result<String> {
+        val key = rawKey?.trim() ?: return Result.failure(IllegalArgumentException("缺少 key"))
+        if (key.isEmpty()) return Result.failure(IllegalArgumentException("key 不能为空"))
+        if (key.length > MAX_MEMORY_KEY_LEN) return Result.failure(IllegalArgumentException("key 长度不能超过 $MAX_MEMORY_KEY_LEN 字符"))
+        if (key == "." || key == ".." || key.contains("..") || key.contains('/') || key.contains('\\')) {
+            return Result.failure(IllegalArgumentException("key 不能包含路径分隔符或 .."))
+        }
+        if (!MEMORY_KEY_REGEX.matches(key)) {
+            return Result.failure(IllegalArgumentException("key 仅允许字母、数字、中文及 . _ -"))
+        }
+        return Result.success(key)
+    }
+
+    /** 解析并验证长期记忆文件路径严格位于 memoryDir 内 */
+    internal fun resolveMemoryFile(memoryDir: File, rawKey: String?): Result<File> {
+        val safeKey = validateMemoryKey(rawKey).getOrElse { return Result.failure(it) }
+        val target = File(memoryDir, "$safeKey.md")
+        val dirCanon = runCatching { memoryDir.canonicalFile }.getOrDefault(memoryDir.absoluteFile)
+        val targetCanon = runCatching { target.canonicalFile }.getOrDefault(target.absoluteFile)
+        if (!isPathInside(targetCanon, dirCanon) || targetCanon == dirCanon) {
+            return Result.failure(IllegalArgumentException("记忆文件路径越界"))
+        }
+        return Result.success(targetCanon)
+    }
 
     // ============ 文件读写工具 ============
     val fsRead = ToolDef(
@@ -39,7 +92,16 @@ object BuiltinTools {
         },
     ) { args ->
         val path = cn.adgry.maling.util.JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path 参数"
-        val resolved = resolvePath(path)
+        val wsRoot = workspaceRoot()
+        val resolved = resolvePath(path, wsRoot)
+        val resolvedFile = File(resolved)
+        val insideWs = isPathInside(resolvedFile, wsRoot)
+        if (!path.trim().startsWith("/") && !insideWs) {
+            return@ToolDef "ERROR: 相对路径禁止越出工作区"
+        }
+        if (!insideWs && isPathInside(resolvedFile, appContext.filesDir)) {
+            return@ToolDef "ERROR: 禁止读取应用内部私有配置目录，请使用工作区路径"
+        }
         ShellAccess.readFile(resolved).take(20000)
     }
 
@@ -60,25 +122,31 @@ object BuiltinTools {
     ) { args ->
         val path = cn.adgry.maling.util.JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
         val content = cn.adgry.maling.util.JsonArg.string(args, "content") ?: ""
-        val resolved = resolvePath(path)
-        // v0.4.7 修"文件消失/无法识别"双根因：
-        // 1) 旧判断 startsWith(filesDir) 在自定义工作区（如 Download）时失效 → 相对路径误走
-        //    ShellAccess 审批；relativeTo(私有workspace) 跨根抛异常。改用 workspaceRoot() 判定
-        // 2) 公共目录写入后 MediaStore 不索引 → 系统文件管理器看不到/无类型图标——写入后触发扫描
         val wsRoot = workspaceRoot()
-        if (resolved.startsWith(wsRoot.canonicalPath)) {
+        val resolved = resolvePath(path, wsRoot)
+        val resolvedFile = File(resolved)
+        val insideWs = isPathInside(resolvedFile, wsRoot)
+        if (!path.trim().startsWith("/") && !insideWs) {
+            return@ToolDef "ERROR: 相对路径禁止越出工作区"
+        }
+        if (insideWs) {
             runCatching {
-                java.io.File(resolved).parentFile?.mkdirs()
-                java.io.File(resolved).writeText(content)
-                val sdcard = android.os.Environment.getExternalStorageDirectory().canonicalPath
-                if (resolved.startsWith(sdcard)) {
+                resolvedFile.parentFile?.mkdirs()
+                resolvedFile.writeText(content)
+                val sdcard = android.os.Environment.getExternalStorageDirectory()
+                if (isPathInside(resolvedFile, sdcard)) {
                     android.media.MediaScannerConnection.scanFile(appContext, arrayOf(resolved), null, null)
                 }
             }.fold(onSuccess = {
-                val rel = runCatching { java.io.File(resolved).relativeTo(wsRoot).path }.getOrDefault(resolved)
+                val rel = runCatching { resolvedFile.canonicalFile.relativeTo(wsRoot.canonicalFile).path }.getOrDefault(resolved)
                 "OK（工作区: $rel）"
             }, onFailure = { "ERROR: ${it.message}" })
-        } else ShellAccess.writeFile(resolved, content)
+        } else {
+            if (isPathInside(resolvedFile, appContext.filesDir)) {
+                return@ToolDef "ERROR: 禁止写入应用内部私有目录，请改写到工作区内"
+            }
+            ShellAccess.writeFile(resolved, content)
+        }
     }
 
     val fsList = ToolDef(
@@ -92,7 +160,17 @@ object BuiltinTools {
         },
     ) { args ->
         val path = cn.adgry.maling.util.JsonArg.string(args, "path") ?: ""
-        ShellAccess.listDir(resolvePath(path)).take(8000)
+        val wsRoot = workspaceRoot()
+        val resolved = resolvePath(path, wsRoot)
+        val resolvedFile = File(resolved)
+        val insideWs = isPathInside(resolvedFile, wsRoot)
+        if (path.isNotBlank() && !path.trim().startsWith("/") && !insideWs) {
+            return@ToolDef "ERROR: 相对路径禁止越出工作区"
+        }
+        if (!insideWs && isPathInside(resolvedFile, appContext.filesDir)) {
+            return@ToolDef "ERROR: 禁止列出应用内部私有目录，请使用工作区路径"
+        }
+        ShellAccess.listDir(resolved).take(8000)
     }
 
     val fsDelete = ToolDef(
@@ -108,35 +186,89 @@ object BuiltinTools {
         risk = ToolDef.Risk.HIGH,
     ) { args ->
         val path = cn.adgry.maling.util.JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
-        ShellAccess.delete(resolvePath(path))
+        val wsRoot = workspaceRoot()
+        val resolved = resolvePath(path, wsRoot)
+        val resolvedFile = File(resolved)
+        val insideWs = isPathInside(resolvedFile, wsRoot)
+        if (!path.trim().startsWith("/") && !insideWs) {
+            return@ToolDef "ERROR: 相对路径禁止越出工作区"
+        }
+        if (resolvedFile.canonicalFile == wsRoot.canonicalFile) {
+            return@ToolDef "ERROR: 禁止删除工作区目录本身"
+        }
+        if (!insideWs && isPathInside(resolvedFile, appContext.filesDir)) {
+            return@ToolDef "ERROR: 禁止删除应用内部私有目录文件"
+        }
+        ShellAccess.delete(resolved)
     }
 
-    // ============ Shell ============
+    // ============ 应用打开 / 导航 ============
+    private fun launchExternalPackage(pkg: String): String {
+        val cleanPkg = pkg.trim()
+        if (cleanPkg.isEmpty()) return "ERROR: 缺少应用包名"
+        val intent = appContext.packageManager.getLaunchIntentForPackage(cleanPkg)
+            ?: return "ERROR: 未找到可启动的应用: $cleanPkg（可先用 app_list 查询包名）"
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            appContext.startActivity(intent)
+            "OK: 已启动应用 $cleanPkg"
+        }.getOrElse { "ERROR: 启动应用失败: ${it.message}" }
+    }
+
     val appOpen = ToolDef(
         name = "app_open",
-        description = "打开应用内页面。当用户要求打开终端/设置/统计/插件时用这个（不要用 shell 启动 Termux 等外部应用）。page 可选: terminal(应用内终端), settings(设置), stats(使用统计), plugins(插件), providers(提供商)",
+        description = "打开应用内页面或启动手机已安装应用。page 可选: terminal(应用内终端), settings(设置), stats(使用统计), plugins(插件), providers(提供商)，也可通过 package 参数传外部应用包名",
         parameters = obj {
             put("type", "object")
             put("properties", obj {
-                put("page", obj { put("type", "string"); put("enum", kotlinx.serialization.json.buildJsonArray {
-                    add(kotlinx.serialization.json.JsonPrimitive("terminal"))
-                    add(kotlinx.serialization.json.JsonPrimitive("settings"))
-                    add(kotlinx.serialization.json.JsonPrimitive("stats"))
-                    add(kotlinx.serialization.json.JsonPrimitive("plugins"))
-                    add(kotlinx.serialization.json.JsonPrimitive("providers"))
-                }) })
+                put("page", obj {
+                    put("type", "string")
+                    put("description", "应用内页面名(terminal/settings/stats/plugins/providers)或目标应用包名")
+                })
+                put("package", obj {
+                    put("type", "string")
+                    put("description", "可选：要启动的外部应用包名（如 com.android.settings）")
+                })
             })
-            put("required", kotlinx.serialization.json.buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("page")) })
         },
         risk = ToolDef.Risk.LOW,
     ) { args ->
-        val page = cn.adgry.maling.util.JsonArg.string(args, "page") ?: return@ToolDef "ERROR: 缺少 page"
         val valid = listOf("terminal", "settings", "stats", "plugins", "providers")
-        if (page !in valid) return@ToolDef "ERROR: page 须为 ${valid.joinToString("/")}"
-        navigateCallback?.invoke(page) ?: return@ToolDef "ERROR: 界面未就绪"
-        "OK: 已打开 $page"
+        val pkgArg = (cn.adgry.maling.util.JsonArg.string(args, "package")
+            ?: cn.adgry.maling.util.JsonArg.string(args, "pkg"))?.trim().orEmpty()
+        val page = cn.adgry.maling.util.JsonArg.string(args, "page")?.trim().orEmpty()
+        if (pkgArg.isNotBlank()) {
+            return@ToolDef launchExternalPackage(pkgArg)
+        }
+        if (page.isBlank()) {
+            return@ToolDef "ERROR: 缺少 page 或 package 参数"
+        }
+        if (page in valid) {
+            val cb = navigateCallback
+            if (cb != null) {
+                withContext(Dispatchers.Main) { cb.invoke(page) }
+                "OK: 已打开 $page"
+            } else {
+                val intent = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    intent.putExtra("navigate_page", page)
+                    runCatching {
+                        appContext.startActivity(intent)
+                        "OK: 已唤起应用并请求打开 $page"
+                    }.getOrElse { "ERROR: 唤起应用失败: ${it.message}" }
+                } else {
+                    "ERROR: 界面未就绪且无法唤起应用"
+                }
+            }
+        } else if (page.contains('.')) {
+            launchExternalPackage(page)
+        } else {
+            "ERROR: page 须为 ${valid.joinToString("/")} 或有效应用包名"
+        }
     }
 
+    // ============ Shell ============
     val sshExec = ToolDef(
         name = "ssh_exec",
         description = "通过 SSH 在远程主机执行命令（需在「设置 → 工具与权限 → SSH 远程主机」配置）。适合服务端运维、远程文件处理与脚本运行",
@@ -238,11 +370,15 @@ object BuiltinTools {
             put("required", kotlinx.serialization.json.buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("key")); add(kotlinx.serialization.json.JsonPrimitive("value")) })
         },
     ) { args ->
-        val key = cn.adgry.maling.util.JsonArg.string(args, "key") ?: "general"
+        val rawKey = cn.adgry.maling.util.JsonArg.string(args, "key")
         val value = cn.adgry.maling.util.JsonArg.string(args, "value") ?: ""
         val dir = File(appContext.filesDir, "memory").apply { mkdirs() }
-        File(dir, "$key.md").writeText(value)
-        "已保存到记忆: $key"
+        val safeKey = validateMemoryKey(rawKey).getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        val file = resolveMemoryFile(dir, safeKey).getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        runCatching {
+            file.writeText(value)
+            "已保存到记忆: $safeKey"
+        }.getOrElse { "ERROR: 保存记忆失败: ${it.message}" }
     }
 
     val memoryRead = ToolDef(
@@ -258,9 +394,14 @@ object BuiltinTools {
         val dir = File(appContext.filesDir, "memory")
         val key = cn.adgry.maling.util.JsonArg.string(args, "key")
         if (key.isNullOrBlank()) {
-            dir.listFiles()?.joinToString("\n") { it.nameWithoutExtension } ?: "(记忆为空)"
+            dir.listFiles { f -> f.isFile && f.extension.equals("md", ignoreCase = true) }
+                ?.sortedBy { it.name }
+                ?.joinToString("\n") { it.nameWithoutExtension }
+                ?.ifBlank { "(记忆为空)" }
+                ?: "(记忆为空)"
         } else {
-            File(dir, "$key.md").takeIf { it.exists() }?.readText()?.take(8000) ?: "(无此记忆: $key)"
+            val file = resolveMemoryFile(dir, key).getOrElse { return@ToolDef "ERROR: ${it.message}" }
+            file.takeIf { it.isFile }?.readText()?.take(8000) ?: "(无此记忆: ${key.trim()})"
         }
     }
 
@@ -359,21 +500,17 @@ object BuiltinTools {
     ) { args ->
         val title = cn.adgry.maling.util.JsonArg.string(args, "title") ?: cn.adgry.maling.util.AppConfig.APP_NAME
         val text = cn.adgry.maling.util.JsonArg.string(args, "text") ?: ""
-        cn.adgry.maling.util.Notify.post(appContext, title, text)
-        "已发送通知"
+        val posted = cn.adgry.maling.util.Notify.post(appContext, title, text)
+        if (posted) "已发送通知" else "ERROR: 通知权限未授予或系统已禁用通知，请在系统设置中开启通知权限"
     }
 
-    /** 相对路径 → 工作区绝对路径（尊重自定义工作区）；绝对路径原样返回 */
-    private fun resolvePath(path: String): String {
-        if (path.startsWith("/")) return path
-        val ws = workspaceRoot()
-        return java.io.File(ws, path.removePrefix("./")).canonicalPath
-    }
+    /** 相对路径 → 工作区规范化绝对路径（尊重自定义工作区）；绝对路径也做 canonicalPath 归一 */
+    private fun resolvePath(path: String): String = resolvePath(path, workspaceRoot())
 
     /** 当前工作区根（自定义目录或应用私有） */
-    fun workspaceRoot(): java.io.File {
+    fun workspaceRoot(): File {
         val custom = cn.adgry.maling.data.WorkspaceConfig.dir
-        val ws = if (custom.isNotBlank()) java.io.File(custom) else java.io.File(appContext.filesDir, "workspace")
+        val ws = if (custom.isNotBlank()) File(custom) else File(appContext.filesDir, "workspace")
         ws.mkdirs()
         return ws
     }

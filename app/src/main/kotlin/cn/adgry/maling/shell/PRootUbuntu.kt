@@ -1,9 +1,15 @@
 package cn.adgry.maling.shell
 
 import android.content.Context
+import android.net.ConnectivityManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.nio.file.Files
+import java.nio.file.Paths
 import java.util.concurrent.TimeUnit
 
 /**
@@ -15,12 +21,70 @@ import java.util.concurrent.TimeUnit
 object PRootUbuntu {
     private val initLock = Any()
 
+    private const val READY_MARKER = ".maling_ready"
+    private const val PROBE_OK_MARKER = ".maling_proot_ok"
+    private const val PROBE_BROKEN_MARKER = ".maling_proot_broken"
+
     @Volatile
     private var initialized = false
 
     internal data class ProbeState(val broken: Boolean, val error: String?)
 
     fun rootfsDir(ctx: Context): File = File(ctx.filesDir, "ubuntu")
+
+    /** 构建国内可达优先的 /etc/resolv.conf（含阿里 DNS / 腾讯 DNSPod / Google DNS） */
+    internal fun buildResolvConf(systemDns: List<String> = emptyList()): String {
+        val servers = LinkedHashSet<String>()
+        systemDns.map { it.trim() }.filter { it.isNotEmpty() }.forEach { servers.add(it) }
+        servers.add("223.5.5.5")
+        servers.add("119.29.29.29")
+        servers.add("8.8.8.8")
+        return servers.joinToString("\n", postfix = "\n") { "nameserver $it" }
+    }
+
+    private fun readSystemDns(ctx: Context): List<String> = runCatching {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching emptyList()
+        val lp = cm.getLinkProperties(cm.activeNetwork) ?: return@runCatching emptyList()
+        lp.dnsServers.mapNotNull { it.hostAddress }.filter { it.isNotBlank() && !it.contains(':') }
+    }.getOrDefault(emptyList())
+
+    /** 从磁盘 marker 读取冷启动后的持久化探测状态，避免仅依赖易失内存变量 */
+    internal fun readDiskProbeState(
+        root: File,
+        rootfsBinExists: Boolean,
+        prootBinExists: Boolean,
+    ): ProbeState? {
+        val brokenMark = File(root, PROBE_BROKEN_MARKER)
+        if (brokenMark.isFile) {
+            val err = runCatching { brokenMark.readText().trim().ifBlank { null } }.getOrNull()
+            return ProbeState(broken = true, error = err)
+        }
+        val okMark = File(root, PROBE_OK_MARKER)
+        if (okMark.isFile) {
+            return ProbeState(broken = false, error = null)
+        }
+        val readyMark = File(root, READY_MARKER)
+        if (rootfsBinExists && prootBinExists && readyMark.isFile) {
+            return ProbeState(broken = false, error = null)
+        }
+        return null
+    }
+
+    private fun persistProbeMarker(root: File, state: ProbeState) {
+        runCatching {
+            val okMark = File(root, PROBE_OK_MARKER)
+            val brokenMark = File(root, PROBE_BROKEN_MARKER)
+            if (state.broken) {
+                okMark.delete()
+                root.mkdirs()
+                brokenMark.writeText(state.error ?: "")
+            } else {
+                brokenMark.delete()
+                root.mkdirs()
+                okMark.writeText("ok")
+            }
+        }
+    }
 
     /** 纯函数状态判定（供设置状态卡、终端和单测共用） */
     internal fun evaluateStatus(
@@ -51,12 +115,15 @@ object PRootUbuntu {
         fatalReason = fatalReason,
     )
 
-    /** 状态透出（v0.4.6）：就绪 / 未初始化 / 失败原因（含 ptrace 物理限制）——设置状态卡与工具报错共用 */
+    /** 状态透出：冷启动时检查磁盘上的 rootfs 与 probe marker，不再只看内存缓存 */
     fun status(ctx: Context): Pair<Boolean, String?> {
-        val snapshot = probeState
+        val root = rootfsDir(ctx)
+        val rootfsBinExists = root.resolve("bin").exists()
+        val prootBinExists = File(ctx.filesDir, "proot-bin/proot").exists()
+        val snapshot = probeState ?: readDiskProbeState(root, rootfsBinExists, prootBinExists)
         return evaluateStatus(
-            rootfsBinExists = rootfsDir(ctx).resolve("bin").exists(),
-            prootBinExists = File(ctx.filesDir, "proot-bin/proot").exists(),
+            rootfsBinExists = rootfsBinExists,
+            prootBinExists = prootBinExists,
             probe = snapshot,
             fatalReason = ensureFatal,
         )
@@ -109,13 +176,16 @@ object PRootUbuntu {
     /** v0.4.12：ensure 失败原因查询（供 linuxExec 降级时记录） */
     fun fatalReason(): String = ensureFatal ?: "unknown"
 
-    /** 重试（v0.4.6）：清失败缓存 + readyMark，下次 ensure 重新解压 rootfs（约 1 分钟） */
+    /** 重试：清失败缓存 + readyMark + probe marker，下次 ensure 重新解压 rootfs */
     fun resetAndRetry(ctx: Context) {
         synchronized(initLock) {
             ensureFatal = null
             probeState = null
             initialized = false
-            File(rootfsDir(ctx), ".maling_ready").delete()
+            val root = rootfsDir(ctx)
+            File(root, READY_MARKER).delete()
+            File(root, PROBE_OK_MARKER).delete()
+            File(root, PROBE_BROKEN_MARKER).delete()
         }
     }
 
@@ -130,19 +200,12 @@ object PRootUbuntu {
             // 失败缓存（进程级）：初始化/解压失败后不再重试——否则每次调用都重解 80MB rootfs
             ensureFatal?.let { return@synchronized false }
             runCatching {
-                // proot 二进制 + 依赖库 + PROOT_LOADER（全部自带，不依赖外部 Termux）
                 ensureProotBinaries(ctx)
-                // rootfs（大文件解压一次）：纯 Java 流式 GZIP+tar，不依赖系统 toybox tar
-                // （装机实测 vivo Android 11 上 toybox tar 解压失败 → rootfs 目录空、沙箱从未就绪）
                 val root = rootfsDir(ctx)
-                val readyMark = File(root, ".maling_ready")
+                val readyMark = File(root, READY_MARKER)
                 if (!readyMark.exists() || !root.resolve("bin").exists()) {
                     root.mkdirs()
                     onProgress(5)
-                    // v0.4.12 根修：AAPT2 打包会把 .gz 后缀剥掉（解压存成 assets/ubuntu-rootfs.tar，
-                    // 装机 open("...tar.gz") 直接 FileNotFoundException → rootfs 从未解压的元凶）。
-                    // 嗅探流魔数自适应：1f 8b = gzip 流套 GZIPInputStream，否则当裸 tar
-                    // v0.4.12b：AAPT2 会把 .gz 后缀解压重命名（.gz→.tar 剥后缀）——资产改名 .bin 绕开
                     val names = listOf("ubuntu-rootfs.bin", "ubuntu-rootfs.tar.gz", "ubuntu-rootfs.tar")
                     var stream: java.io.InputStream? = null
                     var used = ""
@@ -172,12 +235,17 @@ object PRootUbuntu {
                     onProgress(95)
                     readyMark.writeText("ok")
                 }
-                // resolv.conf（联网）
+                // resolv.conf（联网：加入国内可达 DNS 223.5.5.5 / 119.29.29.29 及 8.8.8.8 兜底）
                 runCatching {
                     File(root, "etc").mkdirs()
-                    File(root, "etc/resolv.conf").writeText("nameserver 8.8.8.8\nnameserver 8.8.4.4\n")
+                    File(root, "etc/resolv.conf").writeText(buildResolvConf(readSystemDns(ctx)))
                 }
                 initialized = true
+                // 首次完成初始化时顺带执行一次真实 ptrace 探测并落盘 marker
+                val prootBin = File(ctx.filesDir, "proot-bin/proot")
+                if (probeState == null && root.resolve("bin").exists() && prootBin.exists()) {
+                    runCatching { probeProot(ctx, prootBin.absolutePath, root) }
+                }
                 onProgress(100)
                 root.resolve("bin").exists()
             }.onFailure {
@@ -215,61 +283,88 @@ object PRootUbuntu {
         workspacePath: String,
         cacheDirPath: String,
         command: String,
-    ): List<String> = listOf(
-        prootPath,
-        "-r", rootfsPath,
-        "-b", "/dev",
-        "-b", "/proc",
-        "-b", "/sys",
-        "-b", "/sdcard",
-        "-b", "/data/local/tmp",
-        "-b", "$workspacePath:/root/workspace",
-        "-b", "$workspacePath:/home/user/workspace",
-        "-b", cacheDirPath,
-        "-w", "/root/workspace",
-        "-0",
-        "/usr/bin/env",
-        "-i",
-        "HOME=/root",
-        "PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin",
-        "TERM=xterm-256color",
-        "LANG=C.UTF-8",
-        "/bin/bash",
-        "-c",
-        command,
-    )
+        extraBinds: List<String> = emptyList(),
+    ): List<String> = buildList {
+        add(prootPath)
+        add("-r"); add(rootfsPath)
+        add("-b"); add("/dev")
+        add("-b"); add("/proc")
+        add("-b"); add("/sys")
+        add("-b"); add("/sdcard")
+        add("-b"); add("/data/local/tmp")
+        add("-b"); add("$workspacePath:/root/workspace")
+        add("-b"); add("$workspacePath:/home/user/workspace")
+        add("-b"); add(cacheDirPath)
+        extraBinds.forEach { bind ->
+            if (bind.isNotBlank()) {
+                add("-b"); add(bind)
+            }
+        }
+        add("-w"); add("/root/workspace")
+        add("-0")
+        add("/usr/bin/env")
+        add("-i")
+        add("HOME=/root")
+        add("PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin")
+        add("TERM=xterm-256color")
+        add("LANG=C.UTF-8")
+        add("/bin/bash")
+        add("-c")
+        add(command)
+    }
 
     private fun runProcessWithTimeout(
         pb: ProcessBuilder,
         timeoutSec: Long,
         maxChars: Int,
+        stdin: String? = null,
     ): Pair<Int?, String> {
         val p = pb.start()
-        val out = StringBuilder()
-        val t = Thread {
-            try {
-                p.inputStream.bufferedReader().forEachLine { line ->
-                    synchronized(out) {
-                        if (out.length < maxChars) out.append(line).append('\n')
+        try {
+            if (stdin != null) {
+                Thread {
+                    runCatching {
+                        p.outputStream.use { it.write(stdin.toByteArray(Charsets.UTF_8)) }
                     }
-                }
-            } catch (_: InterruptedIOException) {
-            } catch (_: IOException) {
+                }.apply { isDaemon = true; start() }
+            } else {
+                runCatching { p.outputStream.close() }
             }
-        }.apply {
-            isDaemon = true
-            start()
-        }
-        val done = p.waitFor(timeoutSec, TimeUnit.SECONDS)
-        if (!done) {
-            p.destroyForcibly()
-            if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+            val out = StringBuilder()
+            val t = Thread {
+                try {
+                    p.inputStream.bufferedReader().forEachLine { line ->
+                        synchronized(out) {
+                            if (out.length < maxChars) out.append(line).append('\n')
+                        }
+                    }
+                } catch (_: InterruptedIOException) {
+                } catch (_: IOException) {
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            val done = p.waitFor(timeoutSec, TimeUnit.SECONDS)
+            if (!done) {
+                p.destroyForcibly()
+                if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+                t.join(500)
+                return null to synchronized(out) { out.toString() }
+            }
+            val code = p.exitValue()
             t.join(500)
-            return null to synchronized(out) { out.toString() }
+            return code to synchronized(out) { out.toString() }
+        } catch (e: InterruptedException) {
+            p.destroyForcibly()
+            Thread.currentThread().interrupt()
+            throw e
+        } finally {
+            if (p.isAlive) {
+                p.destroyForcibly()
+                runCatching { p.waitFor(2, TimeUnit.SECONDS) }
+            }
         }
-        val code = p.exitValue()
-        t.join(500)
-        return code to synchronized(out) { out.toString() }
     }
 
     /** 探测 proot 真实可用性：需 rootfs 就绪后跑 /bin/true（--version 不触发 ptrace，测不出 seccomp） */
@@ -293,7 +388,6 @@ object PRootUbuntu {
                             termuxLibDir = termuxLib,
                         )
                     }
-                // v0.4.12 用户要求：proot 原始返回数据全量进日志（stdout+stderr+exit code）
                 val (exitCode, out) = runProcessWithTimeout(pb, timeoutSec = 20L, maxChars = 2000)
                 val code = exitCode ?: -1
                 probeCode = code
@@ -324,25 +418,31 @@ object PRootUbuntu {
                 ProbeState(broken = true, error = err)
             }
             probeState = nextState
+            persistProbeMarker(root, nextState)
             if (!ok) cn.adgry.maling.util.DebugLog.w("PRoot", "probe failed → ${ensureFatalOrProbeHint(root)}")
             ok
         }
     }
+
     private fun ensureFatalOrProbeHint(root: File): String =
         if (!root.resolve("bin").exists()) "rootfs 未就绪（${ensureFatal ?: "bin 缺失"}）" else (probeState?.error ?: "ROM ptrace 限制或 proot 环境问题")
 
-    /** 在 Ubuntu 内执行命令（PRoot 用户空间） */
-    fun exec(ctx: Context, command: String, timeoutSec: Int = 150): String {
+    /** 在 Ubuntu 内执行命令（PRoot 用户空间，支持协程取消与静态工具链绑定） */
+    suspend fun exec(ctx: Context, command: String, timeoutSec: Int = 150, stdin: String? = null): String {
         val root = rootfsDir(ctx)
         val proot = File(ctx.filesDir, "proot-bin/proot").absolutePath
         val termuxLib = File(ctx.filesDir, "usr/lib").absolutePath
         val ws = cn.adgry.maling.tools.BuiltinTools.workspaceRoot().absolutePath
         File(root, "root/workspace").mkdirs()
         File(root, "home/user/workspace").mkdirs()
-        return runCatching {
-            // 前置探测：seccomp 设备直接给明确死因，不再让模型反复撞 execve Permission denied
-            if (!probeProot(ctx, proot, root)) {
+        return try {
+            val probed = runInterruptible(Dispatchers.IO) { probeProot(ctx, proot, root) }
+            if (!probed) {
                 return "ERROR: ${probeState?.error ?: "Ubuntu 沙箱在本机不可用，命令可改用 Termux/本地沙箱执行"}"
+            }
+            val extraBinds = buildList {
+                val staticDir = File(ctx.filesDir, "static")
+                if (staticDir.isDirectory) add(staticDir.absolutePath)
             }
             val pb = ProcessBuilder(
                 buildProotExecCommand(
@@ -351,12 +451,12 @@ object PRootUbuntu {
                     workspacePath = ws,
                     cacheDirPath = ctx.cacheDir.absolutePath,
                     command = command,
+                    extraBinds = extraBinds,
                 ),
             )
             val prootLibDir = File(ctx.filesDir, "proot-bin").absolutePath
             val loaderPath = prootLoaderFile(ctx).absolutePath
             pb.redirectErrorStream(true).apply {
-                // proot-bin 优先：proot 自身动态依赖 talloc/shmem/termux-exec 全部自带
                 buildProotEnv(
                     env = environment(),
                     tmpDirPath = prootTmpDir(ctx).absolutePath,
@@ -367,22 +467,50 @@ object PRootUbuntu {
                 )
                 environment()["PATH"] = File(ctx.filesDir, "usr/bin").absolutePath + ":/system/bin:/system/xbin"
             }
-            val (code, out) = runProcessWithTimeout(pb, timeoutSec = timeoutSec.toLong(), maxChars = 60_000)
+            val (code, out) = runInterruptible(Dispatchers.IO) {
+                runProcessWithTimeout(pb, timeoutSec = timeoutSec.toLong(), maxChars = 60_000, stdin = stdin)
+            }
             if (code == null) {
                 return "ERROR: 命令超时（${timeoutSec}s，已终止）。长任务请让命令自身后台化（nohup … &）后轮询输出文件"
             }
-            // 空输出带 exit code：明确告知命令已执行完，避免模型误判失败而重复执行
             out.ifBlank { "(exit=$code，无标准输出)" }
-        }.getOrElse { "ERROR: " + (it.message ?: "未知") }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            "ERROR: " + (e.message ?: "未知")
+        }
+    }
+
+    /** 解析 PAX 扩展头（'x'）中的 path / linkpath 字段 */
+    private fun parsePaxRecords(data: ByteArray): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        val text = String(data, Charsets.UTF_8)
+        var idx = 0
+        while (idx < text.length) {
+            val sp = text.indexOf(' ', idx)
+            if (sp <= idx) break
+            val recLen = text.substring(idx, sp).toIntOrNull() ?: break
+            if (recLen <= 0) break
+            val nl = text.indexOf('\n', sp + 1)
+            val end = if (nl >= 0) nl else text.length
+            val kv = text.substring(sp + 1, end)
+            val eq = kv.indexOf('=')
+            if (eq > 0) {
+                result[kv.substring(0, eq)] = kv.substring(eq + 1)
+            }
+            idx = if (nl >= 0) nl + 1 else text.length
+        }
+        return result
     }
 
     /**
-     * 纯 Java tar 解压（ustar + GNU 长名 'L'/'K' 扩展）：
+     * 纯 Java tar 解压（ustar + GNU 'L'/'K' + PAX 'x' + hardlink '1'）：
      * - 跳过设备文件/fifo（rootfs 里 /dev 条目在非 root 下 mknod 必失败）
-     * - symlink 用 Os.symlink；目录与普通文件按 mode 设权
-     * - 条目名含 ".." 跳过（防路径逃逸）
+     * - symlink 用 Files.createSymbolicLink；hardlink 用 Files.createLink（失败回退拷贝）
+     * - 仅对 tar mode 含可执行位的文件设 +x，按 canonicalPath 校验防路径逃逸
      */
     private fun extractTar(input: java.io.InputStream, destRoot: File, onProgress: (Int, Int) -> Unit) {
+        val destCanon = destRoot.canonicalPath.trimEnd(File.separatorChar)
         val header = ByteArray(512)
         var pendingLongName: String? = null
         var pendingLongLink: String? = null
@@ -394,13 +522,14 @@ object PRootUbuntu {
                 if (n < 0) { if (off == 0) return; error("tar 头截断") }
                 off += n
             }
-            if (header.all { it == 0.toByte() }) return  // 结束块
+            if (header.all { it == 0.toByte() }) return
             fun str(a: Int, b: Int) = String(header, a, b - a, Charsets.UTF_8).trimEnd('\u0000', ' ')
             fun oct(a: Int, b: Int): Long {
                 val raw = String(header, a, b - a, Charsets.UTF_8).trimEnd('\u0000', ' ')
                 return if (raw.isEmpty()) 0L else runCatching { java.lang.Long.parseLong(raw.trim(), 8) }.getOrDefault(0L)
             }
             val type = header[156]
+            val mode = oct(100, 108)
             val size = oct(124, 136)
             var name = str(0, 100)
             val prefix = str(345, 500)
@@ -412,7 +541,7 @@ object PRootUbuntu {
                 if (n < 0) error("tar 数据截断: $name")
                 rd += n
             }
-            val pad = ((512 - (size % 512)) % 512).toInt()  // v0.4.13 修 off-by-one：511 使每 entry 少读 1 字节 → 全流错位
+            val pad = ((512 - (size % 512)) % 512).toInt()
             if (pad > 0) {
                 val skip = ByteArray(pad)
                 var sk = 0
@@ -425,25 +554,53 @@ object PRootUbuntu {
             when (type) {
                 'L'.code.toByte() -> { pendingLongName = String(data, Charsets.UTF_8).trimEnd('\u0000', ' '); continue }
                 'K'.code.toByte() -> { pendingLongLink = String(data, Charsets.UTF_8).trimEnd('\u0000', ' '); continue }
+                'x'.code.toByte() -> {
+                    val pax = parsePaxRecords(data)
+                    pax["path"]?.let { pendingLongName = it }
+                    pax["linkpath"]?.let { pendingLongLink = it }
+                    continue
+                }
+                'g'.code.toByte() -> continue
             }
-            val realName = pendingLongName ?: name
+            val realName = (pendingLongName ?: name).replace('\\', '/').trimStart('/')
             val linkTarget = pendingLongLink ?: str(157, 257)
             pendingLongName = null; pendingLongLink = null
-            if (realName.contains("..")) continue
+            if (realName.isEmpty() || realName == "." || realName.split('/').any { it == ".." }) continue
             val out = File(destRoot, realName.removePrefix("./"))
+            val outCanon = runCatching { out.canonicalPath }.getOrNull() ?: continue
+            if (outCanon != destCanon && !outCanon.startsWith(destCanon + File.separator)) continue
             when (type) {
                 '5'.code.toByte() -> out.mkdirs()
                 '2'.code.toByte() -> runCatching {
                     out.parentFile?.mkdirs()
-                    java.nio.file.Files.deleteIfExists(out.toPath())
-                    java.nio.file.Files.createSymbolicLink(out.toPath(), java.nio.file.Paths.get(linkTarget))
+                    Files.deleteIfExists(out.toPath())
+                    Files.createSymbolicLink(out.toPath(), Paths.get(linkTarget))
+                }
+                '1'.code.toByte() -> runCatching {
+                    val cleanTarget = linkTarget.replace('\\', '/').trimStart('/').removePrefix("./")
+                    if (cleanTarget.split('/').any { it == ".." }) return@runCatching
+                    val targetFile = File(destRoot, cleanTarget)
+                    val targetCanon = targetFile.canonicalPath
+                    if (!targetCanon.startsWith(destCanon + File.separator)) return@runCatching
+                    out.parentFile?.mkdirs()
+                    Files.deleteIfExists(out.toPath())
+                    if (targetFile.exists()) {
+                        runCatching { Files.createLink(out.toPath(), targetFile.toPath()) }
+                            .onFailure { targetFile.copyTo(out, overwrite = true) }
+                    }
                 }
                 '0'.code.toByte(), 0.toByte() -> {
                     out.parentFile?.mkdirs()
                     out.writeBytes(data)
-                    runCatching { out.setExecutable(true, false) }
+                    val execBit = (mode and 0b001_001_001L) != 0L
+                    val inBinDir = realName.startsWith("bin/") || realName.startsWith("sbin/") ||
+                        realName.startsWith("usr/bin/") || realName.startsWith("usr/sbin/") ||
+                        realName.contains("/libexec/")
+                    if (execBit || (mode == 0L && inBinDir)) {
+                        runCatching { out.setExecutable(true, false) }
+                    }
                 }
-                else -> { /* '1' hardlink/'3' char/'4' block/'6' fifo：跳过 */ }
+                else -> { /* '3' char/'4' block/'6' fifo：跳过 */ }
             }
             entries++
             if (entries and 0x3F == 0) onProgress(entries, entries + 64)

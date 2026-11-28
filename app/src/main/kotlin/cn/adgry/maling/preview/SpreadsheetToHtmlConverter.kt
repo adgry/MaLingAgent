@@ -567,13 +567,53 @@ object SpreadsheetToHtmlConverter {
         val truncated: Boolean,
     )
 
+    internal fun detectCsvCharset(file: File): java.nio.charset.Charset {
+        val sample = ByteArray(16 * 1024)
+        val n = runCatching { file.inputStream().use { it.read(sample) } }.getOrDefault(0)
+        if (n <= 0) return StandardCharsets.UTF_8
+        // BOM detection
+        if (n >= 3 && sample[0] == 0xEF.toByte() && sample[1] == 0xBB.toByte() && sample[2] == 0xBF.toByte()) {
+            return StandardCharsets.UTF_8
+        }
+        if (n >= 2 && sample[0] == 0xFF.toByte() && sample[1] == 0xFE.toByte()) {
+            return StandardCharsets.UTF_16LE
+        }
+        if (n >= 2 && sample[0] == 0xFE.toByte() && sample[1] == 0xFF.toByte()) {
+            return StandardCharsets.UTF_16BE
+        }
+        // Trim up to 3 trailing bytes if sample cut mid-character in a larger file
+        var checkLen = n
+        if (file.length() > n.toLong()) {
+            var trim = 0
+            while (trim < 3 && checkLen > 0 && (sample[checkLen - 1].toInt() and 0xC0) == 0x80) {
+                checkLen--
+                trim++
+            }
+            if (checkLen > 0 && (sample[checkLen - 1].toInt() and 0x80) != 0) {
+                checkLen--
+            }
+        }
+        val validUtf8 = runCatching {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(sample, 0, checkLen.coerceAtLeast(0)))
+            true
+        }.getOrDefault(false)
+        if (validUtf8) return StandardCharsets.UTF_8
+        return runCatching { java.nio.charset.Charset.forName("GB18030") }
+            .recoverCatching { java.nio.charset.Charset.forName("GBK") }
+            .getOrDefault(StandardCharsets.UTF_8)
+    }
+
     private fun parseCsvFile(file: File, delimiter: Char): CsvParseResult {
         val rows = mutableListOf<List<String>>()
         var maxCols = 0
         var truncated = false
         var charBudget = OfficeXmlUtils.MAX_XML_ENTRY_BYTES
+        val detectedCharset = detectCsvCharset(file)
 
-        BufferedReader(InputStreamReader(file.inputStream(), StandardCharsets.UTF_8)).use { reader ->
+        BufferedReader(InputStreamReader(file.inputStream(), detectedCharset)).use { reader ->
             val currentRow = mutableListOf<String>()
             val field = StringBuilder()
             var inQuotes = false

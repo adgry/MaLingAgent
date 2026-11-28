@@ -250,30 +250,31 @@ private fun inline(text: String, codeBg: Color, linkColor: Color = Color(0xFF1A7
 }
 
 
-/** 解析 GFM 表格：| a | b | + |---|---| + 数据行 */
+/** 解析 GFM 表格：| a | b | + |-|-| + 数据行 */
 private fun parseTable(lines: List<String>): MdBlock.Table? {
     if (lines.size < 2) return null
-    fun cells(l: String): List<String> = l.trim().trim('|').split('|').map { it.trim() }
+    fun cells(l: String): List<String> = l.trim().removePrefix("|").removeSuffix("|").split('|').map { it.trim() }
     val headers = cells(lines[0])
-    // 第二行必须是分隔行
     val sep = cells(lines[1])
-    if (sep.isEmpty() || sep.any { !Regex("^:?-{2,}:?$").matches(it) }) return null
+    if (sep.isEmpty() || sep.any { !Regex("^:?-{1,}:?$").matches(it) }) return null
     val rows = lines.drop(2).map { cells(it) }.filter { it.isNotEmpty() }
     return MdBlock.Table(headers, rows)
 }
 
-/** 表格渲染：表头主色底 + 横向滚动 + 斑马纹 */
+/** 表格渲染：表头主色底 + 统一横向滚动 + 斑马纹 */
 @Composable
 private fun MdTable(table: MdBlock.Table) {
+    val scrollState = androidx.compose.foundation.rememberScrollState()
+    val colCount = maxOf(table.headers.size, table.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(10.dp),
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
     ) {
-        Column(Modifier.padding(1.dp)) {
-            // 表头
-            Row(Modifier.fillMaxWidth().horizontalScroll(remember { androidx.compose.foundation.ScrollState(0) })) {
-                table.headers.forEach { h ->
+        Column(Modifier.horizontalScroll(scrollState).padding(1.dp)) {
+            Row {
+                for (ci in 0 until colCount) {
+                    val h = table.headers.getOrNull(ci).orEmpty()
                     Text(
                         inline(h, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.primary),
                         style = MaterialTheme.typography.labelMedium,
@@ -286,15 +287,15 @@ private fun MdTable(table: MdBlock.Table) {
                     )
                 }
             }
-            // 数据行（斑马纹）
             table.rows.forEachIndexed { ri, row ->
                 Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(if (ri % 2 == 1) MaterialTheme.colorScheme.surfaceContainerHigh else androidx.compose.ui.graphics.Color.Transparent)
-                        .horizontalScroll(remember { androidx.compose.foundation.ScrollState(0) })
+                    Modifier.background(
+                        if (ri % 2 == 1) MaterialTheme.colorScheme.surfaceContainerHigh
+                        else androidx.compose.ui.graphics.Color.Transparent
+                    )
                 ) {
-                    row.forEachIndexed { ci, cell ->
+                    for (ci in 0 until colCount) {
+                        val cell = row.getOrNull(ci).orEmpty()
                         Text(
                             inline(cell, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.primary),
                             style = MaterialTheme.typography.bodySmall,

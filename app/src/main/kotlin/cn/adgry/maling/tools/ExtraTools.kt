@@ -2,23 +2,48 @@ package cn.adgry.maling.tools
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.net.Uri
+import android.os.Build
 import android.provider.CalendarContract
+import android.view.View
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import cn.adgry.maling.MaLingApp
 import cn.adgry.maling.agent.ToolDef
+import cn.adgry.maling.provider.LlmClient
+import cn.adgry.maling.provider.await
 import cn.adgry.maling.service.MlAccessibilityService
-import cn.adgry.maling.util.JsonArg
 import cn.adgry.maling.shell.ShellAccess
-import kotlinx.serialization.json.add
-import kotlinx.serialization.json.put
+import cn.adgry.maling.util.JsonArg
+import cn.adgry.maling.util.ProxySupport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
 import java.io.File
-import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 /**
  * 拓展工具集（25 个）：
@@ -30,21 +55,164 @@ import java.net.URLEncoder
  */
 object ExtraTools {
 
+    internal val ALLOWED_IMAGE_FORMATS = setOf("png", "jpg", "jpeg", "webp")
+    private const val MAX_BROWSER_SHOT_W = 1440
+    private const val MAX_BROWSER_SHOT_H = 2800
+    private const val BROWSER_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private val PKG_TOKEN_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9.+_-]*$")
+    private val SAFE_FILENAME_REGEX = Regex("^[A-Za-z0-9._-]+$")
+    private val JAVA_MAIN_CLASS_REGEX = Regex("^[A-Za-z_\$][A-Za-z0-9_\$.]*$")
+
+    /** 已注册的后台子进程表（pid -> Process） */
+    private val bgProcesses = ConcurrentHashMap<Long, Process>()
+
+    internal fun registerBgProcess(pid: Long, process: Process) {
+        if (pid > 0L) bgProcesses[pid] = process
+    }
+
+    internal fun unregisterBgProcess(pid: Long) {
+        bgProcesses.remove(pid)
+    }
+
+    internal fun activeBgProcessCount(): Int = bgProcesses.size
+
     private fun ctx(): Context = BuiltinTools.appContext()
 
-    private fun obj(block: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit): kotlinx.serialization.json.JsonObject =
+    private fun obj(block: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit): JsonObject =
         kotlinx.serialization.json.buildJsonObject(block)
 
     private fun req(vararg names: String) = kotlinx.serialization.json.buildJsonArray {
-        names.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+        names.forEach { add(JsonPrimitive(it)) }
     }
 
-    private fun resolveW(path: String): String {
-        val p = path.removePrefix("./")
-        return if (p.startsWith("/")) p else java.io.File(BuiltinTools.workspaceRoot(), p).absolutePath
+    private fun resolveW(path: String): String = BuiltinTools.resolvePath(path, BuiltinTools.workspaceRoot())
+
+    /** 严格校验 URL 仅允许 http:// 或 https://，拒绝 file:// / content:// / javascript: / data: 等危险协议 */
+    internal fun validateHttpUrl(rawUrl: String?): Result<String> {
+        val trimmed = rawUrl?.trim() ?: return Result.failure(IllegalArgumentException("缺少 url"))
+        if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("url 不能为空"))
+        val lower = trimmed.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+            return Result.failure(IllegalArgumentException("仅允许 http:// 或 https:// 链接，已拒绝不安全协议"))
+        }
+        val parsed = trimmed.toHttpUrlOrNull()
+            ?: return Result.failure(IllegalArgumentException("无效的 HTTP(S) URL: $trimmed"))
+        if (parsed.scheme !in setOf("http", "https") || parsed.host.isBlank()) {
+            return Result.failure(IllegalArgumentException("无效的 HTTP(S) URL"))
+        }
+        return Result.success(parsed.toString())
     }
 
-    // ============ 1. Web 搜索（DuckDuckGo HTML 免 key） ============
+    /** 校验工作区相对子目录（禁止 .. / 换行 / 控制字符 / 绝对路径） */
+    internal fun validateWorkspaceRelDir(rawDir: String?): Result<String> {
+        val trimmed = rawDir?.trim() ?: return Result.failure(IllegalArgumentException("缺少目录参数"))
+        if (trimmed.isEmpty() || trimmed.startsWith("/") || trimmed.contains('\u0000') ||
+            trimmed.contains('\n') || trimmed.contains('\r')
+        ) {
+            return Result.failure(IllegalArgumentException("目录须为工作区内相对路径"))
+        }
+        val clean = trimmed.replace('\\', '/').trim('/')
+        if (clean.isEmpty()) return Result.failure(IllegalArgumentException("目录不能为空"))
+        val segs = clean.split('/')
+        if (segs.any { it.isEmpty() || it == "." || it == ".." }) {
+            return Result.failure(IllegalArgumentException("目录包含非法路径段: $rawDir"))
+        }
+        return Result.success(clean)
+    }
+
+    /** 校验简单输出文件名（不含路径分隔符、.. 或 shell 元字符） */
+    internal fun validateSafeFileName(raw: String?, defaultName: String): Result<String> {
+        val v = raw?.trim()?.ifEmpty { null } ?: defaultName
+        if (v == "." || v == ".." || v.contains("..") || !SAFE_FILENAME_REGEX.matches(v)) {
+            return Result.failure(IllegalArgumentException("无效输出文件名: $v"))
+        }
+        return Result.success(v)
+    }
+
+    /** 校验并拆分待安装软件包名列表（防止参数注入与 shell 注入） */
+    internal fun validatePackageTokens(raw: String?): Result<List<String>> {
+        val tokens = raw?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() }.orEmpty()
+        if (tokens.isEmpty()) return Result.failure(IllegalArgumentException("缺少 packages"))
+        for (tok in tokens) {
+            if (!PKG_TOKEN_REGEX.matches(tok)) {
+                return Result.failure(IllegalArgumentException("非法包名: $tok"))
+            }
+        }
+        return Result.success(tokens)
+    }
+
+    /** 严格校验图片输出格式 */
+    internal fun validateImageFormat(rawFormat: String?): Result<String> {
+        val fmt = rawFormat?.trim()?.lowercase()?.ifEmpty { null } ?: "webp"
+        if (fmt !in ALLOWED_IMAGE_FORMATS) {
+            return Result.failure(IllegalArgumentException("不支持的图片格式: $fmt（仅支持 png / jpg / jpeg / webp）"))
+        }
+        return Result.success(fmt)
+    }
+
+    /** 计算 BitmapFactory.Options.inSampleSize（2 的幂次，保证解码后宽高均 <= reqMaxDim，防高像素图 OOM） */
+    internal fun calculateInSampleSize(srcWidth: Int, srcHeight: Int, reqMaxDim: Int): Int {
+        if (srcWidth <= 0 || srcHeight <= 0 || reqMaxDim <= 0) return 1
+        var sample = 1
+        var w = srcWidth
+        var h = srcHeight
+        while (w > reqMaxDim || h > reqMaxDim) {
+            w /= 2
+            h /= 2
+            sample *= 2
+        }
+        return sample
+    }
+
+    /** 安全读取 64 位 Long 参数（避免 32 位 Int 溢出时间戳） */
+    internal fun parseLongArg(args: String, key: String): Long? {
+        val obj = JsonArg.parse(args) as? JsonObject ?: return null
+        val prim = obj[key] as? JsonPrimitive ?: return null
+        return prim.content.trim().toLongOrNull()
+    }
+
+    private fun unescapeHtml(s: String): String = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&nbsp;", " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    private suspend fun readGlobalProxyUrl(): String = runCatching {
+        MaLingApp.instance.settingsRepo.settings.first().globalProxyUrl
+    }.getOrDefault("")
+
+    internal fun parseDuckDuckGoHtml(html: String): String {
+        val anchorRegex = Regex("<a\\b([^>]*\\bclass=\"[^\"]*result__a[^\"]*\"[^>]*)>(.*?)</a>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val hrefRegex = Regex("\\bhref=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+        val snippetRegex = Regex("<(?:a|div|span)\\b[^>]*\\bclass=\"[^\"]*result__snippet[^\"]*\"[^>]*>(.*?)</(?:a|div|span)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val snippets = snippetRegex.findAll(html).map { unescapeHtml(it.groupValues[1].replace(Regex("<[^>]+>"), "")) }.toList()
+        return anchorRegex.findAll(html).take(8).mapIndexedNotNull { i, m ->
+            val attrs = m.groupValues[1]
+            val rawHref = hrefRegex.find(attrs)?.groupValues?.get(1) ?: return@mapIndexedNotNull null
+            val cleanHref = if (rawHref.contains("uddg=")) {
+                val encoded = rawHref.substringAfter("uddg=").substringBefore("&")
+                runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(rawHref)
+            } else {
+                unescapeHtml(rawHref)
+            }
+            val title = unescapeHtml(m.groupValues[2].replace(Regex("<[^>]+>"), ""))
+            val snippet = snippets.getOrNull(i)?.takeIf { it.isNotBlank() }
+            buildString {
+                append("【").append(i + 1).append("】").append(title)
+                append("\n  ").append(cleanHref)
+                if (snippet != null) append("\n  ").append(snippet.take(220))
+            }
+        }.joinToString("\n")
+    }
+
+    // ============ 1. Web 搜索（DuckDuckGo HTML 免 key，走 OkHttp + 全局代理 + 浏览器 UA） ============
     val webSearch = ToolDef(
         name = "web_search",
         description = "联网搜索。参数 query(必填)。返回标题/URL/摘要（DuckDuckGo）。回答时事、新知识、版本号等需要联网信息时的首选工具",
@@ -54,19 +222,38 @@ object ExtraTools {
             put("required", req("query"))
         },
     ) { args ->
-        val q = JsonArg.string(args, "query") ?: return@ToolDef "ERROR: 缺少 query"
-        runCatching {
+        val q = JsonArg.string(args, "query")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@ToolDef "ERROR: 缺少 query"
+        try {
             val enc = URLEncoder.encode(q, "UTF-8")
-            val html = URL("https://html.duckduckgo.com/html/?q=$enc").openStream()
-                .bufferedReader().use { it.readText() }.take(400_000)
-            val results = Regex("<a[^>]*class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>")
-                .findAll(html).take(8).mapIndexed { i, m ->
-                    val href = m.groupValues[1].replace(Regex("^//duckduckgo\\.com/l/\\?uddg="), "")
-                        .let { java.net.URLDecoder.decode(it.substringBefore("&rut="), "UTF-8") }
-                    "【${i + 1}】${m.groupValues[2].replace(Regex("<[^>]+>"), "")}\n  $href"
-                }.joinToString("\n")
+            val proxyUrl = readGlobalProxyUrl()
+            val client = ProxySupport.applyProxy(
+                LlmClient.newBuilder()
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(20, TimeUnit.SECONDS)
+                    .callTimeout(25, TimeUnit.SECONDS),
+                proxyUrl,
+            ).build()
+            val req = Request.Builder()
+                .url("https://html.duckduckgo.com/html/?q=$enc")
+                .header("User-Agent", BROWSER_USER_AGENT)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .get()
+                .build()
+            val html = withContext(Dispatchers.IO) {
+                client.newCall(req).await().use { resp ->
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                    resp.body?.string()?.take(400_000) ?: ""
+                }
+            }
+            val results = parseDuckDuckGoHtml(html)
             results.ifBlank { "（无结果，换关键词试试）" }
-        }.getOrElse { "ERROR: ${it.message}" }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            "ERROR: ${e.message}"
+        }
     }
 
     // ============ APK 构建（内置沙盒工具链：aapt2+javac+d8+apksigner） ============
@@ -83,22 +270,29 @@ object ExtraTools {
             put("required", req("project_dir"))
         },
     ) { args ->
-        val dir = cn.adgry.maling.util.JsonArg.string(args, "project_dir") ?: return@ToolDef "ERROR: 缺少 project_dir"
-        val ks = cn.adgry.maling.util.JsonArg.string(args, "keystore") ?: ""
+        val cleanDir = validateWorkspaceRelDir(JsonArg.string(args, "project_dir"))
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        val ks = JsonArg.string(args, "keystore")?.trim().orEmpty()
+        val quotedDir = ShellAccess.shellQuote(cleanDir)
         val cmd = buildString {
-            append("cd \"\$HOME/workspace/").append(dir.trim('/')).append("\" && ")
+            append("cd \"\$HOME/workspace\" && cd ").append(quotedDir).append(" && ")
             append("(command -v aapt2 >/dev/null 2>&1 || pkg install -y aapt openjdk-17 d8-android-tools apksigner >/dev/null 2>&1 || true) && ")
-            append("mkdir -p build && aapt2 compile --dir res -o build/res.zip 2>/dev/null; ")
+            append("mkdir -p build build/classes build/dexout && aapt2 compile --dir res -o build/res.zip 2>/dev/null; ")
             append("aapt2 link -o build/base.apk --manifest AndroidManifest.xml build/res.zip 2>/dev/null || aapt2 link -o build/base.apk --manifest AndroidManifest.xml; ")
             append("find java -name '*.java' > build/sources.txt 2>/dev/null || find . -name '*.java' > build/sources.txt; ")
             append("javac -classpath build/base.apk -d build/classes @build/sources.txt 2>&1 | head -30; ")
             append("(cd build/classes && d8 \$(find . -name '*.class') --output ../dexout 2>/dev/null) && ")
             append("cp build/dexout/*.dex build/ 2>/dev/null; (cd build && zip -j base.apk classes*.dex dexout/*.dex -q 2>/dev/null || zip -j base.apk *.dex -q); ")
-            if (ks.isNotBlank()) append("apksigner sign --ks \"").append(ks).append("\" --out output.apk base.apk && echo APK_SIGNED; ")
-            else append("(keytool -genkeypair -keystore build/debug.ks -storepass debugpass -keypass debugpass -alias debug -dname CN=MaLingAgent -keyalg RSA -validity 10000 2>/dev/null; apksigner sign --ks build/debug.ks --pass pass:debugpass --key-pass pass:debugpass --out output.apk base.apk) && echo APK_SIGNED; ")
+            if (ks.isNotBlank()) {
+                append("apksigner sign --ks ").append(ShellAccess.shellQuote(ks))
+                    .append(" --out output.apk build/base.apk && echo APK_SIGNED; ")
+            } else {
+                append("(test -f build/debug.ks || keytool -genkeypair -keystore build/debug.ks -storepass debugpass -keypass debugpass -alias debug -dname CN=MaLingAgent -keyalg RSA -validity 10000 2>/dev/null) && ")
+                append("apksigner sign --ks build/debug.ks --ks-pass pass:debugpass --key-pass pass:debugpass --out output.apk build/base.apk && echo APK_SIGNED; ")
+            }
             append("ls -la output.apk 2>/dev/null || echo BUILD_FAILED_CHECK_LOG")
         }
-        cn.adgry.maling.shell.ShellAccess.execSandbox(cmd).take(2500)
+        ShellAccess.execSandbox(cmd).take(2500)
     }
 
     // ============ native 构建（Termux clang：.so/.ko） ============
@@ -117,22 +311,39 @@ object ExtraTools {
             put("required", req("src_dir"))
         },
     ) { args ->
-        val dir = cn.adgry.maling.util.JsonArg.string(args, "src_dir") ?: return@ToolDef "ERROR: 缺少 src_dir"
-        val out = cn.adgry.maling.util.JsonArg.string(args, "out") ?: "out"
-        val type = cn.adgry.maling.util.JsonArg.string(args, "type") ?: "so"
-        val kdir = cn.adgry.maling.util.JsonArg.string(args, "kernel_dir") ?: ""
+        val cleanDir = validateWorkspaceRelDir(JsonArg.string(args, "src_dir"))
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        val out = validateSafeFileName(JsonArg.string(args, "out"), "out")
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        val type = JsonArg.string(args, "type")?.trim()?.lowercase()?.ifEmpty { null } ?: "so"
+        if (type !in setOf("so", "ko", "o")) return@ToolDef "ERROR: type 须为 so / ko / o"
+        val kdir = JsonArg.string(args, "kernel_dir")?.trim().orEmpty()
+        val quotedDir = ShellAccess.shellQuote(cleanDir)
         val cmd = when (type) {
-            "ko" -> if (kdir.isBlank()) "echo 'ERROR: 编 .ko 需要 kernel_dir（设备内核源码树）。'"
-            else "cd \"\$HOME/workspace/" + dir.trim('/') + "\" && clang -target aarch64-linux-android -I\"" + kdir + "/include\" -I\"" + kdir + "/arch/arm64/include\" -DKERNEL -c *.c -o ../" + out + ".o && ld -r -o ../" + out + ".ko ../" + out + ".o && echo KO_OK"
-            else -> "cd \"\$HOME/workspace/" + dir.trim('/') + "\" && clang -target aarch64-linux-android21 -shared -fPIC *.c -o ../" + out + ".so && echo SO_OK"
+            "ko" -> {
+                if (kdir.isBlank()) return@ToolDef "ERROR: 编 .ko 需要 kernel_dir（设备内核源码树）。"
+                val inc1 = ShellAccess.shellQuote("$kdir/include")
+                val inc2 = ShellAccess.shellQuote("$kdir/arch/arm64/include")
+                val outO = ShellAccess.shellQuote("../$out.o")
+                val outKo = ShellAccess.shellQuote("../$out.ko")
+                "cd \"\$HOME/workspace\" && cd $quotedDir && clang -target aarch64-linux-android -I$inc1 -I$inc2 -DKERNEL -c *.c -o $outO && ld -r -o $outKo $outO && echo KO_OK"
+            }
+            "o" -> {
+                val outO = ShellAccess.shellQuote("../$out.o")
+                "cd \"\$HOME/workspace\" && cd $quotedDir && clang -target aarch64-linux-android21 -fPIC -c *.c -o $outO && echo O_OK"
+            }
+            else -> {
+                val outSo = ShellAccess.shellQuote("../$out.so")
+                "cd \"\$HOME/workspace\" && cd $quotedDir && clang -target aarch64-linux-android21 -shared -fPIC *.c -o $outSo && echo SO_OK"
+            }
         }
-        cn.adgry.maling.shell.ShellAccess.execSandbox(cmd).take(2000)
+        ShellAccess.execSandbox(cmd).take(2000)
     }
 
     // ============ JVM 跨平台构建（javac+jar） ============
     private val jarBuild: ToolDef = ToolDef(
         name = "jar_build",
-        risk = ToolDef.Risk.LOW,
+        risk = ToolDef.Risk.MEDIUM,
         description = "跨平台 JVM 构建：javac 编译 + jar 打包（产物可在任意 JVM 运行）。参数 src_dir(必填)、out(默认 app.jar)、main(主类全名，可选)。",
         parameters = obj {
             put("type", "object")
@@ -144,21 +355,30 @@ object ExtraTools {
             put("required", req("src_dir"))
         },
     ) { args ->
-        val dir = cn.adgry.maling.util.JsonArg.string(args, "src_dir") ?: return@ToolDef "ERROR: 缺少 src_dir"
-        val out = cn.adgry.maling.util.JsonArg.string(args, "out") ?: "app.jar"
-        val main = cn.adgry.maling.util.JsonArg.string(args, "main") ?: ""
-        val fixed = if (main.isBlank())
-            "cd \"\$HOME/workspace/" + dir.trim('/') + "\" && find . -name '*.java' > srcs.txt && javac -d classes @srcs.txt && (cd classes && jar cf ../../" + out + " .) && ls -la ../../" + out + " && echo JAR_OK"
-        else
-            "cd \"\$HOME/workspace/" + dir.trim('/') + "\" && find . -name '*.java' > srcs.txt && javac -d classes @srcs.txt && jar cfe ../../" + out + " " + main + " -C classes . && ls -la ../../" + out + " && echo JAR_OK"
-        cn.adgry.maling.shell.ShellAccess.execSandbox(fixed).take(2000)
+        val cleanDir = validateWorkspaceRelDir(JsonArg.string(args, "src_dir"))
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        val out = validateSafeFileName(JsonArg.string(args, "out"), "app.jar")
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        val main = JsonArg.string(args, "main")?.trim().orEmpty()
+        if (main.isNotBlank() && !JAVA_MAIN_CLASS_REGEX.matches(main)) {
+            return@ToolDef "ERROR: 无效的主类名: $main"
+        }
+        val quotedDir = ShellAccess.shellQuote(cleanDir)
+        val quotedOutName = ShellAccess.shellQuote(out)
+        val outTarget = "\"\$HOME/workspace/\"$quotedOutName"
+        val fixed = if (main.isBlank()) {
+            "cd \"\$HOME/workspace\" && cd $quotedDir && mkdir -p classes && find . -name '*.java' > srcs.txt && javac -d classes @srcs.txt && jar cf $outTarget -C classes . && ls -la $outTarget && echo JAR_OK"
+        } else {
+            val quotedMain = ShellAccess.shellQuote(main)
+            "cd \"\$HOME/workspace\" && cd $quotedDir && mkdir -p classes && find . -name '*.java' > srcs.txt && javac -d classes @srcs.txt && jar cfe $outTarget $quotedMain -C classes . && ls -la $outTarget && echo JAR_OK"
+        }
+        ShellAccess.execSandbox(fixed).take(2000)
     }
 
-
-    // ============ 2. 浏览器渲染（WebView 离屏执行 JS 取文本） ============
+    // ============ 2. 浏览器渲染（WebView 离屏执行 JS 取文本，严格限制 http/https 与生命周期清理） ============
     val browserRender = ToolDef(
         name = "browser_render",
-        description = "无头浏览器渲染网页（执行 JS 后提取正文文本，可截图）。参数 url(必填)、timeout_sec(默认12)、screenshot(可选，true 时保存整页截图到工作区并返回路径)。",
+        description = "无头浏览器渲染网页（执行 JS 后提取正文文本，可截图）。参数 url(必填，仅支持 http/https)、timeout_sec(默认12)、screenshot(可选，true 时保存页面截图到工作区并返回路径)。",
         parameters = obj {
             put("type", "object")
             put("properties", obj {
@@ -170,58 +390,122 @@ object ExtraTools {
         },
         risk = ToolDef.Risk.LOW,
     ) { args ->
-        val url = JsonArg.string(args, "url") ?: return@ToolDef "ERROR: 缺少 url"
-        val timeout = (JsonArg.int(args, "timeout_sec") ?: 12) * 1000L
-        val wantShot = args.contains("screenshot") && args.contains("true")
-        val latch = CountDownLatch(1)
-        var text = ""
-        var title = ""
-        var shotPath = ""
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            runCatching {
-                val wv = android.webkit.WebView(ctx())
-                wv.settings.javaScriptEnabled = true
-                wv.settings.domStorageEnabled = true
-                wv.webViewClient = object : android.webkit.WebViewClient() {
-                    override fun onPageFinished(view: android.webkit.WebView?, t: String?) {
-                        view?.evaluateJavascript(
-                            "(function(){return document.title+'\\n\\n'+document.body.innerText.substring(0,20000)})()"
-                        ) { r ->
-                            text = r?.trim('"')?.replace("\\n", "\n") ?: ""
-                            title = t ?: ""
-                            if (wantShot) {
-                                runCatching {
-                                    view?.measure(
-                                        android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
-                                        android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED),
-                                    )
-                                    view?.layout(0, 0, view?.measuredWidth ?: 1080, view?.measuredHeight ?: 1000)
-                                    val b = android.graphics.Bitmap.createBitmap(view?.measuredWidth ?: 1080, view?.measuredHeight ?: 1000, android.graphics.Bitmap.Config.ARGB_8888)
-                                    try {
-                                        view?.draw(android.graphics.Canvas(b))
-                                        val f = java.io.File(BuiltinTools.workspaceRoot(), "shot_" + System.currentTimeMillis() + ".png")
-                                        f.parentFile?.mkdirs()
-                                        f.outputStream().use { b.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, it) }
-                                        shotPath = f.absolutePath
-                                    } finally {
-                                        runCatching { b.recycle() }
+        val safeUrl = validateHttpUrl(JsonArg.string(args, "url"))
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        val timeoutMs = (JsonArg.int(args, "timeout_sec") ?: 12).coerceIn(2, 60) * 1000L
+        val wantShot = JsonArg.bool(args, "screenshot") == true
+        var webViewRef: WebView? = null
+        try {
+            val rendered = withTimeoutOrNull(timeoutMs) {
+                withContext(Dispatchers.Main) {
+                    suspendCancellableCoroutine<Triple<String, String, String>> { cont ->
+                        val settled = AtomicBoolean(false)
+                        fun finish(title: String, body: String, shotPath: String) {
+                            if (settled.compareAndSet(false, true) && cont.isActive) {
+                                cont.resume(Triple(title, body, shotPath))
+                            }
+                        }
+                        try {
+                            val wv = WebView(ctx())
+                            webViewRef = wv
+                            wv.settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                allowFileAccess = false
+                                allowContentAccess = false
+                                @Suppress("DEPRECATION")
+                                allowFileAccessFromFileURLs = false
+                                @Suppress("DEPRECATION")
+                                allowUniversalAccessFromFileURLs = false
+                            }
+                            wv.webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                    val target = request?.url?.toString()
+                                    return validateHttpUrl(target).isFailure
+                                }
+
+                                @Suppress("DEPRECATION")
+                                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                                    return validateHttpUrl(url).isFailure
+                                }
+
+                                override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                                    if (settled.get() || view == null) return
+                                    view.evaluateJavascript(
+                                        "(function(){return JSON.stringify({t:document.title||'',b:(document.body&&document.body.innerText||'').substring(0,20000)})})()",
+                                    ) { raw ->
+                                        var pageTitle = loadedUrl ?: ""
+                                        var pageText = ""
+                                        runCatching {
+                                            val decoded = raw?.let { JsonArg.parse(it) }
+                                            val innerJson = (decoded as? JsonPrimitive)?.content
+                                            val obj = innerJson?.let { JsonArg.parse(it) as? JsonObject }
+                                            if (obj != null) {
+                                                pageTitle = (obj["t"] as? JsonPrimitive)?.content ?: pageTitle
+                                                pageText = (obj["b"] as? JsonPrimitive)?.content ?: ""
+                                            } else {
+                                                pageText = raw?.trim('"')?.replace("\\n", "\n") ?: ""
+                                            }
+                                        }
+                                        var shotPath = ""
+                                        if (wantShot) {
+                                            runCatching {
+                                                val targetW = 1080.coerceAtMost(MAX_BROWSER_SHOT_W)
+                                                view.measure(
+                                                    View.MeasureSpec.makeMeasureSpec(targetW, View.MeasureSpec.EXACTLY),
+                                                    View.MeasureSpec.makeMeasureSpec(MAX_BROWSER_SHOT_H, View.MeasureSpec.AT_MOST),
+                                                )
+                                                val w = view.measuredWidth.coerceIn(1, MAX_BROWSER_SHOT_W)
+                                                val h = view.measuredHeight.coerceIn(1, MAX_BROWSER_SHOT_H)
+                                                view.layout(0, 0, w, h)
+                                                val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                                try {
+                                                    view.draw(Canvas(b))
+                                                    val f = File(BuiltinTools.workspaceRoot(), "shot_${System.currentTimeMillis()}.png")
+                                                    f.parentFile?.mkdirs()
+                                                    f.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 90, it) }
+                                                    shotPath = f.absolutePath
+                                                } finally {
+                                                    runCatching { b.recycle() }
+                                                }
+                                            }
+                                        }
+                                        finish(pageTitle, pageText, shotPath)
                                     }
                                 }
                             }
-                            latch.countDown()
-                            view?.destroy()
+                            cont.invokeOnCancellation {
+                                settled.set(true)
+                            }
+                            wv.loadUrl(safeUrl)
+                        } catch (e: Exception) {
+                            finish("", "ERROR: ${e.message}", "")
                         }
                     }
                 }
-                wv.loadUrl(url)
-                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                    if (latch.count > 0L) latch.countDown()
-                }, timeout)
+            }
+            if (rendered == null) {
+                "ERROR: 页面加载超时（${timeoutMs / 1000}s）"
+            } else {
+                val (title, text, shotPath) = rendered
+                val base = text.ifBlank { "ERROR: 页面无文本内容" }.let { if (it.startsWith("ERROR:")) it else "[$title]\n$it" }
+                if (shotPath.isNotBlank()) "$base\n[截图已保存: $shotPath]" else base
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            "ERROR: ${e.message}"
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main) {
+                runCatching {
+                    webViewRef?.stopLoading()
+                    webViewRef?.webViewClient = WebViewClient()
+                    webViewRef?.loadUrl("about:blank")
+                    webViewRef?.destroy()
+                }
+                webViewRef = null
             }
         }
-        latch.await(timeout + 3000L, TimeUnit.MILLISECONDS)
-        val base = text.ifBlank { "ERROR: 页面加载超时或无文本" }.let { "[$title]\n$it" }
-        if (shotPath.isNotBlank()) base + "\n[截图已保存: $shotPath]" else base
     }
 
     // ============ 3. 图像信息 ============
@@ -242,10 +526,10 @@ object ExtraTools {
         "文件: ${f.name}\n尺寸: ${opts.outWidth}x${opts.outHeight}\n格式: ${opts.outMimeType ?: "?"}\n大小: ${f.length() / 1024} KB\n路径: ${f.absolutePath}"
     }
 
-    // ============ 4. 图像转换（缩放/压缩/webp/png/jpg） ============
+    // ============ 4. 图像转换（缩放/压缩/webp/png/jpg，带 inSampleSize 防 OOM 与严格格式校验） ============
     val imageConvert = ToolDef(
         name = "image_convert",
-        description = "图像处理：缩放/压缩/转格式。参数 path(必填)、max_width(可选)、quality(可选1-100)、format(可选 webp/png/jpeg，默认 webp)。输出到工作区 converted/",
+        description = "图像处理：缩放/压缩/转格式。参数 path(必填)、max_width(可选)、quality(可选1-100)、format(可选 webp/png/jpg/jpeg，默认 webp)。输出到工作区 converted/",
         parameters = obj {
             put("type", "object")
             put("properties", obj {
@@ -260,27 +544,58 @@ object ExtraTools {
         val p = JsonArg.string(args, "path") ?: return@ToolDef "ERROR: 缺少 path"
         val src = File(resolveW(p))
         if (!src.isFile) return@ToolDef "ERROR: 文件不存在 $p"
-        val maxW = JsonArg.int(args, "max_width") ?: 0
-        val quality = JsonArg.int(args, "quality") ?: 85
-        val fmt = JsonArg.string(args, "format")?.lowercase() ?: "webp"
+        val maxW = (JsonArg.int(args, "max_width") ?: 0).coerceIn(0, 4096)
+        val quality = (JsonArg.int(args, "quality") ?: 85).coerceIn(1, 100)
+        val fmt = validateImageFormat(JsonArg.string(args, "format"))
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
         runCatching {
-            val bmp = BitmapFactory.decodeFile(src.absolutePath) ?: error("解码失败")
-            val scaled = if (maxW > 0 && bmp.width > maxW) {
-                Bitmap.createScaledBitmap(bmp, maxW, maxW * bmp.height / bmp.width, true)
-            } else bmp
-            val outDir = File(BuiltinTools.workspaceRoot(), "converted").apply { mkdirs() }
-            val outFile = File(outDir, src.nameWithoutExtension + "." + fmt)
-            val compressFmt = when (fmt) {
-                "png" -> Bitmap.CompressFormat.PNG
-                "jpeg", "jpg" -> Bitmap.CompressFormat.JPEG
-                else -> Bitmap.CompressFormat.WEBP
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(src.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) error("无法解析图片尺寸或文件损坏")
+            val decodeCap = if (maxW > 0) maxW else 2048
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, decodeCap)
             }
-            outFile.outputStream().use { scaled.compress(compressFmt, quality, it) }
-            "OK: ${outFile.absolutePath}（${scaled.width}x${scaled.height}，${outFile.length() / 1024} KB）"
+            var bmp: Bitmap? = null
+            var scaled: Bitmap? = null
+            try {
+                val decoded = BitmapFactory.decodeFile(src.absolutePath, decodeOpts) ?: error("解码失败")
+                bmp = decoded
+                val finalBmp = if (maxW > 0 && decoded.width > maxW) {
+                    val targetH = ((maxW.toLong() * decoded.height.toLong()) / decoded.width.toLong()).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(decoded, maxW, targetH, true)
+                } else {
+                    decoded
+                }
+                scaled = finalBmp
+                val outDir = File(BuiltinTools.workspaceRoot(), "converted").apply { mkdirs() }
+                val safeStem = src.nameWithoutExtension
+                    .replace(Regex("[^\\w\\u4e00-\\u9fa5.-]"), "_")
+                    .ifBlank { "img_${System.currentTimeMillis()}" }
+                val outFile = File(outDir, "$safeStem.$fmt").canonicalFile
+                if (!BuiltinTools.isPathInside(outFile, outDir)) error("输出路径越界")
+                val compressFmt = when (fmt) {
+                    "png" -> Bitmap.CompressFormat.PNG
+                    "jpeg", "jpg" -> Bitmap.CompressFormat.JPEG
+                    else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Bitmap.CompressFormat.WEBP_LOSSY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        Bitmap.CompressFormat.WEBP
+                    }
+                }
+                outFile.outputStream().use { finalBmp.compress(compressFmt, quality, it) }
+                "OK: ${outFile.absolutePath}（${finalBmp.width}x${finalBmp.height}，${outFile.length() / 1024} KB）"
+            } finally {
+                val s = scaled
+                val b = bmp
+                if (s != null && s !== b) runCatching { s.recycle() }
+                if (b != null) runCatching { b.recycle() }
+            }
         }.getOrElse { "ERROR: ${it.message}" }
     }
 
-    // ============ 5. 管道命令（内置 Linux 沙盒，支持 | 管道链） ============
+    // ============ 5. 管道命令（内置 Linux 沙盒，支持 | 管道链与严格超时取消） ============
     val pipelineRun = ToolDef(
         name = "pipeline_run",
         description = "在内置 Linux 沙盒（PRoot Ubuntu → 内嵌 Termux → 本地沙盒 自动选路）运行管道链式命令（如 ls -la | grep .kt | wc -l）。参数 command(必填)、timeout_sec(默认30)",
@@ -295,8 +610,11 @@ object ExtraTools {
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val cmd = JsonArg.string(args, "command") ?: return@ToolDef "ERROR: 缺少 command"
-        val to = (JsonArg.int(args, "timeout_sec") ?: 30).toLong()
-        cn.adgry.maling.shell.ShellAccess.linuxExec(cmd).take(30000)
+        val timeoutSec = (JsonArg.int(args, "timeout_sec") ?: 30).coerceIn(1, 600)
+        val out = withTimeoutOrNull(timeoutSec * 1000L) {
+            ShellAccess.linuxExec(cmd, timeoutSec = timeoutSec.toLong())
+        } ?: return@ToolDef "ERROR: 管道命令超时（${timeoutSec}s，已终止）"
+        out.take(30000)
     }
 
     // ============ 6. 后台进程列表（同 uid） ============
@@ -306,12 +624,16 @@ object ExtraTools {
         parameters = obj { put("type", "object"); put("properties", obj { }) },
     ) {
         runCatching {
-            File("/proc").listFiles()?.filter { it.name.toIntOrNull() != null }
+            val procEntries = File("/proc").listFiles()?.filter { it.name.toIntOrNull() != null }
                 ?.mapNotNull { pidDir ->
                     val comm = runCatching { File(pidDir, "comm").readText().trim() }.getOrNull()
                     val cmd = runCatching { File(pidDir, "cmdline").readText().replace('\u0000', ' ').trim() }.getOrNull()
                     if (comm != null) "${pidDir.name} $comm ${cmd?.take(80) ?: ""}" else null
-                }?.joinToString("\n") ?: "(空)"
+                }.orEmpty()
+            val trackedEntries = bgProcesses.entries
+                .filter { it.value.isAlive }
+                .map { "${it.key} [tracked] alive" }
+            (procEntries + trackedEntries).distinct().joinToString("\n").ifBlank { "(空)" }
         }.getOrElse { "ERROR: ${it.message}" }.take(10000)
     }
 
@@ -327,11 +649,41 @@ object ExtraTools {
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val pid = JsonArg.int(args, "pid") ?: return@ToolDef "ERROR: 缺少 pid"
-        runCatching {
-            val p = ProcessBuilder("kill", "-9", pid.toString()).start()
-            p.waitFor()
-            "OK: kill $pid"
-        }.getOrElse { "ERROR: ${it.message}（toybox 通道用 pipeline_run kill）" }
+        if (pid <= 0) return@ToolDef "ERROR: 无效的 pid: $pid"
+        val myPid = runCatching { android.os.Process.myPid() }.getOrDefault(-1)
+        if (myPid > 0 && pid == myPid) {
+            return@ToolDef "ERROR: 禁止终止应用主进程 (pid=$pid)"
+        }
+        val tracked = bgProcesses.remove(pid.toLong())
+        if (tracked != null) {
+            return@ToolDef runCatching {
+                tracked.destroyForcibly()
+                runCatching { tracked.waitFor(2, TimeUnit.SECONDS) }
+                "OK: 已终止后台进程 $pid"
+            }.getOrElse { "ERROR: 终止进程 $pid 失败: ${it.message}" }
+        }
+        try {
+            runInterruptible(Dispatchers.IO) {
+                val p = ProcessBuilder("kill", "-9", pid.toString()).redirectErrorStream(true).start()
+                try {
+                    val out = p.inputStream.bufferedReader().use { it.readText().trim() }
+                    val finished = p.waitFor(5, TimeUnit.SECONDS)
+                    if (!finished) {
+                        p.destroyForcibly()
+                        return@runInterruptible "ERROR: kill $pid 超时"
+                    }
+                    val code = p.exitValue()
+                    if (code == 0) "OK: 已终止进程 $pid"
+                    else "ERROR: kill $pid 失败（exit=$code${if (out.isNotBlank()) ": $out" else ""}）"
+                } finally {
+                    if (p.isAlive) p.destroyForcibly()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            "ERROR: ${e.message}（toybox 通道用 pipeline_run kill）"
+        }
     }
 
     // ============ 8. 日历事件读取 ============
@@ -343,21 +695,28 @@ object ExtraTools {
             put("properties", obj { put("days", obj { put("type", "integer") }) })
         },
     ) { args ->
-        val days = JsonArg.int(args, "days") ?: 14
+        val days = (JsonArg.int(args, "days") ?: 14).coerceIn(1, 365)
         runCatching {
             val start = System.currentTimeMillis()
             val end = start + days * 86400_000L
             val uri = CalendarContract.Instances.CONTENT_URI.buildUpon()
                 .appendPath(start.toString()).appendPath(end.toString()).build()
             val out = StringBuilder()
-            ctx().contentResolver.query(uri, arrayOf(
-                CalendarContract.Instances.TITLE,
-                CalendarContract.Instances.DESCRIPTION,
-                CalendarContract.Instances.BEGIN,
-                CalendarContract.Instances.CALENDAR_DISPLAY_NAME,
-            ), null, null, "${CalendarContract.Instances.BEGIN} ASC")?.use { c ->
+            ctx().contentResolver.query(
+                uri,
+                arrayOf(
+                    CalendarContract.Instances.TITLE,
+                    CalendarContract.Instances.DESCRIPTION,
+                    CalendarContract.Instances.BEGIN,
+                    CalendarContract.Instances.CALENDAR_DISPLAY_NAME,
+                ),
+                null,
+                null,
+                "${CalendarContract.Instances.BEGIN} ASC",
+            )?.use { c ->
+                val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
                 while (c.moveToNext() && out.length < 15000) {
-                    out.append("[${java.text.SimpleDateFormat("MM-dd HH:mm").format(java.util.Date(c.getLong(2)))}] ")
+                    out.append("[${fmt.format(java.util.Date(c.getLong(2)))}] ")
                         .append(c.getString(0) ?: "(无标题)")
                         .append("（${c.getString(3) ?: "?"}）")
                         .append(c.getString(1)?.let { "\n  $it" } ?: "").append("\n")
@@ -367,15 +726,16 @@ object ExtraTools {
         }.getOrElse { "ERROR: ${it.message}（需日历权限：设置→应用→权限）" }
     }
 
-    // ============ 9. 日历事件创建 ============
+    // ============ 9. 日历事件创建（begin_ms / end_ms 按 64 位 Long 解析） ============
     val calendarAdd = ToolDef(
         name = "calendar_add",
-        description = "添加日历日程。参数 title(必填)、begin_ms(必填,毫秒时间戳)或 begin_rfc(ISO时间)、duration_min(默认60)、description(可选)。需要日历写入权限",
+        description = "添加日历日程。参数 title(必填)、begin_ms(毫秒时间戳)或 begin_rfc(ISO时间)、end_ms(可选结束毫秒时间戳)、duration_min(默认60)、description(可选)。需要日历写入权限",
         parameters = obj {
             put("type", "object")
             put("properties", obj {
                 put("title", obj { put("type", "string") })
                 put("begin_ms", obj { put("type", "integer") })
+                put("end_ms", obj { put("type", "integer") })
                 put("begin_rfc", obj { put("type", "string"); put("description", "如 2026-10-22T09:00") })
                 put("duration_min", obj { put("type", "integer") })
                 put("description", obj { put("type", "string") })
@@ -385,23 +745,28 @@ object ExtraTools {
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val title = JsonArg.string(args, "title") ?: return@ToolDef "ERROR: 缺少 title"
-        val begin = JsonArg.int(args, "begin_ms")?.let { it.toLong() }
+        val begin = parseLongArg(args, "begin_ms")
             ?: JsonArg.string(args, "begin_rfc")?.let { s ->
                 runCatching { java.time.LocalDateTime.parse(s).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli() }.getOrNull()
             }
             ?: return@ToolDef "ERROR: 缺少 begin_ms 或 begin_rfc"
-        val dur = JsonArg.int(args, "duration_min") ?: 60
+        val dur = (JsonArg.int(args, "duration_min") ?: 60).coerceAtLeast(1)
+        val end = parseLongArg(args, "end_ms")?.takeIf { it > begin } ?: (begin + dur * 60_000L)
         runCatching {
             val cal = ctx().contentResolver.query(
                 CalendarContract.Calendars.CONTENT_URI,
-                arrayOf(CalendarContract.Calendars._ID), null, null, null
-            )?.use { if (it.moveToFirst()) it.getLong(0) else null } ?: error("无可用日历账户（先在系统日历 app 登录账户）")
+                arrayOf(CalendarContract.Calendars._ID),
+                null,
+                null,
+                null,
+            )?.use { if (it.moveToFirst()) it.getLong(0) else null }
+                ?: error("无可用日历账户（先在系统日历 app 登录账户）")
             val cv = ContentValues().apply {
                 put(CalendarContract.Events.CALENDAR_ID, cal)
                 put(CalendarContract.Events.TITLE, title)
                 put(CalendarContract.Events.DESCRIPTION, JsonArg.string(args, "description") ?: "${cn.adgry.maling.util.AppConfig.APP_NAME} AI")
                 put(CalendarContract.Events.DTSTART, begin)
-                put(CalendarContract.Events.DTEND, begin + dur * 60_000L)
+                put(CalendarContract.Events.DTEND, end)
                 put(CalendarContract.Events.EVENT_TIMEZONE, java.util.TimeZone.getDefault().id)
             }
             ctx().contentResolver.insert(CalendarContract.Events.CONTENT_URI, cv)
@@ -409,7 +774,7 @@ object ExtraTools {
         }.getOrElse { "ERROR: ${it.message}（需日历写入权限）" }
     }
 
-    // ============ 10. 剪贴板写入 ============
+    // ============ 10. 剪贴板写入（切主线程执行） ============
     val clipboardWrite = ToolDef(
         name = "clipboard_write",
         description = "写剪贴板。参数 text(必填)。给用户准备可直接粘贴的内容时用",
@@ -420,14 +785,20 @@ object ExtraTools {
         },
     ) { args ->
         val text = JsonArg.string(args, "text") ?: return@ToolDef "ERROR: 缺少 text"
-        runCatching {
-            val cm = ctx().getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-            cm.setPrimaryClip(android.content.ClipData.newPlainText(cn.adgry.maling.util.AppConfig.APP_NAME, text))
+        try {
+            withContext(Dispatchers.Main) {
+                val cm = ctx().getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText(cn.adgry.maling.util.AppConfig.APP_NAME, text))
+            }
             "OK: 已复制 ${text.length} 字符"
-        }.getOrElse { "ERROR: ${it.message}" }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            "ERROR: ${e.message}"
+        }
     }
 
-    // ============ 11. 发通知 ============
+    // ============ 11. 发通知（统一走 Notify，准确反馈权限拒绝） ============
     val notifyPost = ToolDef(
         name = "notify_post",
         description = "发送系统通知。参数 title(必填)、text(可选)。任务完成提醒",
@@ -442,21 +813,11 @@ object ExtraTools {
     ) { args ->
         val title = JsonArg.string(args, "title") ?: return@ToolDef "ERROR: 缺少 title"
         val text = JsonArg.string(args, "text") ?: ""
-        runCatching {
-            val nm = ctx().getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            val ch = android.app.NotificationChannel("maling_tools", "AI 工具通知", android.app.NotificationManager.IMPORTANCE_DEFAULT)
-            nm.createNotificationChannel(ch)
-            val n = android.app.Notification.Builder(ctx(), "maling_tools")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle(title).setContentText(text)
-                .setAutoCancel(true)
-                .build()
-            nm.notify((System.currentTimeMillis() % 100000).toInt(), n)
-            "OK: 通知已发送"
-        }.getOrElse { "ERROR: ${it.message}（Android 13+ 需通知权限）" }
+        val ok = cn.adgry.maling.util.Notify.post(ctx(), title, text)
+        if (ok) "OK: 通知已发送" else "ERROR: 通知权限未授予或系统已禁用通知（Android 13+ 请开启通知权限）"
     }
 
-    // ============ ccco 式设备工具 ============
+    // ============ 设备便捷工具 ============
     val alarmSet = ToolDef(
         name = "alarm_set",
         description = "设置系统闹钟（跳系统闹钟预填）。参数 hour(0-23 必填) minute(0-59 必填) label(可选)",
@@ -474,11 +835,11 @@ object ExtraTools {
         val minute = JsonArg.int(args, "minute") ?: return@ToolDef "ERROR: 缺少 minute"
         val label = JsonArg.string(args, "label") ?: cn.adgry.maling.util.AppConfig.APP_NAME
         runCatching {
-            val i = android.content.Intent(android.provider.AlarmClock.ACTION_SET_ALARM).apply {
-                putExtra(android.provider.AlarmClock.EXTRA_HOUR, hour)
-                putExtra(android.provider.AlarmClock.EXTRA_MINUTES, minute)
+            val i = Intent(android.provider.AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(android.provider.AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
+                putExtra(android.provider.AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
                 putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, label)
-                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             ctx().startActivity(i)
             "OK: 闹钟 $hour:$minute $label 已预填，请在系统界面保存"
@@ -499,12 +860,14 @@ object ExtraTools {
     ) { args ->
         val text = JsonArg.string(args, "text") ?: return@ToolDef "ERROR: 缺少 text"
         runCatching {
-            val i = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
-                putExtra(android.content.Intent.EXTRA_TEXT, text)
-                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(Intent.EXTRA_TEXT, text)
             }
-            ctx().startActivity(android.content.Intent.createChooser(i, JsonArg.string(args, "title") ?: "分享"))
+            val chooser = Intent.createChooser(send, JsonArg.string(args, "title") ?: "分享").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx().startActivity(chooser)
             "OK: 分享面板已弹出"
         }.getOrElse { "ERROR: ${it.message}" }
     }
@@ -518,16 +881,16 @@ object ExtraTools {
         },
     ) { _ ->
         runCatching {
-            val i = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-                data = android.net.Uri.parse("content://com.android.calendar/time/")
-                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            val i = Intent(Intent.ACTION_VIEW).apply {
+                data = Uri.parse("content://com.android.calendar/time/")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             ctx().startActivity(i)
             "OK: 日历已打开"
         }.getOrElse { "ERROR: ${it.message}" }
     }
 
-    // ============ 沙盒扩展工具（自动装包） ============
+    // ============ 沙盒扩展工具（自动装包，严格校验包名 token） ============
     val sandboxPkgInstall = ToolDef(
         name = "sandbox_pkg_install",
         description = "在内置 Linux 沙盒（优先 PRoot Ubuntu，不可用时自动回退内嵌 Termux）联网安装软件包（apt / pkg），如 python、nodejs、git、ffmpeg、zip 等。装完即可在 linux_exec / shell_exec 中使用，首次约 1-2 分钟",
@@ -540,17 +903,18 @@ object ExtraTools {
         },
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
-        val pkgs = JsonArg.string(args, "packages") ?: return@ToolDef "ERROR: 缺少 packages"
-        ShellAccess.execSandbox("(command -v apt-get >/dev/null 2>&1 && (DEBIAN_FRONTEND=noninteractive apt-get update 2>&1 | tail -1; DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs) || pkg install -y $pkgs) 2>&1 | tail -20", timeoutSec = 600).take(8000)
+        val tokens = validatePackageTokens(JsonArg.string(args, "packages"))
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
+        val quotedPkgs = tokens.joinToString(" ") { ShellAccess.shellQuote(it) }
+        ShellAccess.execSandbox(
+            "(command -v apt-get >/dev/null 2>&1 && (DEBIAN_FRONTEND=noninteractive apt-get update 2>&1 | tail -1; DEBIAN_FRONTEND=noninteractive apt-get install -y -- $quotedPkgs) || pkg install -y $quotedPkgs) 2>&1 | tail -20",
+            timeoutSec = 600,
+        ).take(8000)
     }
 
     /** 沙盒软件后台安装状态（进程级）：bin → 是否安装中 */
-    private val sandboxInstalling = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val sandboxInstalling = ConcurrentHashMap<String, Boolean>()
 
-    /**
-     * 沙盒软件后台安装：返回 null=已就绪无需等待，非 null=给模型的提示。
-     * 同步装包是步数烧穿陷阱（30s 级超时→强杀→模型重试→再超时）：安装转后台协程，模型收提示后等待重试。
-     */
     private fun sandboxInstall(bin: String, installCmd: String): String? {
         if (sandboxInstalling[bin] == true) {
             return "$bin 正在后台安装（首次约 1-3 分钟）。请稍后重新运行刚才的工具（不要重复触发安装），期间可以先做其他事"
@@ -564,16 +928,16 @@ object ExtraTools {
                     else cn.adgry.maling.shell.TermuxRuntime.exec(c, installCmd, 600)
                 }.getOrDefault("ERROR: 安装协程异常")
                 cn.adgry.maling.util.DebugLog.i("SandboxInstall", "$bin => ${r.take(300)}")
-                // v0.4.9 静态兜底：apt 三路全灭（seccomp 杀 proot / dpkg 路径错）时，python3 下载
-                // musl 静态版（astral python-build-standalone，零依赖原生执行，Android 内核直跑）
                 val aptBlocked = r.contains("ERROR") || r.contains("Unable to determine") || r.contains("seccomp")
-                if (aptBlocked && bin == "python3" && !cn.adgry.maling.tools.StaticToolchain.isPythonReady(c)) {
+                if (aptBlocked && bin == "python3" && !StaticToolchain.isPythonReady(c)) {
                     cn.adgry.maling.util.DebugLog.i("SandboxInstall", "apt blocked, falling back to static python")
-                    val ok = cn.adgry.maling.tools.StaticToolchain.ensurePython(c) { }
+                    val ok = StaticToolchain.ensurePython(c) { }
                     r = if (ok) "OK(static python3)" else "ERROR: 静态 Python 安装失败（网络或存储）"
                     cn.adgry.maling.util.DebugLog.i("SandboxInstall", "$bin static => ${r.take(200)}")
                 }
-            } finally { sandboxInstalling[bin] = false }
+            } finally {
+                sandboxInstalling[bin] = false
+            }
         }
         return "$bin 首次安装已转后台（约 1-3 分钟，官方源）。请稍等 1-3 分钟后重新运行刚才的工具；若多次仍提示未安装，向用户说明并请其检查网络后重试"
     }
@@ -592,18 +956,27 @@ object ExtraTools {
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val code = JsonArg.string(args, "code") ?: return@ToolDef "ERROR: 缺少 code"
-        val script = java.io.File(ctx().cacheDir, "maling_py.py")
-        script.writeText(code)
-        val staticPy = cn.adgry.maling.tools.StaticToolchain.pythonBin(ctx())
-        val runner = if (staticPy.isFile) staticPy.absolutePath else "python3"
-        if (!staticPy.isFile) {
-        val hasPy = ShellAccess.execSandbox("command -v python3")
-        if (!hasPy.contains("python3")) {
-            val state = sandboxInstall("python3", "DEBIAN_FRONTEND=noninteractive apt-get update 2>&1 | tail -1 && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 2>&1 | tail -2 || pkg install -y python 2>&1 | tail -2")
-            if (state != null) return@ToolDef state
+        val stdin = JsonArg.string(args, "stdin")
+        val script = File.createTempFile("maling_py_", ".py", ctx().cacheDir)
+        try {
+            script.writeText(code)
+            val staticPy = StaticToolchain.pythonBin(ctx())
+            val runner = if (staticPy.isFile) staticPy.absolutePath else "python3"
+            if (!staticPy.isFile) {
+                val hasPy = ShellAccess.execSandbox("command -v python3")
+                if (!hasPy.contains("python3")) {
+                    val state = sandboxInstall(
+                        "python3",
+                        "DEBIAN_FRONTEND=noninteractive apt-get update 2>&1 | tail -1 && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 2>&1 | tail -2 || pkg install -y python 2>&1 | tail -2",
+                    )
+                    if (state != null) return@ToolDef state
+                }
+            }
+            val cmd = "${ShellAccess.shellQuote(runner)} ${ShellAccess.shellQuote(script.absolutePath)} 2>&1"
+            ShellAccess.execSandbox(cmd, stdin = stdin).take(20000)
+        } finally {
+            runCatching { script.delete() }
         }
-        }
-        ShellAccess.execSandbox("$runner ${script.absolutePath} 2>&1").take(20000)
     }
 
     val nodeRun = ToolDef(
@@ -619,14 +992,21 @@ object ExtraTools {
         risk = ToolDef.Risk.MEDIUM,
     ) { args ->
         val code = JsonArg.string(args, "code") ?: return@ToolDef "ERROR: 缺少 code"
-        val script = java.io.File(ctx().cacheDir, "maling_js.js")
-        script.writeText(code)
-        val hasNode = ShellAccess.execSandbox("command -v node")
-        if (!hasNode.contains("node")) {
-            val state = sandboxInstall("nodejs", "DEBIAN_FRONTEND=noninteractive apt-get update 2>&1 | tail -1 && DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs 2>&1 | tail -2 || pkg install -y nodejs 2>&1 | tail -2")
-            if (state != null) return@ToolDef state
+        val script = File.createTempFile("maling_js_", ".js", ctx().cacheDir)
+        try {
+            script.writeText(code)
+            val hasNode = ShellAccess.execSandbox("command -v node")
+            if (!hasNode.contains("node")) {
+                val state = sandboxInstall(
+                    "nodejs",
+                    "DEBIAN_FRONTEND=noninteractive apt-get update 2>&1 | tail -1 && DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs 2>&1 | tail -2 || pkg install -y nodejs 2>&1 | tail -2",
+                )
+                if (state != null) return@ToolDef state
+            }
+            ShellAccess.execSandbox("node ${ShellAccess.shellQuote(script.absolutePath)} 2>&1").take(20000)
+        } finally {
+            runCatching { script.delete() }
         }
-        ShellAccess.execSandbox("node ${script.absolutePath} 2>&1").take(20000)
     }
 
     // ============ 设备控制工具 ============
@@ -638,16 +1018,16 @@ object ExtraTools {
             put("properties", obj { put("detail", obj { put("type", "string") }) })
         },
     ) { _ ->
-        val am = ctx().getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        val am = ctx().getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
         val mi = android.app.ActivityManager.MemoryInfo()
         am.getMemoryInfo(mi)
-        val bat = ctx().registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+        val bat = ctx().registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = bat?.getIntExtra("level", -1) ?: -1
         val scale = bat?.getIntExtra("scale", 100) ?: 100
         val dm = ctx().resources.displayMetrics
         buildString {
-            appendLine("型号: ${android.os.Build.MODEL}（${android.os.Build.BRAND}）")
-            appendLine("系统: Android ${android.os.Build.VERSION.RELEASE}（API ${android.os.Build.VERSION.SDK_INT}）")
+            appendLine("型号: ${Build.MODEL}（${Build.BRAND}）")
+            appendLine("系统: Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）")
             appendLine("屏幕: ${dm.widthPixels}x${dm.heightPixels} @${dm.densityDpi}dpi")
             appendLine("内存: 总 ${mi.totalMem / 1048576}MB / 可用 ${mi.availMem / 1048576}MB")
             appendLine("电量: ${if (level >= 0) "${level * 100 / scale}%" else "未知"}")
@@ -663,28 +1043,32 @@ object ExtraTools {
             put("properties", obj { put("ms", obj { put("type", "integer") }) })
         },
     ) { args ->
-        val ms = cn.adgry.maling.util.JsonArg.int(args, "ms") ?: 300
+        val ms = JsonArg.int(args, "ms") ?: 300
         runCatching {
-            val v = ctx().getSystemService(android.content.Context.VIBRATOR_SERVICE) as android.os.Vibrator
-            if (android.os.Build.VERSION.SDK_INT >= 26) {
+            val v = ctx().getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+            if (Build.VERSION.SDK_INT >= 26) {
                 v.vibrate(android.os.VibrationEffect.createOneShot(ms.coerceIn(50, 5000).toLong(), android.os.VibrationEffect.DEFAULT_AMPLITUDE))
-            } else @Suppress("DEPRECATION") v.vibrate(ms.coerceIn(50, 5000).toLong())
+            } else {
+                @Suppress("DEPRECATION")
+                v.vibrate(ms.coerceIn(50, 5000).toLong())
+            }
             "OK: 已振动 ${ms}ms"
         }.getOrElse { "ERROR: ${it.message}" }
     }
 
     val openUrl = ToolDef(
         name = "open_url",
-        description = "用系统浏览器打开链接",
+        description = "用系统浏览器打开链接（仅支持 http/https）",
         parameters = obj {
             put("type", "object")
             put("properties", obj { put("url", obj { put("type", "string") }) })
         },
     ) { args ->
-        val url = cn.adgry.maling.util.JsonArg.string(args, "url") ?: return@ToolDef "ERROR: 缺少 url"
+        val safeUrl = validateHttpUrl(JsonArg.string(args, "url"))
+            .getOrElse { return@ToolDef "ERROR: ${it.message}" }
         runCatching {
-            ctx().startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-            "OK: 已打开 $url"
+            ctx().startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            "OK: 已打开 $safeUrl"
         }.getOrElse { "ERROR: ${it.message}" }
     }
 
@@ -711,8 +1095,8 @@ object ExtraTools {
         val out = File(wsRoot, "$safeName.png")
         MlAccessibilityService.captureScreenshot(out).fold(
             onSuccess = { saved ->
-                val sdcard = android.os.Environment.getExternalStorageDirectory().canonicalPath
-                if (saved.canonicalPath.startsWith(sdcard)) {
+                val sdcard = android.os.Environment.getExternalStorageDirectory()
+                if (BuiltinTools.isPathInside(saved, sdcard)) {
                     android.media.MediaScannerConnection.scanFile(ctx(), arrayOf(saved.absolutePath), null, null)
                 }
                 val rel = runCatching { saved.canonicalFile.relativeTo(wsRoot.canonicalFile).path }.getOrDefault(saved.name)
@@ -725,6 +1109,7 @@ object ExtraTools {
         )
     }
 
+    // ============ 剪贴板读取（切主线程执行） ============
     val clipboardGet = ToolDef(
         name = "clipboard_get",
         description = "读取系统剪贴板文本（Android 10+ 前台可用）",
@@ -733,11 +1118,17 @@ object ExtraTools {
             put("properties", obj { put("dummy", obj { put("type", "string") }) })
         },
     ) { _ ->
-        runCatching {
-            val cm = ctx().getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-            val t = cm.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+        try {
+            val t = withContext(Dispatchers.Main) {
+                val cm = ctx().getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+            }
             if (t.isBlank()) "剪贴板为空" else t.take(5000)
-        }.getOrElse { "ERROR: " + it.message }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            "ERROR: ${e.message}"
+        }
     }
 
     val wifiState = ToolDef(
@@ -749,18 +1140,21 @@ object ExtraTools {
         },
     ) { _ ->
         runCatching {
-            val wm = ctx().applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            val wm = ctx().applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            @Suppress("DEPRECATION")
             val info = wm.connectionInfo
             val ssid = info.ssid.removePrefix("\"").removeSuffix("\"")
             buildString {
                 append("WiFi: ")
                 append(if (ssid.isBlank() || ssid == "<unknown ssid>") "未连接或读取受限" else ssid)
                 append(" / 信号 ")
+                @Suppress("DEPRECATION")
                 append(android.net.wifi.WifiManager.calculateSignalLevel(info.rssi, 100))
                 append("/100 / IP ")
+                @Suppress("DEPRECATION")
                 append(if (info.ipAddress != 0) android.text.format.Formatter.formatIpAddress(info.ipAddress) else "无")
             }
-        }.getOrElse { "ERROR: " + it.message }
+        }.getOrElse { "ERROR: ${it.message}" }
     }
 
     val all = listOf(

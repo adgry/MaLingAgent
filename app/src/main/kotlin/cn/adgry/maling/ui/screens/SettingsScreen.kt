@@ -123,29 +123,41 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.graphics.luminance
+import cn.adgry.maling.util.ProxySupport
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(vm: AppViewModel) {
-    val settings by vm.settings.collectAsState(initial = cn.adgry.maling.data.AppSettings())
+fun SettingsScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
+    val settings by vm.settings.collectAsState(initial = AppSettings())
     var page by remember { mutableStateOf("root") }
-    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var importing by remember { mutableStateOf(false) }
 
-    // 聊天记录导入（v0.4.6）：RikkaHub zip / Chatbox JSON / 通用 messages JSON，格式自动嗅探
-    val importPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+    BackHandler(enabled = page != "root") {
+        page = "root"
+    }
+
+    // 聊天记录导入：RikkaHub zip / Chatbox JSON / 通用 messages JSON，SAF 权限加 runCatching 兼容卓易通
+    val importPicker = rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         importing = true
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-            val result = runCatching {
-                ctx.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                cn.adgry.maling.data.ChatImporter.import(ctx, uri, vm.sessionRepo)
-            }.getOrElse { cn.adgry.maling.data.ChatImporter.ImportResult(0, 0, "导入失败：${it.message}") }
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                importing = false
-                vm.toast.value = if (result.sessions > 0) "已导入 ${result.detail}" else result.detail
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    runCatching {
+                        ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    cn.adgry.maling.data.ChatImporter.import(ctx, uri, vm.sessionRepo)
+                }.getOrElse { cn.adgry.maling.data.ChatImporter.ImportResult(0, 0, "导入失败：${it.message}") }
             }
+            importing = false
+            if (result.sessions > 0) vm.reloadSessions()
+            vm.toast.value = if (result.sessions > 0) "已导入 ${result.detail}" else result.detail
         }
     }
 
@@ -161,12 +173,16 @@ fun SettingsScreen(vm: AppViewModel) {
                 else -> "设置"
             })
         }, navigationIcon = {
-            if (page != "root") IconButton(onClick = { page = "root" }) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+            when {
+                page != "root" -> IconButton(onClick = { page = "root" }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
+                }
+                onBack != null -> IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回对话")
+                }
             }
         })
     }) { padding ->
-        // 页面跳转请求（如 /stats → stats 子页）
         LaunchedEffect(Unit) {
             vm.settingsPageRequest.collect { req ->
                 if (req != null) {
@@ -179,13 +195,22 @@ fun SettingsScreen(vm: AppViewModel) {
             "theme" -> ThemePage(vm, settings, Modifier.padding(padding))
             "tools" -> ToolsPermPage(vm, settings, Modifier.padding(padding))
             "prompt" -> PromptPage(vm, settings, Modifier.padding(padding))
-            "stats" -> cn.adgry.maling.ui.screens.StatsScreen(vm) { page = "root" }
-            "skills" -> SkillsPage(vm) { page = "root" }
+            "stats" -> StatsScreen(vm, onBack = { page = "root" }, modifier = Modifier.padding(padding), showTopBar = false)
+            "skills" -> SkillsPage(vm, modifier = Modifier.padding(padding)) { page = "root" }
             "about" -> AboutPage(Modifier.padding(padding), vm = vm) { page = "root" }
             else -> Column(
-                Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 14.dp),
+                Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // Claude 风格设置卡：大圆角白卡 + 行间细分隔线
+                if (importing) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+
+                // 主导航设置卡
                 Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
                 ) {
@@ -197,6 +222,20 @@ fun SettingsScreen(vm: AppViewModel) {
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     ListItem(
+                        headlineContent = { Text("插件管理") },
+                        supportingContent = { Text("本地 HTTP 工具插件与插件市场") },
+                        leadingContent = { Icon(Icons.Filled.Extension, null) },
+                        modifier = Modifier.clickable { vm.navRequest.value = "plugins" },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("在线扩展") },
+                        supportingContent = { Text("从扩展源一键安装技能与插件") },
+                        leadingContent = { Icon(Icons.Filled.Public, null) },
+                        modifier = Modifier.clickable { vm.navRequest.value = "extensions" },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
                         headlineContent = { Text("使用统计") },
                         supportingContent = { Text("消息热力图 · 今日/累计数据") },
                         leadingContent = { Icon(Icons.Filled.BarChart, null) },
@@ -205,9 +244,9 @@ fun SettingsScreen(vm: AppViewModel) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     ListItem(
                         headlineContent = { Text("导入聊天记录") },
-                        supportingContent = { Text("RikkaHub 备份 zip · Chatbox JSON · 通用 messages JSON") },
+                        supportingContent = { Text(if (importing) "正在导入，请稍候…" else "RikkaHub 备份 zip · Chatbox JSON · 通用 messages JSON") },
                         leadingContent = { Icon(Icons.Filled.FileDownload, null) },
-                        modifier = Modifier.clickable { importPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.clickable(enabled = !importing) { importPicker.launch(arrayOf("*/*")) },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     ListItem(
@@ -237,6 +276,97 @@ fun SettingsScreen(vm: AppViewModel) {
                         leadingContent = { Icon(Icons.Filled.Info, null) },
                         modifier = Modifier.clickable { page = "about" },
                     )
+                }
+
+                // 对话行为与运行保护（A1 / B3 / 思考自动折叠）
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest),
+                ) {
+                    Text(
+                        "对话与运行",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 4.dp),
+                    )
+                    ListItem(
+                        headlineContent = { Text("思考内容自动折叠") },
+                        supportingContent = { Text("开启后，模型思考结束将自动折叠思考过程") },
+                        trailingContent = {
+                            Switch(
+                                checked = settings.theme.autoCollapseThinking,
+                                onCheckedChange = { on -> vm.saveSettings { s -> s.copy(theme = s.theme.copy(autoCollapseThinking = on)) } },
+                            )
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("自动注入记忆") },
+                        supportingContent = { Text("跨会话自动将已保存的长期记忆注入系统提示词") },
+                        trailingContent = {
+                            Switch(
+                                checked = settings.autoInjectMemory,
+                                onCheckedChange = { on -> vm.updateAutoInjectMemory(on) },
+                            )
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    ListItem(
+                        headlineContent = { Text("运行时保持屏幕常亮") },
+                        supportingContent = { Text("智能体执行长任务期间防息屏休眠（适合鸿蒙卓易通）") },
+                        trailingContent = {
+                            Switch(
+                                checked = settings.keepScreenOnWhileRunning,
+                                onCheckedChange = { on -> vm.updateKeepScreenOn(on) },
+                            )
+                        },
+                    )
+                }
+
+                // S5 全局网络代理（统一作用于 LLM / MCP / 媒体 / 插件 / 扩展 / 更新兜底）
+                var globalProxyInput by remember(settings.globalProxyUrl) { mutableStateOf(settings.globalProxyUrl) }
+                val globalProxyError = ProxySupport.validateProxyUrl(globalProxyInput)
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("全局网络代理", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        "统一作用于 AI 提供商、MCP、插件、扩展与联网搜索（提供商若填写独立代理则优先使用独立代理）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = globalProxyInput,
+                        onValueChange = { globalProxyInput = it },
+                        label = { Text("代理地址（可选）") },
+                        placeholder = { Text("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080") },
+                        singleLine = true,
+                        isError = globalProxyError != null,
+                        supportingText = globalProxyError?.let { err -> { Text(err) } },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = globalProxyError == null && globalProxyInput.trim() != settings.globalProxyUrl,
+                            onClick = {
+                                val cleaned = globalProxyInput.trim()
+                                vm.updateGlobalProxy(cleaned)
+                                vm.toast.value = if (cleaned.isEmpty()) "已关闭全局代理" else "全局代理已保存"
+                            },
+                        ) { Text("保存") }
+                        if (settings.globalProxyUrl.isNotBlank() || globalProxyInput.isNotBlank()) {
+                            OutlinedButton(onClick = {
+                                globalProxyInput = ""
+                                vm.updateGlobalProxy("")
+                                vm.toast.value = "已清除全局代理"
+                            }) { Text("清除") }
+                        }
+                    }
                 }
             }
         }
@@ -277,53 +407,68 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                 )
             }
         }
-        var userNick by remember(settings) { mutableStateOf(t.userNick) }
-        var aiNick by remember(settings) { mutableStateOf(t.aiNick) }
+        var userNick by remember(t.userNick) { mutableStateOf(t.userNick) }
+        var aiNick by remember(t.aiNick) { mutableStateOf(t.aiNick) }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            cn.adgry.maling.ui.components.Avatar(name = t.userNick, avatarFile = t.userAvatar, defaultColor = androidx.compose.ui.graphics.Color(0xFF059669), size = 44.dp)
+            cn.adgry.maling.ui.components.Avatar(name = t.userNick, avatarFile = t.userAvatar, defaultColor = Color(0xFF059669), size = 44.dp)
             Spacer(Modifier.width(10.dp))
             OutlinedTextField(value = userNick, onValueChange = { userNick = it }, label = { Text("你的昵称") }, singleLine = true, modifier = Modifier.weight(1f), textStyle = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = { save { it.copy(userNick = userNick) } }) { Text("保存") }
         }
+        Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            cn.adgry.maling.ui.components.Avatar(name = t.aiNick, avatarFile = t.aiAvatar, defaultColor = androidx.compose.ui.graphics.Color(0xFF4F46E5), size = 44.dp)
+            cn.adgry.maling.ui.components.Avatar(name = t.aiNick, avatarFile = t.aiAvatar, defaultColor = Color(0xFF4F46E5), size = 44.dp)
             Spacer(Modifier.width(10.dp))
             OutlinedTextField(value = aiNick, onValueChange = { aiNick = it }, label = { Text("AI 昵称") }, singleLine = true, modifier = Modifier.weight(1f), textStyle = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = { save { it.copy(aiNick = aiNick) } }) { Text("保存") }
         }
-        // 头像从图库选择（复制进 filesDir/avatars）
-        val ctx = androidx.compose.ui.platform.LocalContext.current
+        Spacer(Modifier.height(8.dp))
+        // 头像从图库选择（后台线程复制进 filesDir/avatars）
+        val ctx = LocalContext.current
+        val themeScope = rememberCoroutineScope()
         val userImgPicker = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
             uri ?: return@rememberLauncherForActivityResult
-            runCatching {
-                val dir = java.io.File(ctx.filesDir, "avatars").apply { mkdirs() }
-                val name = "user_" + java.util.UUID.randomUUID().toString().take(6) + ".png"
-                ctx.contentResolver.openInputStream(uri)?.use { input ->
-                    java.io.File(dir, name).outputStream().use { input.copyTo(it) }
+            themeScope.launch {
+                val savedName = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val dir = java.io.File(ctx.filesDir, "avatars").apply { mkdirs() }
+                        val name = "user_" + java.util.UUID.randomUUID().toString().take(6) + ".png"
+                        ctx.contentResolver.openInputStream(uri)?.use { input ->
+                            java.io.File(dir, name).outputStream().use { input.copyTo(it) }
+                        } ?: return@runCatching null
+                        name
+                    }.getOrNull()
                 }
-                save { it.copy(userAvatar = name) }
+                if (savedName != null) save { it.copy(userAvatar = savedName) }
+                else vm.toast.value = "读取头像失败"
             }
         }
         val aiImgPicker = rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
             uri ?: return@rememberLauncherForActivityResult
-            runCatching {
-                val dir = java.io.File(ctx.filesDir, "avatars").apply { mkdirs() }
-                val name = "ai_" + java.util.UUID.randomUUID().toString().take(6) + ".png"
-                ctx.contentResolver.openInputStream(uri)?.use { input ->
-                    java.io.File(dir, name).outputStream().use { input.copyTo(it) }
+            themeScope.launch {
+                val savedName = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val dir = java.io.File(ctx.filesDir, "avatars").apply { mkdirs() }
+                        val name = "ai_" + java.util.UUID.randomUUID().toString().take(6) + ".png"
+                        ctx.contentResolver.openInputStream(uri)?.use { input ->
+                            java.io.File(dir, name).outputStream().use { input.copyTo(it) }
+                        } ?: return@runCatching null
+                        name
+                    }.getOrNull()
                 }
-                save { it.copy(aiAvatar = name) }
+                if (savedName != null) save { it.copy(aiAvatar = savedName) }
+                else vm.toast.value = "读取头像失败"
             }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { userImgPicker.launch("image/*") }, modifier = Modifier.weight(1f)) { Text("更换你的头像") }
             OutlinedButton(onClick = { aiImgPicker.launch("image/*") }, modifier = Modifier.weight(1f)) { Text("更换 AI 头像") }
         }
-        Spacer(Modifier.padding(10.dp))
+        Spacer(Modifier.height(14.dp))
 
         // ===== 界面偏好 =====
         Text("界面偏好", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.padding(6.dp))
+        Spacer(Modifier.height(6.dp))
         Text("导航位置", style = MaterialTheme.typography.labelLarge)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 4.dp)) {
             listOf("bottom" to "底部", "rail" to "左侧", "immersive" to "沉浸").forEach { (v, label) ->
@@ -332,7 +477,7 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         }
         if (t.navPosition == "immersive") {
             Text(
-                "沉浸模式：仅对话页全屏无导航，通过会话抽屉右上角齿轮回到设置",
+                "沉浸模式：仅对话页隐藏导航栏，可通过会话抽屉底部入口前往工作区、提供商、终端与设置",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -344,88 +489,93 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                 Switch(checked = t.immersive, onCheckedChange = { on -> save { it.copy(immersive = on) } })
             },
         )
-        Spacer(Modifier.padding(12.dp))
+        Spacer(Modifier.height(10.dp))
         HorizontalDivider()
-        Spacer(Modifier.padding(12.dp))
+        Spacer(Modifier.height(12.dp))
 
+        val isDarkUi = MaterialTheme.colorScheme.background.luminance() < 0.5f
         Text("主题预设", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.padding(6.dp))
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(4),
-            modifier = Modifier.fillMaxWidth().height(320.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            items(PresetThemes) { preset ->
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.clickable { save { it.copy(presetId2 = preset.id) } },
+        Spacer(Modifier.height(8.dp))
+        // 非嵌套网格布局：4列自动撑开全部行，绝不裁切第二行色卡与文字
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            PresetThemes.chunked(4).forEach { rowPresets ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // MChat 式迷你界面预览卡（真实 preset 配色）
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(96.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(preset.light.surface)
-                            .border(
-                                width = if (t.presetId2 == preset.id) 2.dp else 0.5.dp,
-                                color = if (t.presetId2 == preset.id) MaterialTheme.colorScheme.primary else preset.light.outlineVariant,
-                                shape = RoundedCornerShape(12.dp),
-                            )
-                            .padding(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(preset.light.primary))
-                        Box(
-                            Modifier.align(Alignment.End).clip(RoundedCornerShape(6.dp, 6.dp, 2.dp, 6.dp))
-                                .background(preset.light.primary).padding(horizontal = 8.dp, vertical = 2.dp)
-                        ) { Text("Hi", style = MaterialTheme.typography.labelSmall, color = preset.light.onPrimary) }
-                        Row {
-                            Box(Modifier.size(10.dp).clip(CircleShape).background(preset.light.secondary))
-                            Spacer(Modifier.width(4.dp))
-                            Box(Modifier.clip(RoundedCornerShape(6.dp)).background(preset.light.surfaceVariant).padding(horizontal = 8.dp, vertical = 2.dp)) {
-                                Text("AI 回复", style = MaterialTheme.typography.labelSmall, color = preset.light.onSurface)
-                            }
-                        }
+                    rowPresets.forEach { preset ->
+                        val previewScheme = preset.scheme(isDarkUi)
+                        val selected = t.presetId2 == preset.id
                         Column(
-                            Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(4.dp))
-                                .background(androidx.compose.ui.graphics.Color(0xFF161B22)).padding(4.dp)
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { save { it.copy(presetId2 = preset.id) } }
+                                .padding(vertical = 2.dp),
                         ) {
-                            Text("fun main()", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = androidx.compose.ui.graphics.Color(0xFFC9D1D9))
-                            Text("  println(ok)", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = androidx.compose.ui.graphics.Color(0xFFC3E88D))
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(82.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(previewScheme.surface)
+                                    .border(
+                                        width = if (selected) 2.5.dp else 0.8.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else previewScheme.outlineVariant,
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                    .padding(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(previewScheme.primary))
+                                Box(
+                                    Modifier
+                                        .align(Alignment.End)
+                                        .clip(RoundedCornerShape(6.dp, 6.dp, 2.dp, 6.dp))
+                                        .background(previewScheme.primaryContainer)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text("Hi", style = MaterialTheme.typography.labelSmall, color = previewScheme.onPrimaryContainer)
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(Modifier.size(8.dp).clip(CircleShape).background(previewScheme.secondary))
+                                    Spacer(Modifier.width(4.dp))
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .height(14.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(previewScheme.surfaceContainerHigh),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                preset.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
-                    // 旧色圈
-                    Box(
-                        Modifier.size(56.dp)
-                            .clip(CircleShape)
-                            .background(preset.light.primary)
-                            .border(
-                                width = if (t.presetId2 == preset.id) 3.dp else 0.dp,
-                                color = MaterialTheme.colorScheme.primary,
-                                shape = CircleShape,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(Modifier.size(20.dp).clip(CircleShape).background(preset.light.onPrimary))
-                    }
-                    Spacer(Modifier.padding(4.dp))
-                    Text(preset.name, style = MaterialTheme.typography.labelSmall)
+                    repeat(4 - rowPresets.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
-        Spacer(Modifier.padding(12.dp))
+        Spacer(Modifier.height(14.dp))
 
-        // 代码块配色预览（MChat 式）
+        // 代码块配色预览（跟随当前深浅色模式）
         Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             Column(Modifier.padding(12.dp)) {
                 Text("代码块配色预览", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(6.dp))
-                val pv = cn.adgry.maling.m3l.darkPaletteForTheme(t.codeTheme)
+                val pv = if (isDarkUi) cn.adgry.maling.m3l.darkPaletteForTheme(t.codeTheme)
+                else cn.adgry.maling.m3l.lightPaletteForTheme(t.codeTheme)
                 Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-                        .background(pv.background).padding(10.dp)
+                        .background(pv.background).padding(10.dp),
                 ) {
                     Text("fun bubble(msg: Message) {", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.text)
                     Text("    val color = Color(0xFF4285F4)", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.string)
@@ -442,24 +592,20 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                 }
             }
         }
+        Spacer(Modifier.height(10.dp))
+
         Text("外观模式", style = MaterialTheme.typography.titleMedium)
-        ListItem(
-            headlineContent = { Text("思考内容自动折叠") },
-            supportingContent = { Text("开启后，思考结束将自动折叠思考内容") },
-            trailingContent = {
-                Switch(checked = t.autoCollapseThinking, onCheckedChange = { on -> save { it.copy(autoCollapseThinking = on) } })
-            },
-        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
             listOf("SYSTEM" to "跟随系统", "LIGHT" to "浅色", "DARK" to "深色").forEach { (v, label) ->
                 FilterChip(selected = t.colorMode == v, onClick = { save { it.copy(colorMode = v) } }, label = { Text(label) })
             }
         }
-        Spacer(Modifier.padding(8.dp))
+        Spacer(Modifier.height(8.dp))
 
         Text("字体", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.padding(6.dp))
-        // MChat 式：两行各带预览文字的字体选择
+        Spacer(Modifier.height(6.dp))
+        Text("应用界面字体", style = MaterialTheme.typography.labelLarge)
+        Spacer(Modifier.height(4.dp))
         val appFonts = listOf("gsf" to "Sans Flex", "serif" to "衬线", "anthropic" to "Anthropic", "oplus" to "Oplus Serif", "mono" to "JetBrains Mono", "system" to "系统默认")
         val chatFonts = listOf("gsf" to "Sans Flex", "serif" to "衬线", "anthropic" to "Anthropic Serif", "oplus" to "Oplus Serif", "mono" to "JetBrains Mono", "system" to "系统默认")
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -478,19 +624,45 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
             }
         }
         Spacer(Modifier.height(8.dp))
-        Spacer(Modifier.height(4.dp))
-        // 自定义字体导入（rikkahub 式：选 ttf/otf → filesDir/fonts → 芯片列表可选）
+        var fontRefreshTick by remember { mutableIntStateOf(0) }
+        var customFontNames by remember { mutableStateOf<List<String>>(emptyList()) }
+        LaunchedEffect(fontRefreshTick) {
+            customFontNames = withContext(Dispatchers.IO) {
+                cn.adgry.maling.theme.CustomFonts.list(ctx)
+            }
+        }
+        // 自定义字体导入：查询原始文件名保留 .ttf/.otf 扩展名，在 IO 线程导入并立即刷新列表
         val fontPicker = rememberLauncherForActivityResult(
             androidx.activity.result.contract.ActivityResultContracts.GetContent()
         ) { uri: android.net.Uri? ->
             if (uri != null) {
-                runCatching {
-                    val fCtx = cn.adgry.maling.tools.BuiltinTools.appContext()
-                    val tmp = java.io.File(fCtx.cacheDir, "font_import_" + System.currentTimeMillis())
-                    fCtx.contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-                    val name = cn.adgry.maling.theme.CustomFonts.import(fCtx, tmp)
-                    if (name != null) { save { it.copy(chatFont = "custom:" + name) }; vm.toast.value = "字体已导入: " + name } else vm.toast.value = "导入失败"
-                    tmp.delete()
+                themeScope.launch {
+                    val imported = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val displayName = runCatching {
+                                ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                                    val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                    if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                                }
+                            }.getOrNull() ?: uri.lastPathSegment
+                            val tmp = java.io.File(ctx.cacheDir, "font_import_" + System.currentTimeMillis() + ".tmp")
+                            try {
+                                ctx.contentResolver.openInputStream(uri)?.use { input ->
+                                    tmp.outputStream().use { input.copyTo(it) }
+                                } ?: return@runCatching null
+                                cn.adgry.maling.theme.CustomFonts.import(ctx, tmp, displayName)
+                            } finally {
+                                tmp.delete()
+                            }
+                        }.getOrNull()
+                    }
+                    if (imported != null) {
+                        fontRefreshTick++
+                        save { it.copy(chatFont = "custom:$imported") }
+                        vm.toast.value = "字体已导入：$imported"
+                    } else {
+                        vm.toast.value = "导入失败：请选择有效的 .ttf 或 .otf 字体文件"
+                    }
                 }
             }
         }
@@ -499,22 +671,20 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
             Spacer(Modifier.width(4.dp))
             Text("导入自定义字体（ttf/otf）", style = MaterialTheme.typography.labelSmall)
         }
-        val fCtx2 = cn.adgry.maling.tools.BuiltinTools.appContext()
-        val customFontNames = androidx.compose.runtime.remember { cn.adgry.maling.theme.CustomFonts.list(fCtx2) }
         if (customFontNames.isNotEmpty()) {
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 customFontNames.forEach { name ->
                     FilterChip(
-                        selected = t.chatFont == "custom:" + name,
-                        onClick = { save { it.copy(chatFont = "custom:" + name) } },
-                        label = { Text("Aa " + name.take(8), style = MaterialTheme.typography.labelSmall) },
+                        selected = t.chatFont == "custom:$name",
+                        onClick = { save { it.copy(chatFont = "custom:$name") } },
+                        label = { Text("Aa " + name.take(14), style = MaterialTheme.typography.labelSmall) },
                     )
                 }
             }
         }
         Spacer(Modifier.height(8.dp))
-        Text("对话字体（聊天气泡）", style = MaterialTheme.typography.labelLarge)
+        Text("对话字体（聊天气泡与 Markdown）", style = MaterialTheme.typography.labelLarge)
         Spacer(Modifier.height(4.dp))
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             chatFonts.forEach { (v, label) ->
@@ -531,7 +701,7 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
                 )
             }
         }
-        Spacer(Modifier.padding(12.dp))
+        Spacer(Modifier.height(12.dp))
 
         ListItem(
             headlineContent = { Text("AMOLED 纯黑") },
@@ -949,7 +1119,7 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
 
         // ============ Agent 任务限制（软熔断） ============
         Text("Agent 任务限制", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.padding(6.dp))
+        Spacer(Modifier.height(8.dp))
         var stepsText by remember(settings.maxAgentSteps) { mutableStateOf(if (settings.maxAgentSteps <= 0) "" else settings.maxAgentSteps.toString()) }
         OutlinedTextField(
             value = stepsText,
@@ -960,8 +1130,10 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
             },
             label = { Text("最大步数") },
             supportingText = { Text("留空 = 不限步（长任务不被腰斩，死循环由软熔断兜底）") },
+            singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
+        Spacer(Modifier.height(12.dp))
         var wallText by remember(settings.agentWallClockMin) { mutableStateOf(if (settings.agentWallClockMin <= 0) "" else settings.agentWallClockMin.toString()) }
         OutlinedTextField(
             value = wallText,
@@ -974,9 +1146,10 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
             },
             label = { Text("单任务超时（分钟）") },
             supportingText = { Text("不限步模式下的墙钟上限（最小 1 分钟），超时自动停止") },
+            singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
-        Spacer(Modifier.padding(10.dp))
+        Spacer(Modifier.height(14.dp))
 
         // ============ 工具权限（全局默认） ============
         Text("工具权限", style = MaterialTheme.typography.titleMedium)
@@ -1197,10 +1370,40 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         Spacer(Modifier.padding(12.dp))
 
         // ============ 内置工具开关 ============
+        val allBuiltinTools = remember {
+            cn.adgry.maling.tools.BuiltinTools.all +
+                cn.adgry.maling.tools.AdvancedFsTools.all +
+                cn.adgry.maling.tools.ExtraTools.all +
+                cn.adgry.maling.tools.MediaTools.all
+        }
+        var toolQuery by remember { mutableStateOf("") }
+        var riskFilter by remember { mutableStateOf<ToolDef.Risk?>(null) }
+        val filteredTools = remember(allBuiltinTools, toolQuery, riskFilter) {
+            val q = toolQuery.trim()
+            allBuiltinTools.filter { tool ->
+                (riskFilter == null || tool.risk == riskFilter) &&
+                    (q.isEmpty() || tool.name.contains(q, ignoreCase = true) || tool.description.contains(q, ignoreCase = true))
+            }
+        }
         Text("内置工具", style = MaterialTheme.typography.titleMedium)
-        Text("共 ${(cn.adgry.maling.tools.BuiltinTools.all + cn.adgry.maling.tools.AdvancedFsTools.all + cn.adgry.maling.tools.ExtraTools.all + cn.adgry.maling.tools.MediaTools.all).size} 项内置能力，关闭后智能体将看不到对应工具", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.padding(6.dp))
-        (cn.adgry.maling.tools.BuiltinTools.all + cn.adgry.maling.tools.AdvancedFsTools.all + cn.adgry.maling.tools.ExtraTools.all + cn.adgry.maling.tools.MediaTools.all).forEach { tool ->
+        Text("共 ${allBuiltinTools.size} 项内置能力，关闭后智能体将看不到对应工具", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = toolQuery,
+            onValueChange = { toolQuery = it },
+            placeholder = { Text("搜索工具名或用途…") },
+            leadingIcon = { Icon(Icons.Filled.Search, null, Modifier.size(18.dp)) },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+            FilterChip(selected = riskFilter == null, onClick = { riskFilter = null }, label = { Text("全部", style = MaterialTheme.typography.labelSmall) })
+            FilterChip(selected = riskFilter == ToolDef.Risk.LOW, onClick = { riskFilter = ToolDef.Risk.LOW }, label = { Text("低风险", style = MaterialTheme.typography.labelSmall) })
+            FilterChip(selected = riskFilter == ToolDef.Risk.MEDIUM, onClick = { riskFilter = ToolDef.Risk.MEDIUM }, label = { Text("中风险", style = MaterialTheme.typography.labelSmall) })
+            FilterChip(selected = riskFilter == ToolDef.Risk.HIGH, onClick = { riskFilter = ToolDef.Risk.HIGH }, label = { Text("高危", style = MaterialTheme.typography.labelSmall) })
+        }
+        filteredTools.forEach { tool ->
             val enabled = settings.enabledTools.contains(tool.name)
             val toolLevel = settings.toolPermissions[tool.name]?.let { cn.adgry.maling.agent.PermissionLevel.parse(it).name }
             val (riskLabel, riskBg, riskFg) = when (tool.risk) {
@@ -1288,47 +1491,76 @@ ${AppConfig.APP_NAME} **不收集任何用户数据**。所有会话、角色卡
 卸载应用或清理应用数据即删除全部本地记录与配置。
 """.trim()
 
-/** 技能管理页：列表/开关/删除/从文件安装 */
+/** 技能管理页：列表/开关/删除/从文件与 GitHub 安装（后台 IO + 底部留白防 FAB 遮挡） */
 @Composable
-private fun SkillsPage(vm: AppViewModel, onBack: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+private fun SkillsPage(vm: AppViewModel, modifier: Modifier = Modifier, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val repo = remember(context) { cn.adgry.maling.data.SkillRepo(context) }
     var skills by remember { mutableStateOf(listOf<cn.adgry.maling.data.SkillRepo.Skill>()) }
     var msg by remember { mutableStateOf<String?>(null) }
-    fun reload() {
-        skills = cn.adgry.maling.data.SkillRepo(context).list()
-    }
-    LaunchedEffect(Unit) { reload() }
-
-    val repo = cn.adgry.maling.data.SkillRepo(context)
+    var msgIsError by remember { mutableStateOf(false) }
     var ghUrl by remember { mutableStateOf("") }
     var ghBusy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val picker = androidx.activity.compose.rememberLauncherForActivityResult(
+
+    suspend fun reloadAsync() {
+        skills = withContext(Dispatchers.IO) { repo.list() }
+    }
+    LaunchedEffect(Unit) { reloadAsync() }
+
+    val picker = rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
-            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                runCatching {
-                    val name = (uri.lastPathSegment ?: "").lowercase()
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("读取失败")
-                    if (name.endsWith(".zip") || name.endsWith(".skill")) {
-                        val tmp = java.io.File(context.cacheDir, "import_skill.zip")
-                        tmp.writeBytes(bytes)
-                        repo.installFromZipFile(tmp)
-                            .onSuccess { reload(); msg = "已安装技能（含附属文件）：${it.name}" }
-                            .onFailure { msg = "安装失败：${it.message}" }
-                        tmp.delete()
-                    } else {
-                        repo.install(String(bytes))
-                            .onSuccess { reload(); msg = "已安装技能：${it.name}" }
-                            .onFailure { msg = "安装失败：${it.message}" }
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val displayName = runCatching {
+                            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                            }
+                        }.getOrNull() ?: uri.lastPathSegment.orEmpty()
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: throw IllegalStateException("读取失败")
+                        val isZipMagic = bytes.size >= 4 &&
+                            bytes[0] == 0x50.toByte() &&
+                            bytes[1] == 0x4B.toByte() &&
+                            bytes[2] == 0x03.toByte() &&
+                            bytes[3] == 0x04.toByte()
+                        val lower = displayName.lowercase()
+                        if (isZipMagic || lower.endsWith(".zip") || lower.endsWith(".skill")) {
+                            val tmp = java.io.File(context.cacheDir, "import_skill_${System.currentTimeMillis()}.zip")
+                            try {
+                                tmp.writeBytes(bytes)
+                                val installed = repo.installFromZipFile(tmp).getOrThrow()
+                                "已安装技能（含附属文件）：${installed.name}"
+                            } finally {
+                                tmp.delete()
+                            }
+                        } else {
+                            val installed = repo.install(String(bytes, Charsets.UTF_8)).getOrThrow()
+                            "已安装技能：${installed.name}"
+                        }
                     }
-                }.onFailure { msg = "读取失败：${it.message}" }
+                }
+                res.fold(
+                    onSuccess = {
+                        reloadAsync()
+                        msg = it
+                        msgIsError = false
+                    },
+                    onFailure = {
+                        msg = "安装失败：${it.message}"
+                        msgIsError = true
+                    },
+                )
             }
         }
     }
 
     Scaffold(
+        modifier = modifier.fillMaxSize(),
         floatingActionButton = {
             androidx.compose.material3.ExtendedFloatingActionButton(
                 onClick = { picker.launch("*/*") },
@@ -1337,12 +1569,13 @@ private fun SkillsPage(vm: AppViewModel, onBack: () -> Unit) {
             )
         },
     ) { pad ->
-        Column(Modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .padding(pad)
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp)) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(pad)
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+        ) {
             // 说明卡
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
@@ -1374,24 +1607,38 @@ private fun SkillsPage(vm: AppViewModel, onBack: () -> Unit) {
                         Button(
                             onClick = {
                                 ghBusy = true
-                                scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                                    repo.installFromGithub(ghUrl)
-                                        .onSuccess { reload(); msg = "已从 GitHub 安装：${it.name}" }
-                                        .onFailure { msg = "GitHub 导入失败：${it.message}" }
+                                val targetUrl = ghUrl
+                                scope.launch {
+                                    val res = withContext(Dispatchers.IO) { repo.installFromGithub(targetUrl) }
+                                    res.fold(
+                                        onSuccess = {
+                                            reloadAsync()
+                                            msg = "已从 GitHub 安装：${it.name}"
+                                            msgIsError = false
+                                        },
+                                        onFailure = {
+                                            msg = "GitHub 导入失败：${it.message}"
+                                            msgIsError = true
+                                        },
+                                    )
                                     ghBusy = false
                                 }
                             },
                             enabled = ghUrl.isNotBlank() && !ghBusy,
                         ) { Text("导入") }
                     }
-                    if (ghBusy) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+                    if (ghBusy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
                 }
             }
             msg?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(vertical = 4.dp))
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (msgIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
             }
             if (skills.isEmpty()) {
-                // 空态：居中图形 + 引导
                 Column(
                     Modifier.fillMaxWidth().padding(top = 48.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1400,7 +1647,7 @@ private fun SkillsPage(vm: AppViewModel, onBack: () -> Unit) {
                         Icons.Filled.School, null,
                         Modifier.size(64.dp), tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
                     )
-                    Spacer(Modifier.padding(10.dp))
+                    Spacer(Modifier.height(10.dp))
                     Text("还没有技能", style = MaterialTheme.typography.titleMedium)
                     Text(
                         "点右下角安装 SKILL.md，或去 GitHub 搜\nagentskills / android-skills 下载技能文件",
@@ -1410,9 +1657,9 @@ private fun SkillsPage(vm: AppViewModel, onBack: () -> Unit) {
                     )
                 }
             } else {
-                Spacer(Modifier.padding(8.dp))
+                Spacer(Modifier.height(8.dp))
                 Text("已安装 ${skills.size} 个", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.padding(4.dp))
+                Spacer(Modifier.height(4.dp))
                 skills.forEach { sk ->
                     Card(
                         colors = CardDefaults.cardColors(
@@ -1424,20 +1671,24 @@ private fun SkillsPage(vm: AppViewModel, onBack: () -> Unit) {
                     ) {
                         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(sk.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                Text(sk.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                 Text(
                                     if (sk.enabled) "已启用" else "已停用",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (sk.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.clickable {
-                                        cn.adgry.maling.data.SkillRepo(context).toggle(sk.name); reload()
-                                    },
+                                    modifier = Modifier.padding(end = 6.dp),
                                 )
                                 Switch(checked = sk.enabled, onCheckedChange = {
-                                    cn.adgry.maling.data.SkillRepo(context).toggle(sk.name); reload()
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { repo.toggle(sk.name) }
+                                        reloadAsync()
+                                    }
                                 })
                                 IconButton(onClick = {
-                                    cn.adgry.maling.data.SkillRepo(context).delete(sk.name); reload()
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { repo.delete(sk.name) }
+                                        reloadAsync()
+                                    }
                                 }) { Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp)) }
                             }
                             Text(
@@ -1445,6 +1696,7 @@ private fun SkillsPage(vm: AppViewModel, onBack: () -> Unit) {
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -1466,11 +1718,12 @@ fun AboutPage(
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by vm.settings.collectAsState(initial = AppSettings())
-    val updateConfig = remember(settings.updateProxyUrl, settings.updateMirrorUrl, settings.updateSourceMode) {
+    val updateConfig = remember(settings.updateProxyUrl, settings.updateMirrorUrl, settings.updateSourceMode, settings.globalProxyUrl) {
         AppUpdate.UpdateConfig(
             proxyUrl = settings.updateProxyUrl,
             customMirrorUrl = settings.updateMirrorUrl,
             sourceMode = settings.updateSourceMode,
+            globalProxyUrl = settings.globalProxyUrl,
         )
     }
     val networkSummary = remember(settings.updateProxyUrl, settings.updateMirrorUrl, settings.updateSourceMode) {
@@ -1610,10 +1863,18 @@ fun AboutPage(
 
     val privacyDocText = privacyPolicyMarkdown()
     if (showPrivacyDoc) {
-        cn.adgry.maling.ui.components.DocViewerDialog(title = "隐私政策", markdown = privacyDocText) { showPrivacyDoc = false }
+        cn.adgry.maling.ui.components.DocViewerDialog(
+            title = "隐私政策",
+            markdown = privacyDocText,
+            codeTheme = settings.theme.codeTheme,
+        ) { showPrivacyDoc = false }
     }
     if (showPluginDoc) {
-        cn.adgry.maling.ui.components.DocViewerDialog(title = "插件开发文档", markdown = PLUGIN_DOC_MD) { showPluginDoc = false }
+        cn.adgry.maling.ui.components.DocViewerDialog(
+            title = "插件开发文档",
+            markdown = PLUGIN_DOC_MD,
+            codeTheme = settings.theme.codeTheme,
+        ) { showPluginDoc = false }
     }
     availableRelease?.let { release ->
         UpdateAvailableDialog(
@@ -1684,6 +1945,7 @@ fun AboutPage(
                     proxyUrl = proxyUrl,
                     customMirrorUrl = mirrorUrl,
                     sourceMode = sourceMode,
+                    globalProxyUrl = settings.globalProxyUrl,
                 )
                 val configChanged = newConfig != updateConfig
                 vm.saveSettings {
@@ -1901,13 +2163,15 @@ fun AboutPage(
                     }
                 }
             }
-            val exportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+            val exportLauncher = rememberLauncherForActivityResult(
                 androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip"),
             ) { uri ->
                 if (uri != null) scope.launch {
-                    val r = runCatching {
-                        val os = context.contentResolver.openOutputStream(uri) ?: error("无法写入所选位置")
-                        os.use { cn.adgry.maling.util.DebugLog.exportZip(context, it) }
+                    val r = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val os = context.contentResolver.openOutputStream(uri) ?: error("无法写入所选位置")
+                            os.use { cn.adgry.maling.util.DebugLog.exportZip(context, it) }
+                        }
                     }
                     android.widget.Toast.makeText(
                         context,
@@ -2399,23 +2663,33 @@ private val GitHubIcon: androidx.compose.ui.graphics.vector.ImageVector by lazy 
 private fun PromptPage(vm: AppViewModel, settings: AppSettings, modifier: Modifier) {
     var text by remember(settings.customSystemPrompt) { mutableStateOf(settings.customSystemPrompt) }
     var showDefault by remember { mutableStateOf(false) }
+    val promptCtx = LocalContext.current
+    val promptScope = rememberCoroutineScope()
 
-    // 文件导入：txt/md 原文；json 提取 system_prompt/systemPrompt/system/prompt/instructions/content 字段
-    val promptPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+    // 文件导入（后台 IO 读取）：txt/md 原文；json 提取 system_prompt 等字段
+    val promptPicker = rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.GetContent()
     ) { uri: android.net.Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val ctx = cn.adgry.maling.tools.BuiltinTools.appContext()
-            val raw = ctx.contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
-                ?: error("无法读取所选文件")
-            val parsed = parsePromptFile(uri, raw)
-                ?: throw IllegalStateException("JSON 未找到 system_prompt / system / prompt / instructions / content 字段")
-            val clean = parsed.trim()
-            text = clean
-            vm.saveSettings { it.copy(customSystemPrompt = clean) }
-            vm.toast.value = "已导入并保存（${clean.length} 字）"
-        }.onFailure { vm.toast.value = "导入失败：${it.message?.take(60)}" }
+        promptScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val raw = promptCtx.contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
+                        ?: error("无法读取所选文件")
+                    val parsed = parsePromptFile(uri, raw)
+                        ?: throw IllegalStateException("JSON 未找到 system_prompt / system / prompt / instructions / content 字段")
+                    parsed.trim()
+                }
+            }
+            res.fold(
+                onSuccess = { clean ->
+                    text = clean
+                    vm.saveSettings { it.copy(customSystemPrompt = clean) }
+                    vm.toast.value = "已导入并保存（${clean.length} 字）"
+                },
+                onFailure = { vm.toast.value = "导入失败：${it.message?.take(60)}" },
+            )
+        }
     }
 
     Column(

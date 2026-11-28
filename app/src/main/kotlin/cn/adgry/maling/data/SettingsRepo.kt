@@ -4,9 +4,11 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import cn.adgry.maling.util.DebugLog
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
+import java.io.File
 
 private val Context.dataStore by preferencesDataStore(name = "maling_settings")
 
@@ -14,8 +16,26 @@ class SettingsRepo(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val key = stringPreferencesKey("settings_json")
 
+    @Volatile
+    private var lastBackedUpCorruptHash: Int? = null
+
     val settings: Flow<AppSettings> = context.dataStore.data.map { p ->
-        p[key]?.let { runCatching { json.decodeFromString<AppSettings>(it) }.getOrNull() } ?: AppSettings()
+        p[key]?.let { decodeWithBackup(it) } ?: AppSettings()
+    }
+
+    private fun decodeWithBackup(raw: String): AppSettings {
+        val parsed = runCatching { json.decodeFromString<AppSettings>(raw) }
+        parsed.onSuccess {
+            lastBackedUpCorruptHash = null
+            return it
+        }
+        val err = parsed.exceptionOrNull()
+        val rawHash = raw.hashCode()
+        if (lastBackedUpCorruptHash != rawHash) {
+            lastBackedUpCorruptHash = rawHash
+            backupCorruptSettings(raw, context.filesDir, err)
+        }
+        return AppSettings()
     }
 
     /** 一次性迁移：旧审批模式（SharedPreferences）与 toolPerms 转为 permissionDefault / toolPermissions */
@@ -72,8 +92,46 @@ class SettingsRepo(private val context: Context) {
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         context.dataStore.edit { p ->
-            val cur = p[key]?.let { runCatching { json.decodeFromString<AppSettings>(it) }.getOrNull() } ?: AppSettings()
+            val cur = p[key]?.let { decodeWithBackup(it) } ?: AppSettings()
             p[key] = json.encodeToString(AppSettings.serializer(), transform(cur))
         }
+    }
+
+    companion object {
+        private val defaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        /** 解码设置 JSON；若损坏则先备份为 settings.corrupt.<ts>.json 再回退默认值 */
+        internal fun decodeOrRecover(
+            raw: String,
+            backupDir: File?,
+            nowMs: Long = System.currentTimeMillis(),
+            json: Json = defaultJson,
+        ): AppSettings {
+            return try {
+                json.decodeFromString<AppSettings>(raw)
+            } catch (e: Exception) {
+                if (backupDir != null) {
+                    backupCorruptSettings(raw, backupDir, e, nowMs)
+                } else {
+                    DebugLog.w("SettingsRepo", "设置 JSON 解析失败，回退默认设置", e)
+                }
+                AppSettings()
+            }
+        }
+
+        internal fun backupCorruptSettings(
+            raw: String,
+            backupDir: File,
+            cause: Throwable? = null,
+            nowMs: Long = System.currentTimeMillis(),
+        ): File? = runCatching {
+            backupDir.mkdirs()
+            val backupFile = File(backupDir, "settings.corrupt.$nowMs.json")
+            backupFile.writeText(raw, Charsets.UTF_8)
+            DebugLog.w("SettingsRepo", "设置 JSON 解析失败，已备份到 ${backupFile.name} 并回退默认设置", cause)
+            backupFile
+        }.onFailure { ioErr ->
+            DebugLog.w("SettingsRepo", "设置 JSON 解析失败且备份写入失败", ioErr)
+        }.getOrNull()
     }
 }

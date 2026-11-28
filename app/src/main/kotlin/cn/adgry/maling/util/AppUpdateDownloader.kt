@@ -195,6 +195,7 @@ internal object AppUpdateDownloader {
             .readTimeout(effectiveRead.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
             .writeTimeout(effectiveConnect.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
             .callTimeout(effectiveCall.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+            .followSslRedirects(false)
             .build()
 
         val rangeEnd = (probeRangeBytes - 1L).coerceAtLeast(0L)
@@ -344,6 +345,7 @@ internal object AppUpdateDownloader {
         if (candidateSources.isEmpty()) {
             return@withContext Result.failure(IllegalStateException("当前版本未提供安装包，请使用浏览器查看 Release"))
         }
+        val safeClient = AppUpdate.secureClient(client)
         if (!updatesDir.exists() && !updatesDir.mkdirs() && !updatesDir.isDirectory) {
             return@withContext Result.failure(IOException("无法创建更新缓存目录"))
         }
@@ -403,7 +405,7 @@ internal object AppUpdateDownloader {
                 )
                 probeAndRankSources(
                     sources = candidateSources,
-                    client = client,
+                    client = safeClient,
                     userAgentVersion = userAgentVersion,
                     fallbackTotalBytes = info.apkSizeBytes,
                     probeTimeoutMs = probeTimeoutMs,
@@ -416,20 +418,19 @@ internal object AppUpdateDownloader {
             val hasRangeSource = rankedSources.any { it.supportsRange }
             val useChunked = hasRangeSource && chunkSize > 0L && effectiveTotalBytes >= chunkSize
 
-            val shaCandidates = rankedSources
-                .mapNotNull { it.source.sha256Url?.takeIf(String::isNotBlank) }
-                .distinct()
-                .ifEmpty {
-                    info.sha256Url?.takeIf(String::isNotBlank)?.let { listOf(it) }.orEmpty()
-                }
-
             suspend fun verifyAndCommit(
                 readyPartFile: File,
+                activeSourceId: String?,
                 activeLabel: String,
                 activeConcurrency: Int,
                 usedChunkedMode: Boolean,
                 holdsTargetMutex: Boolean,
             ): File {
+                val shaCandidates = buildSha256Candidates(
+                    officialShaUrl = info.sha256Url,
+                    rankedSources = rankedSources,
+                    apkSourceId = activeSourceId,
+                )
                 if (shaCandidates.isNotEmpty()) {
                     val finalSize = readyPartFile.length().takeIf { it > 0L } ?: effectiveTotalBytes
                     onProgress(
@@ -443,7 +444,7 @@ internal object AppUpdateDownloader {
                             phase = "校验 SHA-256…",
                         ),
                     )
-                    val shaText = fetchSha256Text(shaCandidates, client, userAgentVersion)
+                    val shaText = fetchSha256Text(shaCandidates, safeClient, userAgentVersion)
                     val expectedHex = AppUpdate.parseSha256Text(shaText)
                         ?: throw IllegalStateException("SHA-256 校验文件格式无效")
                     if (!AppUpdate.verifySha256(readyPartFile, expectedHex)) {
@@ -508,7 +509,7 @@ internal object AppUpdateDownloader {
                         metaFile = metaFile,
                         metaTmpFile = metaTmpFile,
                         totalBytes = effectiveTotalBytes,
-                        client = client,
+                        client = safeClient,
                         userAgentVersion = userAgentVersion,
                         chunkSize = chunkSize,
                         concurrency = concurrency.coerceAtLeast(1),
@@ -527,7 +528,7 @@ internal object AppUpdateDownloader {
                             rankedSources = chunkedOutcome.fallbackSingleSources,
                             targetFile = temp,
                             fallbackSize = effectiveTotalBytes,
-                            client = client,
+                            client = safeClient,
                             userAgentVersion = userAgentVersion,
                             bufferSize = bufferSize.coerceAtLeast(16 * 1024),
                             lowSpeedWindowMs = lowSpeedWindowMs,
@@ -537,6 +538,7 @@ internal object AppUpdateDownloader {
                         )
                         verifyAndCommit(
                             readyPartFile = temp,
+                            activeSourceId = singleRes.id,
                             activeLabel = singleRes.label,
                             activeConcurrency = 1,
                             usedChunkedMode = false,
@@ -545,6 +547,7 @@ internal object AppUpdateDownloader {
                     } else {
                         verifyAndCommit(
                             readyPartFile = partFile,
+                            activeSourceId = chunkedOutcome.sourceId,
                             activeLabel = chunkedOutcome.sourceLabel,
                             activeConcurrency = chunkedOutcome.concurrency,
                             usedChunkedMode = true,
@@ -559,7 +562,7 @@ internal object AppUpdateDownloader {
                     rankedSources = rankedSources,
                     targetFile = temp,
                     fallbackSize = effectiveTotalBytes,
-                    client = client,
+                    client = safeClient,
                     userAgentVersion = userAgentVersion,
                     bufferSize = bufferSize.coerceAtLeast(16 * 1024),
                     lowSpeedWindowMs = lowSpeedWindowMs,
@@ -569,6 +572,7 @@ internal object AppUpdateDownloader {
                 )
                 verifyAndCommit(
                     readyPartFile = temp,
+                    activeSourceId = singleRes.id,
                     activeLabel = singleRes.label,
                     activeConcurrency = 1,
                     usedChunkedMode = false,
@@ -598,6 +602,7 @@ internal object AppUpdateDownloader {
     }
 
     private data class ChunkedResult(
+        val sourceId: String = "",
         val sourceLabel: String = "",
         val concurrency: Int = 1,
         val fallbackSingleSources: List<RankedSource>? = null,
@@ -657,6 +662,7 @@ internal object AppUpdateDownloader {
         val singleFallbackFromRange = mutableListOf<RankedSource>()
 
         var lastSourceError: Throwable? = null
+        var lastUsedSourceId = (rangeSources.firstOrNull() ?: rankedSources.first()).source.id
         var lastUsedLabel = (rangeSources.firstOrNull() ?: rankedSources.first()).source.label
         var lastUsedConcurrency = minOf(concurrency, totalChunks.coerceAtLeast(1))
 
@@ -666,7 +672,11 @@ internal object AppUpdateDownloader {
                 (0 until totalChunks).filter { it !in completedSet }
             }
             if (pending.isEmpty()) {
-                return ChunkedResult(sourceLabel = lastUsedLabel, concurrency = lastUsedConcurrency)
+                return ChunkedResult(
+                    sourceId = lastUsedSourceId,
+                    sourceLabel = lastUsedLabel,
+                    concurrency = lastUsedConcurrency,
+                )
             }
 
             if (sourceIndex > 0) {
@@ -675,6 +685,7 @@ internal object AppUpdateDownloader {
 
             val hasNextFallback = sourceIndex < rangeSources.lastIndex || nonRangeSources.isNotEmpty() || singleFallbackFromRange.isNotEmpty()
             val effectiveConcurrency = minOf(concurrency, pending.size).coerceAtLeast(1)
+            lastUsedSourceId = ranked.source.id
             lastUsedLabel = ranked.source.label
             lastUsedConcurrency = effectiveConcurrency
 
@@ -843,7 +854,11 @@ internal object AppUpdateDownloader {
 
                 val allDone = synchronized(metaLock) { completedSet.size == totalChunks }
                 if (allDone) {
-                    return ChunkedResult(sourceLabel = ranked.source.label, concurrency = effectiveConcurrency)
+                    return ChunkedResult(
+                        sourceId = ranked.source.id,
+                        sourceLabel = ranked.source.label,
+                        concurrency = effectiveConcurrency,
+                    )
                 }
             } catch (ce: CancellationException) {
                 coroutineContext.ensureActive()
@@ -1073,6 +1088,35 @@ internal object AppUpdateDownloader {
         }
     }
 
+    /**
+     * P0-10：构建独立于 APK 下载镜像的 SHA-256 校验候选顺序：
+     * 1) 优先官方 GitHub 直链（独立权威源）
+     * 2) 其次尝试与 APK 下载源不同的其他镜像
+     * 3) 最后才回退到当前 APK 下载源自身提供的 .sha256
+     */
+    internal fun buildSha256Candidates(
+        officialShaUrl: String?,
+        rankedSources: List<RankedSource>,
+        apkSourceId: String? = null,
+    ): List<String> {
+        val ordered = LinkedHashSet<String>()
+        val official = officialShaUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (official != null) {
+            ordered.add(official)
+        }
+        rankedSources
+            .filter { apkSourceId == null || it.source.id != apkSourceId }
+            .mapNotNull { it.source.sha256Url?.trim()?.takeIf(String::isNotEmpty) }
+            .forEach { ordered.add(it) }
+        if (apkSourceId != null) {
+            rankedSources
+                .filter { it.source.id == apkSourceId }
+                .mapNotNull { it.source.sha256Url?.trim()?.takeIf(String::isNotEmpty) }
+                .forEach { ordered.add(it) }
+        }
+        return ordered.toList()
+    }
+
     private suspend fun fetchSha256Text(
         candidates: List<String>,
         client: OkHttpClient,
@@ -1223,7 +1267,15 @@ internal object AppUpdateDownloader {
             }
             try {
                 coroutineContext.ensureActive()
-                call.execute().use { resp -> block(resp) }
+                call.execute().use { resp ->
+                    if (resp.isRedirect && resp.request.isHttps) {
+                        val loc = resp.header("Location")?.trim().orEmpty()
+                        if (loc.startsWith("http://", ignoreCase = true)) {
+                            throw SecurityException("已拦截不安全的 HTTPS→HTTP 降级重定向")
+                        }
+                    }
+                    block(resp)
+                }
             } finally {
                 finished.set(true)
                 cancelWatcher.cancel()
