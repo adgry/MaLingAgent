@@ -1177,6 +1177,24 @@ fun ChatScreen(vm: AppViewModel) {
             info.visibleItemsInfo.any { it.key == "bottom-anchor" }
         }
     }
+    val scrollFabThresholdPx = with(LocalDensity.current) { 48.dp.roundToPx() }
+    val showScrollToBottomFab by remember(scrollFabThresholdPx) {
+        derivedStateOf {
+            if (nearBottom || !listState.canScrollForward) return@derivedStateOf false
+            val info = listState.layoutInfo
+            val visible = info.visibleItemsInfo
+            if (info.totalItemsCount <= 1 || visible.isEmpty()) return@derivedStateOf false
+            val lastContentIdx = (info.totalItemsCount - 2).coerceAtLeast(0)
+            val lastVisible = visible.last()
+            if (lastVisible.index < lastContentIdx) {
+                true
+            } else {
+                val itemBottom = lastVisible.offset + lastVisible.size
+                val contentViewportEnd = info.viewportEndOffset - info.afterContentPadding
+                (itemBottom - contentViewportEnd) > scrollFabThresholdPx
+            }
+        }
+    }
     var autoFollow by remember(sessionKey) { mutableStateOf(true) }
 
     // W24：离主线程加载当前会话文件快照，驱动本轮文件改动摘要条与批量回滚
@@ -2787,8 +2805,8 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                     }
 
-                    // 回到底部悬浮按钮（Claude Mobile 底部居中定位，审批或自动补全浮层展示期间自动隐藏避免遮挡）
-                    if (!nearBottom && bottomAnchorIndex > 0 && pendingApproval == null && !showAutocompletePopup) {
+                    // 回到底部悬浮按钮（仅在真正上滑远离底部时显示，避免短回复呼出键盘时误遮追问建议条）
+                    if (showScrollToBottomFab && bottomAnchorIndex > 0 && pendingApproval == null && !showAutocompletePopup) {
                         SmallFloatingActionButton(
                             onClick = {
                                 autoFollow = true

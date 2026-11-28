@@ -8,6 +8,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class ChatExportRendererTest {
 
@@ -240,5 +242,74 @@ class ChatExportRendererTest {
         assertFalse(safeSuffix.contains(".."))
         assertFalse(safeSuffix.contains("/"))
         assertTrue(safeSuffix.endsWith(".png"))
+    }
+
+    @Test
+    fun shareCardThemesExposeExactClaudePalettes() {
+        val parchment = ChatExportRenderer.resolveShareCardPalette(ShareCardTheme.PARCHMENT)
+        assertEquals("#FAF9F5", parchment.outerBgHex)
+        assertEquals("#FFFFFF", parchment.cardBgHex)
+        assertEquals("#E5E1D6", parchment.cardStrokeHex)
+        assertEquals("#B85635", parchment.accentHex)
+        assertEquals("#141413", parchment.titleHex)
+
+        val charcoal = ChatExportRenderer.resolveShareCardPalette(ShareCardTheme.CHARCOAL)
+        assertEquals("#1F1E1D", charcoal.outerBgHex)
+        assertEquals("#262624", charcoal.cardBgHex)
+        assertEquals("#3E3D3A", charcoal.cardStrokeHex)
+        assertEquals("#D97757", charcoal.accentHex)
+        assertEquals("#ECEBE6", charcoal.titleHex)
+
+        val amoled = ChatExportRenderer.resolveShareCardPalette(ShareCardTheme.AMOLED)
+        assertEquals("#000000", amoled.outerBgHex)
+        assertEquals("#121210", amoled.cardBgHex)
+        assertEquals("#D97757", amoled.accentHex)
+    }
+
+    @Test
+    fun exportHtmlPaperAndDarkThemesMatchClaudeCssTokens() {
+        val session = ChatSession(
+            id = "sess-claude-css",
+            title = "Claude 配色校验",
+            messages = listOf(Message(id = "u1", role = "user", content = "测试")),
+        )
+        val paperHtml = ChatExportRenderer.renderSessionHtml(
+            session = session,
+            options = ChatExportOptions(theme = ExportHtmlTheme.PAPER),
+        )
+        assertTrue(paperHtml.contains("--bg: #FAF9F5"))
+        assertTrue(paperHtml.contains("--accent: #B85635"))
+        assertTrue(paperHtml.contains("--text: #141413"))
+
+        val darkHtml = ChatExportRenderer.renderSessionHtml(
+            session = session,
+            options = ChatExportOptions(theme = ExportHtmlTheme.DARK),
+        )
+        assertTrue(darkHtml.contains("--bg: #1F1E1D"))
+        assertTrue(darkHtml.contains("--card: #262624"))
+        assertTrue(darkHtml.contains("--accent: #D97757"))
+        assertTrue(darkHtml.contains("--text: #ECEBE6"))
+    }
+
+    @Test
+    fun resolveSafeWorkspaceCardFileSanitizesTraversalAndEnforcesContainment() {
+        val tempWs = Files.createTempDirectory("maling_card_ws_test").toFile()
+        try {
+            val expectedExportsDir = File(tempWs, "exports").canonicalFile
+            val expectedPrefix = expectedExportsDir.path.trimEnd(File.separatorChar) + File.separator
+
+            for (rawTitle in listOf("../../etc/passwd", "dir/sub:name?bad*", "   /\\..  ", "码灵架构评审")) {
+                val resolved = ChatExportRenderer.resolveSafeWorkspaceCardFile(
+                    workspaceDir = tempWs,
+                    title = rawTitle,
+                    suffix = "12345",
+                ).getOrThrow()
+                assertTrue("Must stay inside exports/: ${resolved.path}", resolved.path.startsWith(expectedPrefix))
+                assertTrue("Must end with _card.png: ${resolved.name}", resolved.name.endsWith("_card.png"))
+                assertFalse("Must not contain traversal: ${resolved.name}", resolved.name.contains(".."))
+            }
+        } finally {
+            tempWs.deleteRecursively()
+        }
     }
 }

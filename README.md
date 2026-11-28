@@ -2,10 +2,10 @@
 
 免提权 Android 原生 AI Agent 应用，专为 **华为 Mate 80（HarmonyOS 7.0 + 卓易通 Android 16 容器）** 等无 Root、免额外 ADB 授权的普通设备深度适配与重构。模型通过真实工具在手机端完成任务——读写工作区文件、运行 Linux 沙箱与内置终端、连接 SSH 远程主机、离线检索本地文档、抓取网页、执行无障碍读屏与截屏，而非仅输出对话文本。
 
-> **v1.3.0 旗舰演进版**：全面升级多模型协作、离线创作与工程可靠性——新增 **双模型竞技场（Arena）**、**回复多版本回溯与行级 Diff**、**成品画布（Artifact Studio）**、**全屏代码阅读器**、**消息收藏夹（Bookmarks Vault）**、**离线 Mermaid/SVG 预览与代码沙箱运行**、**离线 BM25 工作区 RAG**、**Agent 文件修改检查点与一键 Diff 回滚**、**多步工作流宏**、**自定义模型推理/单价覆盖与费用预算预警**、**工作区 Pro（ZIP/TAR/JSON/CSV 预览与批量操作）**、**AES-256-GCM 加密备份与 WebDAV 同步**，并完成全应用安全与渲染深度加固。
+> **v1.4.0 Claude 体验旗舰版**：全面落地 **Claude 手机版 1:1 界面与三轨字体**（暖纸 `#FAF9F5` / 暖炭 `#262624` / 纯黑 AMOLED，`Anthropic Serif` 正文 + `Google Sans Flex` 界面 + 全应用 100% `JetBrains Mono` 代码），新增 **Claude 连续细竖线思考与工具时间线**、**内联权限审批与 `fs_edit` 精准局部补丁**、**本轮多文件变更汇总与一键批量回滚**、**项目空间（Claude Projects）**、**无损提问分支（`< 1/N >`）与智能自动命名**、**离线来源引用条与 4 标签对话大纲**、**Markdown 表格全屏数值排序/筛选/CSV 导出**、**统一 `@`/`/` 输入面板与零消耗追问建议**、**Claude 暖纸/暖炭/纯黑长图分享卡片（支持一键存相册/工作区）**，并延续双模型竞技场、成品画布、离线 BM25 RAG、AES-256-GCM 加密备份与冷启动零阻塞优化。
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0-0EA5E9">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.4.0-0EA5E9">
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.4-7F52FF">
   <img alt="Compose" src="https://img.shields.io/badge/Jetpack%20Compose-M3-4285F4">
   <img alt="API" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84">
@@ -45,6 +45,9 @@
 
 ### 对话与创作体验
 
+- **Claude 思考过程与多步任务时间线**：连续细竖线串联思考过程与多步工具调用，支持聊天流内联权限审批（含跨会话审批横幅兜底）、`fs_edit` 精准局部补丁与横滚彩色 Diff、以及本轮多文件变更汇总条与面板内一键批量回滚
+- **项目空间（Claude Projects）与无损提问分支**：按项目聚合系统指令、固定知识文件与默认工具/推理策略；编辑历史提问自动创建无损分支树（`< 1/N >` 自由切换并保留上下文边界），支持智能自动命名与 4 标签对话大纲（消息 / 工具 / 成品 / 来源）
+- **离线来源引用、交互式排序表格与效率输入**：100% 离线域名首字母来源引用条与详情面板；Markdown 表格支持全屏数值排序、关键词筛选与 UTF-8 BOM CSV 导出；统一 `@` 文件/`/` 命令输入面板、零消耗智能追问建议与长按发送单次高推理入口
 - **双模型竞技场（Model Arena）**：同题并行调用两位模型，支持实时并排流式对比、耗时与费用卡片、全屏行级 Diff 审查与一键采纳胜出回复
 - **多版本回复回溯与行级 Diff**：重新生成完整保留历史版本，底部版本栏自由切换并支持任意两版本行级差异对比
 - **成品画布（Artifact Studio）**：自动聚合对话中的 HTML、SVG、Mermaid 与代码成品，支持 100% 离线沙箱预览、390dp 手机宽度切换、版本历史与整页高清 PNG 截图分享
@@ -52,21 +55,21 @@
 - **离线图表与代码沙箱运行**：内置零 CDN 离线 Mermaid（流程图/时序图/饼图）与安全净化 SVG 查看器；Python / Shell / JavaScript 代码块一键运行并支持将输出保存到工作区
 - **消息收藏夹（Bookmarks Vault）**：跨会话永久收藏关键回复，支持备注、标签筛选、一键跳回原对话及导出 Markdown
 - **图片发送前标注**：支持自由画笔与方框圈画重点（自动 EXIF 方向校正与限边解码防 OOM）
-- **多格式导出与历史对话导入**：支持独立离线 HTML、原生 A4 PDF 打印、高清长图 PNG 卡片、Markdown / JSON 导出；支持导入 ChatGPT、Claude 与标准 Markdown 对话记录
+- **多格式导出与历史对话导入**：支持独立离线 HTML、原生 A4 PDF 打印、Claude 暖纸/暖炭/纯黑高清长图 PNG 卡片（含实时微缩预览与一键存相册/存工作区）、Markdown / JSON 导出；支持导入 ChatGPT、Claude 与标准 Markdown 对话记录
 
 ### 知识库、工作区 Pro 与安全工程
 
 - **离线工作区检索（Local BM25 RAG）**：纯本地中英文分词 BM25 检索引擎，无需外部向量服务即可自动召回工作区相关文档片段
 - **交互式上下文占用分析与固定文件**：可视化展示系统提示、长期记忆、工具定义、固定文件、历史摘要与对话历史 Token 占比，支持固定工作区文件、单条消息钉选/排除与上下文分割线
-- **Agent 文件修改检查点与一键 Diff 回滚**：每次写入或修改工作区文件前自动留存快照，支持彩色统一 Diff 审查与一键恢复原文件 / 撤销新建文件
-- **工作区 Pro 与全局跨源检索**：支持全屏多格式预览（Word `.docx`、PPT `.pptx`、Excel `.xlsx` / `.csv` / `.tsv`、HTML / SVG、Markdown、PDF、代码、图片）、ZIP / TAR 压缩包安全检视、JSON 折叠树、CSV 表格筛选与批量操作；支持全局跨源检索聊天记录、长期记忆库与工作区文件
-- **长期记忆库与加密备份**：支持浏览与管理跨会话长期记忆；支持 AES-256-GCM 加密本地备份与 WebDAV 同步（覆盖设置、会话、记忆、角色卡与收藏夹，恢复前预校验并支持失败原子回滚）
+- **Agent 文件修改检查点与一键 Diff 回滚**：每次写入或修改工作区文件前自动留存快照，支持彩色统一 Diff 审查、单文件恢复与单轮多文件一键批量回滚
+- **工作区 Pro 与全局跨源检索**：支持全屏多格式预览（Word `.docx`、PPT `.pptx`、Excel `.xlsx` / `.csv` / `.tsv`、HTML / SVG、Markdown、PDF、代码、图片）、ZIP / TAR 压缩包安全检视、JSON 折叠树、CSV 表格筛选与批量操作；支持按项目空间筛选的全局跨源检索（聊天记录 / 长期记忆库 / 工作区文件）
+- **长期记忆库与加密备份**：支持浏览与管理跨会话长期记忆；支持 AES-256-GCM 加密本地备份与 WebDAV 同步（覆盖设置、会话、记忆、角色卡、项目空间与收藏夹，恢复前预校验、保留旧版偏好且支持失败原子回滚）
 - **多步工作流宏、工具集方案与安全边界**：支持编排一键执行的多步工作流宏与提示词变量表单；支持按工具独立配置 `ALLOW` / `ASK` / `FORBID` 及一键切换工具集方案（纯聊天 / 轻量阅读 / 开发调试 / 全能模式）；内置脱敏调试日志导出
 
 ### 界面、语音与内置终端
 
-- Material 3 动态取色与多套 WCAG AA 高对比预设主题，支持浅色、深色与纯黑 AMOLED 模式及自定义字体
-- M3L 富文本渲染：Markdown、LaTeX 公式（容错与像素上限保护）、TextMate 代码高亮、表格与任务列表
+- **Claude 手机版 1:1 视觉与三轨字体**：暖纸 `#FAF9F5` / 暖炭 `#262624` / 纯黑 AMOLED 旗舰主题（并支持 Material 3 动态取色、多套 WCAG AA 预设主题与自定义字体），全应用统一 `Anthropic Serif` 衬线正文 + `Google Sans Flex` 界面无衬线 + 100% `JetBrains Mono` 代码等宽字体，冷启动零主线程阻塞
+- M3L 富文本渲染：Markdown、LaTeX 公式（容错与像素上限保护）、TextMate 代码高亮、可交互排序表格与任务列表
 - 智能系统语音朗读（TTS），支持按段播报与语速调节
 - 内嵌 VT100 终端模拟器与实时沙箱通道状态标识
 
@@ -101,7 +104,7 @@
 
 | 类别 | 工具 |
 |---|---|
-| 文件系统 | `fs_read` `fs_write` `fs_list` `fs_delete` `fs_copy` `fs_move` `fs_mkdir` `fs_rename` `fs_grep` `fs_find` `fs_chmod` `fs_head` `fs_tail` `fs_stat` `fs_wc` |
+| 文件系统 | `fs_read` `fs_write` `fs_edit` `fs_list` `fs_delete` `fs_copy` `fs_move` `fs_mkdir` `fs_rename` `fs_grep` `fs_find` `fs_chmod` `fs_head` `fs_tail` `fs_stat` `fs_wc` |
 | 执行与构建 | `shell_exec` `linux_exec` `python_run` `node_run` `sandbox_pkg_install` `apk_build` `jar_build` `native_build` `pipeline_run` `bg_list` `bg_kill` |
 | 网络与搜索 | `http_request` `web_search` `browser_render` `open_url` `wifi_state` |
 | SSH 远程 | `ssh_exec` `ssh_forward` |

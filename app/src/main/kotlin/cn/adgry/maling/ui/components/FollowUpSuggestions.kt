@@ -4,14 +4,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -100,14 +100,15 @@ fun ClaudeFollowUpChipsRow(
     val chipBg = if (isAmoled) Color(0xFF10100F) else MaterialTheme.colorScheme.surfaceContainerLow
     val chipBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
 
-    Row(
+    LazyRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(horizontal = 2.dp),
         modifier = modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+            .padding(bottom = 4.dp),
     ) {
-        suggestions.forEach { item ->
+        items(suggestions, key = { it }) { item ->
             Surface(
                 color = chipBg,
                 shape = RoundedCornerShape(16.dp),
@@ -138,22 +139,24 @@ fun ClaudeFollowUpChipsRow(
             }
         }
 
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .clickable {
-                    Haptics.tick(view)
-                    onDismiss()
-                },
-        ) {
-            Icon(
-                imageVector = Icons.Filled.Close,
-                contentDescription = "隐藏追问建议",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                modifier = Modifier.size(15.dp),
-            )
+        item(key = "dismiss-followups") {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable {
+                        Haptics.tick(view)
+                        onDismiss()
+                    },
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "隐藏追问建议",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    modifier = Modifier.size(15.dp),
+                )
+            }
         }
     }
 }

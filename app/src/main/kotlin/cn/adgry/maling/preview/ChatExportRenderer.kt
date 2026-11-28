@@ -1,5 +1,6 @@
 package cn.adgry.maling.preview
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -7,6 +8,9 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -14,6 +18,7 @@ import android.text.TextUtils
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolStatus
+import cn.adgry.maling.data.WorkspaceConfig
 import cn.adgry.maling.util.AppConfig
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -32,6 +37,20 @@ enum class ExportHtmlTheme { LIGHT, DARK, PAPER }
 
 /** Claude Mobile editorial palette presets for native PNG share cards. */
 enum class ShareCardTheme { PARCHMENT, CHARCOAL, AMOLED }
+
+/** Headless-testable hex color palette for [ShareCardTheme]. */
+internal data class ShareCardPalette(
+    val outerBgHex: String,
+    val cardBgHex: String,
+    val cardStrokeHex: String,
+    val accentHex: String,
+    val titleHex: String,
+    val bodyHex: String,
+    val mutedHex: String,
+    val dividerHex: String,
+    val overflowBgHex: String,
+    val overflowFgHex: String,
+)
 
 /** Options controlling what sections and visual style appear in exported artifacts. */
 data class ChatExportOptions(
@@ -549,6 +568,46 @@ object ChatExportRenderer {
         }
     }.ifBlank { "（该会话暂无可分享文本内容）" }
 
+    /** Resolves exact Claude Mobile hex palette for [theme] (JVM-testable without Android Color stubs). */
+    internal fun resolveShareCardPalette(theme: ShareCardTheme): ShareCardPalette = when (theme) {
+        ShareCardTheme.PARCHMENT -> ShareCardPalette(
+            outerBgHex = "#FAF9F5",
+            cardBgHex = "#FFFFFF",
+            cardStrokeHex = "#E5E1D6",
+            accentHex = "#B85635",
+            titleHex = "#141413",
+            bodyHex = "#262624",
+            mutedHex = "#6E6A63",
+            dividerHex = "#E5E1D6",
+            overflowBgHex = "#F6EDE7",
+            overflowFgHex = "#9A4224",
+        )
+        ShareCardTheme.CHARCOAL -> ShareCardPalette(
+            outerBgHex = "#1F1E1D",
+            cardBgHex = "#262624",
+            cardStrokeHex = "#3E3D3A",
+            accentHex = "#D97757",
+            titleHex = "#ECEBE6",
+            bodyHex = "#DEDCD5",
+            mutedHex = "#9E9C96",
+            dividerHex = "#383733",
+            overflowBgHex = "#362720",
+            overflowFgHex = "#E9A288",
+        )
+        ShareCardTheme.AMOLED -> ShareCardPalette(
+            outerBgHex = "#000000",
+            cardBgHex = "#121210",
+            cardStrokeHex = "#292826",
+            accentHex = "#D97757",
+            titleHex = "#F2F1EC",
+            bodyHex = "#E0DED7",
+            mutedHex = "#96948E",
+            dividerHex = "#262522",
+            overflowBgHex = "#2C1E18",
+            overflowFgHex = "#E9A288",
+        )
+    }
+
     /**
      * Renders a crisp native Android share card [Bitmap] using `StaticLayout` + `Canvas`.
      * Bounded strictly by [maxHeightPx] (`<= 8000px`) with clean line-boundary clipping and
@@ -573,54 +632,17 @@ object ChatExportRenderer {
         val cardPad = (48f * scale).roundToIntCompat()
         val innerWidth = (safeW - outerPad * 2 - cardPad * 2).coerceAtLeast(200)
 
-        val outerBg: Int
-        val cardBg: Int
-        val cardStroke: Int
-        val accentColor: Int
-        val titleColor: Int
-        val bodyColor: Int
-        val mutedColor: Int
-        val dividerColor: Int
-        val overflowBg: Int
-        val overflowFg: Int
-        when (cardTheme) {
-            ShareCardTheme.PARCHMENT -> {
-                outerBg = Color.parseColor("#FAF9F5")
-                cardBg = Color.parseColor("#FFFFFF")
-                cardStroke = Color.parseColor("#E5E1D6")
-                accentColor = Color.parseColor("#B85635")
-                titleColor = Color.parseColor("#141413")
-                bodyColor = Color.parseColor("#262624")
-                mutedColor = Color.parseColor("#6E6A63")
-                dividerColor = Color.parseColor("#E5E1D6")
-                overflowBg = Color.parseColor("#F6EDE7")
-                overflowFg = Color.parseColor("#9A4224")
-            }
-            ShareCardTheme.CHARCOAL -> {
-                outerBg = Color.parseColor("#1F1E1D")
-                cardBg = Color.parseColor("#262624")
-                cardStroke = Color.parseColor("#3E3D3A")
-                accentColor = Color.parseColor("#D97757")
-                titleColor = Color.parseColor("#ECEBE6")
-                bodyColor = Color.parseColor("#DEDCD5")
-                mutedColor = Color.parseColor("#9E9C96")
-                dividerColor = Color.parseColor("#383733")
-                overflowBg = Color.parseColor("#362720")
-                overflowFg = Color.parseColor("#E9A288")
-            }
-            ShareCardTheme.AMOLED -> {
-                outerBg = Color.parseColor("#000000")
-                cardBg = Color.parseColor("#121210")
-                cardStroke = Color.parseColor("#292826")
-                accentColor = Color.parseColor("#D97757")
-                titleColor = Color.parseColor("#F2F1EC")
-                bodyColor = Color.parseColor("#E0DED7")
-                mutedColor = Color.parseColor("#96948E")
-                dividerColor = Color.parseColor("#262522")
-                overflowBg = Color.parseColor("#2C1E18")
-                overflowFg = Color.parseColor("#E9A288")
-            }
-        }
+        val palette = resolveShareCardPalette(cardTheme)
+        val outerBg = Color.parseColor(palette.outerBgHex)
+        val cardBg = Color.parseColor(palette.cardBgHex)
+        val cardStroke = Color.parseColor(palette.cardStrokeHex)
+        val accentColor = Color.parseColor(palette.accentHex)
+        val titleColor = Color.parseColor(palette.titleHex)
+        val bodyColor = Color.parseColor(palette.bodyHex)
+        val mutedColor = Color.parseColor(palette.mutedHex)
+        val dividerColor = Color.parseColor(palette.dividerHex)
+        val overflowBg = Color.parseColor(palette.overflowBgHex)
+        val overflowFg = Color.parseColor(palette.overflowFgHex)
 
         val resolvedEditorial = editorialTypeface ?: Typeface.SERIF
         val resolvedMono = monoTypeface ?: Typeface.MONOSPACE
@@ -900,6 +922,115 @@ object ChatExportRenderer {
             if (!succeeded) {
                 if (tmpFile.exists()) runCatching { tmpFile.delete() }
                 if (outFile.exists()) runCatching { outFile.delete() }
+            }
+        }
+    }
+
+    /** Resolves a canonical, traversal-safe `<title>_card.png` file inside `<workspaceDir>/exports/`. */
+    internal fun resolveSafeWorkspaceCardFile(
+        workspaceDir: File,
+        title: String,
+        suffix: String = "${System.currentTimeMillis() % 100_000L}",
+    ): Result<File> = runCatching {
+        val exportsCanonical = File(workspaceDir, "exports").canonicalFile
+        val cleanSuffix = suffix.trim().replace(Regex("[^A-Za-z0-9_-]"), "").take(16)
+        val combinedSuffix = if (cleanSuffix.isNotEmpty()) "${cleanSuffix}_card" else "card"
+        val fileName = sanitizeExportFileName(rawTitle = title, ext = "png", suffix = combinedSuffix)
+        val target = File(exportsCanonical, fileName).canonicalFile
+        val prefix = exportsCanonical.path.trimEnd(File.separatorChar) + File.separator
+        if (!target.path.startsWith(prefix)) {
+            throw SecurityException("导出路径越界：$fileName")
+        }
+        target
+    }
+
+    /**
+     * Saves a rendered share card [Bitmap] atomically into `<workspaceDir>/exports/<title>_card.png`
+     * with strict canonical containment so users can preview it directly inside `WorkspaceScreen`.
+     */
+    fun saveShareCardToWorkspace(
+        workspaceDir: File,
+        bitmap: Bitmap,
+        title: String,
+    ): Result<String> = runCatching {
+        if (bitmap.isRecycled) throw IllegalStateException("长图位图已释放")
+        val target = resolveSafeWorkspaceCardFile(workspaceDir, title).getOrThrow()
+        val parent = target.parentFile ?: throw IOException("无法解析工作区导出目录")
+        if (!parent.exists() && !parent.mkdirs() && !parent.exists()) {
+            throw IOException("无法创建工作区导出目录")
+        }
+        val tmpFile = File(parent, ".${target.name}.${System.nanoTime()}.tmp")
+        var moved = false
+        try {
+            FileOutputStream(tmpFile).use { fos ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
+                    throw IOException("PNG 压缩失败")
+                }
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmpFile.renameTo(target)) {
+                if (target.exists()) target.delete()
+                if (!tmpFile.renameTo(target)) {
+                    throw IOException("保存工作区长图失败")
+                }
+            }
+            moved = true
+            "exports/${target.name}"
+        } finally {
+            if (!moved && tmpFile.exists()) {
+                runCatching { tmpFile.delete() }
+            }
+        }
+    }
+
+    /**
+     * Saves a rendered share card [Bitmap] to the system Gallery via scoped `MediaStore` (`Pictures/MaLing`)
+     * on API 29+ (zero Manifest storage permissions required), falling back cleanly to `workspaceDir/exports/`
+     * on API 26–28 or restricted environments.
+     */
+    fun saveShareCardToGallery(
+        context: Context,
+        bitmap: Bitmap,
+        title: String,
+    ): Result<String> = runCatching {
+        if (bitmap.isRecycled) throw IllegalStateException("长图位图已释放")
+        val configuredWs = WorkspaceConfig.dir.trim()
+        val fallbackWsDir = if (configuredWs.isNotEmpty()) File(configuredWs) else File(context.filesDir, "workspace")
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val rel = saveShareCardToWorkspace(fallbackWsDir, bitmap, title).getOrThrow()
+            return@runCatching "工作区/$rel"
+        }
+        val suffix = "${System.currentTimeMillis() % 100_000L}_card"
+        val fileName = sanitizeExportFileName(rawTitle = title, ext = "png", suffix = suffix)
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MaLing")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return@runCatching "工作区/${saveShareCardToWorkspace(fallbackWsDir, bitmap, title).getOrThrow()}"
+        var committed = false
+        try {
+            val outStream = resolver.openOutputStream(uri)
+                ?: throw IOException("无法打开相册写入流")
+            outStream.use { os ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, os)) {
+                    throw IOException("PNG 压缩失败")
+                }
+                os.flush()
+            }
+            val doneValues = ContentValues().apply {
+                put(MediaStore.Images.Media.IS_PENDING, 0)
+            }
+            resolver.update(uri, doneValues, null, null)
+            committed = true
+            "相册/Pictures/MaLing/$fileName"
+        } finally {
+            if (!committed) {
+                runCatching { resolver.delete(uri, null, null) }
             }
         }
     }

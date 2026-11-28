@@ -19,8 +19,11 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -36,11 +39,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
@@ -75,10 +81,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.data.Message
+import cn.adgry.maling.data.WorkspaceConfig
 import cn.adgry.maling.preview.ChatExportOptions
 import cn.adgry.maling.preview.ChatExportRenderer
 import cn.adgry.maling.preview.ExportHtmlTheme
 import cn.adgry.maling.preview.ShareCardTheme
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.theme.resolveNativeFontTypeface
 import cn.adgry.maling.util.AppConfig
@@ -147,6 +155,7 @@ fun ChatExportSheet(
     }
     var busyFormat by remember { mutableStateOf<String?>(null) }
     var inlineError by remember { mutableStateOf<String?>(null) }
+    var inlineNotice by remember { mutableStateOf<String?>(null) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     // Track offscreen PDF WebView + completion latch + timeout so dispose/error never leaks or touches destroyed WebView
@@ -159,7 +168,18 @@ fun ChatExportSheet(
     }
 
     fun notify(msg: String) {
+        inlineNotice = null
         inlineError = msg
+        if (onMessage != null) {
+            onMessage(msg)
+        } else {
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun notifySuccess(msg: String) {
+        inlineError = null
+        inlineNotice = msg
         if (onMessage != null) {
             onMessage(msg)
         } else {
@@ -364,10 +384,30 @@ fun ChatExportSheet(
         }
     }
 
+    fun buildCardPayload(opts: ChatExportOptions): Pair<String?, String> {
+        val cardModel = singleMessage?.model ?: session.modelId
+        val cardContent = if (singleMessage != null) {
+            buildString {
+                if (opts.includeThinking && !singleMessage.thinking.isNullOrBlank()) {
+                    append("【思考过程】\n").append(singleMessage.thinking.trim()).append("\n\n")
+                }
+                if (opts.includeToolSummary && singleMessage.toolCalls.isNotEmpty()) {
+                    append("【工具调用】").append(singleMessage.toolCalls.joinToString(" · ") { it.name })
+                        .append("\n\n")
+                }
+                append(singleMessage.content)
+            }
+        } else {
+            ChatExportRenderer.buildSessionCardDigest(session, opts)
+        }
+        return cardModel to cardContent
+    }
+
     fun exportShareCardPng() {
         if (busyFormat != null) return
         busyFormat = "png"
         inlineError = null
+        inlineNotice = null
         val opts = currentOptions()
         val chosenCardTheme = shareCardTheme
         val cardDark = chosenCardTheme != ShareCardTheme.PARCHMENT
@@ -376,21 +416,7 @@ fun ChatExportSheet(
                 val outFile = withContext(Dispatchers.IO) {
                     val shareDir = File(context.cacheDir, EXPORT_SHARE_DIR).apply { mkdirs() }
                     pruneExportShareDir(shareDir)
-                    val cardModel = singleMessage?.model ?: session.modelId
-                    val cardContent = if (singleMessage != null) {
-                        buildString {
-                            if (opts.includeThinking && !singleMessage.thinking.isNullOrBlank()) {
-                                append("【思考过程】\n").append(singleMessage.thinking.trim()).append("\n\n")
-                            }
-                            if (opts.includeToolSummary && singleMessage.toolCalls.isNotEmpty()) {
-                                append("【工具调用】").append(singleMessage.toolCalls.joinToString(" · ") { it.name })
-                                    .append("\n\n")
-                            }
-                            append(singleMessage.content)
-                        }
-                    } else {
-                        ChatExportRenderer.buildSessionCardDigest(session, opts)
-                    }
+                    val (cardModel, cardContent) = buildCardPayload(opts)
                     val editorialTf = resolveNativeFontTypeface(context, "anthropic")
                     val monoTf = resolveNativeFontTypeface(context, "mono")
                     ChatExportRenderer.saveShareCardPng(
@@ -415,6 +441,59 @@ fun ChatExportSheet(
                 throw ce
             } catch (err: Throwable) {
                 notify("生成长图卡片失败：${err.message ?: "未知错误"}")
+            } finally {
+                busyFormat = null
+            }
+        }
+    }
+
+    fun saveShareCardDirect(toGallery: Boolean) {
+        if (busyFormat != null) return
+        busyFormat = if (toGallery) "gallery" else "workspace"
+        inlineError = null
+        inlineNotice = null
+        val opts = currentOptions()
+        val chosenCardTheme = shareCardTheme
+        val cardDark = chosenCardTheme != ShareCardTheme.PARCHMENT
+        scope.launch {
+            try {
+                val savedResult = withContext(Dispatchers.IO) {
+                    val (cardModel, cardContent) = buildCardPayload(opts)
+                    val editorialTf = resolveNativeFontTypeface(context, "anthropic")
+                    val monoTf = resolveNativeFontTypeface(context, "mono")
+                    val bmp = ChatExportRenderer.renderShareCardBitmap(
+                        title = displayTitle,
+                        model = cardModel,
+                        content = cardContent,
+                        darkTheme = cardDark,
+                        cardTheme = chosenCardTheme,
+                        editorialTypeface = editorialTf,
+                        monoTypeface = monoTf,
+                    )
+                    try {
+                        if (toGallery) {
+                            ChatExportRenderer.saveShareCardToGallery(context, bmp, displayTitle)
+                        } else {
+                            val wsDir = WorkspaceConfig.dir.trim().takeIf { it.isNotEmpty() }?.let(::File)
+                                ?: File(context.filesDir, "workspace")
+                            ChatExportRenderer.saveShareCardToWorkspace(wsDir, bmp, displayTitle)
+                        }
+                    } finally {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
+                }
+                savedResult.fold(
+                    onSuccess = { path ->
+                        notifySuccess(if (toGallery) "已保存到 $path" else "已保存到工作区：$path")
+                    },
+                    onFailure = { err ->
+                        notify("保存长图失败：${err.message ?: "未知错误"}")
+                    },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                notify("保存长图失败：${err.message ?: "未知错误"}")
             } finally {
                 busyFormat = null
             }
@@ -491,7 +570,44 @@ fun ChatExportSheet(
                 )
             }
 
-            // 弹窗内可见错误横幅，杜绝导出失败提示被遮挡在 ModalBottomSheet 蒙层后
+            // 弹窗内可见状态横幅（成功 / 错误），杜绝反馈被遮挡在 ModalBottomSheet 蒙层后
+            if (inlineNotice != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = inlineNotice.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = { inlineNotice = null },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "关闭提示",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
             if (inlineError != null) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
@@ -590,11 +706,16 @@ fun ChatExportSheet(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "长图卡片风格",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        ShareCardMiniPreview(
+                            title = displayTitle,
+                            model = singleMessage?.model ?: session.modelId,
+                            theme = shareCardTheme,
                         )
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -670,7 +791,7 @@ fun ChatExportSheet(
                 onClick = { exportStandaloneHtml() },
             )
 
-            // Format 3: Shareable PNG Long Card
+            // Format 3: Shareable PNG Long Card + 1-Tap Gallery & Workspace Save
             ExportActionCard(
                 icon = Icons.Filled.Image,
                 title = "高清长图卡片 PNG",
@@ -679,6 +800,51 @@ fun ChatExportSheet(
                 enabled = busyFormat == null,
                 onClick = { exportShareCardPng() },
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { saveShareCardDirect(toGallery = true) },
+                    enabled = busyFormat == null,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (busyFormat == "gallery") {
+                        CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "存相册",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { saveShareCardDirect(toGallery = false) },
+                    enabled = busyFormat == null,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (busyFormat == "workspace") {
+                        CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "存工作区",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
 
             // Format 4: Markdown & JSON
             Row(
@@ -724,6 +890,111 @@ fun ChatExportSheet(
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShareCardMiniPreview(
+    title: String,
+    model: String?,
+    theme: ShareCardTheme,
+) {
+    val outerBg: Color
+    val cardBg: Color
+    val strokeColor: Color
+    val accentColor: Color
+    val titleColor: Color
+    val mutedColor: Color
+    when (theme) {
+        ShareCardTheme.PARCHMENT -> {
+            outerBg = Color(0xFFFAF9F5)
+            cardBg = Color(0xFFFFFFFF)
+            strokeColor = Color(0xFFE5E1D6)
+            accentColor = Color(0xFFB85635)
+            titleColor = Color(0xFF141413)
+            mutedColor = Color(0xFF6E6A63)
+        }
+        ShareCardTheme.CHARCOAL -> {
+            outerBg = Color(0xFF1F1E1D)
+            cardBg = Color(0xFF262624)
+            strokeColor = Color(0xFF3E3D3A)
+            accentColor = Color(0xFFD97757)
+            titleColor = Color(0xFFECEBE6)
+            mutedColor = Color(0xFF9E9C96)
+        }
+        ShareCardTheme.AMOLED -> {
+            outerBg = Color(0xFF000000)
+            cardBg = Color(0xFF121210)
+            strokeColor = Color(0xFF292826)
+            accentColor = Color(0xFFD97757)
+            titleColor = Color(0xFFF2F1EC)
+            mutedColor = Color(0xFF96948E)
+        }
+    }
+    Surface(
+        color = outerBg,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(0.6.dp, strokeColor),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Box(modifier = Modifier.padding(8.dp)) {
+            Surface(
+                color = cardBg,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(0.6.dp, strokeColor),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(accentColor),
+                    )
+                    Column(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            ClaudeStarburstMark(
+                                size = 12.dp,
+                                animate = false,
+                                color = accentColor,
+                            )
+                            Text(
+                                text = AppConfig.APP_NAME,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = LocalEditorialFontFamily.current,
+                                fontWeight = FontWeight.SemiBold,
+                                color = accentColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = title.ifBlank { AppConfig.APP_NAME },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = LocalEditorialFontFamily.current,
+                            fontWeight = FontWeight.SemiBold,
+                            color = titleColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${model?.takeIf { it.isNotBlank() } ?: "本地离线"} · Anthropic Serif 长图预览",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = LocalCodeFontFamily.current,
+                            color = mutedColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
