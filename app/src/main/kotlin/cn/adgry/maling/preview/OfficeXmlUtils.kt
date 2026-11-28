@@ -1,0 +1,567 @@
+package cn.adgry.maling.preview
+
+import org.w3c.dom.Document
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import org.xml.sax.EntityResolver
+import org.xml.sax.ErrorHandler
+import org.xml.sax.SAXException
+import org.xml.sax.SAXParseException
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
+
+/**
+ * Office 文档转自包含 HTML 的转换结果。
+ */
+data class ConvertedHtml(
+    val html: String,
+    val truncated: Boolean = false,
+    val summary: String = "",
+)
+
+/**
+ * OOXML 转换公共安全工具与基础 DOM/样式辅助方法。
+ *
+ * 仅依赖 JDK 标准库（ZipFile + DocumentBuilderFactory + Base64），
+ * 保证 Android API 26+ 与 JVM JUnit 4 行为完全一致。
+ */
+object OfficeXmlUtils {
+
+    const val MAX_XML_ENTRY_BYTES = 12 * 1024 * 1024
+    const val MAX_SINGLE_IMAGE_BYTES = 4 * 1024 * 1024
+    const val MAX_TOTAL_IMAGE_BYTES = 24 * 1024 * 1024
+    const val MAX_SPREADSHEET_SHEETS = 30
+    const val MAX_SPREADSHEET_ROWS = 5_000
+    const val MAX_SPREADSHEET_COLS = 100
+    const val MAX_PPTX_SLIDES = 120
+
+    private val HEX_COLOR_REGEX = Regex("^[0-9a-fA-F]{6}$")
+    private val PROLOG_DTD_OR_ENTITY_REGEX = Regex("<!\\s*(DOCTYPE|ENTITY)\\b", RegexOption.IGNORE_CASE)
+
+    private val IMAGE_MIME_BY_EXT = mapOf(
+        "png" to "image/png",
+        "jpg" to "image/jpeg",
+        "jpeg" to "image/jpeg",
+        "webp" to "image/webp",
+        "gif" to "image/gif",
+        "bmp" to "image/bmp",
+    )
+
+    sealed interface EntryReadResult {
+        data class Found(val bytes: ByteArray) : EntryReadResult
+        data object NotFound : EntryReadResult
+        data object TooLarge : EntryReadResult
+        data object InvalidPath : EntryReadResult
+    }
+
+    data class RelationshipInfo(
+        val id: String,
+        val type: String,
+        val resolvedZipPath: String?,
+        val isExternal: Boolean,
+    )
+
+    /**
+     * 按文档作用域跟踪图片总字节数与去重缓存，防止超大内嵌媒体耗尽 WebView 内存。
+     */
+    class ImageBudget(
+        private val maxSingleBytes: Int = MAX_SINGLE_IMAGE_BYTES,
+        private val maxTotalBytes: Int = MAX_TOTAL_IMAGE_BYTES,
+    ) {
+        private val cache = mutableMapOf<String, String?>()
+        var totalLoadedBytes: Int = 0
+            private set
+        var loadedCount: Int = 0
+            private set
+        var limitExceeded: Boolean = false
+            private set
+
+        fun loadDataUri(zip: ZipFile, entryPath: String): String? {
+            if (entryPath in cache) return cache[entryPath]
+            val readResult = readEntryWithStatus(zip, entryPath, maxSingleBytes)
+            val dataUri = when (readResult) {
+                is EntryReadResult.Found -> {
+                    val bytes = readResult.bytes
+                    if (totalLoadedBytes + bytes.size > maxTotalBytes) {
+                        limitExceeded = true
+                        null
+                    } else {
+                        val uri = imageDataUri(entryPath, bytes)
+                        if (uri != null) {
+                            totalLoadedBytes += bytes.size
+                            loadedCount++
+                        }
+                        uri
+                    }
+                }
+                EntryReadResult.TooLarge -> {
+                    limitExceeded = true
+                    null
+                }
+                EntryReadResult.NotFound, EntryReadResult.InvalidPath -> null
+            }
+            cache[entryPath] = dataUri
+            return dataUri
+        }
+    }
+
+    /**
+     * 按流字节限额安全读取 ZIP 条目；拒绝包含 `..` 的路径与超过 [maxBytes] 的解压流（防 Zip 炸弹）。
+     */
+    fun safeReadEntryBytes(zip: ZipFile, entryPath: String, maxBytes: Int = MAX_XML_ENTRY_BYTES): ByteArray? =
+        (readEntryWithStatus(zip, entryPath, maxBytes) as? EntryReadResult.Found)?.bytes
+
+    /**
+     * 读取 ZIP 条目并区分「缺失」「路径非法」「超限」，便于上层给出精确错误或截断标记。
+     */
+    fun readEntryWithStatus(
+        zip: ZipFile,
+        entryPath: String,
+        maxBytes: Int = MAX_XML_ENTRY_BYTES,
+    ): EntryReadResult {
+        if (maxBytes <= 0) return EntryReadResult.TooLarge
+        val cleanPath = sanitizeZipEntryPath(entryPath) ?: return EntryReadResult.InvalidPath
+        val entry = findZipEntry(zip, cleanPath) ?: return EntryReadResult.NotFound
+        if (entry.isDirectory) return EntryReadResult.NotFound
+        // 先检查声明大小作快速拦截，但仍必须在流拷贝阶段按实际字节计数（ZIP 头部 size 可被伪造）
+        if (entry.size > maxBytes.toLong()) return EntryReadResult.TooLarge
+
+        zip.getInputStream(entry).use { input ->
+            val initialCap = if (entry.size in 1..65536) entry.size.toInt() else 4096
+            val out = ByteArrayOutputStream(initialCap)
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    return EntryReadResult.TooLarge
+                }
+                out.write(buf, 0, n)
+            }
+            return EntryReadResult.Found(out.toByteArray())
+        }
+    }
+
+    /**
+     * 将 `.rels` 中的相对或绝对 Target 安全解析为 ZIP 根相对路径，禁止向上逃逸出 ZIP 根。
+     */
+    fun resolveZipTarget(baseDir: String, target: String): String? {
+        if (target.isBlank() || target.contains('\u0000')) return null
+        val normalized = target.replace('\\', '/').trim()
+        val lower = normalized.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("file:") || lower.startsWith("javascript:")) {
+            return null
+        }
+
+        val stack = if (normalized.startsWith("/")) {
+            mutableListOf()
+        } else {
+            baseDir.replace('\\', '/')
+                .split('/')
+                .filter { it.isNotEmpty() && it != "." }
+                .toMutableList()
+        }
+
+        for (seg in normalized.trimStart('/').split('/')) {
+            when (seg) {
+                "", "." -> Unit
+                ".." -> {
+                    if (stack.isEmpty()) return null
+                    stack.removeAt(stack.lastIndex)
+                }
+                else -> stack.add(seg)
+            }
+        }
+        return if (stack.isEmpty()) null else stack.joinToString("/")
+    }
+
+    /**
+     * 使用防 XXE 加固的 [DocumentBuilderFactory] 解析 XML 字节数组。
+     *
+     * 为兼容 JVM Xerces 与 Android Harmony/Expat 解析器差异，逐项尝试安全特性，
+     * 同时显式拦截 prolog 中的 `<!DOCTYPE`/`<!ENTITY` 并屏蔽外部实体解析器。
+     */
+    fun parseXml(bytes: ByteArray): Document {
+        val cleanBytes = stripUtf8Bom(bytes)
+        val factory = DocumentBuilderFactory.newInstance()
+        factory.isNamespaceAware = true
+        factory.isValidating = false
+        factory.isExpandEntityReferences = false
+        runCatching { factory.isXIncludeAware = false }
+
+        runCatching { factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+        runCatching { factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+        runCatching { factory.setFeature("http://xml.org/sax/features/external-general-entities", false) }
+        runCatching { factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+        runCatching { factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+        runCatching { factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "") }
+        runCatching { factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "") }
+
+        // Android Harmony 等部分实现不支持 disallow-doctype-decl，预先阻断 prolog 中的 DTD/实体声明
+        if (hasDtdOrEntityInProlog(cleanBytes)) {
+            throw SAXException("检测到被禁止的 XML DOCTYPE 或 ENTITY 声明")
+        }
+
+        val builder = factory.newDocumentBuilder()
+        builder.setEntityResolver(
+            EntityResolver { _, systemId ->
+                throw SAXException("已阻止外部 XML 实体解析: ${systemId ?: ""}")
+            },
+        )
+        builder.setErrorHandler(
+            object : ErrorHandler {
+                override fun warning(exception: SAXParseException) = Unit
+                override fun error(exception: SAXParseException) {
+                    throw exception
+                }
+                override fun fatalError(exception: SAXParseException) {
+                    throw exception
+                }
+            },
+        )
+        return builder.parse(ByteArrayInputStream(cleanBytes))
+    }
+
+    /**
+     * 解析 OOXML `.rels` 关系表。
+     */
+    fun parseRelationships(zip: ZipFile, relsPath: String, baseDir: String): Map<String, RelationshipInfo> {
+        val readResult = readEntryWithStatus(zip, relsPath, MAX_XML_ENTRY_BYTES)
+        val bytes = when (readResult) {
+            is EntryReadResult.Found -> readResult.bytes
+            EntryReadResult.NotFound -> return emptyMap()
+            EntryReadResult.TooLarge -> throw IllegalArgumentException("关系描述文件超出 12 MB 安全上限")
+            EntryReadResult.InvalidPath -> return emptyMap()
+        }
+        val doc = parseXml(bytes)
+        val result = mutableMapOf<String, RelationshipInfo>()
+        for (el in descendantsByLocalName(doc.documentElement, "Relationship")) {
+            val id = attr(el, "Id") ?: continue
+            val type = attr(el, "Type").orEmpty()
+            val target = attr(el, "Target").orEmpty()
+            val isExternal = attr(el, "TargetMode").equals("External", ignoreCase = true)
+            val resolved = if (isExternal) target else resolveZipTarget(baseDir, target)
+            result[id] = RelationshipInfo(
+                id = id,
+                type = type,
+                resolvedZipPath = resolved,
+                isExternal = isExternal,
+            )
+        }
+        return result
+    }
+
+    /**
+     * 转义全部 HTML 特殊字符（含单双引号），防止文档内容引发 XSS。
+     */
+    fun escapeHtml(text: String): String {
+        if (text.isEmpty()) return ""
+        val sb = StringBuilder(text.length + 16)
+        for (ch in text) {
+            when (ch) {
+                '&' -> sb.append("&amp;")
+                '<' -> sb.append("&lt;")
+                '>' -> sb.append("&gt;")
+                '"' -> sb.append("&quot;")
+                '\'' -> sb.append("&#39;")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * 将支持的图片字节编码为 `data:<mime>;base64,...`，超出 4 MB 或不支持格式返回 null。
+     */
+    fun imageDataUri(entryName: String, bytes: ByteArray): String? {
+        if (bytes.isEmpty() || bytes.size > MAX_SINGLE_IMAGE_BYTES) return null
+        val ext = entryName.substringAfterLast('.', "").lowercase()
+        val mime = IMAGE_MIME_BY_EXT[ext] ?: return null
+        val encoded = Base64.getEncoder().encodeToString(bytes)
+        return "data:$mime;base64,$encoded"
+    }
+
+    /**
+     * 校验 6 位十六进制颜色，在暗色主题下过滤近黑字体以免不可读。
+     */
+    fun sanitizeHexColor(raw: String?, darkTheme: Boolean = false): String? {
+        val hex = raw?.trim()?.removePrefix("#") ?: return null
+        if (!HEX_COLOR_REGEX.matches(hex)) return null
+        if (darkTheme) {
+            val r = hex.substring(0, 2).toInt(16)
+            val g = hex.substring(2, 4).toInt(16)
+            val b = hex.substring(4, 6).toInt(16)
+            if (r < 0x38 && g < 0x38 && b < 0x38) return null
+        }
+        return "#${hex.uppercase()}"
+    }
+
+    /**
+     * 安全映射文本对齐方式（仅允许已知安全值）。
+     */
+    fun sanitizeAlign(raw: String?): String? = when (raw?.lowercase()) {
+        "center", "ctr" -> "center"
+        "right", "end", "r" -> "right"
+        "both", "distribute", "just", "justify" -> "justify"
+        "left", "start", "l" -> "left"
+        else -> null
+    }
+
+    /**
+     * 生成统一移动端响应式 HTML 文档外壳（按需附带局部脚本，DOCX/CSV/PPTX 传入空脚本）。
+     */
+    fun wrapHtmlDocument(
+        title: String,
+        darkTheme: Boolean,
+        extraCss: String = "",
+        bodyHtml: String,
+        extraScript: String = "",
+    ): String {
+        val baseCss = sharedMobileCss(darkTheme)
+        val scriptBlock = if (extraScript.isNotBlank()) "\n<script>\n$extraScript\n</script>" else ""
+        return """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes"/>
+<title>${escapeHtml(title)}</title>
+<style>
+$baseCss
+$extraCss
+</style>
+</head>
+<body>
+$bodyHtml$scriptBlock
+</body>
+</html>"""
+    }
+
+    fun truncationBannerHtml(message: String): String =
+        "<div class=\"truncation-notice\">${escapeHtml(message)}</div>"
+
+    fun localNameOf(node: Node): String = node.localName ?: node.nodeName.substringAfter(':')
+
+    fun attr(el: Element, localName: String, preferredPrefix: String? = null): String? {
+        val attrs = el.attributes
+        var fallback: String? = null
+        for (i in 0 until attrs.length) {
+            val node = attrs.item(i)
+            val nodeName = node.nodeName
+            val local = node.localName ?: nodeName.substringAfter(':')
+            if (local == localName) {
+                if (preferredPrefix == null) return node.nodeValue
+                if (nodeName.startsWith("$preferredPrefix:")) return node.nodeValue
+                if (fallback == null) fallback = node.nodeValue
+            }
+        }
+        return fallback
+    }
+
+    fun childElements(parent: Element): List<Element> {
+        val result = mutableListOf<Element>()
+        val children = parent.childNodes
+        for (i in 0 until children.length) {
+            val node = children.item(i)
+            if (node is Element) result.add(node)
+        }
+        return result
+    }
+
+    fun childElementsByLocalName(parent: Element, localName: String): List<Element> =
+        childElements(parent).filter { localNameOf(it) == localName }
+
+    fun firstChildByLocalName(parent: Element, localName: String): Element? {
+        val children = parent.childNodes
+        for (i in 0 until children.length) {
+            val node = children.item(i)
+            if (node is Element && localNameOf(node) == localName) return node
+        }
+        return null
+    }
+
+    fun descendantsByLocalName(root: Element, localName: String): List<Element> {
+        val out = mutableListOf<Element>()
+        fun walk(el: Element) {
+            val children = el.childNodes
+            for (i in 0 until children.length) {
+                val node = children.item(i)
+                if (node is Element) {
+                    if (localNameOf(node) == localName) out.add(node)
+                    walk(node)
+                }
+            }
+        }
+        walk(root)
+        return out
+    }
+
+    /**
+     * 展开直接子节点并自动选择 `mc:AlternateContent` 的 `mc:Choice` 分支，避免重复渲染。
+     */
+    fun effectiveChildElements(parent: Element): List<Element> {
+        val result = mutableListOf<Element>()
+        for (child in childElements(parent)) {
+            if (localNameOf(child) == "AlternateContent") {
+                val branch = firstChildByLocalName(child, "Choice")
+                    ?: firstChildByLocalName(child, "Fallback")
+                if (branch != null) {
+                    result.addAll(effectiveChildElements(branch))
+                }
+            } else {
+                result.add(child)
+            }
+        }
+        return result
+    }
+
+    private fun sanitizeZipEntryPath(rawPath: String): String? {
+        if (rawPath.isBlank() || rawPath.contains('\u0000')) return null
+        val normalized = rawPath.replace('\\', '/').trim().trimStart('/')
+        if (normalized.isEmpty()) return null
+        val segments = normalized.split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
+        return normalized
+    }
+
+    private fun findZipEntry(zip: ZipFile, cleanPath: String): ZipEntry? {
+        zip.getEntry(cleanPath)?.let { return it }
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+            val candidate = entries.nextElement()
+            val candidateClean = sanitizeZipEntryPath(candidate.name) ?: continue
+            if (candidateClean.equals(cleanPath, ignoreCase = true)) {
+                return candidate
+            }
+        }
+        return null
+    }
+
+    private fun stripUtf8Bom(bytes: ByteArray): ByteArray {
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            return bytes.copyOfRange(3, bytes.size)
+        }
+        return bytes
+    }
+
+    private fun hasDtdOrEntityInProlog(bytes: ByteArray): Boolean {
+        val prefixLen = minOf(bytes.size, 64 * 1024)
+        val charset = when {
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+            else -> Charsets.UTF_8
+        }
+        val head = String(bytes, 0, prefixLen, charset)
+        // 检查首个普通根元素开始前的 prolog 区域
+        var i = 0
+        while (i < head.length) {
+            val lt = head.indexOf('<', i)
+            if (lt < 0) break
+            val rest = head.substring(lt, minOf(lt + 128, head.length))
+            when {
+                rest.startsWith("<?") -> {
+                    val end = head.indexOf("?>", lt + 2)
+                    i = if (end >= 0) end + 2 else break
+                }
+                rest.startsWith("<!--") -> {
+                    val end = head.indexOf("-->", lt + 4)
+                    i = if (end >= 0) end + 3 else break
+                }
+                rest.startsWith("<!") -> {
+                    if (PROLOG_DTD_OR_ENTITY_REGEX.containsMatchIn(rest)) return true
+                    val end = head.indexOf('>', lt + 2)
+                    i = if (end >= 0) end + 1 else break
+                }
+                else -> break
+            }
+        }
+        return false
+    }
+
+    private fun sharedMobileCss(darkTheme: Boolean): String {
+        val bg = if (darkTheme) "#0F172A" else "#FFFFFF"
+        val surface = if (darkTheme) "#1E293B" else "#F8FAFC"
+        val text = if (darkTheme) "#E2E8F0" else "#1E293B"
+        val muted = if (darkTheme) "#94A3B8" else "#64748B"
+        val border = if (darkTheme) "#334155" else "#E2E8F0"
+        val accent = if (darkTheme) "#60A5FA" else "#2563EB"
+        val tblHead = if (darkTheme) "#1E293B" else "#F1F5F9"
+        val tblStripe = if (darkTheme) "#162032" else "#F8FAFC"
+        val noticeBg = if (darkTheme) "#422006" else "#FFFBEB"
+        val noticeBorder = if (darkTheme) "#B45309" else "#F59E0B"
+        val noticeText = if (darkTheme) "#FDE68A" else "#92400E"
+        return """
+:root {
+  --bg: $bg;
+  --surface: $surface;
+  --text: $text;
+  --muted: $muted;
+  --border: $border;
+  --accent: $accent;
+  --tbl-head: $tblHead;
+  --tbl-stripe: $tblStripe;
+  --notice-bg: $noticeBg;
+  --notice-border: $noticeBorder;
+  --notice-text: $noticeText;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  font-size: 15px;
+  line-height: 1.65;
+  -webkit-text-size-adjust: 100%;
+  word-wrap: break-word;
+}
+img { max-width: 100%; height: auto; border-radius: 4px; }
+a { color: var(--accent); text-decoration: underline; }
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: 12px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 100%;
+  font-size: 13.5px;
+}
+th, td {
+  border: 1px solid var(--border);
+  padding: 7px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+th {
+  background: var(--tbl-head);
+  font-weight: 600;
+}
+.truncation-notice {
+  margin: 14px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--notice-bg);
+  border: 1px solid var(--notice-border);
+  color: var(--notice-text);
+  font-size: 13px;
+  font-weight: 500;
+}
+""".trimIndent()
+    }
+}
