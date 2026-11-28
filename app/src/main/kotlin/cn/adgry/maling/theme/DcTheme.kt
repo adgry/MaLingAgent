@@ -15,6 +15,7 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -89,19 +90,47 @@ fun DcTheme(
         )
     } else base
 
-    val typography = remember(prefs.appFont) {
-        dcTypography(appFont = prefs.appFont, chatFont = prefs.chatFont)
+    // Bumped on font import / delete / backup restore so same-name overwrites re-resolve without a restart.
+    val fontCacheVer by CustomFonts.cacheVersion.collectAsState()
+
+    // `custom:*` families resolve on Dispatchers.IO; composition only peeks the in-memory cache (zero Main-thread disk I/O).
+    val appFontFamily by produceState(
+        peekFontFamily(prefs.appFont, FlexFonts.GoogleSansFlex),
+        appCtx,
+        prefs.appFont,
+        fontCacheVer,
+    ) {
+        value = if (isCustomFontKey(prefs.appFont)) {
+            withContext(Dispatchers.IO) {
+                loadFontFamilyBlocking(appCtx, prefs.appFont, FlexFonts.GoogleSansFlex)
+            }
+        } else {
+            FlexFonts.byId(prefs.appFont)
+        }
     }
-    val editorialFontFamily = remember(prefs.chatFont) {
-        FlexFonts.byId(prefs.chatFont)
+    val editorialFontFamily by produceState(
+        peekFontFamily(prefs.chatFont, FlexFonts.AnthropicSerif),
+        appCtx,
+        prefs.chatFont,
+        fontCacheVer,
+    ) {
+        value = if (isCustomFontKey(prefs.chatFont)) {
+            withContext(Dispatchers.IO) {
+                loadFontFamilyBlocking(appCtx, prefs.chatFont, FlexFonts.AnthropicSerif)
+            }
+        } else {
+            FlexFonts.byId(prefs.chatFont)
+        }
     }
+    val typography = remember(appFontFamily) { dcTypographyFor(appFontFamily) }
 
     val view = LocalView.current
     val markdownTypeface by produceState<Typeface?>(
-        initialValue = if (view.isInEditMode) null else peekNativeFontTypeface(prefs.chatFont),
-        key1 = appCtx,
-        key2 = prefs.chatFont,
-        key3 = view.isInEditMode,
+        if (view.isInEditMode) null else peekNativeFontTypeface(prefs.chatFont),
+        appCtx,
+        prefs.chatFont,
+        fontCacheVer,
+        view.isInEditMode,
     ) {
         if (view.isInEditMode) {
             value = null
@@ -118,7 +147,8 @@ fun DcTheme(
     val markdownMonoTypeface by produceState<Typeface?>(
         initialValue = if (view.isInEditMode) null else peekNativeFontTypeface("mono"),
         key1 = appCtx,
-        key2 = view.isInEditMode,
+        key2 = fontCacheVer,
+        key3 = view.isInEditMode,
     ) {
         if (view.isInEditMode) {
             value = null

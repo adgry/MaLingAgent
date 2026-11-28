@@ -48,6 +48,9 @@ class ChatTurnGrouperTest {
         assertEquals("m_a1", assistantTurn.leadMessageId)
         assertEquals("m_a2", assistantTurn.anchorMessage.id)
         assertEquals(1, assistantTurn.totalToolCount)
+        assertEquals(1, assistantTurn.completedToolCount)
+        assertEquals(0, assistantTurn.abortedToolCount)
+        assertEquals(0, assistantTurn.errorToolCount)
         assertEquals(1800L, assistantTurn.totalThinkingMs)
         assertTrue(assistantTurn.hasFinalProse)
         assertEquals(2, assistantTurn.processSteps.size)
@@ -56,7 +59,7 @@ class ChatTurnGrouperTest {
     }
 
     @Test
-    fun mergesMultiRoundToolCallsAndThoughtsIntoSingleAssistantTurn() {
+    fun mergesMultiRoundToolCallsAndAggregatesTokensAndDuration() {
         val tc1 = ToolCall(id = "tc1", name = "fs_list", argsJson = """{"path":"src"}""")
         val tc2 = ToolCall(id = "tc2", name = "fs_read", argsJson = """{"path":"src/Main.kt"}""")
         val tc3 = ToolCall(id = "tc3", name = "python_run", argsJson = """{"code":"print(42)"}""")
@@ -66,12 +69,43 @@ class ChatTurnGrouperTest {
 
         val messages = listOf(
             Message(id = "u1", role = "user", content = "Analyze project"),
-            Message(id = "a1", role = "assistant", thinking = "Step 1 thought", thinkingMs = 2000L, content = "先列目录", toolCalls = listOf(tc1)),
+            Message(
+                id = "a1",
+                role = "assistant",
+                thinking = "Step 1 thought",
+                thinkingMs = 2000L,
+                totalMs = 2400L,
+                inputTokens = 1000L,
+                outputTokens = 120L,
+                cachedTokens = 200L,
+                content = "先列目录",
+                toolCalls = listOf(tc1),
+            ),
             r1,
-            Message(id = "a2", role = "assistant", thinking = "Step 2 thought", thinkingMs = 3100L, toolCalls = listOf(tc2, tc3)),
+            Message(
+                id = "a2",
+                role = "assistant",
+                thinking = "Step 2 thought",
+                thinkingMs = 3100L,
+                totalMs = 3500L,
+                inputTokens = 1400L,
+                outputTokens = 180L,
+                cachedTokens = 500L,
+                toolCalls = listOf(tc2, tc3),
+            ),
             r2,
             r3,
-            Message(id = "a3", role = "assistant", thinking = "Final synthesis", thinkingMs = 900L, content = "分析完成，结果是 42。"),
+            Message(
+                id = "a3",
+                role = "assistant",
+                thinking = "Final synthesis",
+                thinkingMs = 900L,
+                totalMs = 1100L,
+                inputTokens = 1800L,
+                outputTokens = 250L,
+                cachedTokens = 900L,
+                content = "分析完成，结果是 42。",
+            ),
         )
 
         val items = groupMessagesForDisplay(
@@ -86,7 +120,12 @@ class ChatTurnGrouperTest {
         assertEquals("a1", turn.leadMessageId)
         assertEquals("a3", turn.anchorMessage.id)
         assertEquals(3, turn.totalToolCount)
+        assertEquals(3, turn.completedToolCount)
         assertEquals(6000L, turn.totalThinkingMs)
+        assertEquals(7000L, turn.totalDurationMs)
+        assertEquals(4200, turn.totalInputTokens)
+        assertEquals(550, turn.totalOutputTokens)
+        assertEquals(1600, turn.totalCachedTokens)
         assertTrue(turn.hasFinalProse)
 
         // All intermediate assistant, tool, and anchor IDs resolve to this grouped turn
@@ -105,10 +144,14 @@ class ChatTurnGrouperTest {
         assertEquals("tc2", (turn.processSteps[4] as ProcessStep.ToolStep).call.id)
         assertEquals("tc3", (turn.processSteps[5] as ProcessStep.ToolStep).call.id)
         assertEquals("Final synthesis", (turn.processSteps[6] as ProcessStep.Thought).text)
+        assertEquals(
+            "思考了 6 秒 · 完成 3 个步骤",
+            buildTimelineHeaderSummary(turn, isActiveRun = false, liveElapsedSec = 0, awaitingApproval = false),
+        )
     }
 
     @Test
-    fun neverMergesAcrossContextBoundaryAndSetsBoundaryFlags() {
+    fun neverMergesAcrossContextBoundaryAndHandlesOrphanToolBoundary() {
         val tc1 = ToolCall(id = "tc1", name = "fs_read", argsJson = """{"path":"a.txt"}""")
         val r1 = Message(id = "t1", role = "tool", toolCallId = "tc1", toolName = "fs_read", toolStatus = ToolStatus.DONE, toolResult = "ok")
 
@@ -144,12 +187,26 @@ class ChatTurnGrouperTest {
             isSessionRunning = false,
         )
         assertTrue((itemsUserBoundary[0] as ChatRenderItem.UserTurn).showBoundaryAfter)
-        // Without boundary on a1, a1 + r1 + a2 merge into one AssistantTurn
         assertEquals(3, itemsUserBoundary.size)
+
+        // Orphan tool message right after a user message with boundary id attaches boundary to preceding item
+        val orphanOnUser = groupMessagesForDisplay(
+            messages = listOf(
+                Message(id = "u1", role = "user", content = "Hello"),
+                Message(id = "t_orphan", role = "tool", toolCallId = "missing", toolName = "fs_read", toolStatus = ToolStatus.DONE, toolResult = "orphan"),
+                Message(id = "u2", role = "user", content = "After orphan"),
+            ),
+            toolResults = emptyMap(),
+            contextBoundaryMsgId = "t_orphan",
+            isSessionRunning = false,
+        )
+        assertEquals(2, orphanOnUser.size)
+        assertTrue((orphanOnUser[0] as ChatRenderItem.UserTurn).showBoundaryAfter)
+        assertFalse((orphanOnUser[1] as ChatRenderItem.UserTurn).showBoundaryAfter)
     }
 
     @Test
-    fun formatClaudeToolStepCoversBuiltInCategoriesAndFallbacks() {
+    fun formatClaudeToolStepCoversBuiltInCategoriesAndStreamingFallbacks() {
         val search = formatClaudeToolStep(ToolCall("1", "web_search", """{"query":"Huawei Mate 80"}"""))
         assertEquals("正在搜索", search.first)
         assertEquals("已搜索", search.second)
@@ -190,13 +247,42 @@ class ChatTurnGrouperTest {
         assertEquals("已调用扩展", mcp.second)
         assertTrue(mcp.third.contains("github / list_issues"))
 
-        // Partial/truncated streaming JSON fallback should still extract target cleanly
-        val partial = formatClaudeToolStep(ToolCall("9", "fs_read", """{"path":"notes/plan.md", "offset": """))
-        assertEquals("notes/plan.md", partial.third)
+        // Partial/truncated streaming JSON with unclosed trailing string & escaped quotes
+        val partial = formatClaudeToolStep(
+            ToolCall("9", "fs_write", """{"path":"notes/\"quoted\"_plan.md","content":"line1\nline2"""),
+        )
+        assertEquals("notes/\"quoted\"_plan.md", partial.third)
+
+        val unclosedPath = parseClaudeToolArgs("""{"path":"docs/streaming_half""")
+        assertEquals("docs/streaming_half", unclosedPath["path"])
+
+        // Huge (> 4096 bytes) args skip full JSON parse but still extract leading fields within 2048 chars
+        val hugePayload = """{"path":"config/app.json","content":"${"x".repeat(6000)}"}"""
+        val hugeParsed = parseClaudeToolArgs(hugePayload)
+        assertEquals("config/app.json", hugeParsed["path"])
+
+        // Bounded cache cap check (never exceeds 512 entries)
+        repeat(600) { i ->
+            formatClaudeToolStep(ToolCall("cache_$i", "fs_read", """{"path":"f_$i.kt"}"""))
+        }
+        assertTrue(toolStepFormatCacheSize() <= 512)
     }
 
     @Test
-    fun buildTimelineHeaderSummaryFormatsLiveApprovalAndCompletedStates() {
+    fun formatToolArgsForDisplayUnescapesMultilineContent() {
+        val raw = """{"path":"config_sample.json","content":"{\n  \"schema_version\": 2,\n  \"name\": \"maling\"\n}"}"""
+        val sections = formatToolArgsForDisplay(raw)
+        assertEquals(2, sections.size)
+        assertEquals("path", sections[0].key)
+        assertEquals("config_sample.json", sections[0].value)
+        assertEquals("content", sections[1].key)
+        assertTrue(sections[1].value.contains("\n"))
+        assertTrue(sections[1].value.contains("\"schema_version\": 2"))
+        assertFalse(sections[1].value.contains("\\\"schema_version\\\""))
+    }
+
+    @Test
+    fun buildTimelineHeaderSummaryFormatsLiveApprovalCompletedAndAbortedStates() {
         val tc1 = ToolCall("tc1", "fs_read", """{"path":"README.md"}""")
         val liveItems = groupMessagesForDisplay(
             messages = listOf(
@@ -209,7 +295,9 @@ class ChatTurnGrouperTest {
         )
         val liveTurn = liveItems[1] as ChatRenderItem.AssistantTurn
         assertFalse(liveTurn.hasFinalProse)
-        assertTrue((liveTurn.processSteps[1] as ProcessStep.ToolStep).isRunning)
+        val liveToolStep = liveTurn.processSteps[1] as ProcessStep.ToolStep
+        assertTrue(liveToolStep.isRunning)
+        assertFalse(liveToolStep.isAborted)
 
         // Approval priority
         assertEquals(
@@ -258,6 +346,7 @@ class ChatTurnGrouperTest {
             totalToolCount = 3,
             hasFinalProse = true,
             showBoundaryAfter = false,
+            completedToolCount = 3,
         )
         assertEquals(
             "思考了 6 秒 · 完成 3 个步骤",
@@ -265,7 +354,7 @@ class ChatTurnGrouperTest {
         )
 
         // Completed thought only
-        val thoughtDone = doneTurn.copy(allToolCalls = emptyList(), totalToolCount = 0, totalThinkingMs = 5100L)
+        val thoughtDone = doneTurn.copy(allToolCalls = emptyList(), totalToolCount = 0, completedToolCount = 0, totalThinkingMs = 5100L)
         assertEquals(
             "思考了 5 秒",
             buildTimelineHeaderSummary(thoughtDone, isActiveRun = false, liveElapsedSec = 0, awaitingApproval = false),
@@ -280,16 +369,58 @@ class ChatTurnGrouperTest {
             "完成 3 个步骤",
             buildTimelineHeaderSummary(toolsOnlyDone, isActiveRun = false, liveElapsedSec = 0, awaitingApproval = false),
         )
+
+        // Thinking duration recorded (>0ms) with tools shows both even if thought text wasn't populated
+        val timedWithTools = doneTurn.copy(
+            processSteps = listOf(doneTurn.processSteps[1]),
+            totalThinkingMs = 4200L,
+        )
+        assertEquals(
+            "思考了 4 秒 · 完成 3 个步骤",
+            buildTimelineHeaderSummary(timedWithTools, isActiveRun = false, liveElapsedSec = 0, awaitingApproval = false),
+        )
     }
 
     @Test
-    fun marksToolErrorAndDeniedCleanly() {
+    fun marksAbortedAndFailedToolStepsWithoutReportingCompleted() {
+        val tcOk = ToolCall("ok1", "fs_read", """{"path":"a.kt"}""")
+        val tcAborted = ToolCall("ab1", "fs_write", """{"path":"b.kt"}""")
+        val rOk = Message(id = "t_ok", role = "tool", toolCallId = "ok1", toolName = "fs_read", toolStatus = ToolStatus.DONE, toolResult = "ok")
+        val rPending = Message(id = "t_ab", role = "tool", toolCallId = "ab1", toolName = "fs_write", toolStatus = ToolStatus.AWAITING_APPROVAL)
+
+        // Session stopped while second tool was still awaiting approval
+        val abortedItems = groupMessagesForDisplay(
+            messages = listOf(
+                Message(id = "u1", role = "user", content = "Edit"),
+                Message(id = "a1", role = "assistant", toolCalls = listOf(tcOk, tcAborted)),
+                rOk,
+                rPending,
+            ),
+            toolResults = mapOf("ok1" to rOk, "ab1" to rPending),
+            contextBoundaryMsgId = null,
+            isSessionRunning = false,
+        )
+        val abortedTurn = abortedItems[1] as ChatRenderItem.AssistantTurn
+        val okStep = abortedTurn.processSteps[0] as ProcessStep.ToolStep
+        val abStep = abortedTurn.processSteps[1] as ProcessStep.ToolStep
+        assertFalse(okStep.isAborted)
+        assertFalse(okStep.isRunning)
+        assertTrue(abStep.isAborted)
+        assertFalse(abStep.isRunning)
+        assertFalse(abStep.isError)
+        assertEquals(1, abortedTurn.completedToolCount)
+        assertEquals(1, abortedTurn.abortedToolCount)
+        assertEquals(0, abortedTurn.errorToolCount)
+        val header = buildTimelineHeaderSummary(abortedTurn, isActiveRun = false, liveElapsedSec = 0, awaitingApproval = false)
+        assertEquals("执行 2 个步骤 · 1 个已中断", header)
+        assertFalse(header.contains("完成"))
+
+        // Error + Denied tool steps
         val tcErr = ToolCall("e1", "shell_exec", """{"command":"bad_cmd"}""")
         val tcDen = ToolCall("d1", "fs_delete", """{"path":"important.txt"}""")
         val rErr = Message(id = "te", role = "tool", toolCallId = "e1", toolName = "shell_exec", toolStatus = ToolStatus.ERROR, toolResult = "exit 127")
         val rDen = Message(id = "td", role = "tool", toolCallId = "d1", toolName = "fs_delete", toolStatus = ToolStatus.DENIED, toolResult = "denied")
-
-        val items = groupMessagesForDisplay(
+        val errItems = groupMessagesForDisplay(
             messages = listOf(
                 Message(id = "u1", role = "user", content = "Run"),
                 Message(id = "a1", role = "assistant", toolCalls = listOf(tcErr, tcDen)),
@@ -301,13 +432,44 @@ class ChatTurnGrouperTest {
             contextBoundaryMsgId = null,
             isSessionRunning = false,
         )
+        val errTurn = errItems[1] as ChatRenderItem.AssistantTurn
+        assertEquals(0, errTurn.completedToolCount)
+        assertEquals(2, errTurn.errorToolCount)
+        assertEquals(0, errTurn.abortedToolCount)
+        assertEquals(
+            "执行 2 个步骤 · 2 个失败",
+            buildTimelineHeaderSummary(errTurn, isActiveRun = false, liveElapsedSec = 0, awaitingApproval = false),
+        )
+    }
 
+    @Test
+    fun emptyAbortedTrailingShellDoesNotDisplaceEarlierProse() {
+        val tc1 = ToolCall("tc1", "fs_read", """{"path":"README.md"}""")
+        val r1 = Message(id = "t1", role = "tool", toolCallId = "tc1", toolName = "fs_read", toolStatus = ToolStatus.DONE, toolResult = "content")
+
+        val items = groupMessagesForDisplay(
+            messages = listOf(
+                Message(id = "u1", role = "user", content = "Help"),
+                Message(id = "a1", role = "assistant", content = "我已读完 README，以下是第一部分结论。", toolCalls = listOf(tc1)),
+                r1,
+                // Trailing round cancelled after thinking with empty content and no tool calls
+                Message(id = "a2", role = "assistant", thinking = "准备继续补充…", thinkingMs = 1500L, content = ""),
+            ),
+            toolResults = mapOf("tc1" to r1),
+            contextBoundaryMsgId = null,
+            isSessionRunning = false,
+        )
+
+        assertEquals(2, items.size)
         val turn = items[1] as ChatRenderItem.AssistantTurn
-        val step0 = turn.processSteps[0] as ProcessStep.ToolStep
-        val step1 = turn.processSteps[1] as ProcessStep.ToolStep
-        assertTrue(step0.isError)
-        assertFalse(step0.isRunning)
-        assertTrue(step1.isError)
-        assertFalse(step1.isRunning)
+        assertEquals("a1", turn.anchorMessage.id)
+        assertEquals("我已读完 README，以下是第一部分结论。", turn.anchorMessage.content)
+        assertTrue(turn.hasFinalProse)
+        // Earlier prose is kept as anchorMessage rather than duplicated into a TransitionNote
+        assertFalse(turn.processSteps.any { it is ProcessStep.TransitionNote })
+        // Trailing round's thought and message ID are still preserved
+        assertTrue(turn.containsMessageId("a2"))
+        assertTrue(turn.processSteps.any { it is ProcessStep.Thought && it.msgId == "a2" })
+        assertEquals(1500L, turn.totalThinkingMs)
     }
 }

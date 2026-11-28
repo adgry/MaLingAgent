@@ -4,6 +4,7 @@ import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -29,6 +30,8 @@ sealed interface ProcessStep {
         val targetSummary: String,
         val isRunning: Boolean,
         val isError: Boolean,
+        /** 非当前运行轮次中未完成（停止/取消/中断）的工具步骤，绝不误报为「已完成」 */
+        val isAborted: Boolean = false,
     ) : ProcessStep
 
     data class TransitionNote(
@@ -63,19 +66,44 @@ sealed interface ChatRenderItem {
         val totalToolCount: Int,
         val hasFinalProse: Boolean,
         override val showBoundaryAfter: Boolean,
+        /** 本轮次全部助手消息累计耗时（多轮工具调用聚合） */
+        val totalDurationMs: Long = 0L,
+        val totalInputTokens: Int = 0,
+        val totalOutputTokens: Int = 0,
+        val totalCachedTokens: Int = 0,
+        val completedToolCount: Int = 0,
+        val abortedToolCount: Int = 0,
+        val errorToolCount: Int = 0,
     ) : ChatRenderItem {
         override val stableKey: String get() = "a:$leadMessageId"
         override fun containsMessageId(id: String): Boolean = id in allMessageIds
     }
 }
 
+/** 工具参数展开详情中的单个可读分段（已解码多行字符串，嵌套结构美化缩进）。 */
+internal data class ToolArgSection(
+    val key: String,
+    val value: String,
+    val truncated: Boolean,
+)
+
 private val GROUPER_JSON = Json {
     isLenient = true
     ignoreUnknownKeys = true
 }
 
-private val FALLBACK_JSON_FIELD_REGEX = Regex("\"([A-Za-z0-9_]+)\"\\s*:\\s*\"([^\"\\r\\n]{1,240})\"")
+private val PRETTY_JSON = Json {
+    prettyPrint = true
+}
+
 private val CONTAINER_WS_PREFIX_REGEX = Regex("""^/(?:root|home/user)/workspace/""")
+private val WHITESPACE_RUN_REGEX = Regex("""\s+""")
+
+private const val FULL_JSON_PARSE_MAX_CHARS = 4096
+private const val LENIENT_SCAN_MAX_CHARS = 2048
+private const val PRETTY_ARGS_MAX_PARSE_CHARS = 200_000
+private const val MAX_ARG_KEY_CHARS = 64
+private const val TOOL_STEP_CACHE_MAX = 512
 
 private class PendingAssistantGroup(
     val assistantMsgs: MutableList<Message> = mutableListOf(),
@@ -88,7 +116,7 @@ private class PendingAssistantGroup(
  * - 跳过 `role == "system"`；
  * - 将 `role == "tool"` 吸收到对应 `AssistantTurn`（避免 `LazyColumn` 渲染空白项与 12dp 幽灵间距）；
  * - 将连续多轮 `assistant(thinking/toolCalls) -> tool -> ... -> assistant(final)` 合并为一个统一 [ChatRenderItem.AssistantTurn]；
- * - 严格尊重 [contextBoundaryMsgId]，绝不跨上下文分割线合并。
+ * - 严格尊重 [contextBoundaryMsgId]，绝不跨上下文分割线合并；孤儿 tool 消息恰为分割线时挂到上一个渲染项，分割线永不丢失。
  */
 fun groupMessagesForDisplay(
     messages: List<Message>,
@@ -110,6 +138,8 @@ fun groupMessagesForDisplay(
     }
     mergedToolResults.putAll(toolResults)
 
+    fun isBoundary(id: String): Boolean = !contextBoundaryMsgId.isNullOrBlank() && id == contextBoundaryMsgId
+
     // 先按规则收集渲染段，保留顺序以精确判断最后一段是否为 live trailing turn
     val rawSegments = ArrayList<Any>(messages.size)
     var activeGroup: PendingAssistantGroup? = null
@@ -130,7 +160,7 @@ fun groupMessagesForDisplay(
                 rawSegments.add(
                     ChatRenderItem.UserTurn(
                         message = msg,
-                        showBoundaryAfter = !contextBoundaryMsgId.isNullOrBlank() && msg.id == contextBoundaryMsgId,
+                        showBoundaryAfter = isBoundary(msg.id),
                     ),
                 )
             }
@@ -138,9 +168,23 @@ fun groupMessagesForDisplay(
                 val group = activeGroup
                 if (group != null) {
                     group.absorbedToolIds.add(msg.id)
-                    if (!contextBoundaryMsgId.isNullOrBlank() && msg.id == contextBoundaryMsgId) {
+                    if (isBoundary(msg.id)) {
                         group.showBoundaryAfter = true
                         flushAssistantGroup()
+                    }
+                } else {
+                    // 孤儿 tool 消息：归入上一个已产出的助手段（便于定位跳转），若恰为分割线则把分割线挂到上一个渲染项
+                    when (val prev = rawSegments.lastOrNull()) {
+                        is PendingAssistantGroup -> {
+                            prev.absorbedToolIds.add(msg.id)
+                            if (isBoundary(msg.id)) prev.showBoundaryAfter = true
+                        }
+                        is ChatRenderItem.UserTurn -> {
+                            if (isBoundary(msg.id)) {
+                                rawSegments[rawSegments.lastIndex] = prev.copy(showBoundaryAfter = true)
+                            }
+                        }
+                        else -> Unit
                     }
                 }
             }
@@ -156,7 +200,7 @@ fun groupMessagesForDisplay(
                     PendingAssistantGroup().also { activeGroup = it }
                 }
                 targetGroup.assistantMsgs.add(msg)
-                if (!contextBoundaryMsgId.isNullOrBlank() && msg.id == contextBoundaryMsgId) {
+                if (isBoundary(msg.id)) {
                     targetGroup.showBoundaryAfter = true
                     flushAssistantGroup()
                 }
@@ -167,7 +211,7 @@ fun groupMessagesForDisplay(
                 rawSegments.add(
                     ChatRenderItem.UserTurn(
                         message = msg,
-                        showBoundaryAfter = !contextBoundaryMsgId.isNullOrBlank() && msg.id == contextBoundaryMsgId,
+                        showBoundaryAfter = isBoundary(msg.id),
                     ),
                 )
             }
@@ -203,26 +247,53 @@ private fun buildAssistantTurn(
 ): ChatRenderItem.AssistantTurn {
     val msgs = group.assistantMsgs
     val leadId = msgs.first().id.ifBlank { "turn_$fallbackIndex" }
-    val anchor = msgs.last()
+    val lastMsg = msgs.last()
+
+    // 停止后遗留的空壳尾轮（无正文、无工具调用）不应把前面轮次已输出的正文挤进折叠的过渡说明：
+    // 此时以最后一条带正文的助手消息作为锚点，空壳轮次的思考与中断状态仍完整保留在时间线中
+    val anchorIdx = if (
+        !isTrailingLiveTurn &&
+        msgs.size > 1 &&
+        lastMsg.content.isBlank() &&
+        lastMsg.toolCalls.isEmpty()
+    ) {
+        msgs.indexOfLast { it.content.isNotBlank() }.takeIf { it >= 0 } ?: msgs.lastIndex
+    } else {
+        msgs.lastIndex
+    }
+    val anchor = msgs[anchorIdx]
 
     val steps = ArrayList<ProcessStep>()
     val allIds = LinkedHashSet<String>()
     allIds.addAll(group.absorbedToolIds)
     val allCalls = ArrayList<ToolCall>()
     var totalThinkingMs = 0L
+    var totalDurationMs = 0L
+    var totalInput = 0L
+    var totalOutput = 0L
+    var totalCached = 0L
+    var completed = 0
+    var aborted = 0
+    var errors = 0
 
     msgs.forEachIndexed { idx, am ->
         allIds.add(am.id)
-        val isAnchor = idx == msgs.lastIndex
+        val isAnchor = idx == anchorIdx
+        val isLastRound = idx == msgs.lastIndex
+
+        totalDurationMs += am.totalMs.coerceAtLeast(0L)
+        totalInput += am.inputTokens.coerceAtLeast(0L)
+        totalOutput += am.outputTokens.coerceAtLeast(0L)
+        totalCached += am.cachedTokens.coerceAtLeast(0L)
 
         val thinkingText = am.thinking?.trim().orEmpty()
+        val durMs = am.thinkingMs.coerceAtLeast(0L)
+        totalThinkingMs += durMs
         if (thinkingText.isNotEmpty()) {
             val thoughtStreaming = isTrailingLiveTurn &&
-                isAnchor &&
+                isLastRound &&
                 am.content.isBlank() &&
                 am.toolCalls.isEmpty()
-            val durMs = am.thinkingMs.coerceAtLeast(0L)
-            totalThinkingMs += durMs
             steps.add(
                 ProcessStep.Thought(
                     msgId = am.id,
@@ -231,11 +302,9 @@ private fun buildAssistantTurn(
                     isStreaming = thoughtStreaming,
                 ),
             )
-        } else if (am.thinkingMs > 0L) {
-            totalThinkingMs += am.thinkingMs
         }
 
-        // 多轮工具调用中，中间轮次附带的简短过渡说明以 TransitionNote 保留在时间线内
+        // 多轮工具调用中，非锚点轮次附带的简短过渡说明以 TransitionNote 保留在时间线内
         if (!isAnchor && am.content.isNotBlank()) {
             steps.add(
                 ProcessStep.TransitionNote(
@@ -245,34 +314,35 @@ private fun buildAssistantTurn(
             )
         }
 
-        if (am.toolCalls.isNotEmpty()) {
-            for (tc in am.toolCalls) {
-                allCalls.add(tc)
-                val resMsg = toolResults[tc.id]
-                if (resMsg != null) {
-                    allIds.add(resMsg.id)
-                }
-                val (verbActive, verbDone, targetSummary) = formatClaudeToolStep(tc)
-                val status = resMsg?.toolStatus
-                val isStepRunning = isTrailingLiveTurn && (
-                    status == null ||
-                        status == ToolStatus.PENDING ||
-                        status == ToolStatus.RUNNING ||
-                        status == ToolStatus.AWAITING_APPROVAL
-                    )
-                val isStepError = status == ToolStatus.ERROR || status == ToolStatus.DENIED
-                steps.add(
-                    ProcessStep.ToolStep(
-                        call = tc,
-                        resultMsg = resMsg,
-                        verbActive = verbActive,
-                        verbDone = verbDone,
-                        targetSummary = targetSummary,
-                        isRunning = isStepRunning,
-                        isError = isStepError,
-                    ),
-                )
+        for (tc in am.toolCalls) {
+            allCalls.add(tc)
+            val resMsg = toolResults[tc.id]
+            if (resMsg != null) {
+                allIds.add(resMsg.id)
             }
+            val (verbActive, verbDone, targetSummary) = formatClaudeToolStep(tc)
+            val status = resMsg?.toolStatus
+            val isStepError = status == ToolStatus.ERROR || status == ToolStatus.DENIED
+            val isStepDone = status == ToolStatus.DONE
+            val isStepRunning = isTrailingLiveTurn && !isStepError && !isStepDone
+            val isStepAborted = !isTrailingLiveTurn && !isStepDone && !isStepError
+            when {
+                isStepDone -> completed++
+                isStepError -> errors++
+                isStepAborted -> aborted++
+            }
+            steps.add(
+                ProcessStep.ToolStep(
+                    call = tc,
+                    resultMsg = resMsg,
+                    verbActive = verbActive,
+                    verbDone = verbDone,
+                    targetSummary = targetSummary,
+                    isRunning = isStepRunning,
+                    isError = isStepError,
+                    isAborted = isStepAborted,
+                ),
+            )
         }
     }
 
@@ -288,14 +358,48 @@ private fun buildAssistantTurn(
         totalToolCount = allCalls.size,
         hasFinalProse = hasFinalProse,
         showBoundaryAfter = group.showBoundaryAfter,
+        totalDurationMs = totalDurationMs,
+        totalInputTokens = totalInput.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+        totalOutputTokens = totalOutput.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+        totalCachedTokens = totalCached.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+        completedToolCount = completed,
+        abortedToolCount = aborted,
+        errorToolCount = errors,
     )
 }
 
+private data class ToolStepCacheKey(
+    val id: String,
+    val name: String,
+    val argsLength: Int,
+    val argsHash: Int,
+)
+
+/** 有界 LRU 缓存：流式参数每次增长都会产生新键，上限 512 条，杜绝长会话无限增长。 */
+private val toolStepFormatCache = object : LinkedHashMap<ToolStepCacheKey, Triple<String, String, String>>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ToolStepCacheKey, Triple<String, String, String>>?): Boolean =
+        size > TOOL_STEP_CACHE_MAX
+}
+
+internal fun toolStepFormatCacheSize(): Int = synchronized(toolStepFormatCache) { toolStepFormatCache.size }
+
 /**
- * 将原始工具调用映射为自然中文 Claude 风格步骤文案，返回 `(verbActive, verbDone, targetSummary)`。
+ * 将原始工具调用映射为自然中文 Claude 风格步骤文案，返回 `(verbActive, verbDone, targetSummary)`（有界记忆化）。
  */
 fun formatClaudeToolStep(tc: ToolCall): Triple<String, String, String> {
-    val args = parseArgsMap(tc.argsJson)
+    val key = ToolStepCacheKey(tc.id, tc.name, tc.argsJson.length, tc.argsJson.hashCode())
+    synchronized(toolStepFormatCache) {
+        toolStepFormatCache[key]?.let { return it }
+    }
+    val computed = computeClaudeToolStep(tc)
+    synchronized(toolStepFormatCache) {
+        toolStepFormatCache[key] = computed
+    }
+    return computed
+}
+
+private fun computeClaudeToolStep(tc: ToolCall): Triple<String, String, String> {
+    val args = parseClaudeToolArgs(tc.argsJson)
     val rawName = tc.name.trim()
     val norm = rawName.lowercase(Locale.ROOT)
 
@@ -422,9 +526,10 @@ fun formatClaudeToolStep(tc: ToolCall): Triple<String, String, String> {
 
 /**
  * 构建 Claude 风格无边框折叠头摘要文案：
- * - 审批中：`需要确认操作`（或附带动作名）
+ * - 审批中：`需要确认操作`
  * - 运行中（尚未开始输出最终正文）：`正在阅读 README.md…` / `正在思考…` / `正在思考 · 4s`
- * - 已完成或正文已开始输出：`思考了 5 秒` / `完成 3 个步骤` / `思考了 6 秒 · 完成 3 个步骤`
+ * - 已完成或正文已开始输出：`思考了 5 秒` / `完成 3 个步骤` / `思考了 6 秒 · 完成 3 个步骤`；
+ *   存在中断或失败步骤时如实呈现为 `执行 3 个步骤 · 1 个已中断` / `执行 3 个步骤 · 1 个失败`，绝不误报为「完成」。
  */
 fun buildTimelineHeaderSummary(
     turn: ChatRenderItem.AssistantTurn,
@@ -450,10 +555,11 @@ fun buildTimelineHeaderSummary(
         return if (liveElapsedSec > 0) "正在思考 · ${liveElapsedSec}s" else "正在思考…"
     }
 
-    val hasThought = turn.processSteps.any { it is ProcessStep.Thought && it.text.isNotBlank() }
+    val hasThoughtText = turn.processSteps.any { it is ProcessStep.Thought && it.text.isNotBlank() }
+    val hasThought = hasThoughtText || turn.totalThinkingMs > 0L
     val recordedThinkSec = when {
         turn.totalThinkingMs > 0L -> ((turn.totalThinkingMs + 500L) / 1000L).toInt().coerceAtLeast(1)
-        hasThought && liveElapsedSec > 0 -> liveElapsedSec
+        hasThoughtText && liveElapsedSec > 0 -> liveElapsedSec
         else -> 0
     }
     val thoughtPart = when {
@@ -461,7 +567,7 @@ fun buildTimelineHeaderSummary(
         recordedThinkSec > 0 -> "思考了 $recordedThinkSec 秒"
         else -> "已深度思考"
     }
-    val toolPart = if (turn.totalToolCount > 0) "完成 ${turn.totalToolCount} 个步骤" else ""
+    val toolPart = buildToolSummaryPart(turn)
 
     return when {
         thoughtPart.isNotEmpty() && toolPart.isNotEmpty() -> "$thoughtPart · $toolPart"
@@ -471,32 +577,209 @@ fun buildTimelineHeaderSummary(
     }
 }
 
-private fun parseArgsMap(argsJson: String): Map<String, String> {
-    val trimmed = argsJson.trim()
-    if (trimmed.isEmpty() || trimmed == "{}") return emptyMap()
-    val parsed = runCatching {
-        val obj = GROUPER_JSON.parseToJsonElement(trimmed) as? JsonObject ?: return@runCatching null
-        val map = LinkedHashMap<String, String>(obj.size)
-        for ((k, v) in obj) {
-            val str = (v as? JsonPrimitive)?.contentOrNull
-            if (!str.isNullOrBlank()) {
-                map[k.lowercase(Locale.ROOT)] = str
-            }
+private fun buildToolSummaryPart(turn: ChatRenderItem.AssistantTurn): String {
+    val total = turn.totalToolCount
+    if (total <= 0) return ""
+    val errors = turn.errorToolCount.coerceIn(0, total)
+    val aborted = turn.abortedToolCount.coerceIn(0, total)
+    if (errors == 0 && aborted == 0) return "完成 $total 个步骤"
+    return buildString {
+        append("执行 ")
+        append(total)
+        append(" 个步骤")
+        if (errors > 0) {
+            append(" · ")
+            append(errors)
+            append(" 个失败")
         }
-        map
-    }.getOrNull()
-    if (parsed != null) return parsed
-
-    // 流式半截 JSON 兜底提取，避免参数未闭合时丢失关键目标名
-    val fallback = LinkedHashMap<String, String>()
-    for (m in FALLBACK_JSON_FIELD_REGEX.findAll(trimmed)) {
-        val k = m.groupValues[1].lowercase(Locale.ROOT)
-        val v = m.groupValues[2]
-        if (k !in fallback && v.isNotBlank()) {
-            fallback[k] = v
+        if (aborted > 0) {
+            append(" · ")
+            append(aborted)
+            append(" 个已中断")
         }
     }
-    return fallback
+}
+
+/**
+ * 有界、容错的工具参数解析：
+ * - 仅在参数已闭合（以 `}` 结尾）且不超过 4096 字符时进行完整 JSON 解析；
+ * - 流式未闭合或超大载荷时，仅扫描前 2048 字符，支持 `\"` 转义引号与未闭合的尾部字符串值。
+ * 返回键统一为 `Locale.ROOT` 小写。
+ */
+internal fun parseClaudeToolArgs(argsJson: String): Map<String, String> {
+    val trimmed = argsJson.trim()
+    if (trimmed.isEmpty() || trimmed == "{}") return emptyMap()
+    if (trimmed.length <= FULL_JSON_PARSE_MAX_CHARS && trimmed.endsWith("}")) {
+        val parsed = runCatching {
+            val obj = GROUPER_JSON.parseToJsonElement(trimmed) as? JsonObject ?: return@runCatching null
+            val map = LinkedHashMap<String, String>(obj.size)
+            for ((k, v) in obj) {
+                val str = (v as? JsonPrimitive)?.contentOrNull
+                if (!str.isNullOrBlank()) {
+                    map[k.lowercase(Locale.ROOT)] = str
+                }
+            }
+            map
+        }.getOrNull()
+        if (parsed != null) return parsed
+    }
+    return scanJsonFieldsLenient(trimmed, LENIENT_SCAN_MAX_CHARS)
+}
+
+private class LenientStringRead(
+    val value: String,
+    val endIndex: Int,
+    val closed: Boolean,
+)
+
+/** 从 `start`（开引号之后）读取 JSON 字符串并解码转义；未闭合时返回已读取部分。 */
+private fun readJsonStringLenient(s: String, start: Int): LenientStringRead {
+    val sb = StringBuilder()
+    val n = s.length
+    var i = start
+    while (i < n) {
+        val c = s[i]
+        if (c == '"') {
+            return LenientStringRead(sb.toString(), i + 1, closed = true)
+        }
+        if (c != '\\') {
+            sb.append(c)
+            i++
+            continue
+        }
+        if (i + 1 >= n) {
+            return LenientStringRead(sb.toString(), n, closed = false)
+        }
+        when (val esc = s[i + 1]) {
+            '"' -> sb.append('"')
+            '\\' -> sb.append('\\')
+            '/' -> sb.append('/')
+            'n' -> sb.append('\n')
+            'r' -> sb.append('\r')
+            't' -> sb.append('\t')
+            'b' -> sb.append('\b')
+            'f' -> sb.append('\u000C')
+            'u' -> {
+                if (i + 6 > n) {
+                    return LenientStringRead(sb.toString(), n, closed = false)
+                }
+                val code = s.substring(i + 2, i + 6).toIntOrNull(16)
+                if (code != null) {
+                    sb.append(code.toChar())
+                } else {
+                    sb.append("\\u").append(s, i + 2, i + 6)
+                }
+                i += 6
+                continue
+            }
+            else -> sb.append(esc)
+        }
+        i += 2
+    }
+    return LenientStringRead(sb.toString(), n, closed = false)
+}
+
+/**
+ * 宽松扫描（半截）JSON 文本中的 `"key": value` 字段，仅处理前 [maxChars] 个字符。
+ * 字符串值完整解码转义；未闭合的尾部字符串值以已读取部分返回；嵌套对象/数组中的字段按首次出现补充。
+ */
+internal fun scanJsonFieldsLenient(raw: String, maxChars: Int = LENIENT_SCAN_MAX_CHARS): Map<String, String> {
+    val s = if (raw.length > maxChars) raw.substring(0, maxChars) else raw
+    val out = LinkedHashMap<String, String>()
+    val n = s.length
+    var i = 0
+    while (i < n) {
+        val q = s.indexOf('"', i)
+        if (q < 0) break
+        val keyRead = readJsonStringLenient(s, q + 1)
+        if (!keyRead.closed) break
+        var j = keyRead.endIndex
+        while (j < n && s[j].isWhitespace()) j++
+        if (j >= n) break
+        if (s[j] != ':') {
+            i = keyRead.endIndex
+            continue
+        }
+        j++
+        while (j < n && s[j].isWhitespace()) j++
+        if (j >= n) break
+        val key = keyRead.value.trim().lowercase(Locale.ROOT)
+        val keyUsable = key.isNotEmpty() && key.length <= MAX_ARG_KEY_CHARS && key !in out
+        when (s[j]) {
+            '"' -> {
+                val valueRead = readJsonStringLenient(s, j + 1)
+                if (keyUsable && valueRead.value.isNotBlank()) {
+                    out[key] = valueRead.value
+                }
+                if (!valueRead.closed) break
+                i = valueRead.endIndex
+            }
+            '{', '[' -> i = j + 1
+            else -> {
+                var e = j
+                while (e < n && s[e] != ',' && s[e] != '}' && s[e] != ']' && !s[e].isWhitespace()) e++
+                val literal = s.substring(j, e)
+                if (keyUsable && literal.isNotEmpty() && literal != "null") {
+                    out[key] = literal
+                }
+                i = if (e > j) e else j + 1
+            }
+        }
+    }
+    return out
+}
+
+/**
+ * 将工具参数 JSON 转换为可读分段：字符串值完整解码（真实换行、去转义引号），嵌套结构美化缩进；
+ * 超大或未闭合载荷回退为宽松提取，单段超长截断并标注总长度。
+ */
+internal fun formatToolArgsForDisplay(
+    argsJson: String,
+    maxValueChars: Int = 4000,
+    maxSections: Int = 24,
+): List<ToolArgSection> {
+    val trimmed = argsJson.trim()
+    if (trimmed.isEmpty() || trimmed == "{}") return emptyList()
+
+    val obj = if (trimmed.length <= PRETTY_ARGS_MAX_PARSE_CHARS) {
+        runCatching { GROUPER_JSON.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+    } else {
+        null
+    }
+
+    val sections = ArrayList<ToolArgSection>()
+    if (obj != null) {
+        for ((k, v) in obj) {
+            if (sections.size >= maxSections) break
+            val text = when (v) {
+                is JsonPrimitive -> v.content
+                else -> runCatching { PRETTY_JSON.encodeToString(JsonElement.serializer(), v) }.getOrElse { v.toString() }
+            }
+            sections.add(clampArgSection(k, text, maxValueChars))
+        }
+        return sections
+    }
+
+    val lenient = scanJsonFieldsLenient(trimmed, maxOf(LENIENT_SCAN_MAX_CHARS, maxValueChars * 2))
+    if (lenient.isNotEmpty()) {
+        for ((k, v) in lenient) {
+            if (sections.size >= maxSections) break
+            sections.add(clampArgSection(k, v, maxValueChars))
+        }
+        return sections
+    }
+    return listOf(clampArgSection("raw", trimmed, maxValueChars))
+}
+
+private fun clampArgSection(key: String, value: String, maxChars: Int): ToolArgSection {
+    if (value.length <= maxChars) return ToolArgSection(key, value, truncated = false)
+    var end = maxChars.coerceAtLeast(0)
+    if (end > 0 && Character.isHighSurrogate(value[end - 1])) end--
+    return ToolArgSection(
+        key = key,
+        value = value.substring(0, end) + "\n…（已截断，共 ${value.length} 字符）",
+        truncated = true,
+    )
 }
 
 private fun firstArg(args: Map<String, String>, vararg keys: String): String {
@@ -535,7 +818,10 @@ private fun quoteBrief(raw: String, maxChars: Int = 26): String {
 }
 
 private fun compactBrief(raw: String, maxChars: Int): String {
-    val singleLine = raw.replace(Regex("""\s+"""), " ").trim()
+    val singleLine = raw.replace(WHITESPACE_RUN_REGEX, " ").trim()
     if (singleLine.isEmpty()) return ""
-    return if (singleLine.length > maxChars) singleLine.take(maxChars - 1) + "…" else singleLine
+    if (singleLine.length <= maxChars) return singleLine
+    var end = (maxChars - 1).coerceAtLeast(0)
+    if (end > 0 && Character.isHighSurrogate(singleLine[end - 1])) end--
+    return singleLine.substring(0, end) + "…"
 }

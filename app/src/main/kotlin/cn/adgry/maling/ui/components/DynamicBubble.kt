@@ -2,6 +2,7 @@ package cn.adgry.maling.ui.components
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -45,7 +46,12 @@ fun DynamicBubble(
         modifier = if (onLongClick != null) {
             modifier
                 .clip(shape)
-                .combinedClickable(onClick = {}, onLongClick = onLongClick)
+                .combinedClickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                    onLongClick = onLongClick,
+                )
         } else {
             modifier
         },

@@ -98,6 +98,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,14 +119,16 @@ import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
 import cn.adgry.maling.preview.WorkspaceFileDetector
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
-private val Mono = FontFamily.Monospace
-private val ClaudeComposerTerracotta = Color(0xFFD97757)
+private val Mono: FontFamily
+    @Composable get() = LocalCodeFontFamily.current
 
 /** 输入栏已选附件项（工作区文件或导入图片） */
 data class ChatAttachment(
@@ -308,6 +311,7 @@ fun ClaudeSpark(modifier: Modifier = Modifier, sparkSize: androidx.compose.ui.un
                 label = "sparkPhase",
             ).value
     } else 0f
+    val sparkAccent = MaterialTheme.colorScheme.primary
     androidx.compose.foundation.Canvas(modifier.size(sparkSize)) {
         val cx = size.width / 2f
         val cy = size.height / 2f
@@ -321,7 +325,7 @@ fun ClaudeSpark(modifier: Modifier = Modifier, sparkSize: androidx.compose.ui.un
             val r = rInner + (rOuter - rInner) * (0.55f + 0.45f * pulse)
             val a = i * (twoPi / 12f)
             drawLine(
-                color = Color(0xFFD97757).copy(alpha = 0.35f + 0.65f * pulse),
+                color = sparkAccent.copy(alpha = 0.35f + 0.65f * pulse),
                 start = androidx.compose.ui.geometry.Offset(cx + kotlin.math.cos(a) * rInner, cy + kotlin.math.sin(a) * rInner),
                 end = androidx.compose.ui.geometry.Offset(cx + kotlin.math.cos(a) * r, cy + kotlin.math.sin(a) * r),
                 strokeWidth = stroke,
@@ -1041,7 +1045,6 @@ fun ClaudeAssistantActionBar(
                 onClick = onMore,
             )
             if (versionBar != null) {
-                Spacer(Modifier.width(4.dp))
                 versionBar()
             }
         }
@@ -1107,6 +1110,9 @@ fun InputBar(
     onPickWorkspaceFile: (() -> Unit)? = null,
 ) {
     var showToolsSheet by remember { mutableStateOf(false) }
+    val toolsSheetScope = rememberCoroutineScope()
+    val codeFont = LocalCodeFontFamily.current
+    val accentColor = MaterialTheme.colorScheme.primary
 
     val effortLevels = remember {
         listOf(
@@ -1200,7 +1206,7 @@ fun InputBar(
                                     Modifier
                                         .weight(inPct.toFloat())
                                         .fillMaxHeight()
-                                        .background(if (warn) MaterialTheme.colorScheme.error else ClaudeComposerTerracotta),
+                                        .background(if (warn) MaterialTheme.colorScheme.error else accentColor),
                                 )
                                 if (outPct > 0) {
                                     Box(
@@ -1362,7 +1368,7 @@ fun InputBar(
                 }
             }
 
-            // 无边框极简输入区（BasicTextField + 陶土红光标）
+            // 无边框极简输入区（padding 内置于 decorationBox，确保整张输入框卡片均可点击聚焦）
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
@@ -1371,14 +1377,16 @@ fun InputBar(
                     lineHeight = 23.sp,
                     color = MaterialTheme.colorScheme.onSurface,
                 ),
-                cursorBrush = SolidColor(ClaudeComposerTerracotta),
+                cursorBrush = SolidColor(accentColor),
                 minLines = 1,
                 maxLines = 6,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                modifier = Modifier.fillMaxWidth(),
                 decorationBox = { innerTextField ->
-                    Box(modifier = Modifier.fillMaxWidth()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                    ) {
                         if (value.isEmpty()) {
                             Text(
                                 text = "向码灵提问…",
@@ -1395,6 +1403,41 @@ fun InputBar(
                     }
                 },
             )
+
+            // 静默激活能力微胶囊条（仅开启联网/@知识库/工具方案时浮现，避免 360dp 窄屏在底栏内被挤压）
+            val hasActiveMicroChips = webSearch || (workspaceRagEnabled && onOpenKnowledgeBase != null) || activeToolProfileLabel.isNotBlank()
+            if (hasActiveMicroChips) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(start = 14.dp, end = 14.dp, bottom = 4.dp),
+                ) {
+                    if (webSearch) {
+                        ComposerActiveMicroChip(
+                            label = "联网搜索",
+                            accent = true,
+                            onClick = onToggleWebSearch,
+                        )
+                    }
+                    if (workspaceRagEnabled && onOpenKnowledgeBase != null) {
+                        ComposerActiveMicroChip(
+                            label = "@知识库",
+                            accent = true,
+                            onClick = onOpenKnowledgeBase,
+                        )
+                    }
+                    if (activeToolProfileLabel.isNotBlank()) {
+                        ComposerActiveMicroChip(
+                            label = activeToolProfileLabel,
+                            accent = false,
+                            onClick = { onOpenToolProfile?.invoke() ?: run { showToolsSheet = true } },
+                        )
+                    }
+                }
+            }
 
             // 推理档位内联单行展开条（点击思考图标时平滑展开）
             if (reasoningExpanded) {
@@ -1422,7 +1465,7 @@ fun InputBar(
                                     )
                                     .border(
                                         width = if (sel) 1.dp else 0.dp,
-                                        color = if (sel) ClaudeComposerTerracotta.copy(alpha = 0.55f) else Color.Transparent,
+                                        color = if (sel) accentColor.copy(alpha = 0.55f) else Color.Transparent,
                                         shape = RoundedCornerShape(50),
                                     )
                                     .clickable { onSessionEffortOverride(lv) }
@@ -1450,7 +1493,7 @@ fun InputBar(
                                     )
                                     .border(
                                         width = if (sel) 1.dp else 0.dp,
-                                        color = if (sel) ClaudeComposerTerracotta.copy(alpha = 0.55f) else Color.Transparent,
+                                        color = if (sel) accentColor.copy(alpha = 0.55f) else Color.Transparent,
                                         shape = RoundedCornerShape(50),
                                     )
                                     .clickable { onEffort(lv) }
@@ -1472,7 +1515,7 @@ fun InputBar(
                         Text(
                             text = "预算 $budgetText",
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = Mono,
+                            fontFamily = codeFont,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             softWrap = false,
@@ -1482,7 +1525,7 @@ fun InputBar(
                 }
             }
 
-            // 单行精简底栏（44dp）：左「+」「深度思考」+ 仅激活态微胶囊；右「模型名 ⌄」+ 34dp 圆形陶土红发送/停止按钮
+            // 单行精简底栏（44dp）：左「+」「深度思考」；右「模型名 ⌄」+ 34dp 圆形主色发送/停止按钮
             val canSend = running || value.isNotBlank() || attachments.isNotEmpty()
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1514,7 +1557,7 @@ fun InputBar(
                         )
                     }
 
-                    // 思考/推理开关图标（激活态柔和陶土洗色 + 陶土红图标，点击展开内联单行档位）
+                    // 思考/推理开关图标（激活态使用 onPrimaryContainer 确保 Light/Dark 双主题 >= 7:1 AA 对比度）
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -1529,46 +1572,13 @@ fun InputBar(
                         Icon(
                             imageVector = Icons.Filled.AutoAwesome,
                             contentDescription = if (reasoningExpanded) "收起推理档位" else "展开推理档位",
-                            tint = if (effortHighlighted) ClaudeComposerTerracotta else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (effortHighlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(18.dp),
                         )
                     }
-
-                    // 静默激活微胶囊（仅开启对应能力时出现，平时零噪音）
-                    if (webSearch || workspaceRagEnabled || activeToolProfileLabel.isNotBlank()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .horizontalScroll(rememberScrollState()),
-                        ) {
-                            if (webSearch) {
-                                ComposerActiveMicroChip(
-                                    label = "联网",
-                                    accent = true,
-                                    onClick = onToggleWebSearch,
-                                )
-                            }
-                            if (workspaceRagEnabled && onOpenKnowledgeBase != null) {
-                                ComposerActiveMicroChip(
-                                    label = "@知识库",
-                                    accent = true,
-                                    onClick = onOpenKnowledgeBase,
-                                )
-                            }
-                            if (activeToolProfileLabel.isNotBlank()) {
-                                ComposerActiveMicroChip(
-                                    label = activeToolProfileLabel,
-                                    accent = false,
-                                    onClick = { onOpenToolProfile?.invoke() ?: run { showToolsSheet = true } },
-                                )
-                            }
-                        }
-                    }
                 }
 
-                // 右侧：紧凑模型选择器 + 34dp 圆形陶土红发送 / 停止按钮
+                // 右侧：紧凑模型选择器 + 34dp 圆形主色发送 / 停止按钮
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1587,7 +1597,7 @@ fun InputBar(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 116.dp),
+                            modifier = Modifier.widthIn(max = 148.dp),
                         )
                         Icon(
                             imageVector = Icons.Filled.KeyboardArrowDown,
@@ -1598,12 +1608,12 @@ fun InputBar(
                     }
 
                     val sendBg = when {
-                        running -> ClaudeComposerTerracotta
-                        canSend -> ClaudeComposerTerracotta
+                        running -> accentColor
+                        canSend -> accentColor
                         else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)
                     }
                     val sendFg = if (running || canSend) {
-                        Color.White
+                        MaterialTheme.colorScheme.onPrimary
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
                     }
@@ -1632,12 +1642,22 @@ fun InputBar(
         }
     }
 
-    // Claude 风格「+」工具与附件统一抽屉（单窗口 skipPartiallyExpanded = true，保留全部 v1.3.0 能力 1 键直达）
+    // Claude 风格「+」工具与附件统一抽屉（先 await hide() 再弹出次级弹层，杜绝 Android 16 叠窗竞态）
     if (showToolsSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val toolsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        fun dismissThen(action: () -> Unit) {
+            toolsSheetScope.launch {
+                try {
+                    toolsSheetState.hide()
+                } finally {
+                    showToolsSheet = false
+                }
+                action()
+            }
+        }
         ModalBottomSheet(
             onDismissRequest = { showToolsSheet = false },
-            sheetState = sheetState,
+            sheetState = toolsSheetState,
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
             Column(
@@ -1665,28 +1685,19 @@ fun InputBar(
                     ComposerSheetTile(
                         icon = Icons.Filled.Image,
                         label = "相册",
-                        onClick = {
-                            showToolsSheet = false
-                            (onPickGallery ?: onAttach)()
-                        },
+                        onClick = { dismissThen { (onPickGallery ?: onAttach)() } },
                         modifier = Modifier.weight(1f),
                     )
                     ComposerSheetTile(
                         icon = Icons.Filled.CameraAlt,
                         label = "拍照",
-                        onClick = {
-                            showToolsSheet = false
-                            (onTakePhoto ?: onAttach)()
-                        },
+                        onClick = { dismissThen { (onTakePhoto ?: onAttach)() } },
                         modifier = Modifier.weight(1f),
                     )
                     ComposerSheetTile(
                         icon = Icons.Filled.Folder,
                         label = "工作区文件",
-                        onClick = {
-                            showToolsSheet = false
-                            (onPickWorkspaceFile ?: onAttach)()
-                        },
+                        onClick = { dismissThen { (onPickWorkspaceFile ?: onAttach)() } },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -1708,7 +1719,7 @@ fun InputBar(
                             Icons.Filled.Public,
                             null,
                             Modifier.size(20.dp),
-                            tint = if (webSearch) ClaudeComposerTerracotta else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (webSearch) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Column(Modifier.weight(1f)) {
                             Text("联网搜索", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
@@ -1728,10 +1739,7 @@ fun InputBar(
                             subtitle = if (workspaceRagEnabled) "当前会话已自动注入相关文档片段" else "本地 BM25 索引工作区 PDF / Office / 代码",
                             trailingBadge = if (workspaceRagEnabled) "已开" else null,
                             accent = workspaceRagEnabled,
-                            onClick = {
-                                showToolsSheet = false
-                                onOpenKnowledgeBase()
-                            },
+                            onClick = { dismissThen(onOpenKnowledgeBase) },
                         )
                     }
 
@@ -1742,10 +1750,7 @@ fun InputBar(
                             subtitle = "切换纯对话 / 轻办公 / 编程开发等权限档位",
                             trailingBadge = activeToolProfileLabel.ifBlank { "跟随全局" },
                             accent = activeToolProfileLabel.isNotBlank(),
-                            onClick = {
-                                showToolsSheet = false
-                                onOpenToolProfile()
-                            },
+                            onClick = { dismissThen(onOpenToolProfile) },
                         )
                     }
 
@@ -1804,10 +1809,7 @@ fun InputBar(
                         subtitle = if (ctxUsedPct > 0) "当前估算已占 $ctxUsedPct% · 查看钉选/压缩" else "查看消息 Token 占比与钉选文件",
                         trailingBadge = if (ctxUsedPct > 0) "$ctxUsedPct%" else null,
                         accent = ctxUsedPct >= 75,
-                        onClick = {
-                            showToolsSheet = false
-                            onOpenContextInspector()
-                        },
+                        onClick = { dismissThen(onOpenContextInspector) },
                     )
                 }
 
@@ -1819,20 +1821,14 @@ fun InputBar(
                         icon = Icons.Filled.AutoAwesome,
                         title = "提示词模板",
                         subtitle = "一键套用常用分析、翻译与代码审查模板",
-                        onClick = {
-                            showToolsSheet = false
-                            onOpenTemplates()
-                        },
+                        onClick = { dismissThen(onOpenTemplates) },
                     )
                     if (onOpenWorkflows != null) {
                         ComposerSheetRow(
                             icon = Icons.Filled.Bolt,
                             title = "多步工作流",
                             subtitle = "自动串联多轮智能体步骤与产物接力",
-                            onClick = {
-                                showToolsSheet = false
-                                onOpenWorkflows()
-                            },
+                            onClick = { dismissThen(onOpenWorkflows) },
                         )
                     }
                     if (onStartArena != null) {
@@ -1841,10 +1837,7 @@ fun InputBar(
                             title = "双模型竞技对比",
                             subtitle = if (running) "当前生成中，完成后可发起对比" else "同屏并行对比两款模型回复与耗时",
                             enabled = !running,
-                            onClick = {
-                                showToolsSheet = false
-                                onStartArena()
-                            },
+                            onClick = { dismissThen(onStartArena) },
                         )
                     }
                 }
@@ -1937,7 +1930,7 @@ private fun ComposerSheetRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (accent) ClaudeComposerTerracotta else MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = if (accent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(20.dp),
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {

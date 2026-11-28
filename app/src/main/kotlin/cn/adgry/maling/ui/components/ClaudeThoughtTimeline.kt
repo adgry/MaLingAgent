@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -73,6 +74,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,7 +83,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -90,6 +91,7 @@ import androidx.compose.ui.unit.sp
 import cn.adgry.maling.agent.ApprovalRequest
 import cn.adgry.maling.data.ToolStatus
 import cn.adgry.maling.preview.WorkspaceFileDetector
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.tools.BuiltinTools
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -100,12 +102,13 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-private val TerracottaMarkColor = Color(0xFFD97757)
 private val RailColumnWidth = 16.dp
 private val RailLineWidth = 1.5.dp
+private const val LIVE_PEEK_TAIL_CHARS = 4_000
+private const val MAX_THOUGHT_DISPLAY_CHARS = 20_000
 
 /**
- * Claude 标志性 12 射线赤陶星芒（纯 Canvas 绘制，零位图依赖）。
+ * Claude 标志性 12 射线星芒（纯 Canvas 绘制，零位图依赖，默认随当前主题 `primary` 联动）。
  * - `animate = true` 时启用轻柔慢速旋转与有机呼吸缩放；
  * - `animate = false` 时不创建任何无限动画，零空闲功耗。
  */
@@ -113,9 +116,10 @@ private val RailLineWidth = 1.5.dp
 fun ClaudeStarburstMark(
     size: Dp = 20.dp,
     animate: Boolean = false,
-    color: Color = TerracottaMarkColor,
+    color: Color = Color.Unspecified,
     modifier: Modifier = Modifier,
 ) {
+    val resolvedColor = if (color == Color.Unspecified) MaterialTheme.colorScheme.primary else color
     val rotationDeg: Float
     val pulseScale: Float
     if (animate) {
@@ -162,7 +166,7 @@ fun ClaudeStarburstMark(
                 val dx = cos(angleRad).toFloat()
                 val dy = sin(angleRad).toFloat()
                 drawLine(
-                    color = color,
+                    color = resolvedColor,
                     start = Offset(cx + dx * innerR, cy + dy * innerR),
                     end = Offset(cx + dx * outerR, cy + dy * outerR),
                     strokeWidth = strokeW,
@@ -170,7 +174,7 @@ fun ClaudeStarburstMark(
                 )
             }
             drawCircle(
-                color = color,
+                color = resolvedColor,
                 radius = baseR * 0.22f,
                 center = Offset(cx, cy),
             )
@@ -181,12 +185,12 @@ fun ClaudeStarburstMark(
 /**
  * 1:1 Claude Mobile 风格统一思考与任务步骤时间线：
  *
- * - **无边框内联折叠头**：15dp 赤陶星芒 + 柔和 Sans 摘要（如「正在阅读 README.md…」「思考了 5 秒 · 完成 3 个步骤」）+ 轻柔箭头，
+ * - **无边框内联折叠头**：15dp 主题星芒 + 柔和 Sans 摘要（如「正在阅读 README.md…」「思考了 5 秒 · 完成 3 个步骤」）+ 轻柔箭头，
  *   无笨重卡片外框与彩虹渐变；
- * - **自动展开 / 流畅自动折叠**：思考与工具运行期间自动展开；正文开始流式输出时按 [autoCollapse] 自动轻柔折叠，
- *   用户点击可手动固定展开/收起；待审批或 [forceExpanded] 时强制展开；
+ * - **自动展开 / 流畅自动折叠 / 一次性搜索展开**：思考与工具运行期间自动展开；正文开始流式输出时按 [autoCollapse] 自动轻柔折叠；
+ *   [forceExpanded] 为一次性触发，展开后立即回调 [onConsumeForceExpanded] 避免后续卡死无法手动收起；待审批时忽略头部点击防止静默排队收起；
  * - **左侧 `1.5.dp` 竖向细线轨道**：按时间顺序交错排布思考段落、过渡说明与自然中文工具步骤节点，
- *   点击任意工具节点展开干净的 `10.dp` 细边框详情面板（参数、输出与可点击工作区文件胶囊），并在轨道内联展示权限审批卡片。
+ *   行内保持极简清爽，点击任意工具节点后在 `10.dp` 细边框详情面板中展示已美化解码的参数、输出与工作区文件胶囊，并在轨道内联展示权限审批卡片。
  */
 @Composable
 fun ClaudeThoughtTimeline(
@@ -196,6 +200,7 @@ fun ClaudeThoughtTimeline(
     autoCollapse: Boolean,
     pendingApproval: ApprovalRequest?,
     forceExpanded: Boolean = false,
+    onConsumeForceExpanded: () -> Unit = {},
     onApproveOnce: () -> Unit,
     onApproveSession: () -> Unit,
     onDeny: () -> Unit,
@@ -208,12 +213,20 @@ fun ClaudeThoughtTimeline(
     val awaitingApproval = matchingApproval != null
     if (turn.processSteps.isEmpty() && !awaitingApproval) return
 
+    val accentColor = MaterialTheme.colorScheme.primary
     val isProcessingPhase = isActiveRun && !turn.hasFinalProse
     var userExpanded by remember(turn.leadMessageId) { mutableStateOf<Boolean?>(null) }
 
-    // 若之前因工具活跃处于运行态，当正文开始流式输出且用户未手动固定时，自然收起为静谧单行折叠头
+    // 一次性展开消费（如搜索命中/目录跳转）：展开后立即通知宿主清空标志，避免后续用户无法收起
+    LaunchedEffect(forceExpanded) {
+        if (forceExpanded) {
+            userExpanded = true
+            onConsumeForceExpanded()
+        }
+    }
+
     val defaultExpanded = if (autoCollapse) isProcessingPhase else true
-    val expanded = awaitingApproval || forceExpanded || (userExpanded ?: defaultExpanded)
+    val expanded = awaitingApproval || (userExpanded ?: defaultExpanded)
 
     val headerText = buildTimelineHeaderSummary(
         turn = turn,
@@ -227,26 +240,26 @@ fun ClaudeThoughtTimeline(
             .fillMaxWidth()
             .padding(bottom = 4.dp),
     ) {
-        // 1. 无边框内联折叠头
+        // 1. 无边框内联折叠头（待审批时禁用点击切换，杜绝静默排队收起）
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable { userExpanded = !expanded }
+                .clickable(enabled = !awaitingApproval) { userExpanded = !expanded }
                 .padding(vertical = 6.dp),
         ) {
             when {
                 awaitingApproval -> Icon(
                     imageVector = Icons.Filled.Warning,
                     contentDescription = null,
-                    tint = TerracottaMarkColor,
+                    tint = accentColor,
                     modifier = Modifier.size(16.dp),
                 )
                 isProcessingPhase -> ClaudeStarburstMark(
                     size = 15.dp,
                     animate = true,
-                    color = TerracottaMarkColor,
+                    color = accentColor,
                 )
                 else -> ClaudeStarburstMark(
                     size = 14.dp,
@@ -263,7 +276,7 @@ fun ClaudeThoughtTimeline(
                     fontWeight = FontWeight.Medium,
                 ),
                 color = if (awaitingApproval) {
-                    MaterialTheme.colorScheme.primary
+                    accentColor
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
@@ -341,8 +354,9 @@ private fun ThoughtTimelineRow(
     isLast: Boolean,
 ) {
     val railColor = MaterialTheme.colorScheme.outlineVariant
+    val accentColor = MaterialTheme.colorScheme.primary
     val dotColor = if (step.isStreaming) {
-        TerracottaMarkColor
+        accentColor
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
     }
@@ -372,8 +386,22 @@ private fun ThoughtTimelineRow(
         ) {
             if (step.isStreaming) {
                 val liveScroll = rememberScrollState()
-                LaunchedEffect(step.text.length) {
-                    if (!liveScroll.isScrollInProgress) {
+                var followPeekBottom by remember(step.msgId) { mutableStateOf(true) }
+                LaunchedEffect(liveScroll) {
+                    snapshotFlow { liveScroll.isScrollInProgress to (liveScroll.maxValue - liveScroll.value) }
+                        .collect { (scrolling, delta) ->
+                            if (scrolling && delta > 24) {
+                                followPeekBottom = false
+                            } else if (delta <= 16) {
+                                followPeekBottom = true
+                            }
+                        }
+                }
+                val liveDisplayText = remember(step.text) {
+                    sliceTailSafe(step.text, LIVE_PEEK_TAIL_CHARS)
+                }
+                LaunchedEffect(liveDisplayText.length, followPeekBottom) {
+                    if (followPeekBottom && !liveScroll.isScrollInProgress) {
                         liveScroll.scrollTo(liveScroll.maxValue)
                     }
                 }
@@ -384,7 +412,7 @@ private fun ThoughtTimelineRow(
                         .verticalScroll(liveScroll),
                 ) {
                     Text(
-                        text = step.text,
+                        text = liveDisplayText,
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontSize = 13.5.sp,
                             lineHeight = 21.sp,
@@ -393,14 +421,36 @@ private fun ThoughtTimelineRow(
                     )
                 }
             } else {
+                var showFullThought by remember(step.msgId) { mutableStateOf(false) }
+                val isOverCap = step.text.length > MAX_THOUGHT_DISPLAY_CHARS
+                val displayText = remember(step.text, showFullThought) {
+                    if (!isOverCap || showFullThought) {
+                        step.text
+                    } else {
+                        sliceHeadSafe(step.text, MAX_THOUGHT_DISPLAY_CHARS)
+                    }
+                }
                 SelectionContainer {
                     Text(
-                        text = step.text,
+                        text = displayText,
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontSize = 13.5.sp,
                             lineHeight = 21.sp,
                         ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (isOverCap) {
+                    Text(
+                        text = if (showFullThought) "收起长思考" else "展开全部（共 ${step.text.length} 字）",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = accentColor,
+                        modifier = Modifier
+                            .padding(top = 4.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { showFullThought = !showFullThought }
+                            .padding(vertical = 2.dp),
                     )
                 }
             }
@@ -459,14 +509,17 @@ private fun ToolStepTimelineRow(
 ) {
     var detailExpanded by remember(step.call.id) { mutableStateOf(false) }
     val railColor = MaterialTheme.colorScheme.outlineVariant
+    val accentColor = MaterialTheme.colorScheme.primary
+    val codeFont = LocalCodeFontFamily.current
     val resultText = step.resultMsg?.toolResult
     val toolStatus = step.resultMsg?.toolStatus
     val durationMs = step.resultMsg?.toolMs ?: 0L
     val hasDetail = step.call.argsJson.let { it.isNotBlank() && it.trim() != "{}" } || !resultText.isNullOrBlank()
 
-    // 异步探测工作区文件（零主线程磁盘 IO）
+    // 仅在展开详情面板时异步探测工作区文件：既保持收起态竖向轨道极简清爽，又避免收起步骤做多余磁盘扫描
     val workspaceFiles by produceState<List<Pair<String, String>>>(
         initialValue = emptyList(),
+        detailExpanded,
         step.call.id,
         step.call.name,
         step.call.argsJson,
@@ -474,7 +527,7 @@ private fun ToolStepTimelineRow(
         toolStatus,
         onOpenWorkspaceFile != null,
     ) {
-        if (onOpenWorkspaceFile == null || toolStatus != ToolStatus.DONE) {
+        if (!detailExpanded || onOpenWorkspaceFile == null || toolStatus != ToolStatus.DONE) {
             value = emptyList()
             return@produceState
         }
@@ -502,6 +555,10 @@ private fun ToolStepTimelineRow(
         }
     }
 
+    val argSections = remember(detailExpanded, step.call.argsJson) {
+        if (detailExpanded) formatToolArgsForDisplay(step.call.argsJson) else emptyList()
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -516,18 +573,24 @@ private fun ToolStepTimelineRow(
                 approval != null -> Icon(
                     imageVector = Icons.Filled.Warning,
                     contentDescription = "等待确认",
-                    tint = TerracottaMarkColor,
+                    tint = accentColor,
                     modifier = Modifier.size(13.dp),
                 )
                 step.isRunning -> CircularProgressIndicator(
                     modifier = Modifier.size(12.dp),
                     strokeWidth = 1.6.dp,
-                    color = TerracottaMarkColor,
+                    color = accentColor,
                 )
                 step.isError -> Icon(
                     imageVector = Icons.Filled.Close,
                     contentDescription = "执行失败",
                     tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(13.dp),
+                )
+                step.isAborted -> Icon(
+                    imageVector = Icons.Outlined.StopCircle,
+                    contentDescription = "已中断",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(13.dp),
                 )
                 else -> Icon(
@@ -545,7 +608,7 @@ private fun ToolStepTimelineRow(
                 .animateContentSize()
                 .padding(bottom = if (isLast) 2.dp else 8.dp),
         ) {
-            // 单行自然语言工具步骤摘要
+            // 极简单行自然语言工具步骤摘要（无多余外部文件芯片，还原 Claude Mobile 清爽轨道）
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -568,16 +631,20 @@ private fun ToolStepTimelineRow(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = if (step.isRunning) step.verbActive else step.verbDone,
+                    text = when {
+                        step.isRunning -> step.verbActive
+                        step.isAborted -> step.verbDone.removePrefix("已").ifBlank { step.verbDone }
+                        else -> step.verbDone
+                    },
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontSize = 13.5.sp,
                         lineHeight = 18.sp,
                         fontWeight = FontWeight.Medium,
                     ),
-                    color = if (step.isError) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
+                    color = when {
+                        step.isError -> MaterialTheme.colorScheme.error
+                        step.isAborted -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
                     },
                     maxLines = 1,
                     softWrap = false,
@@ -598,12 +665,27 @@ private fun ToolStepTimelineRow(
                 } else {
                     Spacer(Modifier.weight(1f))
                 }
-                if (!step.isRunning && durationMs > 0L) {
+                if (step.isAborted) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            text = "已中断",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                } else if (!step.isRunning && durationMs > 0L) {
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = formatStepDuration(durationMs),
                         style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = codeFont,
                             fontSize = 11.sp,
                         ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
@@ -631,7 +713,7 @@ private fun ToolStepTimelineRow(
                 MediaPreview(resultText)
             }
 
-            // 展开后的干净细边框详情面板
+            // 展开后的干净细边框详情面板（含美化解码后的多行参数、执行输出与可点击工作区文件胶囊）
             if (detailExpanded && hasDetail) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -648,30 +730,56 @@ private fun ToolStepTimelineRow(
                         Text(
                             text = step.call.name,
                             style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = codeFont,
                                 fontSize = 11.sp,
                             ),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (step.call.argsJson.isNotBlank() && step.call.argsJson.trim() != "{}") {
+                        if (argSections.isNotEmpty()) {
                             Text(
                                 text = "输入参数",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            SelectionContainer {
-                                Text(
-                                    text = step.call.argsJson.take(1200),
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 16.5.sp,
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                argSections.forEach { section ->
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(
+                                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f),
+                                                RoundedCornerShape(7.dp),
+                                            )
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = section.key,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = codeFont,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = accentColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        SelectionContainer {
+                                            Text(
+                                                text = section.value,
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontFamily = codeFont,
+                                                    fontSize = 11.5.sp,
+                                                    lineHeight = 17.sp,
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (!resultText.isNullOrBlank()) {
@@ -689,7 +797,7 @@ private fun ToolStepTimelineRow(
                                 Text(
                                     text = resultText.take(3000),
                                     style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = codeFont,
                                         fontSize = 11.5.sp,
                                         lineHeight = 16.5.sp,
                                     ),
@@ -705,7 +813,9 @@ private fun ToolStepTimelineRow(
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 2.dp),
                             ) {
                                 workspaceFiles.forEach { (relPath, displayName) ->
                                     Surface(
@@ -724,7 +834,7 @@ private fun ToolStepTimelineRow(
                                             Icon(
                                                 imageVector = Icons.Filled.Description,
                                                 contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
+                                                tint = accentColor,
                                                 modifier = Modifier.size(13.dp),
                                             )
                                             Text(
@@ -743,49 +853,7 @@ private fun ToolStepTimelineRow(
                 }
             }
 
-            // 若当前步骤有工作区文件但未展开详情，也在下方展示轻量可点击文件芯片方便一触预览
-            if (!detailExpanded && onOpenWorkspaceFile != null && workspaceFiles.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                ) {
-                    workspaceFiles.forEach { (relPath, displayName) ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { onOpenWorkspaceFile(relPath) },
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Description,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(12.dp),
-                                )
-                                Text(
-                                    text = displayName,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 轨道内联赤陶细边框权限确认卡片
+            // 轨道内联主题细边框权限确认卡片
             if (approval != null) {
                 InlineTimelineApprovalCard(
                     step = step,
@@ -832,6 +900,7 @@ private fun TimelineRailNode(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InlineTimelineApprovalCard(
     step: ProcessStep.ToolStep,
@@ -842,6 +911,11 @@ private fun InlineTimelineApprovalCard(
     modifier: Modifier = Modifier,
 ) {
     var showArgs by remember(approval.toolCall.id) { mutableStateOf(false) }
+    val accentColor = MaterialTheme.colorScheme.primary
+    val codeFont = LocalCodeFontFamily.current
+    val argSections = remember(showArgs, approval.toolCall.argsJson) {
+        if (showArgs) formatToolArgsForDisplay(approval.toolCall.argsJson, maxValueChars = 800) else emptyList()
+    }
     val actionTitle = buildString {
         append("需要确认 · ")
         append(step.verbDone.removePrefix("已").ifBlank { approval.toolCall.name })
@@ -853,7 +927,7 @@ private fun InlineTimelineApprovalCard(
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.2.dp, TerracottaMarkColor.copy(alpha = 0.78f)),
+        border = BorderStroke(1.2.dp, accentColor.copy(alpha = 0.78f)),
         shape = RoundedCornerShape(12.dp),
         modifier = modifier.fillMaxWidth(),
     ) {
@@ -868,7 +942,7 @@ private fun InlineTimelineApprovalCard(
                 Icon(
                     imageVector = Icons.Filled.Warning,
                     contentDescription = null,
-                    tint = TerracottaMarkColor,
+                    tint = accentColor,
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
@@ -894,20 +968,15 @@ private fun InlineTimelineApprovalCard(
                 Text(
                     text = if (showArgs) "▾ 收起参数 (${approval.toolCall.name})" else "▸ 查看参数 (${approval.toolCall.name})",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = accentColor,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
                         .clickable { showArgs = !showArgs }
                         .padding(vertical = 2.dp),
                 )
-                if (showArgs) {
-                    Text(
-                        text = approval.toolCall.argsJson.take(500),
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                if (showArgs && argSections.isNotEmpty()) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(
@@ -915,17 +984,28 @@ private fun InlineTimelineApprovalCard(
                                 RoundedCornerShape(8.dp),
                             )
                             .padding(8.dp),
-                    )
+                    ) {
+                        argSections.forEach { section ->
+                            Text(
+                                text = "${section.key}: ${section.value}",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = codeFont,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 2.dp),
             ) {
-                Spacer(Modifier.weight(1f))
                 TextButton(
                     onClick = onDeny,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
@@ -951,7 +1031,7 @@ private fun InlineTimelineApprovalCard(
                 Button(
                     onClick = onApproveOnce,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
+                        containerColor = accentColor,
                         contentColor = MaterialTheme.colorScheme.onPrimary,
                     ),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -966,6 +1046,20 @@ private fun InlineTimelineApprovalCard(
             }
         }
     }
+}
+
+private fun sliceTailSafe(text: String, maxChars: Int): String {
+    if (text.length <= maxChars) return text
+    var start = (text.length - maxChars).coerceAtLeast(0)
+    if (start < text.length && Character.isLowSurrogate(text[start])) start++
+    return "…\n" + text.substring(start)
+}
+
+private fun sliceHeadSafe(text: String, maxChars: Int): String {
+    if (text.length <= maxChars) return text
+    var end = maxChars.coerceAtLeast(0)
+    if (end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+    return text.substring(0, end) + "\n…"
 }
 
 private fun timelineToolIcon(toolName: String): ImageVector {

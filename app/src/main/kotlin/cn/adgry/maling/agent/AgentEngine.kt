@@ -72,6 +72,13 @@ class AgentEngine(
         var thinkingMs: Long = 0L,
         var thinkSettled: Boolean = false,
     ) {
+        fun settleThinking(nowMs: Long = System.currentTimeMillis()) {
+            if (thinkStartAt > 0L && !thinkSettled) {
+                thinkingMs = (nowMs - thinkStartAt).coerceIn(0L, 3_600_000L)
+                thinkSettled = true
+            }
+        }
+
         fun reset() {
             text.clear()
             think.clear()
@@ -80,6 +87,42 @@ class AgentEngine(
             thinkingMs = 0L
             thinkSettled = false
         }
+    }
+
+    /** 将本轮 [StreamTurnState] 无损结算到助手消息（确保中间工具轮、最终回答轮与中断保留轮均完整保留 thinking / thinkingMs） */
+    internal fun finalizeTurnMessage(
+        msg: Message,
+        state: StreamTurnState,
+        activeModel: String,
+        toolCalls: List<ToolCall>,
+        inTok: Long,
+        outTok: Long,
+        cacheTok: Long,
+        firstTokMs: Long,
+        totalMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        fallbackBlankContent: String? = null,
+    ): Message {
+        state.settleThinking(nowMs)
+        val settledContent = state.text.toString().let { raw ->
+            if (fallbackBlankContent != null && raw.isBlank()) fallbackBlankContent else raw
+        }
+        val settledThinking = state.think.toString().ifEmpty { msg.thinking }
+        val settledThinkingMs = if (state.thinkStartAt > 0L) state.thinkingMs else msg.thinkingMs
+        val settledThinkStartAt = if (state.thinkStartAt > 0L) state.thinkStartAt else msg.thinkStartAt
+        return msg.copy(
+            model = activeModel,
+            content = settledContent,
+            thinking = settledThinking,
+            thinkingMs = settledThinkingMs,
+            thinkStartAt = settledThinkStartAt,
+            toolCalls = toolCalls,
+            inputTokens = inTok,
+            outputTokens = outTok,
+            cachedTokens = cacheTok,
+            firstTokenMs = firstTokMs,
+            totalMs = totalMs,
+        )
     }
 
     private fun ChatSession.patch(id: String, transform: (Message) -> Message): ChatSession =
@@ -104,11 +147,7 @@ class AgentEngine(
                 is StreamEvent.Delta -> {
                     onFirstDelta()
                     // 仅在思考阶段首次切入正文时结算一次 thinkingMs，后续正文 token 不再覆盖
-                    if (state.thinkStartAt > 0L && !state.thinkSettled) {
-                        val ms = (nowProvider() - state.thinkStartAt).coerceIn(0L, 3_600_000L)
-                        state.thinkingMs = ms
-                        state.thinkSettled = true
-                    }
+                    state.settleThinking(nowProvider())
                     state.text.append(ev.text)
                     current = current.patch(assistantId) {
                         it.copy(
@@ -136,10 +175,8 @@ class AgentEngine(
                     onUpdate(current)
                 }
                 is StreamEvent.ToolCallDelta -> {
-                    if (state.thinkStartAt > 0L && !state.thinkSettled) {
-                        state.thinkingMs = (nowProvider() - state.thinkStartAt).coerceIn(0L, 3_600_000L)
-                        state.thinkSettled = true
-                    }
+                    val settledNow = state.thinkStartAt > 0L && !state.thinkSettled
+                    state.settleThinking(nowProvider())
                     // index 缺失时（负值）按 id 变化划分不同的工具调用
                     val key = if (ev.index >= 0) ev.index else {
                         val lastKey = state.toolAgg.keys.lastOrNull()
@@ -156,10 +193,10 @@ class AgentEngine(
                     val liveCalls = state.toolAgg.values.filter { it.second.isNotBlank() }.map {
                         ToolCall(id = it.first, name = it.second, argsJson = it.third.toString().ifBlank { "{}" })
                     }
-                    if (liveCalls.isNotEmpty()) {
+                    if (liveCalls.isNotEmpty() || settledNow) {
                         current = current.patch(assistantId) {
                             it.copy(
-                                toolCalls = liveCalls,
+                                toolCalls = if (liveCalls.isNotEmpty()) liveCalls else it.toolCalls,
                                 thinkingMs = if (state.thinkStartAt > 0L) state.thinkingMs else it.thinkingMs,
                             )
                         }
@@ -577,16 +614,19 @@ class AgentEngine(
                     if (hasVisiblePartial) {
                         streamingAssistantId = null
                         onStatus(null)
+                        val nowMs = System.currentTimeMillis()
                         current = current.patch(assistantId) {
-                            it.copy(
-                                model = activeModel,
-                                content = streamState.text.toString(),
+                            finalizeTurnMessage(
+                                msg = it,
+                                state = streamState,
+                                activeModel = activeModel,
                                 toolCalls = emptyList(),
-                                inputTokens = inTok,
-                                outputTokens = outTok,
-                                cachedTokens = cacheTok,
-                                firstTokenMs = firstTokMs,
-                                totalMs = System.currentTimeMillis() - turnT0,
+                                inTok = inTok,
+                                outTok = outTok,
+                                cacheTok = cacheTok,
+                                firstTokMs = firstTokMs,
+                                totalMs = nowMs - turnT0,
+                                nowMs = nowMs,
                             )
                         }
                         onUpdate(current)
@@ -805,16 +845,21 @@ class AgentEngine(
                 }
 
                 if (toolCalls.isEmpty()) {
-                    // 最终回答（显式记录实际服务模型 activeModel，供 StatsScreen / ModelPricing 精确统计）
+                    // 最终回答（显式记录实际服务模型 activeModel，并结算思考时长供 StatsScreen / Timeline 精确展示）
+                    val nowMs = System.currentTimeMillis()
                     current = current.patch(assistantId) {
-                        it.copy(
-                            model = activeModel,
-                            content = streamState.text.toString().ifBlank { "(空回复)" },
-                            inputTokens = inTok,
-                            outputTokens = outTok,
-                            cachedTokens = cacheTok,
-                            firstTokenMs = firstTokMs,
-                            totalMs = System.currentTimeMillis() - turnT0,
+                        finalizeTurnMessage(
+                            msg = it,
+                            state = streamState,
+                            activeModel = activeModel,
+                            toolCalls = emptyList(),
+                            inTok = inTok,
+                            outTok = outTok,
+                            cacheTok = cacheTok,
+                            firstTokMs = firstTokMs,
+                            totalMs = nowMs - turnT0,
+                            nowMs = nowMs,
+                            fallbackBlankContent = "(空回复)",
                         )
                     }
                     onUpdate(current)
@@ -822,16 +867,19 @@ class AgentEngine(
                     return
                 }
 
+                val toolSettleNowMs = System.currentTimeMillis()
                 current = current.patch(assistantId) {
-                    it.copy(
-                        model = activeModel,
-                        content = streamState.text.toString(),
+                    finalizeTurnMessage(
+                        msg = it,
+                        state = streamState,
+                        activeModel = activeModel,
                         toolCalls = toolCalls,
-                        inputTokens = inTok,
-                        outputTokens = outTok,
-                        cachedTokens = cacheTok,
-                        firstTokenMs = firstTokMs,
-                        totalMs = System.currentTimeMillis() - turnT0,
+                        inTok = inTok,
+                        outTok = outTok,
+                        cacheTok = cacheTok,
+                        firstTokMs = firstTokMs,
+                        totalMs = toolSettleNowMs - turnT0,
+                        nowMs = toolSettleNowMs,
                     )
                 }
                 current.messages.lastOrNull { it.id == assistantId }?.let { m ->

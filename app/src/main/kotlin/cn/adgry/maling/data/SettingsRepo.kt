@@ -39,7 +39,7 @@ class SettingsRepo(private val context: Context) {
             }
         }
         .map { p ->
-            p[key]?.let { decodeWithBackup(it) } ?: AppSettings()
+            p[key]?.let { decodeWithBackup(it) } ?: freshInstallDefaults()
         }
 
     private fun decodeWithBackupOrNull(raw: String): AppSettings? {
@@ -58,7 +58,23 @@ class SettingsRepo(private val context: Context) {
     }
 
     private fun decodeWithBackup(raw: String): AppSettings =
-        decodeWithBackupOrNull(raw) ?: AppSettings()
+        decodeWithBackupOrNull(raw) ?: freshInstallDefaults()
+
+    /**
+     * 一次性、非破坏性迁移到 Claude Mobile 视觉体系（Wave 18 之前升级的用户）。
+     * - 全新安装（DataStore 尚无设置）已默认 Claude 外观：不做任何开机写入；
+     * - 已迁移或 JSON 损坏：不写入；
+     * - 仅升级旧版默认值（`operitpaper` / 界面 `anthropic` 衬线），保留用户显式选择的主题、动态取色与自定义字体。
+     */
+    suspend fun migrateClaudeUiIfNeeded() {
+        context.dataStore.edit { p ->
+            val existing = p[key] ?: return@edit
+            val decoded = decodeWithBackupOrNull(existing) ?: return@edit
+            val next = computeClaudeUiMigration(decoded) ?: return@edit
+            if (next == decoded) return@edit
+            p[key] = json.encodeToString(AppSettings.serializer(), next)
+        }
+    }
 
     /** 一次性迁移：旧审批模式（SharedPreferences）与 toolPerms 转为 permissionDefault / toolPermissions */
     suspend fun migratePermissionsIfNeeded() {
@@ -116,7 +132,7 @@ class SettingsRepo(private val context: Context) {
         context.dataStore.edit { p ->
             val existing = p[key]
             val decoded = existing?.let { decodeWithBackupOrNull(it) }
-            val cur = decoded ?: AppSettings()
+            val cur = decoded ?: freshInstallDefaults()
             val next = transform(cur)
             if (shouldSkipWrite(existing, decoded, next)) return@edit
             p[key] = json.encodeToString(AppSettings.serializer(), next)
@@ -125,6 +141,47 @@ class SettingsRepo(private val context: Context) {
 
     companion object {
         private val defaultJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        private const val LEGACY_DEFAULT_PRESET = "operitpaper"
+        private const val LEGACY_DEFAULT_APP_FONT = "anthropic"
+
+        /**
+         * 全新安装 / 设置损坏回退时的默认值：`AppSettings()` 已是 Claude 外观（claude + gsf + anthropic），
+         * 直接标记 `claudeUiMigrated = true`，避免首次写入后被误判为旧版而触发迁移覆盖用户之后的选择。
+         */
+        internal fun freshInstallDefaults(): AppSettings = AppSettings(claudeUiMigrated = true)
+
+        /**
+         * 纯函数：计算 Claude UI 非破坏性迁移结果。已迁移返回 null（无操作）；否则仅升级旧版默认值：
+         * - `presetId2 == "operitpaper"` → `"claude"`（其余用户选择的主题原样保留）；
+         * - 界面字体旧默认 `appFont == "anthropic"` → `"gsf"`（自定义 `custom:*` 保留）；
+         * - 仅当原主题为旧默认 `operitpaper` 时，`chatFont` 为 `"system"` / `"gsf"` → `"anthropic"`；
+         * - `dynamicColor`、AMOLED、配色模式等其余偏好全部保留；最后写入 `claudeUiMigrated = true`。
+         */
+        internal fun computeClaudeUiMigration(prefs: AppSettings): AppSettings? {
+            if (prefs.claudeUiMigrated) return null
+            val theme = prefs.theme
+            val wasLegacyPreset = theme.presetId2 == LEGACY_DEFAULT_PRESET
+            val nextPreset = if (wasLegacyPreset) "claude" else theme.presetId2
+            val nextAppFont = if (theme.appFont == LEGACY_DEFAULT_APP_FONT) "gsf" else theme.appFont
+            val nextChatFont = if (
+                wasLegacyPreset &&
+                !theme.chatFont.startsWith("custom:") &&
+                (theme.chatFont == "system" || theme.chatFont == "gsf")
+            ) {
+                "anthropic"
+            } else {
+                theme.chatFont
+            }
+            return prefs.copy(
+                claudeUiMigrated = true,
+                theme = theme.copy(
+                    presetId2 = nextPreset,
+                    appFont = nextAppFont,
+                    chatFont = nextChatFont,
+                ),
+            )
+        }
 
         /** 若 DataStore 已有有效设置且 transform 未做任何变更，则跳过无意义落盘与重组 */
         internal fun shouldSkipWrite(

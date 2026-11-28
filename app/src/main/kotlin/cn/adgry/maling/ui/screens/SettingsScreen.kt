@@ -75,6 +75,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -117,6 +118,7 @@ import cn.adgry.maling.agent.ToolDef
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.ThemePrefsData
 import cn.adgry.maling.shell.ShellAccess
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.PresetThemes
 import cn.adgry.maling.util.AppConfig
 import cn.adgry.maling.util.AppUpdate
@@ -961,28 +963,44 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         }
         Spacer(Modifier.height(14.dp))
 
-        // 代码块配色预览（跟随当前深浅色模式）
+        // 代码块配色预览（跟随当前深浅色模式，使用统一等宽字体 LocalCodeFontFamily）
         Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             Column(Modifier.padding(12.dp)) {
                 Text("代码块配色预览", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(6.dp))
+                val codeFont = LocalCodeFontFamily.current
                 val pv = if (isDarkUi) cn.adgry.maling.m3l.darkPaletteForTheme(t.codeTheme)
                 else cn.adgry.maling.m3l.lightPaletteForTheme(t.codeTheme)
                 Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
                         .background(pv.background).padding(10.dp),
                 ) {
-                    Text("fun bubble(msg: Message) {", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.text)
-                    Text("    val color = Color(0xFF4285F4)", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.string)
-                    Text("    // 主题注释色", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.comment)
-                    Text("    return shape(color)", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = pv.keyword)
+                    Text("fun bubble(msg: Message) {", fontFamily = codeFont, style = MaterialTheme.typography.bodySmall, color = pv.text)
+                    Text("    val color = Color(0xFF4285F4)", fontFamily = codeFont, style = MaterialTheme.typography.bodySmall, color = pv.string)
+                    Text("    // 主题注释色", fontFamily = codeFont, style = MaterialTheme.typography.bodySmall, color = pv.comment)
+                    Text("    return shape(color)", fontFamily = codeFont, style = MaterialTheme.typography.bodySmall, color = pv.keyword)
                 }
                 androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
                     listOf("github" to "GitHub", "dracula" to "Dracula", "onedark" to "One Dark", "solar" to "Solarized", "monokai" to "Monokai", "nord" to "Nord", "gruvbox" to "Gruvbox", "vscode" to "VSCode", "highcontrast" to "高对比").forEach { (v, label) ->
-                        FilterChip(selected = t.codeTheme == v, onClick = {
-                            save { it.copy(codeTheme = v) }
-                            cn.adgry.maling.m3l.CodeThemeHolder.current = v
-                        }, label = { Text(label, style = MaterialTheme.typography.labelSmall) })
+                        val isSelected = t.codeTheme == v
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                save { it.copy(codeTheme = v) }
+                                cn.adgry.maling.m3l.CodeThemeHolder.current = v
+                            },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = isSelected,
+                                selectedBorderColor = MaterialTheme.colorScheme.primary,
+                                selectedBorderWidth = 1.5.dp,
+                            ),
+                        )
                     }
                 }
             }

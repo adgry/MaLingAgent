@@ -28,6 +28,7 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
+import cn.adgry.maling.theme.CustomFonts
 
 /** 备份包清单元数据（写入 ZIP 根目录 manifest.json） */
 @Serializable
@@ -412,8 +413,15 @@ object BackupManager {
         filesDir = context.filesDir,
         archiveFile = archiveFile,
         password = password,
-        onRestoreSettings = { restored -> settingsRepo.update { restored } },
-    )
+        onRestoreSettings = { restored -> settingsRepo.update { prepareRestoredSettings(restored) } },
+    ).also { if (it.isSuccess) CustomFonts.clearCache() }
+
+    /**
+     * 恢复备份时标记 `claudeUiMigrated = true`：旧版（Wave 18 之前）备份缺少该字段会反序列化为 false，
+     * 若不标记，下次冷启动的 Claude UI 迁移会覆盖用户刚恢复的主题与字体。
+     */
+    internal fun prepareRestoredSettings(restored: AppSettings): AppSettings =
+        restored.copy(claudeUiMigrated = true)
 
     // ============ Android 应用层字节数组兼容接口 ============
 
@@ -445,8 +453,8 @@ object BackupManager {
         filesDir = context.filesDir,
         archiveBytes = archiveBytes,
         password = password,
-        onRestoreSettings = { restored -> settingsRepo.update { restored } },
-    )
+        onRestoreSettings = { restored -> settingsRepo.update { prepareRestoredSettings(restored) } },
+    ).also { if (it.isSuccess) CustomFonts.clearCache() }
 
     // ============ 纯 JVM 流式打包 / 恢复核心引擎 ============
 

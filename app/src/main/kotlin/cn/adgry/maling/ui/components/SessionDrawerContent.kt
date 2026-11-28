@@ -84,7 +84,6 @@ import androidx.compose.ui.unit.sp
 import cn.adgry.maling.data.BatchExportHelper
 import cn.adgry.maling.data.ChatSession
 import cn.adgry.maling.theme.LocalEditorialFontFamily
-import cn.adgry.maling.theme.presets.ClaudeTerracotta
 import cn.adgry.maling.util.Haptics
 
 /**
@@ -134,11 +133,15 @@ fun SessionDrawerContent(
     val isAmoled = MaterialTheme.colorScheme.background == Color.Black
     val drawerBg = if (isAmoled) Color(0xFF0A0A09) else MaterialTheme.colorScheme.surfaceContainerLow
     val searchPillBg = if (isAmoled) Color(0xFF161614) else MaterialTheme.colorScheme.surfaceContainerHigh
+    // Wave 19 (#279 P2 #11)：选中行与强调色全部取自当前主题色板（Claude 预设下与原值完全一致：#EAE7DE / #30302E / 陶土橙），
+    // 让 Ocean / Miku / Sakura / Minimal 等非 Claude 主题同样呈现协调的抽屉配色
     val activePillBg = when {
         isAmoled -> Color(0xFF1C1C1A)
-        isDark -> Color(0xFF30302E)
-        else -> Color(0xFFEAE7DE)
+        isDark -> MaterialTheme.colorScheme.surfaceContainerHigh
+        else -> MaterialTheme.colorScheme.surfaceContainerHighest
     }
+    val accentColor = MaterialTheme.colorScheme.primary
+    val onAccentColor = MaterialTheme.colorScheme.onPrimary
 
     var localQuery by remember { mutableStateOf("") }
     var localPinnedOnly by remember { mutableStateOf(false) }
@@ -301,7 +304,7 @@ fun SessionDrawerContent(
                             text = "完成",
                             style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
                             fontWeight = FontWeight.Medium,
-                            color = ClaudeTerracotta,
+                            color = accentColor,
                             maxLines = 1,
                             softWrap = false,
                         )
@@ -334,8 +337,8 @@ fun SessionDrawerContent(
                 modifier = Modifier.size(32.dp),
                 shape = CircleShape,
                 colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = ClaudeTerracotta,
-                    contentColor = Color.White,
+                    containerColor = accentColor,
+                    contentColor = onAccentColor,
                 ),
             ) {
                 Icon(Icons.Filled.Add, contentDescription = "新建会话", modifier = Modifier.size(17.dp))
@@ -385,7 +388,7 @@ fun SessionDrawerContent(
                             fontSize = 14.sp,
                             color = MaterialTheme.colorScheme.onSurface,
                         ),
-                        cursorBrush = SolidColor(ClaudeTerracotta),
+                        cursorBrush = SolidColor(accentColor),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -608,7 +611,7 @@ fun SessionDrawerContent(
                                                 imageVector = Icons.Filled.PushPin,
                                                 contentDescription = "已置顶",
                                                 modifier = Modifier.size(12.dp),
-                                                tint = ClaudeTerracotta.copy(alpha = 0.88f),
+                                                tint = accentColor.copy(alpha = 0.88f),
                                             )
                                         }
                                         if (hasDraft) {

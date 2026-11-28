@@ -50,6 +50,7 @@ import cn.adgry.maling.provider.ProviderHealthResult
 import cn.adgry.maling.provider.ProviderHealthStatus
 import cn.adgry.maling.provider.normalizeReasoningEffortLevel
 import cn.adgry.maling.service.AgentForegroundService
+import cn.adgry.maling.theme.CustomFonts
 import cn.adgry.maling.tools.BuiltinTools
 import cn.adgry.maling.tools.RagTools
 import cn.adgry.maling.util.CostBudgetEvaluator
@@ -430,23 +431,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { settingsRepo.migrateMediaToolsIfNeeded() }
             runCatching { settingsRepo.migrateNavImmersiveIfNeeded() }
             runCatching { settingsRepo.migrateJianshangModeIfNeeded() }
+            // Wave 19 (#280 P1 #2)：非破坏式 Claude Mobile 视觉迁移（仅升级旧默认值，保留用户显式选择的主题/动态取色/自定义字体）
             try {
-                settingsRepo.update { cur ->
-                    if (cur.claudeUiMigrated) return@update cur
-                    cur.copy(
-                        claudeUiMigrated = true,
-                        theme = cur.theme.copy(
-                            presetId2 = "claude",
-                            appFont = "gsf",
-                            chatFont = "anthropic",
-                            dynamicColor = false,
-                        ),
-                    )
-                }
+                settingsRepo.migrateClaudeUiIfNeeded()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                DebugLog.w("Migration", "claudeUiMigrated failed: ${e.message}")
+                DebugLog.w("Migration", "migrateClaudeUiIfNeeded failed: ${e.message}")
             }
         }
         // P1 #16 & #105 P1：首屏会话列表移至后台 IO 线程加载；若冷启动通过 shortcut.NEW_CHAT 显式请求了新会话则绝不覆写为旧会话
@@ -1038,6 +1029,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             preIds.forEach { bumpGen(it) }
             val (loadedSessions, loadedPlugins, loadedCheckpoints) = withContext(Dispatchers.IO) {
                 runCatching { CharacterRepo.init(getApplication()) }
+                // Wave 19 (#280 P1 #3)：备份恢复后清空自定义字体与原生 Typeface 缓存并递增 cacheVersion，恢复的字体无需重启即时生效
+                runCatching { CustomFonts.clearCache() }
                 val s = sortSessions(runCatching { sessionRepo.list() }.getOrDefault(emptyList()))
                 val p = runCatching { pluginRepo.list() }.getOrDefault(emptyList())
                 val c = runCatching { checkpointRepo.list() }.getOrDefault(emptyList())
@@ -1904,6 +1897,55 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast.value = if (nextExcluded) "已排除出模型上下文（仅不发送，历史保留）" else "已恢复计入模型上下文"
     }
 
+    /**
+     * Wave 19 (#280 P1 #1)：整轮原子排除 / 恢复（思考、工具调用与工具结果同步标记，
+     * 与 `AgentEngine.filterActiveContextMessages` 语义一致；排除时同步取消钉选；绝不 bumpGen，流式期间经 mergeMeta 无损合入）。
+     */
+    fun toggleExcludeMessageGroup(ids: Set<String>, targetExcluded: Boolean) {
+        if (ids.isEmpty()) return
+        val cur = _activeSession.value ?: return
+        if (cur.messages.none { it.id in ids }) return
+        val nextMessages = cur.messages.map { m ->
+            if (m.id !in ids) return@map m
+            val nextPinned = if (targetExcluded) false else m.pinnedInContext
+            if (m.excludedFromContext == targetExcluded && m.pinnedInContext == nextPinned) m
+            else m.copy(excludedFromContext = targetExcluded, pinnedInContext = nextPinned)
+        }
+        if (nextMessages != cur.messages) {
+            val updated = cur.copy(messages = nextMessages, updatedAt = System.currentTimeMillis())
+            _activeSession.value = updated
+            updateSessionsCache(updated)
+            if (runningSessionId != updated.id) {
+                saveSessionBg(updated)
+            }
+        }
+        toast.value = if (targetExcluded) "已将本轮排除出模型上下文（仅不发送，历史保留）" else "已恢复本轮计入模型上下文"
+    }
+
+    /**
+     * Wave 19 (#280 P1 #1)：整轮原子钉选 / 取消钉选（压缩时整轮保留；钉选时同步取消排除；绝不 bumpGen，流式期间经 mergeMeta 无损合入）。
+     */
+    fun togglePinMessageGroup(ids: Set<String>, targetPinned: Boolean) {
+        if (ids.isEmpty()) return
+        val cur = _activeSession.value ?: return
+        if (cur.messages.none { it.id in ids }) return
+        val nextMessages = cur.messages.map { m ->
+            if (m.id !in ids) return@map m
+            val nextExcluded = if (targetPinned) false else m.excludedFromContext
+            if (m.pinnedInContext == targetPinned && m.excludedFromContext == nextExcluded) m
+            else m.copy(pinnedInContext = targetPinned, excludedFromContext = nextExcluded)
+        }
+        if (nextMessages != cur.messages) {
+            val updated = cur.copy(messages = nextMessages, updatedAt = System.currentTimeMillis())
+            _activeSession.value = updated
+            updateSessionsCache(updated)
+            if (runningSessionId != updated.id) {
+                saveSessionBg(updated)
+            }
+        }
+        toast.value = if (targetPinned) "已将本轮钉选到上下文（压缩时保留）" else "已取消本轮钉选"
+    }
+
     fun togglePinWorkspaceFile(relPath: String) {
         val cur = _activeSession.value ?: return
         val stripped = stripRepeatedDotSlash(relPath)
@@ -2207,13 +2249,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(rewound, refreshList = true)
     }
 
-    fun deleteMessage(msgId: String) {
+    fun deleteMessage(msgId: String) = deleteMessageGroup(setOf(msgId))
+
+    /**
+     * Wave 19 (#280 P1 #1)：原子删除整轮多步回复（思考 / 工具调用 / 工具结果 / 中间与最终正文）并仅落盘一次：
+     * - 仅当本会话正被智能体或工作流占用时才停止运行，绝不误杀其他会话的后台任务；
+     * - 若上下文分割线所在消息被删，分割线前移至其之前最近的保留消息，保持原有隐藏范围（全部被删时清空）。
+     */
+    fun deleteMessageGroup(ids: Set<String>) {
+        if (ids.isEmpty()) return
         val cur = _activeSession.value ?: return
-        if (isRunning.value || _workflowRunState.value.isRunning) stop()
-        val kept = cur.messages.filter { it.id != msgId }
+        if (cur.messages.none { it.id in ids }) return
+        if (isSessionActivelyOwned(cur.id)) stop()
+        val kept = cur.messages.filter { it.id !in ids }
         val updated = cur.copy(
             messages = kept,
-            contextBoundaryMsgId = cur.contextBoundaryMsgId?.takeIf { it != msgId },
+            contextBoundaryMsgId = relocateBoundaryAfterDelete(cur.messages, cur.contextBoundaryMsgId, ids),
             updatedAt = System.currentTimeMillis(),
         )
         bumpGen(updated.id)
@@ -3409,6 +3460,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             loaded: List<ChatSession>,
             explicitNewChatRequested: Boolean,
         ): Boolean = curActive == null && loaded.isNotEmpty() && !explicitNewChatRequested
+
+        /**
+         * Wave 19 (#280 P1 #1)：批量删除后重算上下文分割线（纯 JVM 可测）：
+         * - 分割线消息未被删除 -> 原样保留；
+         * - 分割线消息被删除 -> 前移至其之前最近的保留且非 system 消息，保持「之前的历史不计入上下文」语义；
+         * - 分割线之前的消息全部被删 -> 清空（已无可隐藏的历史）。
+         */
+        internal fun relocateBoundaryAfterDelete(
+            messages: List<Message>,
+            boundaryMsgId: String?,
+            deletedIds: Set<String>,
+        ): String? {
+            val bid = boundaryMsgId ?: return null
+            if (bid !in deletedIds) return bid
+            val idx = messages.indexOfFirst { it.id == bid }
+            if (idx < 0) return null
+            for (i in idx - 1 downTo 0) {
+                val m = messages[i]
+                if (m.id !in deletedIds && m.role != "system") return m.id
+            }
+            return null
+        }
 
         /** #102 P2 #11：剥离重复的 `./` 前缀（含反斜杠归一化） */
         internal fun stripRepeatedDotSlash(rawPath: String): String {
