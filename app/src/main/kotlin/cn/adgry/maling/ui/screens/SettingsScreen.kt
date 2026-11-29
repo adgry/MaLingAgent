@@ -1891,8 +1891,28 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         var newMcpUrl by remember { mutableStateOf("") }
         var newMcpProto by remember { mutableStateOf("auto") }
         var newMcpHeaders by remember { mutableStateOf("") }
+        val trimmedMcpUrl = newMcpUrl.trim()
+        val isMcpUrlValid = remember(trimmedMcpUrl) {
+            if (trimmedMcpUrl.isEmpty()) return@remember false
+            val lower = trimmedMcpUrl.lowercase()
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) return@remember false
+            val host = runCatching { java.net.URI(trimmedMcpUrl).host }.getOrNull()?.trim().orEmpty()
+            host.isNotBlank() && !host.any { it.isWhitespace() }
+        }
+        val showMcpUrlError = trimmedMcpUrl.isNotEmpty() && !isMcpUrlValid
         OutlinedTextField(value = newMcpName, onValueChange = { newMcpName = it }, label = { Text("名称") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
-        OutlinedTextField(value = newMcpUrl, onValueChange = { newMcpUrl = it }, label = { Text("MCP URL（streamable 填完整端点 / SSE 填 /sse 端点）") }, singleLine = true, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
+        OutlinedTextField(
+            value = newMcpUrl,
+            onValueChange = { newMcpUrl = it },
+            label = { Text("MCP URL（streamable 填完整端点 / SSE 填 /sse 端点）") },
+            singleLine = true,
+            isError = showMcpUrlError,
+            supportingText = if (showMcpUrlError) {
+                { Text("请输入以 http:// 或 https:// 开头的有效 MCP 端点 URL", style = MaterialTheme.typography.labelSmall) }
+            } else null,
+            textStyle = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
             Text("协议", style = MaterialTheme.typography.labelSmall)
             listOf("auto" to "自动", "streamable" to "Streamable", "sse" to "SSE").forEach { (v, label) ->
@@ -1900,17 +1920,22 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
             }
         }
         OutlinedTextField(value = newMcpHeaders, onValueChange = { newMcpHeaders = it }, label = { Text("自定义头（可选，每行 Key: Value，如 Authorization: Bearer xxx）") }, textStyle = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp))
-        TextButton(onClick = {
-            if (newMcpUrl.isNotBlank()) {
+        TextButton(
+            enabled = isMcpUrlValid,
+            onClick = {
+                if (!isMcpUrlValid) {
+                    vm.toast.value = "请输入以 http:// 或 https:// 开头的有效 MCP 端点 URL"
+                    return@TextButton
+                }
                 val id = java.util.UUID.randomUUID().toString().take(8)
                 val hdrs = newMcpHeaders.lines().mapNotNull { l ->
                     val i = l.indexOf(':')
                     if (i > 0) l.take(i).trim() to l.substring(i + 1).trim() else null
                 }.toMap()
-                vm.saveSettings { s -> s.copy(mcpServers = s.mcpServers + cn.adgry.maling.provider.McpClient.McpServerConfig(id, newMcpName.ifBlank { "MCP-" + id }, newMcpUrl.trim(), protocol = newMcpProto, headers = hdrs)) }
+                vm.saveSettings { s -> s.copy(mcpServers = s.mcpServers + cn.adgry.maling.provider.McpClient.McpServerConfig(id, newMcpName.trim().ifBlank { "MCP-" + id }, trimmedMcpUrl, protocol = newMcpProto, headers = hdrs)) }
                 newMcpName = ""; newMcpUrl = ""; newMcpHeaders = ""
-            }
-        }) { Icon(Icons.Filled.Add, null, Modifier.size(16.dp)); Spacer(Modifier.padding(4.dp)); Text("添加 MCP 服务器") }
+            },
+        ) { Icon(Icons.Filled.Add, null, Modifier.size(16.dp)); Spacer(Modifier.padding(4.dp)); Text("添加 MCP 服务器") }
         Spacer(Modifier.padding(10.dp))
 
         // ============ 自定义工具 ============
