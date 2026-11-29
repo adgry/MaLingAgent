@@ -48,7 +48,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
@@ -79,6 +78,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.RestartAlt
@@ -171,6 +171,7 @@ import cn.adgry.maling.agent.ApprovalRequest
 import cn.adgry.maling.agent.ArenaSlotConfig
 import cn.adgry.maling.agent.ContextBudgetAnalyzer
 import cn.adgry.maling.agent.ContextBudgetReport
+import cn.adgry.maling.agent.MemoryCandidate
 import cn.adgry.maling.agent.PromptEnhanceMode
 import cn.adgry.maling.agent.ToolsetProfiles
 import cn.adgry.maling.data.AppSettings
@@ -240,6 +241,7 @@ import cn.adgry.maling.ui.components.FollowUpSuggestionEngine
 import cn.adgry.maling.ui.components.ImageAnnotateDialog
 import cn.adgry.maling.ui.components.InputBar
 import cn.adgry.maling.ui.components.KnowledgeBaseSheet
+import cn.adgry.maling.ui.components.MemoryExtractSheet
 import cn.adgry.maling.ui.components.MessageContextBadges
 import cn.adgry.maling.ui.components.MessageSelectionBatchBar
 import cn.adgry.maling.ui.components.MessageVersionBar
@@ -252,6 +254,7 @@ import cn.adgry.maling.ui.components.PromptEnhanceUndoChip
 import cn.adgry.maling.ui.components.PromptVariableFillDialog
 import cn.adgry.maling.ui.components.QueuedPromptStrip
 import cn.adgry.maling.ui.components.ReplyDiffDialog
+import cn.adgry.maling.ui.components.SelectTextSheet
 import cn.adgry.maling.ui.components.SessionDrawerContent
 import cn.adgry.maling.ui.components.SessionOutlineSheet
 import cn.adgry.maling.ui.components.SlashCommandItem
@@ -353,12 +356,44 @@ fun ChatScreen(vm: AppViewModel) {
     val lastRunFailure by vm.lastRunFailure.collectAsState()
     val queuedPromptsBySession by vm.queuedPromptsBySession.collectAsState()
     val isEnhancingPrompt by vm.isEnhancingPrompt.collectAsState()
+    val isExtractingMemory by vm.isExtractingMemory.collectAsState()
     var selectedEnhanceMode by remember { mutableStateOf(PromptEnhanceMode.POLISH) }
     var preEnhanceDraft by remember(session?.id) { mutableStateOf<Pair<String, String>?>(null) }
     var selectionMode by remember(session?.id) { mutableStateOf(false) }
     var selectedMsgIds by remember(session?.id) { mutableStateOf<Set<String>>(emptySet()) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var exportCustomSession by remember { mutableStateOf<ChatSession?>(null) }
+    var showMemoryExtractSheet by remember { mutableStateOf(false) }
+    var memoryExtractCandidates by remember { mutableStateOf<List<MemoryCandidate>>(emptyList()) }
+    var memoryExtractError by remember { mutableStateOf<String?>(null) }
+    var memoryExtractSourceMsgs by remember { mutableStateOf<List<Message>>(emptyList()) }
+    var isSavingMemories by remember { mutableStateOf(false) }
+    fun launchMemoryExtraction(targetMessages: List<Message>) {
+        val meaningful = targetMessages.filter {
+            (it.role == "user" || it.role == "assistant") && it.content.isNotBlank()
+        }
+        if (meaningful.isEmpty()) {
+            vm.toast.value = "暂无可供提取记忆的对话内容"
+            return
+        }
+        val reqSessionId = session?.id
+        memoryExtractSourceMsgs = meaningful
+        memoryExtractCandidates = emptyList()
+        memoryExtractError = null
+        isSavingMemories = false
+        showMemoryExtractSheet = true
+        vm.extractMemoriesFromMessages(meaningful) { res ->
+            if (!showMemoryExtractSheet || session?.id != reqSessionId) return@extractMemoriesFromMessages
+            res.onSuccess { list ->
+                memoryExtractCandidates = list
+                memoryExtractError = null
+            }.onFailure { err ->
+                if (err !is CancellationException) {
+                    memoryExtractError = err.message ?: "提取长期记忆失败，请稍后重试"
+                }
+            }
+        }
+    }
     fun exitSelectionMode() {
         selectionMode = false
         selectedMsgIds = emptySet()
@@ -540,6 +575,8 @@ fun ChatScreen(vm: AppViewModel) {
     // W4-7 每会话草稿自动加载与 400ms 防抖自动持久化（避免覆盖正在入队的分享/发到对话负载）
     LaunchedEffect(session?.id) {
         vm.cancelEnhancePrompt()
+        vm.cancelExtractMemories()
+        showMemoryExtractSheet = false
         val sid = session?.id ?: return@LaunchedEffect
         val startSeq = bridgeOverrideSeq
         val matchedBridge = ChatDraftBridge.pending.value != null ||
@@ -2281,6 +2318,17 @@ fun ChatScreen(vm: AppViewModel) {
                                         } else {
                                             vm.insertContextBoundary()
                                         }
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("从本会话提取记忆") },
+                                    leadingIcon = { Icon(Icons.Filled.Psychology, null) },
+                                    onClick = {
+                                        showMore = false
+                                        val recent = messages
+                                            .filter { (it.role == "user" || it.role == "assistant") && it.content.isNotBlank() }
+                                            .takeLast(24)
+                                        launchMemoryExtraction(recent)
                                     },
                                 )
                                 DropdownMenuItem(
@@ -4958,6 +5006,19 @@ fun ChatScreen(vm: AppViewModel) {
                     SheetActionItem(Icons.Filled.SelectAll, "自由选词复制") {
                         dismissMsgSheetThen { selectTextContent = sm.content }
                     }
+                    SheetActionItem(Icons.Filled.Psychology, "提取为记忆") {
+                        val turnIds = activeTurn?.allMessageIds?.toSet() ?: setOf(sm.id)
+                        val msgIdx = messages.indexOfFirst { it.id in turnIds }
+                        val prevUser = if (sm.role != "user" && msgIdx > 0) {
+                            messages.subList(0, msgIdx).lastOrNull { it.role == "user" && it.content.isNotBlank() }
+                        } else null
+                        val turnMsgs = buildList {
+                            if (prevUser != null) add(prevUser)
+                            addAll(messages.filter { it.id in turnIds && it.content.isNotBlank() })
+                            if (none { it.id == sm.id }) add(sm)
+                        }
+                        dismissMsgSheetThen { launchMemoryExtraction(turnMsgs) }
+                    }
                 }
                 SheetActionItem(Icons.Filled.Checklist, "多选消息", enabled = !isBusy) {
                     Haptics.tick(view)
@@ -5133,42 +5194,65 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ #41 P2 #8 自由选词对话框（weight(1f, fill=false) + 底部 12dp 留白防裁切） ============
+    // ============ W32 全屏 Claude 自由选词与按段点选阅读器 ============
     selectTextContent?.let { fullText ->
-        AlertDialog(
-            onDismissRequest = { selectTextContent = null },
-            title = { Text("自由选词") },
-            text = {
-                Column(Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .weight(1f, fill = false)
-                            .verticalScroll(rememberScrollState())
-                            .padding(bottom = 12.dp),
-                    ) {
-                        SelectionContainer {
-                            Text(
-                                fullText.ifBlank { "（无文本内容）" },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
+        SelectTextSheet(
+            text = fullText,
+            onQuoteReply = { snippet ->
+                quoteMessageIntoComposer(snippet)
+                selectTextContent = null
+            },
+            onSaveMemory = { key, content ->
+                vm.saveQuickMemoryNote(key, content) { ok ->
+                    if (ok) {
+                        Haptics.confirm(view)
+                        vm.toast.value = "已存入长期记忆：$key"
+                    } else {
+                        Haptics.reject(view)
+                        vm.toast.value = "保存长期记忆失败"
+                    }
+                }
+                selectTextContent = null
+            },
+            onToast = { vm.toast.value = it },
+            onDismiss = { selectTextContent = null },
+        )
+    }
+
+    // ============ W32 AI 长期记忆一键提炼审阅抽屉 ============
+    if (showMemoryExtractSheet) {
+        MemoryExtractSheet(
+            isExtracting = isExtractingMemory,
+            candidates = memoryExtractCandidates,
+            errorMessage = memoryExtractError,
+            isSaving = isSavingMemories,
+            onCancel = {
+                vm.cancelExtractMemories()
+                showMemoryExtractSheet = false
+            },
+            onRetry = {
+                if (memoryExtractSourceMsgs.isNotEmpty()) {
+                    launchMemoryExtraction(memoryExtractSourceMsgs)
+                }
+            },
+            onSaveSelected = { chosen ->
+                if (!isSavingMemories && chosen.isNotEmpty()) {
+                    isSavingMemories = true
+                    vm.saveMemoryCandidates(chosen) { savedCount ->
+                        isSavingMemories = false
+                        showMemoryExtractSheet = false
+                        if (savedCount > 0) {
+                            Haptics.confirm(view)
+                            vm.toast.value = "已保存 $savedCount 条长期记忆"
+                        } else {
+                            vm.toast.value = "未保存新的长期记忆"
                         }
                     }
                 }
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(fullText))
-                        Haptics.tick(view)
-                        vm.toast.value = "已复制全文"
-                        selectTextContent = null
-                    },
-                ) { Text("复制全文") }
-            },
-            dismissButton = {
-                TextButton(onClick = { selectTextContent = null }) { Text("关闭") }
+            onDismiss = {
+                vm.cancelExtractMemories()
+                showMemoryExtractSheet = false
             },
         )
     }

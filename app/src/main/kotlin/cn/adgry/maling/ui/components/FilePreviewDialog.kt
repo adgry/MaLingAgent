@@ -478,6 +478,7 @@ fun FilePreviewDialog(
     workspaceRoot: File? = null,
     relativePath: String = file.name,
     codeTheme: String = "github",
+    initialHighlightLine: Int? = null,
     onCopyRef: (() -> Unit)? = null,
     onSendToChat: (() -> Unit)? = null,
     onSendDraftToChat: ((ChatDraftPayload) -> Unit)? = null,
@@ -520,7 +521,13 @@ fun FilePreviewDialog(
         }
     }
 
-    var showSource by remember(file.absolutePath, reloadTick, previewType) { mutableStateOf(false) }
+    val isInteractiveJson = previewType == FilePreviewType.CODE &&
+        file.extension.equals("json", ignoreCase = true)
+    val autoShowSourceForLine = initialHighlightLine != null &&
+        (FilePreviewClassifier.supportsSourceToggle(previewType) || isInteractiveJson)
+    var showSource by remember(file.absolutePath, reloadTick, previewType, initialHighlightLine) {
+        mutableStateOf(autoShowSourceForLine)
+    }
     var structuredFallback by remember(file.absolutePath, reloadTick, previewType) { mutableStateOf(false) }
     var archiveExtracting by remember(file.absolutePath) { mutableStateOf(false) }
     var showOverflow by remember { mutableStateOf(false) }
@@ -597,8 +604,6 @@ fun FilePreviewDialog(
     val badge = remember(previewType, file.extension) {
         previewBadgeStyle(previewType, file.extension)
     }
-    val isInteractiveJson = previewType == FilePreviewType.CODE &&
-        file.extension.equals("json", ignoreCase = true)
     val isInteractiveStructured = isInteractiveJson || previewType == FilePreviewType.CSV
     val supportsSourceToggle = !isEditing &&
         !structuredFallback &&
@@ -918,6 +923,7 @@ fun FilePreviewDialog(
                                 previewType = FilePreviewType.CODE,
                                 codeTheme = codeTheme,
                                 darkTheme = darkTheme,
+                                highlightLine = initialHighlightLine,
                                 onEdit = if (canEdit) ({ enterEditMode() }) else null,
                                 onOpenExternal = triggerExternalOpen,
                             )
@@ -1018,6 +1024,7 @@ fun FilePreviewDialog(
                                 previewType = previewType,
                                 codeTheme = codeTheme,
                                 darkTheme = darkTheme,
+                                highlightLine = initialHighlightLine,
                                 onEdit = if (canEdit) ({ enterEditMode() }) else null,
                                 onOpenExternal = triggerExternalOpen,
                             )
@@ -3006,6 +3013,7 @@ private fun TextAndCodePreviewContent(
     previewType: FilePreviewType,
     codeTheme: String,
     darkTheme: Boolean,
+    highlightLine: Int? = null,
     onEdit: (() -> Unit)?,
     onOpenExternal: () -> Unit,
 ) {
@@ -3030,6 +3038,7 @@ private fun TextAndCodePreviewContent(
                     FilePreviewType.DIFF -> DiffLinesViewer(
                         lines = state.lines,
                         darkTheme = darkTheme,
+                        highlightLine = highlightLine,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
@@ -3105,6 +3114,7 @@ private fun TextAndCodePreviewContent(
                                 darkTheme = darkTheme,
                                 palette = palette,
                                 softWrap = softWrap,
+                                highlightLine = highlightLine,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth(),
@@ -3114,6 +3124,8 @@ private fun TextAndCodePreviewContent(
                     else -> {
                         PlainTextViewer(
                             lines = state.lines,
+                            darkTheme = darkTheme,
+                            highlightLine = highlightLine,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),
@@ -3162,6 +3174,7 @@ private fun rememberCodeLineMetrics(lines: List<String>): Pair<androidx.compose.
 private fun DiffLinesViewer(
     lines: List<String>,
     darkTheme: Boolean,
+    highlightLine: Int? = null,
     modifier: Modifier = Modifier,
 ) {
     val addBg = if (darkTheme) Color(0xFF1B4721) else Color(0xFFDFF6DD)
@@ -3170,11 +3183,21 @@ private fun DiffLinesViewer(
     val delFg = if (darkTheme) Color(0xFFFF7B72) else Color(0xFF82071E)
     val hunkBg = if (darkTheme) Color(0xFF123A5D) else Color(0xFFDDF4FF)
     val hunkFg = if (darkTheme) Color(0xFF79C0FF) else Color(0xFF0969DA)
+    val highlightBg = MaterialTheme.colorScheme.primary.copy(alpha = if (darkTheme) 0.26f else 0.16f)
+    val highlightAccent = MaterialTheme.colorScheme.primary
     val metaFg = MaterialTheme.colorScheme.onSurfaceVariant
     val normalFg = MaterialTheme.colorScheme.onSurface
     val hScroll = rememberScrollState()
+    val listState = rememberLazyListState()
     val codeFont = LocalCodeFontFamily.current
     val (gutterWidth, maxCodeWidth) = rememberCodeLineMetrics(lines)
+
+    LaunchedEffect(highlightLine, lines.size) {
+        if (highlightLine != null && lines.isNotEmpty()) {
+            val targetIdx = (highlightLine - 1).coerceIn(0, lines.lastIndex)
+            runCatching { listState.scrollToItem(index = targetIdx, scrollOffset = -120) }
+        }
+    }
 
     // Single outer horizontalScroll container wrapping one width-stable LazyColumn so
     // short visible rows never reset hScroll.maxValue to 0 (#70 P1 #5).
@@ -3186,13 +3209,15 @@ private fun DiffLinesViewer(
                 .horizontalScroll(hScroll),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .width(totalWidth)
                     .fillMaxHeight(),
                 contentPadding = PaddingValues(vertical = 6.dp),
             ) {
                 itemsIndexed(lines) { index, line ->
-                    val (bg, fg) = when {
+                    val isTargetLine = highlightLine != null && index + 1 == highlightLine
+                    val (baseBg, fg) = when {
                         line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") ->
                             Color.Transparent to metaFg
                         line.startsWith("+") -> addBg to addFg
@@ -3200,6 +3225,7 @@ private fun DiffLinesViewer(
                         line.startsWith("@@") -> hunkBg to hunkFg
                         else -> Color.Transparent to normalFg
                     }
+                    val bg = if (isTargetLine) highlightBg else baseBg
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3211,8 +3237,9 @@ private fun DiffLinesViewer(
                             style = MaterialTheme.typography.bodySmall.copy(
                                 fontFamily = codeFont,
                                 fontSize = 11.sp,
+                                fontWeight = if (isTargetLine) FontWeight.Bold else FontWeight.Normal,
                             ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                            color = if (isTargetLine) highlightAccent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                             textAlign = TextAlign.End,
                             maxLines = 1,
                             softWrap = false,
@@ -3249,12 +3276,16 @@ private fun CodeLinesViewer(
     darkTheme: Boolean,
     palette: CodeBlockPalette,
     softWrap: Boolean,
+    highlightLine: Int? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val hScroll = rememberScrollState()
+    val listState = rememberLazyListState()
     val codeFont = LocalCodeFontFamily.current
     val (gutterWidth, maxCodeWidth) = rememberCodeLineMetrics(lines)
+    val highlightBg = MaterialTheme.colorScheme.primary.copy(alpha = if (darkTheme) 0.24f else 0.16f)
+    val highlightAccent = MaterialTheme.colorScheme.primary
     val gutterBg = remember(palette.background) {
         if (palette.background.luminance() < 0.5f) {
             Color(0xFF010409)
@@ -3276,28 +3307,42 @@ private fun CodeLinesViewer(
         }
     }
 
+    LaunchedEffect(highlightLine, lines.size, softWrap) {
+        if (highlightLine != null && lines.isNotEmpty()) {
+            val targetIdx = (highlightLine - 1).coerceIn(0, lines.lastIndex)
+            runCatching { listState.scrollToItem(index = targetIdx, scrollOffset = -120) }
+        }
+    }
+
     if (softWrap) {
         LazyColumn(
+            state = listState,
             modifier = modifier.background(palette.background),
             contentPadding = PaddingValues(vertical = 6.dp),
         ) {
             itemsIndexed(lines) { index, line ->
+                val isTargetLine = highlightLine != null && index + 1 == highlightLine
                 val highlighted = tmHighlighted?.getOrNull(index)
                     ?: remember(line, palette) { highlightCodeLine(line, palette) }
-                Row(Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (isTargetLine) highlightBg else Color.Transparent),
+                ) {
                     Text(
                         text = "${index + 1}",
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = codeFont,
                             fontSize = 11.sp,
+                            fontWeight = if (isTargetLine) FontWeight.Bold else FontWeight.Normal,
                         ),
-                        color = palette.muted,
+                        color = if (isTargetLine) highlightAccent else palette.muted,
                         textAlign = TextAlign.End,
                         maxLines = 1,
                         softWrap = false,
                         modifier = Modifier
                             .width(gutterWidth)
-                            .background(gutterBg)
+                            .background(if (isTargetLine) highlightBg else gutterBg)
                             .padding(horizontal = 6.dp, vertical = 1.dp),
                     )
                     Box(modifier = Modifier.weight(1f)) {
@@ -3330,28 +3375,35 @@ private fun CodeLinesViewer(
                     .horizontalScroll(hScroll),
             ) {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .width(totalWidth)
                         .fillMaxHeight(),
                     contentPadding = PaddingValues(vertical = 6.dp),
                 ) {
                     itemsIndexed(lines) { index, line ->
+                        val isTargetLine = highlightLine != null && index + 1 == highlightLine
                         val highlighted = tmHighlighted?.getOrNull(index)
                             ?: remember(line, palette) { highlightCodeLine(line, palette) }
-                        Row(Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (isTargetLine) highlightBg else Color.Transparent),
+                        ) {
                             Text(
                                 text = "${index + 1}",
                                 style = MaterialTheme.typography.bodySmall.copy(
                                     fontFamily = codeFont,
                                     fontSize = 11.sp,
+                                    fontWeight = if (isTargetLine) FontWeight.Bold else FontWeight.Normal,
                                 ),
-                                color = palette.muted,
+                                color = if (isTargetLine) highlightAccent else palette.muted,
                                 textAlign = TextAlign.End,
                                 maxLines = 1,
                                 softWrap = false,
                                 modifier = Modifier
                                     .width(gutterWidth)
-                                    .background(gutterBg)
+                                    .background(if (isTargetLine) highlightBg else gutterBg)
                                     .padding(horizontal = 6.dp, vertical = 1.dp),
                             )
                             Box(modifier = Modifier.weight(1f)) {
@@ -3381,26 +3433,86 @@ private fun CodeLinesViewer(
 @Composable
 private fun PlainTextViewer(
     lines: List<String>,
+    darkTheme: Boolean = false,
+    highlightLine: Int? = null,
     modifier: Modifier = Modifier,
 ) {
-    val chunks = remember(lines) { lines.chunked(50).map { it.joinToString("\n") } }
     val codeFont = LocalCodeFontFamily.current
-    LazyColumn(
-        modifier = modifier.padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        itemsIndexed(chunks) { _, block ->
-            SelectionContainer {
-                Text(
-                    text = block.ifEmpty { " " },
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = codeFont,
-                        lineHeight = 18.sp,
-                    ),
-                    color = MaterialTheme.colorScheme.onBackground,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+    if (highlightLine != null) {
+        val listState = rememberLazyListState()
+        val highlightBg = MaterialTheme.colorScheme.primary.copy(alpha = if (darkTheme) 0.24f else 0.16f)
+        val highlightAccent = MaterialTheme.colorScheme.primary
+        val (gutterWidth, _) = rememberCodeLineMetrics(lines)
+        LaunchedEffect(highlightLine, lines.size) {
+            if (lines.isNotEmpty()) {
+                val targetIdx = (highlightLine - 1).coerceIn(0, lines.lastIndex)
+                runCatching { listState.scrollToItem(index = targetIdx, scrollOffset = -120) }
+            }
+        }
+        LazyColumn(
+            state = listState,
+            modifier = modifier,
+            contentPadding = PaddingValues(vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            itemsIndexed(lines) { index, line ->
+                val isTargetLine = index + 1 == highlightLine
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (isTargetLine) highlightBg else Color.Transparent)
+                        .padding(horizontal = 10.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = "${index + 1}",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = codeFont,
+                            fontSize = 11.sp,
+                            fontWeight = if (isTargetLine) FontWeight.Bold else FontWeight.Normal,
+                        ),
+                        color = if (isTargetLine) highlightAccent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .width(gutterWidth)
+                            .padding(end = 8.dp),
+                    )
+                    Box(modifier = Modifier.weight(1f)) {
+                        SelectionContainer {
+                            Text(
+                                text = line.ifEmpty { " " },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = codeFont,
+                                    lineHeight = 18.sp,
+                                ),
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        val chunks = remember(lines) { lines.chunked(50).map { it.joinToString("\n") } }
+        LazyColumn(
+            modifier = modifier.padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            itemsIndexed(chunks) { _, block ->
+                SelectionContainer {
+                    Text(
+                        text = block.ifEmpty { " " },
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = codeFont,
+                            lineHeight = 18.sp,
+                        ),
+                        color = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
     }

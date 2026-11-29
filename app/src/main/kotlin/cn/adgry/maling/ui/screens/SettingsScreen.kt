@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -79,9 +80,11 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeDialogTitle
 import cn.adgry.maling.ui.components.ClaudeFilterChip
 import cn.adgry.maling.ui.components.ClaudeSearchPill
 import cn.adgry.maling.ui.components.ClaudeTopBar
+import cn.adgry.maling.ui.components.McpInspectorSheet
 import cn.adgry.maling.ui.components.claudeSheetContainerColor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -1783,26 +1786,107 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         Spacer(Modifier.padding(8.dp))
 
         // ============ MCP 服务器 ============
+        val toolsCodeFont = LocalCodeFontFamily.current
+        var inspectingMcpServer by remember { mutableStateOf<cn.adgry.maling.provider.McpClient.McpServerConfig?>(null) }
+        var editingCustomTool by remember { mutableStateOf<cn.adgry.maling.data.CustomToolDef?>(null) }
+
         Text("MCP 服务器", style = MaterialTheme.typography.titleMedium)
-        Text("连接 Streamable HTTP 协议的 MCP 服务，其工具自动注入本应用", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.padding(6.dp))
-        settings.mcpServers.forEach { m ->
-            ListItem(
-                overlineContent = { Text("MCP", style = MaterialTheme.typography.labelSmall) },
-                headlineContent = { Text(m.name) },
-                supportingContent = { Text((if (m.protocol == "sse") "[SSE] " else "") + m.url, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                trailingContent = {
-                    Row {
-                        Switch(checked = m.enabled, onCheckedChange = { on ->
-                            vm.saveSettings { s -> s.copy(mcpServers = s.mcpServers.map { if (it.id == m.id) it.copy(enabled = on) else it }) }
-                        })
-                        IconButton(onClick = {
-                            vm.saveSettings { s -> s.copy(mcpServers = s.mcpServers.filter { it.id != m.id }) }
-                        }) { Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp)) }
+        Text("连接 Streamable HTTP / SSE 协议的 MCP 服务，支持在线检测与工具试跑", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(8.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            settings.mcpServers.forEach { m ->
+                ClaudeCardSurface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = m.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val protoBadge = when (m.protocol.lowercase()) {
+                                        "sse" -> "SSE"
+                                        "streamable" -> "Streamable"
+                                        else -> "AUTO"
+                                    }
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        shape = RoundedCornerShape(4.dp),
+                                    ) {
+                                        Text(
+                                            text = protoBadge,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = toolsCodeFont,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = m.url,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = toolsCodeFont,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (m.headers.isNotEmpty()) {
+                                    Text(
+                                        text = "已配置 ${m.headers.size} 个自定义请求头",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked = m.enabled,
+                                onCheckedChange = { on ->
+                                    vm.saveSettings { s -> s.copy(mcpServers = s.mcpServers.map { if (it.id == m.id) it.copy(enabled = on) else it }) }
+                                },
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            OutlinedButton(
+                                onClick = { inspectingMcpServer = m },
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Icon(Icons.Filled.Build, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("检测与工具", style = MaterialTheme.typography.labelMedium)
+                            }
+                            Spacer(Modifier.weight(1f))
+                            IconButton(
+                                onClick = {
+                                    vm.saveSettings { s -> s.copy(mcpServers = s.mcpServers.filter { it.id != m.id }) }
+                                },
+                            ) {
+                                Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp))
+                            }
+                        }
                     }
-                },
-            )
+                }
+            }
         }
+        Spacer(Modifier.height(6.dp))
         var newMcpName by remember { mutableStateOf("") }
         var newMcpUrl by remember { mutableStateOf("") }
         var newMcpProto by remember { mutableStateOf("auto") }
@@ -1832,25 +1916,75 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
         // ============ 自定义工具 ============
         Text("自定义工具", style = MaterialTheme.typography.titleMedium)
         Text("shell 命令模板，{{参数名}} 会被 AI 填的参数替换，在沙箱或已配置的桥接通道执行", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.padding(6.dp))
-        val toolsCodeFont = LocalCodeFontFamily.current
-        settings.customTools.forEach { ct ->
-            ListItem(
-                overlineContent = { Text("自定义", style = MaterialTheme.typography.labelSmall) },
-                headlineContent = { Text(ct.name, fontFamily = toolsCodeFont) },
-                supportingContent = { Text(ct.command, maxLines = 2, fontFamily = toolsCodeFont, style = MaterialTheme.typography.bodySmall) },
-                trailingContent = {
-                    Row {
-                        Switch(checked = ct.enabled, onCheckedChange = { on ->
-                            vm.saveSettings { s -> s.copy(customTools = s.customTools.map { if (it.name == ct.name) it.copy(enabled = on) else it }) }
-                        })
-                        IconButton(onClick = {
-                            vm.saveSettings { s -> s.copy(customTools = s.customTools.filter { it.name != ct.name }) }
-                        }) { Icon(Icons.Filled.Delete, "删除", Modifier.size(18.dp)) }
+        Spacer(Modifier.height(8.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            settings.customTools.forEach { ct ->
+                ClaudeCardSurface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = ct.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontFamily = toolsCodeFont,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (ct.description.isNotBlank()) {
+                                    Text(
+                                        text = ct.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = ct.command,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = toolsCodeFont,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked = ct.enabled,
+                                onCheckedChange = { on ->
+                                    vm.saveSettings { s -> s.copy(customTools = s.customTools.map { if (it.name == ct.name) it.copy(enabled = on) else it }) }
+                                },
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.End,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            IconButton(onClick = { editingCustomTool = ct }) {
+                                Icon(Icons.Filled.Edit, contentDescription = "编辑", modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    vm.saveSettings { s -> s.copy(customTools = s.customTools.filter { it.name != ct.name }) }
+                                },
+                            ) {
+                                Icon(Icons.Filled.Delete, contentDescription = "删除", modifier = Modifier.size(18.dp))
+                            }
+                        }
                     }
-                },
-            )
+                }
+            }
         }
+        Spacer(Modifier.height(6.dp))
         var ctName by remember { mutableStateOf("") }
         var ctDesc by remember { mutableStateOf("") }
         var ctCmd by remember { mutableStateOf("") }
@@ -1864,6 +1998,116 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
             }
         }) { Icon(Icons.Filled.Add, null, Modifier.size(16.dp)); Spacer(Modifier.padding(4.dp)); Text("添加自定义工具") }
         Spacer(Modifier.padding(12.dp))
+
+        // MCP 在线健康检测与工具试跑 Sheet
+        inspectingMcpServer?.let { srv ->
+            McpInspectorSheet(
+                server = srv,
+                globalProxyUrl = settings.globalProxyUrl,
+                onDismiss = { inspectingMcpServer = null },
+            )
+        }
+
+        // 自定义工具编辑弹窗
+        editingCustomTool?.let { original ->
+            var editName by remember(original.name) { mutableStateOf(original.name) }
+            var editDesc by remember(original.name) { mutableStateOf(original.description) }
+            var editCmd by remember(original.name) { mutableStateOf(original.command) }
+            var editParams by remember(original.name) { mutableStateOf(original.parameters.ifBlank { "{}" }) }
+            val trimmedName = editName.trim()
+            val duplicateName = trimmedName.isNotEmpty() &&
+                !trimmedName.equals(original.name, ignoreCase = true) &&
+                settings.customTools.any { it.name.equals(trimmedName, ignoreCase = true) }
+            val paramsError = remember(editParams) {
+                val p = editParams.trim()
+                if (p.isEmpty()) null
+                else {
+                    val el = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(p) }.getOrNull()
+                    if (el !is kotlinx.serialization.json.JsonObject) "参数 Schema 必须为合法 JSON 对象" else null
+                }
+            }
+            val canSave = trimmedName.isNotEmpty() && editCmd.trim().isNotEmpty() && !duplicateName && paramsError == null
+
+            AlertDialog(
+                onDismissRequest = { editingCustomTool = null },
+                title = { ClaudeDialogTitle("编辑自定义工具") },
+                text = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    ) {
+                        OutlinedTextField(
+                            value = editName,
+                            onValueChange = { editName = it },
+                            label = { Text("工具名（英文）") },
+                            singleLine = true,
+                            isError = duplicateName,
+                            supportingText = if (duplicateName) {
+                                { Text("已存在同名自定义工具") }
+                            } else null,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = toolsCodeFont),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = editDesc,
+                            onValueChange = { editDesc = it },
+                            label = { Text("描述（AI 靠它判断何时用）") },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = editCmd,
+                            onValueChange = { editCmd = it },
+                            label = { Text("命令模板（支持 {{参数名}}）") },
+                            minLines = 2,
+                            maxLines = 4,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = toolsCodeFont),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = editParams,
+                            onValueChange = { editParams = it },
+                            label = { Text("参数 JSON Schema（可选）") },
+                            minLines = 2,
+                            maxLines = 5,
+                            isError = paramsError != null,
+                            supportingText = paramsError?.let { err -> { Text(err) } },
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = toolsCodeFont),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = canSave,
+                        onClick = {
+                            val updated = original.copy(
+                                name = trimmedName,
+                                description = editDesc.trim(),
+                                command = editCmd.trim(),
+                                parameters = editParams.trim().ifEmpty { "{}" },
+                            )
+                            vm.saveSettings { s ->
+                                s.copy(
+                                    customTools = s.customTools.map {
+                                        if (it.name == original.name) updated else it
+                                    },
+                                )
+                            }
+                            editingCustomTool = null
+                        },
+                    ) {
+                        Text("保存")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { editingCustomTool = null }) {
+                        Text("取消")
+                    }
+                },
+            )
+        }
 
         // ============ 内置工具开关 ============
         val allBuiltinTools = remember {

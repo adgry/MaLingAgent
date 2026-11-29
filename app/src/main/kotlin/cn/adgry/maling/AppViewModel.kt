@@ -10,6 +10,8 @@ import cn.adgry.maling.agent.ApprovalRequest
 import cn.adgry.maling.agent.ArenaComparisonState
 import cn.adgry.maling.agent.ArenaSlotConfig
 import cn.adgry.maling.agent.ConversationBranchHelper
+import cn.adgry.maling.agent.MemoryCandidate
+import cn.adgry.maling.agent.MemoryExtractor
 import cn.adgry.maling.agent.ModelArenaRunner
 import cn.adgry.maling.agent.PromptEnhanceMode
 import cn.adgry.maling.agent.PromptEnhancer
@@ -30,6 +32,7 @@ import cn.adgry.maling.data.DraftRepo
 import cn.adgry.maling.data.FallbackRoute
 import cn.adgry.maling.data.FileCheckpoint
 import cn.adgry.maling.data.FileCheckpointRepo
+import cn.adgry.maling.data.MemoryRepo
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.MessageBookmark
 import cn.adgry.maling.data.MessageVersion
@@ -202,6 +205,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val assistantPresetRepo: AssistantPresetRepo = AssistantPresetRepo(app)
     val workflowMacroRepo: WorkflowMacroRepo = WorkflowMacroRepo(app)
     val bookmarkRepo: BookmarkRepo = BookmarkRepo(app)
+    val memoryRepo: MemoryRepo = MemoryRepo(app)
 
     val settings = appCtx.settingsRepo.settings
 
@@ -298,6 +302,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _isEnhancingPrompt = MutableStateFlow(false)
     val isEnhancingPrompt: StateFlow<Boolean> = _isEnhancingPrompt
     @Volatile private var enhancePromptJob: Job? = null
+
+    // Wave 32 Contract #1：一键 AI 长期记忆提取状态
+    private val _isExtractingMemory = MutableStateFlow(false)
+    val isExtractingMemory: StateFlow<Boolean> = _isExtractingMemory
+    @Volatile private var extractMemoryJob: Job? = null
 
     private val _activeSession = MutableStateFlow<ChatSession?>(null)
     val activeSession: StateFlow<ChatSession?> = _activeSession
@@ -932,6 +941,124 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         enhancePromptJob = null
         _isEnhancingPrompt.value = false
         job?.cancel()
+    }
+
+    /**
+     * Wave 32 Contract #1：从指定消息列表提取长期记忆候选条目。
+     * - 遵守费用预算硬上限（预算已超限时降级为零成本离线规则提取）；
+     * - 未配置可用聊天模型时同样自动走离线规则提取，绝不报错阻塞；
+     * - 支持随时取消与任务身份守卫，避免竞态覆写。
+     */
+    fun extractMemoriesFromMessages(
+        messages: List<Message>,
+        onResult: (Result<List<MemoryCandidate>>) -> Unit,
+    ) {
+        if (messages.isEmpty()) {
+            onResult(Result.success(emptyList()))
+            return
+        }
+        cancelExtractMemories()
+        val sessionSeed = _activeSession.value ?: ChatSession(id = "")
+        val budgetExceeded = _costBudgetStatus.value.level == CostBudgetLevel.EXCEEDED
+        val (resolvedProvider, resolvedModel) = if (budgetExceeded) {
+            null to null
+        } else {
+            resolveTitleProviderAndModel(sessionSeed)
+        }
+        val proxyUrl = latestSettings.globalProxyUrl
+        lateinit var myJob: Job
+        myJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    val existingKeys = runCatching {
+                        memoryRepo.list().associate { it.key to it.content }
+                    }.getOrDefault(emptyMap())
+                    MemoryExtractor.extract(
+                        messages = messages,
+                        existingKeys = existingKeys,
+                        provider = resolvedProvider,
+                        model = resolvedModel.orEmpty(),
+                        globalProxyUrl = proxyUrl,
+                    )
+                }
+                if (extractMemoryJob === myJob) {
+                    onResult(res)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (extractMemoryJob === myJob) {
+                    onResult(Result.failure(e))
+                }
+            } finally {
+                if (extractMemoryJob === myJob) {
+                    extractMemoryJob = null
+                    _isExtractingMemory.value = false
+                }
+            }
+        }
+        extractMemoryJob = myJob
+        _isExtractingMemory.value = true
+        myJob.start()
+    }
+
+    /** Wave 32 Contract #1：取消正在进行的长期记忆提取 */
+    fun cancelExtractMemories() {
+        val job = extractMemoryJob
+        extractMemoryJob = null
+        _isExtractingMemory.value = false
+        job?.cancel()
+    }
+
+    /** Wave 32 Contract #1：在 IO 线程批量持久化已勾选的记忆候选条目，并于主线程回调保存数量 */
+    fun saveMemoryCandidates(
+        candidates: List<MemoryCandidate>,
+        onComplete: (Int) -> Unit = {},
+    ) {
+        if (candidates.isEmpty()) {
+            onComplete(0)
+            return
+        }
+        viewModelScope.launch {
+            val savedCount = withContext(Dispatchers.IO) {
+                var count = 0
+                for (c in candidates) {
+                    val safeKey = MemoryExtractor.sanitizeMemoryKey(c.key)
+                    val cleanValue = c.value.trim()
+                    if (safeKey.isEmpty() || cleanValue.isEmpty()) continue
+                    if (memoryRepo.save(safeKey, cleanValue).isSuccess) {
+                        count++
+                    }
+                }
+                count
+            }
+            toast.value = if (savedCount > 0) "已保存 $savedCount 条长期记忆" else "未保存有效记忆条目"
+            onComplete(savedCount)
+        }
+    }
+
+    /** Wave 32 Contract #1：自由选词页一键「存为记忆」（IO 线程原子落盘，主线程回调结果） */
+    fun saveQuickMemoryNote(
+        key: String,
+        content: String,
+        onComplete: (Boolean) -> Unit = {},
+    ) {
+        val cleanContent = content.trim()
+        if (cleanContent.isEmpty()) {
+            toast.value = "记忆内容不能为空"
+            onComplete(false)
+            return
+        }
+        viewModelScope.launch {
+            val (savedKey, ok) = withContext(Dispatchers.IO) {
+                val safeKey = MemoryExtractor.sanitizeMemoryKey(key)
+                    .ifEmpty { "note_${System.currentTimeMillis() % 1_000_000L}" }
+                val res = memoryRepo.save(safeKey, cleanContent)
+                safeKey to res.isSuccess
+            }
+            toast.value = if (ok) "已保存记忆「$savedKey」" else "保存记忆失败，请检查键名"
+            onComplete(ok)
+        }
     }
 
     /** 统一路由：按当前选中模型类型决定走媒体直通还是 Agent 循环（供 send / resend / editAndResend / regenerateWithModel 共用） */

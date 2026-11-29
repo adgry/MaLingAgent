@@ -8,6 +8,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -78,8 +80,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -87,10 +92,17 @@ import cn.adgry.maling.AppViewModel
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.FileCheckpoint
 import cn.adgry.maling.data.WorkspaceBatchHelper
+import cn.adgry.maling.data.WorkspaceContentSearch
 import cn.adgry.maling.data.WorkspaceRepo
+import cn.adgry.maling.data.WorkspaceContentHit
+import cn.adgry.maling.data.WorkspaceSearchResult
 import cn.adgry.maling.preview.FilePreviewClassifier
+import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.ui.components.CheckpointDiffDialog
 import cn.adgry.maling.ui.components.CheckpointHistorySheet
+import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeDialogTitle
+import cn.adgry.maling.ui.components.ClaudeFilterChip
 import cn.adgry.maling.ui.components.ClaudeSearchPill
 import cn.adgry.maling.ui.components.ClaudeTopBar
 import cn.adgry.maling.ui.components.FilePreviewDialog
@@ -102,14 +114,43 @@ import cn.adgry.maling.util.ChatDraftBridge
 import cn.adgry.maling.util.ChatDraftPayload
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private const val MAX_BATCH_CHAT_FILES = 10
 
 private enum class WorkspaceSort(val label: String) {
     NAME("按名称"),
     MODIFIED("按修改时间"),
     SIZE("按大小"),
+}
+
+private enum class WorkspaceSearchMode(val label: String) {
+    FILENAME("文件名"),
+    CONTENT("全文内容"),
+}
+
+private enum class WorkspaceFileTemplate(
+    val label: String,
+    val defaultFileName: String,
+    val content: String,
+) {
+    BLANK("空白", "", ""),
+    MARKDOWN("Markdown", "note.md", "# 标题\n\n在此编写内容…\n"),
+    HTML(
+        "HTML 页",
+        "index.html",
+        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>页面预览</title>\n</head>\n<body>\n  <h1>Hello MaLing</h1>\n</body>\n</html>\n",
+    ),
+    PYTHON(
+        "Python",
+        "main.py",
+        "def main():\n    print(\"Hello, MaLing!\")\n\n\nif __name__ == \"__main__\":\n    main()\n",
+    ),
+    JSON("JSON", "data.json", "{\n  \"name\": \"example\",\n  \"items\": []\n}\n"),
 }
 
 private data class WorkspaceRowItem(
@@ -127,9 +168,14 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     var currentDir by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
+    var searchMode by remember { mutableStateOf(WorkspaceSearchMode.FILENAME) }
+    var contentUseRegex by remember { mutableStateOf(false) }
+    var contentSearchResult by remember { mutableStateOf<WorkspaceSearchResult?>(null) }
+    var contentSearching by remember { mutableStateOf(false) }
     var sortMode by remember { mutableStateOf(WorkspaceSort.NAME) }
     var rows by remember { mutableStateOf<List<WorkspaceRowItem>>(emptyList()) }
     var preview by remember { mutableStateOf<WorkspaceRepo.Entry?>(null) }
+    var previewHighlightLine by remember { mutableStateOf<Int?>(null) }
     var renaming by remember { mutableStateOf<WorkspaceRepo.Entry?>(null) }
     var deleting by remember { mutableStateOf<WorkspaceRepo.Entry?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
@@ -155,6 +201,9 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     val visiblePaths = remember(rows) { rows.map { it.entry.relativePath }.toSet() }
     val allVisibleSelected = visiblePaths.isNotEmpty() && visiblePaths.all { it in selectedPaths }
+    val selectedRegularFiles = remember(rows, selectedPaths) {
+        rows.filter { !it.entry.isDir && it.entry.relativePath in selectedPaths }.map { it.entry }
+    }
 
     // Prune off-screen selections whenever visible rows change so invisible files can never be deleted (#132 P0 #1)
     LaunchedEffect(visiblePaths, batchMode) {
@@ -197,6 +246,26 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         } else {
             visiblePaths
         }
+    }
+
+    fun runBatchSendToChat() {
+        if (batchBusy || selectedPaths.isEmpty()) return
+        if (selectedRegularFiles.isEmpty()) {
+            vm.toast.value = "请至少选择一个文件（不支持直接附加文件夹）"
+            return
+        }
+        val capped = selectedRegularFiles.take(MAX_BATCH_CHAT_FILES)
+        ChatDraftBridge.enqueue(
+            ChatDraftPayload(fileRelPaths = capped.map { it.relativePath }),
+        )
+        batchMode = false
+        selectedPaths = emptySet()
+        vm.toast.value = if (selectedRegularFiles.size > MAX_BATCH_CHAT_FILES) {
+            "已添加前 $MAX_BATCH_CHAT_FILES 个文件到对话（单次最多 $MAX_BATCH_CHAT_FILES 个）"
+        } else {
+            "已添加 ${capped.size} 个文件到对话"
+        }
+        vm.navRequest.value = "chat"
     }
 
     fun runBatchPackShare() {
@@ -296,10 +365,10 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
         }
     }
 
-    // Load directory / search & classify badges off-main-thread
-    LaunchedEffect(currentDir, searchQuery, sortMode, refresh, settings.workspaceDir, checkpoints) {
+    // Load directory / filename search & classify badges off-main-thread
+    LaunchedEffect(currentDir, searchQuery, searchMode, sortMode, refresh, settings.workspaceDir, checkpoints) {
         rows = withContext(Dispatchers.IO) {
-            val raw = if (searchQuery.isNotBlank()) {
+            val raw = if (searchMode == WorkspaceSearchMode.FILENAME && searchQuery.isNotBlank()) {
                 repo.search(searchQuery)
             } else {
                 repo.list(currentDir)
@@ -328,6 +397,28 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             scrollToTopPending = false
             scrollToTopSeq++
         }
+    }
+
+    // Debounced recursive full-text content search (grep) off-main-thread
+    LaunchedEffect(searchMode, searchQuery, contentUseRegex, currentDir, refresh, settings.workspaceDir) {
+        if (searchMode != WorkspaceSearchMode.CONTENT || searchQuery.isBlank()) {
+            contentSearchResult = null
+            contentSearching = false
+            return@LaunchedEffect
+        }
+        contentSearching = true
+        delay(250L)
+        val result = withContext(Dispatchers.IO) {
+            WorkspaceContentSearch.search(
+                workspaceRoot = repo.root,
+                query = searchQuery,
+                subDir = currentDir,
+                useRegex = contentUseRegex,
+                isCancelled = { !coroutineContext.isActive },
+            )
+        }
+        contentSearchResult = result
+        contentSearching = false
     }
 
     LaunchedEffect(scrollToTopSeq) {
@@ -509,6 +600,14 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                 modifier = Modifier.weight(1f),
                             )
                             WorkspaceBatchActionButton(
+                                icon = Icons.AutoMirrored.Filled.Send,
+                                label = "发到对话",
+                                enabled = !batchBusy && selectedRegularFiles.isNotEmpty(),
+                                tint = MaterialTheme.colorScheme.primary,
+                                onClick = { runBatchSendToChat() },
+                                modifier = Modifier.weight(1f),
+                            )
+                            WorkspaceBatchActionButton(
                                 icon = Icons.Filled.Archive,
                                 label = if (batchPacking) "打包中…" else "打包分享",
                                 enabled = !batchBusy && selectedPaths.isNotEmpty(),
@@ -547,16 +646,83 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            // S3 Search pill
+            // S3 Search pill + Filename / Full-Text Grep mode toggle
             ClaudeSearchPill(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = "搜索工作区文件…",
+                placeholder = if (searchMode == WorkspaceSearchMode.CONTENT) {
+                    "全文检索文件内容…"
+                } else {
+                    "搜索工作区文件…"
+                },
                 onClear = { searchQuery = "" },
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp),
             )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 2.dp),
+            ) {
+                ClaudeFilterChip(
+                    selected = searchMode == WorkspaceSearchMode.FILENAME,
+                    onClick = { searchMode = WorkspaceSearchMode.FILENAME },
+                    label = WorkspaceSearchMode.FILENAME.label,
+                )
+                ClaudeFilterChip(
+                    selected = searchMode == WorkspaceSearchMode.CONTENT,
+                    onClick = {
+                        searchMode = WorkspaceSearchMode.CONTENT
+                        if (batchMode) exitBatchMode()
+                    },
+                    label = WorkspaceSearchMode.CONTENT.label,
+                )
+                if (searchMode == WorkspaceSearchMode.CONTENT) {
+                    ClaudeFilterChip(
+                        selected = contentUseRegex,
+                        onClick = { contentUseRegex = !contentUseRegex },
+                        label = "正则",
+                    )
+                }
+            }
 
-            if (rows.isEmpty()) {
+            if (searchMode == WorkspaceSearchMode.CONTENT && !batchMode) {
+                WorkspaceContentSearchPanel(
+                    query = searchQuery,
+                    searching = contentSearching,
+                    result = contentSearchResult,
+                    currentDir = currentDir,
+                    onHitClick = { hit ->
+                        scope.launch {
+                            val entry = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val target = repo.resolve(hit.relPath)
+                                    if (target.isFile) {
+                                        WorkspaceRepo.Entry(
+                                            file = target,
+                                            name = target.name,
+                                            size = target.length(),
+                                            modified = target.lastModified(),
+                                            isDir = false,
+                                            relativePath = hit.relPath,
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                }.getOrNull()
+                            }
+                            if (entry != null) {
+                                previewHighlightLine = hit.lineNumber
+                                preview = entry
+                            } else {
+                                vm.toast.value = "文件不存在或已被移除"
+                            }
+                        }
+                    },
+                )
+            } else if (rows.isEmpty()) {
                 Column(Modifier.fillMaxSize().padding(24.dp)) {
                     val emptyTitle = when {
                         searchQuery.isNotBlank() -> "未找到匹配「$searchQuery」的文件"
@@ -773,6 +939,7 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                                         searchQuery = ""
                                         currentDir = e.relativePath
                                     } else {
+                                        previewHighlightLine = null
                                         preview = e
                                     }
                                 },
@@ -830,30 +997,79 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
 
     if (showNewFile || showNewDir) {
         var name by remember(showNewFile, showNewDir) { mutableStateOf("") }
+        var selectedTemplate by remember(showNewFile, showNewDir) {
+            mutableStateOf(WorkspaceFileTemplate.BLANK)
+        }
         AlertDialog(
             onDismissRequest = { showNewFile = false; showNewDir = false },
-            title = { Text(if (showNewFile) "新建文件" else "新建文件夹") },
+            title = { ClaudeDialogTitle(if (showNewFile) "新建文件" else "新建文件夹") },
             text = {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("名称") },
-                    singleLine = true,
-                    supportingText = { Text("在 " + (currentDir.ifBlank { "工作区根目录" }) + " 下创建") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (showNewFile) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                        ) {
+                            WorkspaceFileTemplate.entries.forEach { tpl ->
+                                ClaudeFilterChip(
+                                    selected = selectedTemplate == tpl,
+                                    onClick = {
+                                        val prevDefault = selectedTemplate.defaultFileName
+                                        selectedTemplate = tpl
+                                        if (name.isBlank() || name == prevDefault) {
+                                            name = tpl.defaultFileName
+                                        }
+                                    },
+                                    label = tpl.label,
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("名称") },
+                        singleLine = true,
+                        supportingText = {
+                            Text(
+                                buildString {
+                                    append("在 ")
+                                    append(currentDir.ifBlank { "工作区根目录" })
+                                    append(" 下创建")
+                                    if (showNewFile && selectedTemplate != WorkspaceFileTemplate.BLANK) {
+                                        append(" · 模板：")
+                                        append(selectedTemplate.label)
+                                    }
+                                },
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
                     val trimmed = name.trim()
                     val creatingFile = showNewFile
+                    val templateContent = if (creatingFile) selectedTemplate.content else ""
                     showNewFile = false
                     showNewDir = false
                     if (trimmed.isNotBlank()) {
                         val path = if (currentDir.isNotBlank()) "$currentDir/$trimmed" else trimmed
                         scope.launch {
                             val ok = withContext(Dispatchers.IO) {
-                                if (creatingFile) repo.createFile(path) else repo.createDir(path)
+                                if (creatingFile) {
+                                    val created = repo.createFile(path)
+                                    if (created && templateContent.isNotEmpty()) {
+                                        repo.writeTextFile(path, templateContent).isSuccess
+                                    } else {
+                                        created
+                                    }
+                                } else {
+                                    repo.createDir(path)
+                                }
                             }
                             if (ok) {
                                 refresh++
@@ -946,16 +1162,19 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             workspaceRoot = repo.root,
             relativePath = e.relativePath,
             codeTheme = settings.theme.codeTheme,
+            initialHighlightLine = previewHighlightLine,
             onCopyRef = {
                 clipboard.setText(AnnotatedString("@${e.relativePath}"))
                 vm.toast.value = "已复制引用 @${e.relativePath}"
             },
             onSendToChat = {
+                previewHighlightLine = null
                 preview = null
                 sendToChat(e)
             },
             onSendDraftToChat = { payload ->
                 ChatDraftBridge.enqueue(payload)
+                previewHighlightLine = null
                 preview = null
                 vm.navRequest.value = "chat"
             },
@@ -971,6 +1190,7 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             },
             onDelete = {
                 val rel = e.relativePath
+                previewHighlightLine = null
                 preview = null
                 scope.launch {
                     val ok = withContext(Dispatchers.IO) { repo.delete(rel) }
@@ -984,7 +1204,10 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
                 scrollToTopPending = true
                 refresh++
             },
-            onClose = { preview = null },
+            onClose = {
+                previewHighlightLine = null
+                preview = null
+            },
         )
     }
 
@@ -1028,6 +1251,172 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
             },
             onDismiss = { inspectingCheckpoint = null },
         )
+    }
+}
+
+@Composable
+private fun WorkspaceContentSearchPanel(
+    query: String,
+    searching: Boolean,
+    result: WorkspaceSearchResult?,
+    currentDir: String,
+    onHitClick: (WorkspaceContentHit) -> Unit,
+) {
+    val codeFont = LocalCodeFontFamily.current
+    val terracotta = MaterialTheme.colorScheme.primary
+    val highlightBg = terracotta.copy(alpha = 0.20f)
+
+    when {
+        query.isBlank() -> {
+            Column(Modifier.fillMaxSize().padding(24.dp)) {
+                Text("全文内容检索", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    buildString {
+                        append("输入关键词即可递归检索")
+                        append(if (currentDir.isBlank()) "整个工作区" else "目录「$currentDir」")
+                        append("内的文本与代码文件。\n· 点击任意匹配行直接跳转到对应行并高亮\n· 自动跳过二进制文件、.git 及隐藏缓存目录")
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        searching -> {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.fillMaxSize().padding(24.dp),
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "正在检索工作区内容…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        result == null || result.hits.isEmpty() -> {
+            Column(Modifier.fillMaxSize().padding(24.dp)) {
+                Text("未找到匹配「$query」的文本内容", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    buildString {
+                        append("已扫描 ${result?.filesScanned ?: 0} 个文本文件。")
+                        if (result?.regexFallbackToLiteral == true) {
+                            append("正则语法无效，已自动回退为字面量检索。")
+                        } else {
+                            append("可尝试缩短关键词、关闭正则或返回上级目录再搜。")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        else -> {
+            Column(Modifier.fillMaxSize()) {
+                Text(
+                    text = buildString {
+                        append("共 ${result.hits.size} 处匹配 · 扫描 ${result.filesScanned} 个文件")
+                        if (result.truncated) append(" · 已达安全上限")
+                        if (result.regexFallbackToLiteral) append(" · 正则无效已按字面量匹配")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = codeFont,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 88.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(
+                        items = result.hits,
+                        key = { "${it.relPath}:${it.lineNumber}:${it.matchStart}" },
+                    ) { hit ->
+                        ClaudeCardSurface(
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { onHitClick(hit) },
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = hit.relPath,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Spacer(Modifier.size(8.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .background(terracotta.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = ":${hit.lineNumber}",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = codeFont,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = terracotta,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                val snippet = remember(hit.lineText, hit.matchStart, hit.matchEnd, terracotta, highlightBg) {
+                                    buildAnnotatedString {
+                                        val s = hit.matchStart.coerceIn(0, hit.lineText.length)
+                                        val e = hit.matchEnd.coerceIn(s, hit.lineText.length)
+                                        if (s > 0) append(hit.lineText.substring(0, s))
+                                        if (e > s) {
+                                            withStyle(
+                                                SpanStyle(
+                                                    background = highlightBg,
+                                                    color = terracotta,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                            ) {
+                                                append(hit.lineText.substring(s, e))
+                                            }
+                                        }
+                                        if (e < hit.lineText.length) append(hit.lineText.substring(e))
+                                    }
+                                }
+                                Text(
+                                    text = snippet,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = codeFont,
+                                        fontSize = 12.sp,
+                                        lineHeight = 18.sp,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
