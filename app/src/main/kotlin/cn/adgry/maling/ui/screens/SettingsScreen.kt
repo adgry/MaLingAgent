@@ -2034,7 +2034,10 @@ private fun ToolsPermPage(vm: AppViewModel, settings: AppSettings, modifier: Mod
                 text = {
                     Column(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 460.dp)
+                            .verticalScroll(rememberScrollState()),
                     ) {
                         OutlinedTextField(
                             value = editName,

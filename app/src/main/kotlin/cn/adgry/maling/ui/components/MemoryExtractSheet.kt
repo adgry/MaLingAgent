@@ -38,7 +38,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -56,6 +55,7 @@ import cn.adgry.maling.util.Haptics
 
 private data class EditableMemoryDraft(
     val selected: Boolean,
+    val originalKey: String,
     val key: String,
     val value: String,
     val category: String,
@@ -87,19 +87,16 @@ fun MemoryExtractSheet(
     val codeFont = LocalCodeFontFamily.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    val drafts = remember { mutableStateListOf<EditableMemoryDraft>() }
-    LaunchedEffect(candidates) {
-        drafts.clear()
-        candidates.forEach { c ->
-            drafts.add(
-                EditableMemoryDraft(
-                    selected = true,
-                    key = c.key,
-                    value = c.value,
-                    category = c.category.ifBlank { "通用" },
-                    isUpdate = c.isUpdate,
-                    existingValue = c.existingValue,
-                ),
+    val drafts = remember(candidates) {
+        candidates.mapTo(mutableStateListOf()) { c ->
+            EditableMemoryDraft(
+                selected = true,
+                originalKey = c.key,
+                key = c.key,
+                value = c.value,
+                category = c.category.ifBlank { "通用" },
+                isUpdate = c.isUpdate,
+                existingValue = c.existingValue,
             )
         }
     }
@@ -108,6 +105,7 @@ fun MemoryExtractSheet(
 
     ModalBottomSheet(
         onDismissRequest = {
+            if (isSaving) return@ModalBottomSheet
             if (isExtracting) onCancel()
             onDismiss()
         },
@@ -247,11 +245,14 @@ fun MemoryExtractSheet(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 400.dp),
+                            .weight(1f, fill = false)
+                            .heightIn(max = 420.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(vertical = 2.dp),
                     ) {
-                        itemsIndexed(drafts, key = { idx, item -> "mem-$idx-${item.isUpdate}" }) { idx, item ->
+                        itemsIndexed(drafts, key = { idx, item -> "mem-$idx-${item.originalKey}" }) { idx, item ->
+                            val matchesExistingKey = item.isUpdate &&
+                                item.key.trim().equals(item.originalKey.trim(), ignoreCase = true)
                             ClaudeCardSurface(
                                 selected = item.selected,
                                 shape = RoundedCornerShape(14.dp),
@@ -319,7 +320,7 @@ fun MemoryExtractSheet(
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                             )
                                         }
-                                        if (item.isUpdate) {
+                                        if (matchesExistingKey) {
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),
                                                 color = MaterialTheme.colorScheme.primaryContainer,
@@ -383,7 +384,7 @@ fun MemoryExtractSheet(
                                         )
                                     }
 
-                                    if (item.isUpdate && !item.existingValue.isNullOrBlank()) {
+                                    if (matchesExistingKey && !item.existingValue.isNullOrBlank()) {
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -438,12 +439,14 @@ fun MemoryExtractSheet(
                                 val chosen = drafts
                                     .filter { it.selected && it.key.isNotBlank() && it.value.isNotBlank() }
                                     .map { d ->
+                                        val stillUpdates = d.isUpdate &&
+                                            d.key.trim().equals(d.originalKey.trim(), ignoreCase = true)
                                         MemoryCandidate(
                                             key = d.key.trim(),
                                             value = d.value.trim(),
                                             category = d.category.trim().ifBlank { "通用" },
-                                            isUpdate = d.isUpdate,
-                                            existingValue = d.existingValue,
+                                            isUpdate = stillUpdates,
+                                            existingValue = if (stillUpdates) d.existingValue else null,
                                         )
                                     }
                                 if (chosen.isNotEmpty()) {

@@ -525,7 +525,7 @@ fun FilePreviewDialog(
         file.extension.equals("json", ignoreCase = true)
     val autoShowSourceForLine = initialHighlightLine != null &&
         (FilePreviewClassifier.supportsSourceToggle(previewType) || isInteractiveJson)
-    var showSource by remember(file.absolutePath, reloadTick, previewType, initialHighlightLine) {
+    var showSource by remember(file.absolutePath, previewType, initialHighlightLine) {
         mutableStateOf(autoShowSourceForLine)
     }
     var structuredFallback by remember(file.absolutePath, reloadTick, previewType) { mutableStateOf(false) }
@@ -3038,6 +3038,7 @@ private fun TextAndCodePreviewContent(
                     FilePreviewType.DIFF -> DiffLinesViewer(
                         lines = state.lines,
                         darkTheme = darkTheme,
+                        fileKey = file.absolutePath,
                         highlightLine = highlightLine,
                         modifier = Modifier
                             .weight(1f)
@@ -3114,6 +3115,7 @@ private fun TextAndCodePreviewContent(
                                 darkTheme = darkTheme,
                                 palette = palette,
                                 softWrap = softWrap,
+                                fileKey = file.absolutePath,
                                 highlightLine = highlightLine,
                                 modifier = Modifier
                                     .weight(1f)
@@ -3125,6 +3127,7 @@ private fun TextAndCodePreviewContent(
                         PlainTextViewer(
                             lines = state.lines,
                             darkTheme = darkTheme,
+                            fileKey = file.absolutePath,
                             highlightLine = highlightLine,
                             modifier = Modifier
                                 .weight(1f)
@@ -3174,6 +3177,7 @@ private fun rememberCodeLineMetrics(lines: List<String>): Pair<androidx.compose.
 private fun DiffLinesViewer(
     lines: List<String>,
     darkTheme: Boolean,
+    fileKey: String = "",
     highlightLine: Int? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -3191,9 +3195,11 @@ private fun DiffLinesViewer(
     val listState = rememberLazyListState()
     val codeFont = LocalCodeFontFamily.current
     val (gutterWidth, maxCodeWidth) = rememberCodeLineMetrics(lines)
+    var didJump by remember(fileKey, highlightLine) { mutableStateOf(false) }
 
-    LaunchedEffect(highlightLine, lines.size) {
-        if (highlightLine != null && lines.isNotEmpty()) {
+    LaunchedEffect(fileKey, highlightLine, lines.size) {
+        if (!didJump && highlightLine != null && lines.isNotEmpty()) {
+            didJump = true
             val targetIdx = (highlightLine - 1).coerceIn(0, lines.lastIndex)
             runCatching { listState.scrollToItem(index = targetIdx, scrollOffset = -120) }
         }
@@ -3276,6 +3282,7 @@ private fun CodeLinesViewer(
     darkTheme: Boolean,
     palette: CodeBlockPalette,
     softWrap: Boolean,
+    fileKey: String = "",
     highlightLine: Int? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -3307,8 +3314,10 @@ private fun CodeLinesViewer(
         }
     }
 
-    LaunchedEffect(highlightLine, lines.size, softWrap) {
-        if (highlightLine != null && lines.isNotEmpty()) {
+    var didJump by remember(fileKey, highlightLine) { mutableStateOf(false) }
+    LaunchedEffect(fileKey, highlightLine, lines.size) {
+        if (!didJump && highlightLine != null && lines.isNotEmpty()) {
+            didJump = true
             val targetIdx = (highlightLine - 1).coerceIn(0, lines.lastIndex)
             runCatching { listState.scrollToItem(index = targetIdx, scrollOffset = -120) }
         }
@@ -3434,6 +3443,7 @@ private fun CodeLinesViewer(
 private fun PlainTextViewer(
     lines: List<String>,
     darkTheme: Boolean = false,
+    fileKey: String = "",
     highlightLine: Int? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -3443,8 +3453,10 @@ private fun PlainTextViewer(
         val highlightBg = MaterialTheme.colorScheme.primary.copy(alpha = if (darkTheme) 0.24f else 0.16f)
         val highlightAccent = MaterialTheme.colorScheme.primary
         val (gutterWidth, _) = rememberCodeLineMetrics(lines)
-        LaunchedEffect(highlightLine, lines.size) {
-            if (lines.isNotEmpty()) {
+        var didJump by remember(fileKey, highlightLine) { mutableStateOf(false) }
+        LaunchedEffect(fileKey, highlightLine, lines.size) {
+            if (!didJump && lines.isNotEmpty()) {
+                didJump = true
                 val targetIdx = (highlightLine - 1).coerceIn(0, lines.lastIndex)
                 runCatching { listState.scrollToItem(index = targetIdx, scrollOffset = -120) }
             }

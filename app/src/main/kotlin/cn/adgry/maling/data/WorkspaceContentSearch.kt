@@ -32,7 +32,44 @@ object WorkspaceContentSearch {
     const val DEFAULT_MAX_FILES = 300
     const val DEFAULT_MAX_BYTES_PER_FILE = 512L * 1024L
     const val DEFAULT_MAX_HITS = 100
+    const val DEFAULT_MAX_REGEX_OPS = 250_000
+    const val MAX_REGEX_PATTERN_CHARS = 256
     private const val MAX_SNIPPET_CHARS = 220
+
+    private class RegexAbortedException(val cancelled: Boolean) : RuntimeException()
+
+    private class CancellableCharSequence(
+        private val raw: String,
+        private val isCancelled: () -> Boolean,
+        private val maxOps: Int = DEFAULT_MAX_REGEX_OPS,
+    ) : CharSequence {
+        private var ops: Int = 0
+
+        override val length: Int
+            get() = raw.length
+
+        override fun get(index: Int): Char {
+            val count = ++ops
+            if (count > maxOps) throw RegexAbortedException(cancelled = false)
+            if ((count and 255) == 0 && isCancelled()) throw RegexAbortedException(cancelled = true)
+            return raw[index]
+        }
+
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence {
+            if (isCancelled()) throw RegexAbortedException(cancelled = true)
+            val remaining = (maxOps - ops).coerceAtLeast(0)
+            return CancellableCharSequence(raw.substring(startIndex, endIndex), isCancelled, remaining)
+        }
+
+        override fun toString(): String = raw
+    }
+
+    private enum class ScanOutcome {
+        COMPLETED,
+        HIT_CAP,
+        TRUNCATED,
+        CANCELLED,
+    }
 
     private val SKIP_DIR_NAMES = setOf(
         ".git",
@@ -99,7 +136,11 @@ object WorkspaceContentSearch {
         var compiledRegex: Regex? = null
         var regexFallback = false
         if (useRegex) {
-            compiledRegex = runCatching { Regex(trimmed, setOf(RegexOption.IGNORE_CASE)) }.getOrNull()
+            compiledRegex = if (trimmed.length <= MAX_REGEX_PATTERN_CHARS) {
+                runCatching { Regex(trimmed, setOf(RegexOption.IGNORE_CASE)) }.getOrNull()
+            } else {
+                null
+            }
             if (compiledRegex == null) {
                 regexFallback = true
             }
@@ -155,18 +196,25 @@ object WorkspaceContentSearch {
                 }.getOrNull() ?: continue
 
                 filesScanned++
-                val reachedHitCap = scanFile(
-                    file = childCanon,
-                    relPath = relPath,
-                    query = trimmed,
-                    regex = compiledRegex,
-                    maxHits = maxHits,
-                    hits = hits,
-                    isCancelled = isCancelled,
-                )
-                if (reachedHitCap) {
-                    truncated = true
-                    break@outer
+                when (
+                    scanFile(
+                        file = childCanon,
+                        relPath = relPath,
+                        query = trimmed,
+                        regex = compiledRegex,
+                        maxBytesPerFile = maxBytesPerFile,
+                        maxHits = maxHits,
+                        hits = hits,
+                        isCancelled = isCancelled,
+                    )
+                ) {
+                    ScanOutcome.COMPLETED -> Unit
+                    ScanOutcome.TRUNCATED -> truncated = true
+                    ScanOutcome.HIT_CAP -> {
+                        truncated = true
+                        break@outer
+                    }
+                    ScanOutcome.CANCELLED -> break@outer
                 }
             }
 
@@ -189,19 +237,42 @@ object WorkspaceContentSearch {
         relPath: String,
         query: String,
         regex: Regex?,
+        maxBytesPerFile: Long,
         maxHits: Int,
         hits: MutableList<WorkspaceContentHit>,
         isCancelled: () -> Boolean,
-    ): Boolean {
+    ): ScanOutcome {
+        var fileTruncated = false
+        var cancelled = false
+        var hitCap = false
         runCatching {
             file.bufferedReader(Charsets.UTF_8).use { reader ->
                 var lineNumber = 0
+                var charsRead = 0L
                 while (true) {
-                    if ((lineNumber and 63) == 0 && isCancelled()) return false
+                    if ((lineNumber and 63) == 0 && isCancelled()) {
+                        cancelled = true
+                        return@use
+                    }
                     val rawLine = reader.readLine() ?: break
                     lineNumber++
+                    charsRead += rawLine.length + 1L
+                    if (charsRead > maxBytesPerFile) {
+                        fileTruncated = true
+                        return@use
+                    }
 
-                    val matchRange = findMatch(rawLine, query, regex) ?: continue
+                    val matchRange = try {
+                        findMatch(rawLine, query, regex, isCancelled)
+                    } catch (aborted: RegexAbortedException) {
+                        if (aborted.cancelled) {
+                            cancelled = true
+                        } else {
+                            fileTruncated = true
+                        }
+                        return@use
+                    } ?: continue
+
                     val (snippet, adjStart, adjEnd) = buildSnippet(rawLine, matchRange.first, matchRange.second)
                     hits.add(
                         WorkspaceContentHit(
@@ -214,17 +285,29 @@ object WorkspaceContentSearch {
                         ),
                     )
                     if (hits.size >= maxHits) {
-                        return true
+                        hitCap = true
+                        return@use
                     }
                 }
             }
         }
-        return false
+        return when {
+            cancelled -> ScanOutcome.CANCELLED
+            hitCap -> ScanOutcome.HIT_CAP
+            fileTruncated -> ScanOutcome.TRUNCATED
+            else -> ScanOutcome.COMPLETED
+        }
     }
 
-    private fun findMatch(line: String, query: String, regex: Regex?): Pair<Int, Int>? {
+    private fun findMatch(
+        line: String,
+        query: String,
+        regex: Regex?,
+        isCancelled: () -> Boolean,
+    ): Pair<Int, Int>? {
         if (regex != null) {
-            val match = regex.find(line) ?: return null
+            val guarded = CancellableCharSequence(line, isCancelled, DEFAULT_MAX_REGEX_OPS)
+            val match = regex.find(guarded) ?: return null
             val start = match.range.first.coerceIn(0, line.length)
             val end = (match.range.last + 1).coerceIn(start, line.length)
             return start to end
@@ -241,18 +324,19 @@ object WorkspaceContentSearch {
         matchEnd: Int,
         maxChars: Int = MAX_SNIPPET_CHARS,
     ): Triple<String, Int, Int> {
-        val clean = rawLine.replace('\t', ' ')
-        val clampedStart = matchStart.coerceIn(0, clean.length)
-        val clampedEnd = matchEnd.coerceIn(clampedStart, clean.length)
-        if (clean.length <= maxChars) {
-            return Triple(clean, clampedStart, clampedEnd)
+        val len = rawLine.length
+        val clampedStart = matchStart.coerceIn(0, len)
+        val clampedEnd = matchEnd.coerceIn(clampedStart, len)
+        if (len <= maxChars) {
+            return Triple(rawLine.replace('\t', ' '), clampedStart, clampedEnd)
         }
         val leadContext = (maxChars / 3).coerceAtLeast(24)
         val windowStart = (clampedStart - leadContext).coerceAtLeast(0)
-        val windowEnd = (windowStart + maxChars).coerceAtMost(clean.length)
+        val windowEnd = (windowStart + maxChars).coerceAtMost(len)
         val prefix = if (windowStart > 0) "…" else ""
-        val suffix = if (windowEnd < clean.length) "…" else ""
-        val snippet = prefix + clean.substring(windowStart, windowEnd) + suffix
+        val suffix = if (windowEnd < len) "…" else ""
+        val slice = rawLine.substring(windowStart, windowEnd).replace('\t', ' ')
+        val snippet = prefix + slice + suffix
         val adjStart = (clampedStart - windowStart + prefix.length).coerceIn(0, snippet.length)
         val adjEnd = (clampedEnd - windowStart + prefix.length).coerceIn(adjStart, snippet.length)
         return Triple(snippet, adjStart, adjEnd)

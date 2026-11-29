@@ -7,6 +7,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -26,7 +27,8 @@ class MemoryRepo(private val dir: File) {
 
     constructor(context: Context) : this(File(context.filesDir, "memory"))
 
-    private val lock = ReentrantLock()
+    // Wave 33 (#494 P2 #10)：按规范目录路径共享跨实例锁，确保多个 MemoryRepo 实例并发原子写入互不踩踏
+    private val lock: ReentrantLock = lockForDir(dir)
 
     val rootDir: File get() = dir
 
@@ -257,6 +259,12 @@ class MemoryRepo(private val dir: File) {
         const val MAX_NOTE_BYTES = 256L * 1024L
 
         private val MEMORY_KEY_REGEX = Regex("^[a-zA-Z0-9._\\u4e00-\\u9fff-]+$")
+        private val dirLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+        private fun lockForDir(dir: File): ReentrantLock {
+            val canonicalKey = runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
+            return dirLocks.computeIfAbsent(canonicalKey) { ReentrantLock() }
+        }
 
         /** 有界流式读取单条记忆（默认上限 256 KB），防止手工写入超大文件导致列表/读取 OOM */
         internal fun readBoundedUtf8(file: File, maxBytes: Long = MAX_NOTE_BYTES): String {

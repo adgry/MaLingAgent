@@ -117,4 +117,36 @@ class WorkspaceContentSearchTest {
         )
         assertTrue("Expected early stop well before scanning all 20 files", result.filesScanned < 20)
     }
+
+    @Test
+    fun redosBacktrackingPatternAbortsRapidlyAndMarksTruncated() {
+        val root = tmp.newFolder("ws_redos")
+        File(root, "evil.txt").writeText("a".repeat(120) + "!\n", Charsets.UTF_8)
+
+        val startMs = System.currentTimeMillis()
+        val result = WorkspaceContentSearch.search(
+            workspaceRoot = root,
+            query = "(a+a+)+b",
+            useRegex = true,
+        )
+        val elapsedMs = System.currentTimeMillis() - startMs
+
+        assertTrue("Expected ReDoS guard to abort quickly, took ${elapsedMs}ms", elapsedMs < 2_000L)
+        assertTrue(result.hits.isEmpty())
+        assertTrue(result.truncated)
+    }
+
+    @Test
+    fun buildSnippetSlicesHugeLineWithTabsPreservingExactMatchOffsets() {
+        val lead = "\t".repeat(10_000) + "prefix\t"
+        val token = "NEEDLE_TOKEN"
+        val raw = lead + token + "\tsuffix" + "\t".repeat(10_000)
+        val matchStart = lead.length
+        val matchEnd = matchStart + token.length
+
+        val (snippet, adjStart, adjEnd) = WorkspaceContentSearch.buildSnippet(raw, matchStart, matchEnd)
+        assertTrue("Snippet should be bounded near 220 chars, got ${snippet.length}", snippet.length <= 222)
+        assertFalse("Tabs inside snippet must be normalized to spaces", '\t' in snippet)
+        assertEquals(token, snippet.substring(adjStart, adjEnd))
+    }
 }

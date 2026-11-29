@@ -357,6 +357,7 @@ fun ChatScreen(vm: AppViewModel) {
     val queuedPromptsBySession by vm.queuedPromptsBySession.collectAsState()
     val isEnhancingPrompt by vm.isEnhancingPrompt.collectAsState()
     val isExtractingMemory by vm.isExtractingMemory.collectAsState()
+    val memoryVersion by vm.memoryVersion.collectAsState()
     var selectedEnhanceMode by remember { mutableStateOf(PromptEnhanceMode.POLISH) }
     var preEnhanceDraft by remember(session?.id) { mutableStateOf<Pair<String, String>?>(null) }
     var selectionMode by remember(session?.id) { mutableStateOf(false) }
@@ -3426,6 +3427,7 @@ fun ChatScreen(vm: AppViewModel) {
                     initialValue = emptyList(),
                     atActive,
                     context,
+                    memoryVersion,
                 ) {
                     value = if (atActive) {
                         withContext(Dispatchers.IO) { runCatching { MemoryRepo(context).list() }.getOrDefault(emptyList()) }
@@ -5206,15 +5208,12 @@ fun ChatScreen(vm: AppViewModel) {
                 vm.saveQuickMemoryNote(key, content) { ok ->
                     if (ok) {
                         Haptics.confirm(view)
-                        vm.toast.value = "已存入长期记忆：$key"
                     } else {
                         Haptics.reject(view)
-                        vm.toast.value = "保存长期记忆失败"
                     }
                 }
                 selectTextContent = null
             },
-            onToast = { vm.toast.value = it },
             onDismiss = { selectTextContent = null },
         )
     }
@@ -5243,9 +5242,6 @@ fun ChatScreen(vm: AppViewModel) {
                         showMemoryExtractSheet = false
                         if (savedCount > 0) {
                             Haptics.confirm(view)
-                            vm.toast.value = "已保存 $savedCount 条长期记忆"
-                        } else {
-                            vm.toast.value = "未保存新的长期记忆"
                         }
                     }
                 }

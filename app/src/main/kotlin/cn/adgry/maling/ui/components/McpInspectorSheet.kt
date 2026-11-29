@@ -23,11 +23,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -76,10 +75,13 @@ import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.util.Haptics
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -208,46 +210,62 @@ fun McpInspectorSheet(
         }
     }
 
-    // 自动探测：打开面板或点击「重新检测」时执行 initialize + listTools（全异步 IO + 响应取消）
+    // 自动探测：打开面板或点击「重新检测」时先取消/清理旧任务，再在 25s 超时预算内执行 initialize + listTools
     LaunchedEffect(server.id, server.url, server.protocol, server.headers, globalProxyUrl, probeTrigger) {
+        runningJobs.values.forEach { it.cancel() }
+        runningJobs.clear()
+        runResults.clear()
         probeState = McpProbeState.Loading
         val startNs = System.nanoTime()
         try {
-            val outcome = withContext(Dispatchers.IO) {
-                if (probeTrigger > 0) {
-                    McpClient.closeSession(server.id)
-                }
-                val initRes = McpClient.initialize(server, proxyUrl = globalProxyUrl)
-                if (initRes.isFailure) {
-                    val err = initRes.exceptionOrNull()
-                    if (err is CancellationException) throw err
-                    val msg = err?.message?.takeIf { it.isNotBlank() } ?: "握手初始化失败"
-                    val ms = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                    return@withContext McpProbeState.Error(
-                        elapsedMs = ms,
-                        message = msg,
-                        hint = diagnosticHintForMcpError(msg, server.protocol),
-                    )
-                }
-                val sid = initRes.getOrNull()
-                val listRes = McpClient.listTools(server, sessionId = sid, proxyUrl = globalProxyUrl)
-                val ms = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                listRes.fold(
-                    onSuccess = { tools ->
-                        McpProbeState.Connected(elapsedMs = ms, sessionId = sid, tools = tools)
-                    },
-                    onFailure = { err ->
+            val outcome = withTimeout(25_000L) {
+                withContext(Dispatchers.IO) {
+                    if (probeTrigger > 0) {
+                        McpClient.closeSession(server.id)
+                    }
+                    val initRes = McpClient.initialize(server, proxyUrl = globalProxyUrl)
+                    if (initRes.isFailure) {
+                        val err = initRes.exceptionOrNull()
                         if (err is CancellationException) throw err
-                        val msg = err.message?.takeIf { it.isNotBlank() } ?: "拉取工具清单失败"
-                        McpProbeState.Error(
+                        val msg = err?.message?.takeIf { it.isNotBlank() } ?: "握手初始化失败"
+                        val ms = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                        return@withContext McpProbeState.Error(
                             elapsedMs = ms,
                             message = msg,
                             hint = diagnosticHintForMcpError(msg, server.protocol),
                         )
-                    },
-                )
+                    }
+                    val sid = initRes.getOrNull()
+                    val listRes = McpClient.listTools(server, sessionId = sid, proxyUrl = globalProxyUrl)
+                    val ms = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                    listRes.fold(
+                        onSuccess = { tools ->
+                            McpProbeState.Connected(
+                                elapsedMs = ms,
+                                sessionId = sid,
+                                tools = tools.distinctBy { it.name },
+                            )
+                        },
+                        onFailure = { err ->
+                            if (err is CancellationException) throw err
+                            val msg = err.message?.takeIf { it.isNotBlank() } ?: "拉取工具清单失败"
+                            McpProbeState.Error(
+                                elapsedMs = ms,
+                                message = msg,
+                                hint = diagnosticHintForMcpError(msg, server.protocol),
+                            )
+                        },
+                    )
+                }
             }
             probeState = outcome
+        } catch (_: TimeoutCancellationException) {
+            val ms = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            probeState = McpProbeState.Error(
+                elapsedMs = ms,
+                message = "连接检测超时（25s）",
+                hint = diagnosticHintForMcpError("timeout", server.protocol),
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
@@ -469,9 +487,10 @@ fun McpInspectorSheet(
                         contentPadding = PaddingValues(bottom = 24.dp),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .weight(1f, fill = false)
                             .heightIn(max = 520.dp),
                     ) {
-                        items(filteredTools, key = { it.name }) { tool ->
+                        itemsIndexed(filteredTools, key = { idx, t -> "$idx:${t.name}" }) { _, tool ->
                             McpToolPlaygroundCard(
                                 tool = tool,
                                 isAmoled = isAmoled,
@@ -481,7 +500,8 @@ fun McpInspectorSheet(
                                 onRun = { argsJson ->
                                     Haptics.tick(view)
                                     runningJobs[tool.name]?.cancel()
-                                    val job = scope.launch {
+                                    lateinit var job: Job
+                                    job = scope.launch(start = CoroutineStart.LAZY) {
                                         val t0 = System.nanoTime()
                                         try {
                                             val rawOut = withContext(Dispatchers.IO) {
@@ -512,10 +532,13 @@ fun McpInspectorSheet(
                                             )
                                             Haptics.reject(view)
                                         } finally {
-                                            runningJobs.remove(tool.name)
+                                            if (runningJobs[tool.name] === job) {
+                                                runningJobs.remove(tool.name)
+                                            }
                                         }
                                     }
                                     runningJobs[tool.name] = job
+                                    job.start()
                                 },
                             )
                         }
@@ -542,8 +565,11 @@ private fun McpToolPlaygroundCard(
     val defaultSkeleton = remember(tool.inputSchema) { buildArgsSkeletonFromSchema(tool.inputSchema) }
 
     var showSchema by remember(tool.name) { mutableStateOf(false) }
+    var expandFullSchema by remember(tool.name) { mutableStateOf(false) }
     var showPlayground by remember(tool.name) { mutableStateOf(false) }
+    var expandFullOutput by remember(tool.name, lastResult) { mutableStateOf(false) }
     var argsText by remember(tool.name, defaultSkeleton) { mutableStateOf(defaultSkeleton) }
+    val schemaLineCount = remember(prettySchema) { prettySchema.count { it == '\n' } + 1 }
 
     val jsonSyntaxError = remember(argsText) {
         val t = argsText.trim()
@@ -651,19 +677,33 @@ private fun McpToolPlaygroundCard(
                         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        SelectionContainer {
-                            Text(
-                                text = prettySchema,
-                                fontFamily = codeFont,
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier
-                                    .heightIn(max = 180.dp)
-                                    .verticalScroll(rememberScrollState())
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(10.dp),
-                            )
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            SelectionContainer {
+                                Text(
+                                    text = prettySchema,
+                                    fontFamily = codeFont,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = if (expandFullSchema) Int.MAX_VALUE else 10,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(10.dp),
+                                )
+                            }
+                            if (schemaLineCount > 10) {
+                                TextButton(
+                                    onClick = { expandFullSchema = !expandFullSchema },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    modifier = Modifier.align(Alignment.End),
+                                ) {
+                                    Text(
+                                        text = if (expandFullSchema) "收起" else "展开全部（$schemaLineCount 行）",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -770,24 +810,39 @@ private fun McpToolPlaygroundCard(
                                 Text("复制结果", style = MaterialTheme.typography.labelSmall)
                             }
                         }
+                        val outputLineCount = remember(lastResult.output) { lastResult.output.count { it == '\n' } + 1 }
+                        val outputNeedsExpand = outputLineCount > 12 || lastResult.output.length > 600
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(codeBg, RoundedCornerShape(10.dp))
                                 .padding(10.dp),
                         ) {
-                            SelectionContainer {
-                                Text(
-                                    text = lastResult.output,
-                                    fontFamily = codeFont,
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 17.sp,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 220.dp)
-                                        .verticalScroll(rememberScrollState()),
-                                )
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                SelectionContainer {
+                                    Text(
+                                        text = lastResult.output,
+                                        fontFamily = codeFont,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 17.sp,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = if (expandFullOutput) Int.MAX_VALUE else 12,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (outputNeedsExpand) {
+                                    TextButton(
+                                        onClick = { expandFullOutput = !expandFullOutput },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                        modifier = Modifier.align(Alignment.End),
+                                    ) {
+                                        Text(
+                                            text = if (expandFullOutput) "收起" else "展开全部",
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

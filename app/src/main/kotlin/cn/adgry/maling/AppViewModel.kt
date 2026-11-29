@@ -193,6 +193,34 @@ internal fun shouldAutoDequeueNextPrompt(
     hasQueuedItems: Boolean,
 ): Boolean = isCurrentRun && !wasCancelled && !runFailed && genClean && !workflowRunning && !sessionDeleted && hasQueuedItems
 
+/** Wave 33 (#494 P1 #4)：批量保存记忆前清洗并对批内大小写不敏感碰撞键追加 `_2`/`_3` 消歧，防止同批后项静默覆写前项 */
+internal fun disambiguateMemoryKeys(candidates: List<MemoryCandidate>): List<Pair<String, String>> {
+    val usedLower = HashSet<String>()
+    val resolved = ArrayList<Pair<String, String>>(candidates.size)
+    for (c in candidates) {
+        val baseKey = MemoryExtractor.sanitizeMemoryKey(c.key)
+        val cleanValue = c.value.trim()
+        if (baseKey.isEmpty() || cleanValue.isEmpty()) continue
+        var finalKey = baseKey
+        if (!usedLower.add(finalKey.lowercase())) {
+            var suffix = 2
+            while (true) {
+                val suffixStr = "_$suffix"
+                val maxBaseLen = (MemoryRepo.MAX_KEY_LEN - suffixStr.length).coerceAtLeast(1)
+                val trimmedBase = baseKey.take(maxBaseLen).trimEnd('_', '-')
+                val attempt = "${trimmedBase.ifEmpty { "note" }}$suffixStr"
+                if (usedLower.add(attempt.lowercase())) {
+                    finalKey = attempt
+                    break
+                }
+                suffix++
+            }
+        }
+        resolved.add(finalKey to cleanValue)
+    }
+    return resolved
+}
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val appCtx = app as MaLingApp
@@ -303,9 +331,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val isEnhancingPrompt: StateFlow<Boolean> = _isEnhancingPrompt
     @Volatile private var enhancePromptJob: Job? = null
 
-    // Wave 32 Contract #1：一键 AI 长期记忆提取状态
+    // Wave 32 / Wave 33 Contract #1：一键 AI 长期记忆提取状态与响应版本计数
     private val _isExtractingMemory = MutableStateFlow(false)
     val isExtractingMemory: StateFlow<Boolean> = _isExtractingMemory
+    private val _memoryVersion = MutableStateFlow(0L)
+    val memoryVersion: StateFlow<Long> = _memoryVersion
     @Volatile private var extractMemoryJob: Job? = null
 
     private val _activeSession = MutableStateFlow<ChatSession?>(null)
@@ -1010,7 +1040,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         job?.cancel()
     }
 
-    /** Wave 32 Contract #1：在 IO 线程批量持久化已勾选的记忆候选条目，并于主线程回调保存数量 */
+    /** Wave 32 / Wave 33 (#494 P1 #4 & P2 #10)：在 IO 线程去重/消歧批内冲突键名后批量持久化记忆，并于主线程递增 memoryVersion */
     fun saveMemoryCandidates(
         candidates: List<MemoryCandidate>,
         onComplete: (Int) -> Unit = {},
@@ -1021,23 +1051,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             val savedCount = withContext(Dispatchers.IO) {
+                val resolvedEntries = disambiguateMemoryKeys(candidates)
                 var count = 0
-                for (c in candidates) {
-                    val safeKey = MemoryExtractor.sanitizeMemoryKey(c.key)
-                    val cleanValue = c.value.trim()
-                    if (safeKey.isEmpty() || cleanValue.isEmpty()) continue
+                for ((safeKey, cleanValue) in resolvedEntries) {
                     if (memoryRepo.save(safeKey, cleanValue).isSuccess) {
                         count++
                     }
                 }
                 count
             }
+            if (savedCount > 0) {
+                _memoryVersion.value += 1L
+            }
             toast.value = if (savedCount > 0) "已保存 $savedCount 条长期记忆" else "未保存有效记忆条目"
             onComplete(savedCount)
         }
     }
 
-    /** Wave 32 Contract #1：自由选词页一键「存为记忆」（IO 线程原子落盘，主线程回调结果） */
+    /** Wave 32 / Wave 33 (#494 P1 #4 & P2 #10)：自由选词页一键「存为记忆」（IO 线程原子落盘，主线程递增 memoryVersion 并回调结果） */
     fun saveQuickMemoryNote(
         key: String,
         content: String,
@@ -1055,6 +1086,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .ifEmpty { "note_${System.currentTimeMillis() % 1_000_000L}" }
                 val res = memoryRepo.save(safeKey, cleanContent)
                 safeKey to res.isSuccess
+            }
+            if (ok) {
+                _memoryVersion.value += 1L
             }
             toast.value = if (ok) "已保存记忆「$savedKey」" else "保存记忆失败，请检查键名"
             onComplete(ok)

@@ -1,5 +1,8 @@
 package cn.adgry.maling.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,6 +38,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -43,6 +49,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,9 +57,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,6 +70,10 @@ import androidx.core.view.WindowCompat
 import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.theme.LocalEditorialFontFamily
 import cn.adgry.maling.util.Haptics
+import kotlinx.coroutines.launch
+
+private val FENCE_START_RX = Regex("^(`{3,}|~{3,})(.*)$")
+private val WHITESPACE_COLLAPSE_RX = Regex("[\\r\\n\\t]+")
 
 private enum class SelectTextMode(val label: String) {
     PARAGRAPH("按段点选"),
@@ -100,7 +110,8 @@ private fun splitReadableBlocks(raw: String): List<ReadableTextBlock> {
     fun flushCode() {
         val code = codeBuf.toString().trimEnd()
         if (code.isNotEmpty()) {
-            val wrapped = if (fenceLang.isNotBlank()) "```$fenceLang\n$code\n```" else "```\n$code\n```"
+            val fence = fenceMarker.ifBlank { "```" }
+            val wrapped = if (fenceLang.isNotBlank()) "$fence$fenceLang\n$code\n$fence" else "$fence\n$code\n$fence"
             out += ReadableTextBlock(text = wrapped, isCode = true, codeLang = fenceLang)
         }
         codeBuf.clear()
@@ -109,7 +120,7 @@ private fun splitReadableBlocks(raw: String): List<ReadableTextBlock> {
     for (line in lines) {
         val trimmedStart = line.trimStart()
         if (!inFence) {
-            val fenceMatch = Regex("^(`{3,}|~{3,})(.*)$").find(trimmedStart)
+            val fenceMatch = FENCE_START_RX.find(trimmedStart)
             if (fenceMatch != null) {
                 flushPara()
                 inFence = true
@@ -149,11 +160,13 @@ private fun splitReadableBlocks(raw: String): List<ReadableTextBlock> {
 
 private fun deriveDefaultMemoryKey(snippet: String): String {
     val firstLine = snippet.lineSequence()
-        .map { it.trim().trimStart('#', '-', '*', '>', '`', ' ') }
+        .map { it.trim() }
+        .filterNot { it.isBlank() || FENCE_START_RX.matches(it) }
+        .map { it.trimStart('#', '-', '*', '>', '`', '~', ' ') }
         .firstOrNull { it.isNotBlank() }
         .orEmpty()
     val cleaned = firstLine
-        .replace(Regex("[\\r\\n\\t]+"), " ")
+        .replace(WHITESPACE_COLLAPSE_RX, " ")
         .trim()
         .take(18)
     return cleaned.ifBlank { "对话摘录" }
@@ -170,12 +183,13 @@ fun SelectTextSheet(
     text: String,
     onQuoteReply: (String) -> Unit,
     onSaveMemory: (key: String, content: String) -> Unit,
-    onToast: (String) -> Unit,
+    onToast: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val view = LocalView.current
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     val editorialFont = LocalEditorialFontFamily.current
     val codeFont = LocalCodeFontFamily.current
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -185,6 +199,21 @@ fun SelectTextSheet(
     var selectedIndices by remember(text) { mutableStateOf<Set<Int>>(emptySet()) }
     var showSaveMemoryBar by remember(text) { mutableStateOf(false) }
     var memoryKeyDraft by remember(text) { mutableStateOf("") }
+
+    fun showDialogSnackbar(message: String) {
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message = message, duration = SnackbarDuration.Short)
+        }
+    }
+
+    fun handleBackPress() {
+        if (showSaveMemoryBar) {
+            showSaveMemoryBar = false
+        } else {
+            onDismiss()
+        }
+    }
 
     val selectedSnippet = remember(mode, blocks, selectedIndices, text) {
         if (mode == SelectTextMode.PARAGRAPH && selectedIndices.isNotEmpty()) {
@@ -205,12 +234,15 @@ fun SelectTextSheet(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { handleBackPress() },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
         ),
     ) {
+        BackHandler(enabled = showSaveMemoryBar) {
+            showSaveMemoryBar = false
+        }
         val dialogView = LocalView.current
         SideEffect {
             val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
@@ -228,11 +260,12 @@ fun SelectTextSheet(
         ) {
             Scaffold(
                 containerColor = Color.Transparent,
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 topBar = {
                     ClaudeTopBar(
                         title = "自由选词阅读",
                         subtitle = subtitle,
-                        onBack = onDismiss,
+                        onBack = { handleBackPress() },
                     )
                 },
                 bottomBar = {
@@ -311,12 +344,16 @@ fun SelectTextSheet(
                                     label = copyLabel,
                                     enabled = selectedSnippet.isNotBlank(),
                                     onClick = {
-                                        clipboard.setText(AnnotatedString(selectedSnippet))
+                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(ClipData.newPlainText("selected_text", selectedSnippet))
                                         Haptics.confirm(view)
-                                        onToast(
-                                            if (hasExplicitSelection) "已复制所选 · ${selectedSnippet.length} 字"
-                                            else "已复制全文 · ${selectedSnippet.length} 字",
-                                        )
+                                        val msg = if (hasExplicitSelection) {
+                                            "已复制所选 · ${selectedSnippet.length} 字"
+                                        } else {
+                                            "已复制全文 · ${selectedSnippet.length} 字"
+                                        }
+                                        showDialogSnackbar(msg)
+                                        onToast(msg)
                                     },
                                     modifier = Modifier.weight(1f),
                                 )

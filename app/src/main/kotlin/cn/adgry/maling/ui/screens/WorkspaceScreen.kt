@@ -356,6 +356,11 @@ fun WorkspaceScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     BackHandler(enabled = currentDir.isNotBlank() && !batchMode) {
         goUpDirectory()
     }
+    // Full-text grep BackHandler returns to filename mode before popping Workspace (#493 P2)
+    BackHandler(enabled = searchMode == WorkspaceSearchMode.CONTENT && !batchMode) {
+        searchMode = WorkspaceSearchMode.FILENAME
+        searchQuery = ""
+    }
     // Batch mode BackHandler stays active even during batchBusy so Back never pops screen mid-IO (#132 P0 #1)
     BackHandler(enabled = batchMode) {
         if (batchBusy) {

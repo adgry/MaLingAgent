@@ -28,10 +28,10 @@ data class MemoryCandidate(
 )
 
 /**
- * Wave 32 一键「提取为长期记忆」引擎：
- * - 轻量单次 LLM 调用（`maxTokens = 640`、15s 超时、关闭推理链与工具、支持 GPT-5/o 系列 400 自动重试、严格重抛 `CancellationException`）；
- * - 容错 JSON 解析支持裸数组、```` ```json ```` 围栏块与 `{"memories":[...]}` 包装对象，自动清洗键名并标注 `isUpdate` / `existingValue`；
- * - 无可用模型或预算超限时提供零成本离线规则兜底 `extractOfflineFallback`。
+ * Wave 32 / Wave 33 (#494 P1 #2/#3, P2 #7) 一键「提取为长期记忆」引擎：
+ * - 轻量单次 LLM 调用（`maxTokens = 640`、15s 超时、关闭推理链与工具、支持 GPT-5/o 系列 400 自动重试、截断/流错误自动无上限重试一次、严格重抛 `CancellationException`）；
+ * - 容错 JSON 解析支持裸数组、单对象 `{"key":...,"value":...}`、单/多行 ```` ```json ```` 围栏块、带 `[...]` 前导说明文字的响应及 `{"memories":[...]}` 包装对象，并严格区分合法空数组 `[]` 与不可解析非 JSON 报错；
+ * - 离线兜底规则分配免碰撞后缀键名（`user_note_N` / `user_preference_N` / `project_info_N`），跳过已有键与完全相同内容。
  */
 object MemoryExtractor {
 
@@ -41,9 +41,11 @@ object MemoryExtractor {
     internal const val MAX_EXTRACT_TOKENS = 640
     private const val MAX_OUTPUT_CHARS = 12_000
     private const val MAX_SAN_KEY_LEN = 64
+    private const val MAX_JSON_START_PROBES = 24
 
     private val lenientJson = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val FENCE_JSON_RX = Regex("```(?:json)?\\s*\\n([\\s\\S]*?)\\n```", RegexOption.IGNORE_CASE)
+    // Wave 33 (#494 P2 #7)：兼容单行 ```json [...]``` 与多行围栏代码块
+    private val FENCE_JSON_RX = Regex("```(?:json)?\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
     private val KEY_SPACE_SEP_RX = Regex("[\\s/\\\\:：]+")
     private val KEY_DISALLOWED_RX = Regex("[^a-zA-Z0-9._\\u4e00-\\u9fff-]")
     private val KEY_MULTI_DOT_RX = Regex("\\.{2,}")
@@ -125,34 +127,51 @@ object MemoryExtractor {
     }
 
     /**
-     * 容错解析模型输出的记忆候选 JSON（支持裸数组、```` ```json ```` 代码块、以及 `{"memories":[...]}` 包装对象），
-     * 自动清洗键名、去重、截断至最多 8 条，并与 `existingKeys` 碰撞比对标记 `isUpdate` / `existingValue`。
+     * 容错解析模型输出的记忆候选 JSON（失败时静默返回空列表，保留给纯解析调用方）。
      */
     internal fun parseCandidatesJson(
         raw: String,
         existingKeys: Map<String, String> = emptyMap(),
-    ): List<MemoryCandidate> {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return emptyList()
+    ): List<MemoryCandidate> = parseCandidatesJsonStrict(raw, existingKeys).getOrDefault(emptyList())
 
-        val rootEl = parseJsonElementResilient(trimmed) ?: return emptyList()
-        val arrayEl = when (rootEl) {
+    /**
+     * Wave 33 (#494 P1 #2 & P2 #7)：严格区分合法空结果（`[]` / `{"memories":[]}` -> `Result.success(emptyList())`）
+     * 与不可解析的非 JSON / 截断文本（-> `Result.failure(...)`）；
+     * 支持裸数组、单候选对象 `{"key":...,"value":...}`、单/多行围栏块及含 `[` 括号的前导自然语言。
+     */
+    internal fun parseCandidatesJsonStrict(
+        raw: String,
+        existingKeys: Map<String, String> = emptyMap(),
+    ): Result<List<MemoryCandidate>> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            return Result.failure(IllegalStateException("模型未返回有效记忆内容，请重试"))
+        }
+
+        val rootEl = parseJsonElementResilient(trimmed)
+            ?: return Result.failure(IllegalStateException("模型输出非合法 JSON，无法解析记忆候选"))
+
+        val rawItems: List<JsonElement> = when (rootEl) {
             is JsonArray -> rootEl
             is JsonObject -> {
                 val nested = rootEl["memories"]
                     ?: rootEl["candidates"]
                     ?: rootEl["items"]
                     ?: rootEl["data"]
-                nested as? JsonArray
+                when {
+                    nested is JsonArray -> nested
+                    isSingleCandidateObject(rootEl) -> listOf(rootEl)
+                    else -> return Result.failure(IllegalStateException("模型返回的 JSON 缺少记忆列表字段"))
+                }
             }
-            else -> null
-        } ?: return emptyList()
+            else -> return Result.failure(IllegalStateException("模型输出非 JSON 数组或对象"))
+        }
 
         val existingLookup = existingKeys.entries.associate { it.key.lowercase() to (it.key to it.value) }
         val seenKeys = HashSet<String>()
         val result = ArrayList<MemoryCandidate>()
 
-        for (item in arrayEl) {
+        for (item in rawItems) {
             if (result.size >= MAX_CANDIDATES) break
             val obj = item as? JsonObject ?: continue
             val rawKey = obj.stringField("key", "name", "id").orEmpty()
@@ -183,30 +202,86 @@ object MemoryExtractor {
                 ),
             )
         }
-        return result
+        return Result.success(result)
     }
 
+    /** Wave 33 (#494 P1 #2)：校验流式提取结果，拦截截断输出、流错误与不可解析非 JSON */
+    internal fun evaluateExtractStreamResult(
+        rawOutput: String,
+        finishReason: String?,
+        streamError: Throwable?,
+        existingKeys: Map<String, String> = emptyMap(),
+    ): Result<List<MemoryCandidate>> {
+        val parsed = parseCandidatesJsonStrict(rawOutput, existingKeys)
+        if (PromptEnhancer.isTruncatedFinishReason(finishReason) && parsed.isFailure) {
+            return Result.failure(IllegalStateException("记忆提取输出被长度截断，请重试或缩小范围"))
+        }
+        if (streamError != null && parsed.isFailure) {
+            return Result.failure(
+                IllegalStateException(streamError.message?.take(120) ?: "记忆提取流式中断，请重试", streamError),
+            )
+        }
+        return parsed
+    }
+
+    private fun isSingleCandidateObject(obj: JsonObject): Boolean =
+        !obj.stringField("key", "name", "id").isNullOrEmpty() &&
+            !obj.stringField("value", "content", "fact", "summary").isNullOrEmpty()
+
+    private fun isRecognizedRootObject(obj: JsonObject): Boolean =
+        (obj["memories"] is JsonArray) ||
+            (obj["candidates"] is JsonArray) ||
+            (obj["items"] is JsonArray) ||
+            (obj["data"] is JsonArray) ||
+            isSingleCandidateObject(obj)
+
     private fun parseJsonElementResilient(text: String): JsonElement? {
-        val fenceMatch = FENCE_JSON_RX.find(text)
-        val candidates = buildList {
-            if (fenceMatch != null) add(fenceMatch.groupValues[1].trim())
-            add(text)
-            val arrStart = text.indexOf('[')
-            val arrEnd = text.lastIndexOf(']')
-            if (arrStart >= 0 && arrEnd > arrStart) {
-                add(text.substring(arrStart, arrEnd + 1))
-            }
-            val objStart = text.indexOf('{')
-            val objEnd = text.lastIndexOf('}')
-            if (objStart >= 0 && objEnd > objStart) {
-                add(text.substring(objStart, objEnd + 1))
+        val candidates = ArrayList<String>()
+        FENCE_JSON_RX.findAll(text).forEach { m ->
+            val inner = m.groupValues[1].trim()
+            if (inner.isNotEmpty()) candidates.add(inner)
+        }
+        candidates.add(text)
+
+        // 扫描所有可能的 `[` 起点与最后一个 `]`，兼容前导说明中带 `[用户]` 括号的情况
+        val arrEnd = text.lastIndexOf(']')
+        if (arrEnd > 0) {
+            var searchFrom = 0
+            var probes = 0
+            while (probes < MAX_JSON_START_PROBES) {
+                val arrStart = text.indexOf('[', searchFrom)
+                if (arrStart < 0 || arrStart >= arrEnd) break
+                candidates.add(text.substring(arrStart, arrEnd + 1))
+                searchFrom = arrStart + 1
+                probes++
             }
         }
+        val objEnd = text.lastIndexOf('}')
+        if (objEnd > 0) {
+            var searchFrom = 0
+            var probes = 0
+            while (probes < MAX_JSON_START_PROBES) {
+                val objStart = text.indexOf('{', searchFrom)
+                if (objStart < 0 || objStart >= objEnd) break
+                candidates.add(text.substring(objStart, objEnd + 1))
+                searchFrom = objStart + 1
+                probes++
+            }
+        }
+
+        var fallbackParsedObj: JsonObject? = null
         for (candidate in candidates.distinct()) {
-            val parsed = runCatching { lenientJson.parseToJsonElement(candidate) }.getOrNull()
-            if (parsed is JsonArray || parsed is JsonObject) return parsed
+            val parsed = runCatching { lenientJson.parseToJsonElement(candidate) }.getOrNull() ?: continue
+            when (parsed) {
+                is JsonArray -> return parsed
+                is JsonObject -> {
+                    if (isRecognizedRootObject(parsed)) return parsed
+                    if (fallbackParsedObj == null) fallbackParsedObj = parsed
+                }
+                else -> Unit
+            }
         }
-        return null
+        return fallbackParsedObj
     }
 
     private fun JsonObject.stringField(vararg names: String): String? {
@@ -218,33 +293,48 @@ object MemoryExtractor {
         return null
     }
 
-    /** 零成本离线兜底规则：在未配置可用模型或费用预算触顶时，从用户显式指令/偏好/项目信息中提取候选记忆 */
+    /**
+     * Wave 33 (#494 P1 #3)：零成本离线兜底规则。
+     * - 自动分配免碰撞后缀键名（`user_note_N` / `user_preference_N` / `project_info_N`），跳过 `existingKeys`（大小写不敏感）与本次已分配键；
+     * - 自动跳过与 `existingKeys` 中内容完全一致的重复项，且保留同一对话中的多条偏好与项目事实。
+     */
     internal fun extractOfflineFallback(
         messages: List<Message>,
         existingKeys: Map<String, String> = emptyMap(),
     ): List<MemoryCandidate> {
-        val existingLookup = existingKeys.entries.associate { it.key.lowercase() to (it.key to it.value) }
+        val existingLowerKeys = existingKeys.keys.mapTo(HashSet()) { it.lowercase() }
+        val existingExactValues = existingKeys.values.mapTo(HashSet()) { it.trim() }
         val seenKeys = HashSet<String>()
+        val seenValues = HashSet<String>()
         val results = ArrayList<MemoryCandidate>()
-        var noteSeq = 1
 
-        fun addCandidate(baseKey: String, value: String, category: String) {
+        fun allocateUniqueKey(prefix: String): String {
+            var n = 1
+            while (true) {
+                val candidate = "${prefix}_$n"
+                val lower = candidate.lowercase()
+                if (lower !in existingLowerKeys && lower !in seenKeys) {
+                    return candidate
+                }
+                n++
+            }
+        }
+
+        fun addCandidate(prefix: String, value: String, category: String) {
             if (results.size >= MAX_CANDIDATES) return
             val cleanVal = value.trim().take(500)
             if (cleanVal.length < 3) return
-            val safeKey = sanitizeMemoryKey(baseKey).ifEmpty { "memory_note_${noteSeq++}" }
-            val existingMatch = existingKeys[safeKey]?.let { safeKey to it }
-                ?: existingLookup[safeKey.lowercase()]
-            val finalKey = existingMatch?.first ?: safeKey
-            val dedup = finalKey.lowercase()
-            if (!seenKeys.add(dedup)) return
+            if (cleanVal in existingExactValues || !seenValues.add(cleanVal)) return
+            val safeKey = sanitizeMemoryKey(allocateUniqueKey(prefix))
+            if (safeKey.isEmpty()) return
+            if (!seenKeys.add(safeKey.lowercase())) return
             results.add(
                 MemoryCandidate(
-                    key = finalKey,
+                    key = safeKey,
                     value = cleanVal,
                     category = category,
-                    isUpdate = existingMatch != null,
-                    existingValue = existingMatch?.second,
+                    isUpdate = false,
+                    existingValue = null,
                 ),
             )
         }
@@ -260,13 +350,13 @@ object MemoryExtractor {
                 val rememberCn = REMEMBER_CN_RX.matchEntire(line)
                 if (rememberCn != null) {
                     val fact = rememberCn.groupValues[1].trim()
-                    addCandidate("user_note_${noteSeq++}", fact, "偏好")
+                    addCandidate("user_note", fact, "偏好")
                     continue
                 }
                 val rememberEn = REMEMBER_EN_RX.matchEntire(line)
                 if (rememberEn != null) {
                     val fact = rememberEn.groupValues[1].trim()
-                    addCandidate("user_note_${noteSeq++}", fact, "偏好")
+                    addCandidate("user_note", fact, "偏好")
                     continue
                 }
                 val prefCn = PREF_CN_RX.matchEntire(line)
@@ -317,7 +407,7 @@ object MemoryExtractor {
         }
         val client = ProviderGateway.httpClient(effectiveProvider, globalProxyUrl)
 
-        suspend fun executeOnce(temperature: Float?, maxTokens: Int?): String {
+        suspend fun executeOnce(temperature: Float?, maxTokens: Int?): Triple<String, String?, Throwable?> {
             val req = ProviderGateway.chatRequest(
                 p = effectiveProvider,
                 model = model,
@@ -330,6 +420,7 @@ object MemoryExtractor {
                 maxTokens = maxTokens,
             )
             val sb = StringBuilder()
+            var finishReason: String? = null
             var streamError: Throwable? = null
             streamPost(client, req) { line ->
                 for (ev in ProviderGateway.parseSseLine(effectiveProvider, line)) {
@@ -337,6 +428,11 @@ object MemoryExtractor {
                         is StreamEvent.Delta -> {
                             if (ev.text.isNotEmpty() && sb.length < MAX_OUTPUT_CHARS) {
                                 sb.append(ev.text)
+                            }
+                        }
+                        is StreamEvent.Done -> {
+                            if (!ev.finishReason.isNullOrBlank()) {
+                                finishReason = ev.finishReason
                             }
                         }
                         is StreamEvent.Error -> {
@@ -349,25 +445,34 @@ object MemoryExtractor {
             if (streamError != null && sb.isBlank()) {
                 throw streamError!!
             }
-            return sb.toString()
+            return Triple(sb.toString(), finishReason, streamError)
         }
 
         return try {
-            val rawOut = withTimeout(EXTRACT_TIMEOUT_MS) {
-                try {
+            withTimeout(EXTRACT_TIMEOUT_MS) {
+                var retriedWithoutCap = false
+                val (rawOut, finishReason, streamError) = try {
                     executeOnce(temperature = 0.2f, maxTokens = MAX_EXTRACT_TOKENS)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
                     if (PromptEnhancer.isUnsupportedEnhanceParam400(e.message.orEmpty())) {
+                        retriedWithoutCap = true
                         executeOnce(temperature = null, maxTokens = null)
                     } else {
                         throw e
                     }
                 }
+                val firstEval = evaluateExtractStreamResult(rawOut, finishReason, streamError, existingKeys)
+                if (firstEval.isFailure && !retriedWithoutCap &&
+                    (PromptEnhancer.isTruncatedFinishReason(finishReason) || streamError != null)
+                ) {
+                    val (retryRaw, retryFinish, retryErr) = executeOnce(temperature = null, maxTokens = null)
+                    evaluateExtractStreamResult(retryRaw, retryFinish, retryErr, existingKeys)
+                } else {
+                    firstEval
+                }
             }
-            val parsed = parseCandidatesJson(rawOut, existingKeys)
-            Result.success(parsed)
         } catch (e: TimeoutCancellationException) {
             Result.failure(IllegalStateException("记忆提取超时（15 秒），请稍后重试", e))
         } catch (e: CancellationException) {
