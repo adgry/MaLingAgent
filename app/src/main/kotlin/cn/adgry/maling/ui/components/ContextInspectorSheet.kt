@@ -34,7 +34,6 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -605,10 +604,11 @@ fun ContextInspectorSheet(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                AssistChip(
+                ClaudeFilterChip(
+                    selected = false,
                     onClick = onCompactNow,
                     enabled = hasConversationMessages,
-                    label = { Text("立即压缩摘要") },
+                    label = "立即压缩摘要",
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Filled.AutoAwesome,
@@ -618,9 +618,10 @@ fun ContextInspectorSheet(
                     },
                 )
                 if (hasActiveBoundary) {
-                    AssistChip(
+                    ClaudeFilterChip(
+                        selected = false,
                         onClick = onClearBoundary,
-                        label = { Text("恢复完整上下文") },
+                        label = "恢复完整上下文",
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Filled.Refresh,
@@ -630,10 +631,11 @@ fun ContextInspectorSheet(
                         },
                     )
                 } else {
-                    AssistChip(
+                    ClaudeFilterChip(
+                        selected = false,
                         onClick = onInsertBoundary,
                         enabled = hasConversationMessages,
-                        label = { Text("开启新上下文") },
+                        label = "开启新上下文",
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Filled.History,
@@ -643,9 +645,10 @@ fun ContextInspectorSheet(
                         },
                     )
                 }
-                AssistChip(
+                ClaudeFilterChip(
+                    selected = false,
                     onClick = onOpenMemoryVault,
-                    label = { Text("管理记忆库") },
+                    label = "管理记忆库",
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Filled.Psychology,
@@ -654,9 +657,10 @@ fun ContextInspectorSheet(
                         )
                     },
                 )
-                AssistChip(
+                ClaudeFilterChip(
+                    selected = false,
                     onClick = onOpenToolsSettings,
-                    label = { Text("精简工具集") },
+                    label = "精简工具集",
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Filled.Build,

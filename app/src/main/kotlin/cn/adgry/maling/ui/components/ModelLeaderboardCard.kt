@@ -19,8 +19,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material3.Card
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -61,7 +59,7 @@ fun ModelLeaderboardCard(
         if (report.sortBy == sortBy) report.models else ModelLeaderboardAnalyzer.sortModels(report.models, sortBy)
     }
 
-    Card(modifier = modifier.fillMaxWidth()) {
+    ClaudeCardSurface(modifier = modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -98,16 +96,10 @@ fun ModelLeaderboardCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 LeaderboardSort.entries.forEach { mode ->
-                    FilterChip(
+                    ClaudeFilterChip(
                         selected = sortBy == mode,
                         onClick = { onSortChange(mode) },
-                        label = {
-                            Text(
-                                text = mode.label,
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                            )
-                        },
+                        label = mode.label,
                     )
                 }
             }

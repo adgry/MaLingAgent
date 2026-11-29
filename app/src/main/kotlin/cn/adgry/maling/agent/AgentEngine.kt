@@ -329,6 +329,7 @@ class AgentEngine(
         onStatus: (String?) -> Unit = {},
         onFailure: (reason: String, hasPartialOutput: Boolean, msgId: String?) -> Unit = { _, _, _ -> },
         onCheckpointCaptured: () -> Unit = {},
+        consumeSteeringPrompt: (() -> String?)? = null,
         onUpdate: (ChatSession) -> Unit,
     ) {
         val s = settings()
@@ -1053,6 +1054,18 @@ class AgentEngine(
                         )
                     }
                     onUpdate(current)
+                    // Wave 30：若用户在纯文本回复流式期间提交了「立即引导」，将其作为用户消息追加并进入下一轮执行
+                    val trailingSteering = consumeSteeringPrompt?.invoke()?.trim()?.takeIf { it.isNotEmpty() }
+                    if (trailingSteering != null) {
+                        val steered = appendSteeringMessage(current, trailingSteering)
+                        if (steered != null) {
+                            current = steered
+                            onUpdate(current)
+                            onStatus("已注入实时引导，继续执行…")
+                            cn.adgry.maling.util.DebugLog.i("Agent", "injected trailing steering len=${trailingSteering.length}")
+                            continue
+                        }
+                    }
                     events.emit(UiEvent.Finished(current.id))
                     return
                 }
@@ -1218,6 +1231,18 @@ class AgentEngine(
                         )
                     }
                     onUpdate(current)
+                }
+                // Wave 30：支持运行中实时引导注入（Steering）——工具批次完成后消费用户实时补充指令，
+                // 完整保留已执行工具结果与配对关系，下一轮循环自动将 [实时引导] 用户消息带给 LLM
+                val midRunSteering = consumeSteeringPrompt?.invoke()?.trim()?.takeIf { it.isNotEmpty() }
+                if (midRunSteering != null) {
+                    val steered = appendSteeringMessage(current, midRunSteering)
+                    if (steered != null) {
+                        current = steered
+                        onUpdate(current)
+                        onStatus("已注入实时引导，继续执行…")
+                        cn.adgry.maling.util.DebugLog.i("Agent", "injected mid-run steering len=${midRunSteering.length}")
+                    }
                 }
                 // ---- 3. 循环：工具结果已在消息里，下一轮带给 LLM ----
             }
@@ -2285,6 +2310,32 @@ class AgentEngine(
             pinnedMiddleGroups.forEach { grp -> appendTurnsWithAlternation(assembled, grp) }
             appendTurnsWithAlternation(assembled, tail)
             return systemTurns + assembled
+        }
+
+        internal const val STEERING_MESSAGE_PREFIX = "[实时引导] "
+
+        /**
+         * Wave 30：将用户在运行中提交的实时引导追加为新一轮 user 消息。
+         * 严格追加在已有消息（含刚完成的 assistant+tool 工具结果对）之后，绝不破坏工具配对与已有历史。
+         */
+        internal fun appendSteeringMessage(
+            session: ChatSession,
+            steeringText: String,
+            nowMs: Long = System.currentTimeMillis(),
+        ): ChatSession? {
+            val clean = steeringText.trim()
+            if (clean.isEmpty()) return null
+            val formatted = if (clean.startsWith(STEERING_MESSAGE_PREFIX)) clean else "$STEERING_MESSAGE_PREFIX$clean"
+            val steeringMsg = Message(
+                id = UUID.randomUUID().toString(),
+                role = "user",
+                content = formatted,
+                timestamp = nowMs,
+            )
+            return session.copy(
+                messages = session.messages + steeringMsg,
+                updatedAt = nowMs,
+            )
         }
 
         /**

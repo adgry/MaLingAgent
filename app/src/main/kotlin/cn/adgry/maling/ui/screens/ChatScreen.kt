@@ -60,6 +60,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -95,6 +96,7 @@ import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Toc
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -169,6 +171,7 @@ import cn.adgry.maling.agent.ApprovalRequest
 import cn.adgry.maling.agent.ArenaSlotConfig
 import cn.adgry.maling.agent.ContextBudgetAnalyzer
 import cn.adgry.maling.agent.ContextBudgetReport
+import cn.adgry.maling.agent.PromptEnhanceMode
 import cn.adgry.maling.agent.ToolsetProfiles
 import cn.adgry.maling.data.AppSettings
 import cn.adgry.maling.data.CharacterCard
@@ -216,6 +219,7 @@ import cn.adgry.maling.ui.components.CheckpointDiffDialog
 import cn.adgry.maling.ui.components.CheckpointHistorySheet
 import cn.adgry.maling.ui.components.ClaudeArtifactCard
 import cn.adgry.maling.ui.components.ClaudeAssistantActionBar
+import cn.adgry.maling.ui.components.ClaudeDialogTitle
 import cn.adgry.maling.ui.components.ClaudeFilterChip
 import cn.adgry.maling.ui.components.ClaudeFollowUpChipsRow
 import cn.adgry.maling.ui.components.ClaudeSearchPill
@@ -237,13 +241,16 @@ import cn.adgry.maling.ui.components.ImageAnnotateDialog
 import cn.adgry.maling.ui.components.InputBar
 import cn.adgry.maling.ui.components.KnowledgeBaseSheet
 import cn.adgry.maling.ui.components.MessageContextBadges
+import cn.adgry.maling.ui.components.MessageSelectionBatchBar
 import cn.adgry.maling.ui.components.MessageVersionBar
 import cn.adgry.maling.ui.components.ModelArenaCard
 import cn.adgry.maling.ui.components.ModelLogo
 import cn.adgry.maling.ui.components.PinnedFilesPickerSheet
 import cn.adgry.maling.ui.components.ProcessStep
 import cn.adgry.maling.ui.components.ProjectHubSheet
+import cn.adgry.maling.ui.components.PromptEnhanceUndoChip
 import cn.adgry.maling.ui.components.PromptVariableFillDialog
+import cn.adgry.maling.ui.components.QueuedPromptStrip
 import cn.adgry.maling.ui.components.ReplyDiffDialog
 import cn.adgry.maling.ui.components.SessionDrawerContent
 import cn.adgry.maling.ui.components.SessionOutlineSheet
@@ -270,6 +277,7 @@ import cn.adgry.maling.util.ModelPricing
 import cn.adgry.maling.util.TtsPreferencesHelper
 import cn.adgry.maling.util.TtsSpeaker
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -343,6 +351,19 @@ fun ChatScreen(vm: AppViewModel) {
     val pendingApproval by vm.pendingApproval.collectAsState()
     val pendingDraft by ChatDraftBridge.pending.collectAsState()
     val lastRunFailure by vm.lastRunFailure.collectAsState()
+    val queuedPromptsBySession by vm.queuedPromptsBySession.collectAsState()
+    val isEnhancingPrompt by vm.isEnhancingPrompt.collectAsState()
+    var selectedEnhanceMode by remember { mutableStateOf(PromptEnhanceMode.POLISH) }
+    var preEnhanceDraft by remember(session?.id) { mutableStateOf<Pair<String, String>?>(null) }
+    var selectionMode by remember(session?.id) { mutableStateOf(false) }
+    var selectedMsgIds by remember(session?.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var exportCustomSession by remember { mutableStateOf<ChatSession?>(null) }
+    fun exitSelectionMode() {
+        selectionMode = false
+        selectedMsgIds = emptySet()
+        showBatchDeleteConfirm = false
+    }
     val retryStatus by vm.retryStatus.collectAsState()
     val checkpoints by vm.checkpoints.collectAsState()
     val arenaState by vm.arenaState.collectAsState()
@@ -767,6 +788,7 @@ fun ChatScreen(vm: AppViewModel) {
         if (clearComposer) {
             input = ""
             attachments = emptyList()
+            preEnhanceDraft = null
             bridgeOverrideSessionId = null
             val sid = session?.id
             if (sid != null) {
@@ -896,8 +918,24 @@ fun ChatScreen(vm: AppViewModel) {
     BackHandler(enabled = drawerState.isOpen) {
         scope.launch { drawerState.close() }
     }
+    BackHandler(enabled = selectionMode) {
+        exitSelectionMode()
+    }
 
     val messages = session?.messages ?: emptyList()
+    LaunchedEffect(messages, selectionMode) {
+        if (selectionMode) {
+            if (messages.isEmpty()) {
+                exitSelectionMode()
+            } else {
+                val validIds = messages.map { it.id }.toSet()
+                val pruned = selectedMsgIds.intersect(validIds)
+                if (pruned.size != selectedMsgIds.size) {
+                    selectedMsgIds = pruned
+                }
+            }
+        }
+    }
     val activeArena = arenaState?.takeIf { session == null || it.sessionId == session?.id }
     val isArenaRunning = activeArena?.isRunning == true
     val isBusy = isRunning || isArenaRunning || workflowRunState.isRunning
@@ -1832,6 +1870,89 @@ fun ChatScreen(vm: AppViewModel) {
                     tonalElevation = 0.dp,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
+                    if (selectionMode) {
+                        val allSelectableIds = remember(renderItems) {
+                            renderItems.flatMap { item ->
+                                when (item) {
+                                    is ChatRenderItem.UserTurn -> listOf(item.message.id)
+                                    is ChatRenderItem.AssistantTurn -> item.allMessageIds
+                                }
+                            }.toSet()
+                        }
+                        val selectedTurnCount = remember(renderItems, selectedMsgIds) {
+                            renderItems.count { item ->
+                                when (item) {
+                                    is ChatRenderItem.UserTurn -> item.message.id in selectedMsgIds
+                                    is ChatRenderItem.AssistantTurn -> item.allMessageIds.any { it in selectedMsgIds }
+                                }
+                            }
+                        }
+                        val allSelected = allSelectableIds.isNotEmpty() && selectedMsgIds.containsAll(allSelectableIds)
+                        Column(Modifier.fillMaxWidth()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .statusBarsPadding()
+                                    .heightIn(min = 52.dp)
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        Haptics.tick(view)
+                                        exitSelectionMode()
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = "退出多选",
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
+                                Text(
+                                    text = "已选 $selectedTurnCount 条",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontFamily = LocalEditorialFontFamily.current,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Normal,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                                )
+                                TextButton(
+                                    onClick = {
+                                        Haptics.tick(view)
+                                        selectedMsgIds = if (allSelected) emptySet() else allSelectableIds
+                                    },
+                                ) {
+                                    Text(
+                                        text = if (allSelected) "取消全选" else "全选",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        Haptics.tick(view)
+                                        exitSelectionMode()
+                                    },
+                                ) {
+                                    Text(
+                                        text = "取消",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                            )
+                        }
+                    } else {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -2187,6 +2308,7 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                         }
                     }
+                    }
                 }
             },
         ) { padding ->
@@ -2333,7 +2455,56 @@ fun ChatScreen(vm: AppViewModel) {
                                         Modifier
                                     }
 
-                                    Column(Modifier.fillMaxWidth().then(hitModifier)) {
+                                    val rowMsgIds = remember(item) {
+                                        when (item) {
+                                            is ChatRenderItem.UserTurn -> listOf(item.message.id)
+                                            is ChatRenderItem.AssistantTurn -> item.allMessageIds
+                                        }
+                                    }
+                                    val isRowSelected = selectionMode && rowMsgIds.any { it in selectedMsgIds }
+                                    fun toggleRowSelection() {
+                                        Haptics.tick(view)
+                                        selectedMsgIds = if (isRowSelected) {
+                                            selectedMsgIds - rowMsgIds.toSet()
+                                        } else {
+                                            selectedMsgIds + rowMsgIds
+                                        }
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.Top,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(
+                                                if (selectionMode) {
+                                                    Modifier
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .background(
+                                                            if (isRowSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+                                                            else Color.Transparent,
+                                                        )
+                                                        .clickable { toggleRowSelection() }
+                                                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                                                } else {
+                                                    Modifier
+                                                },
+                                            ),
+                                    ) {
+                                        if (selectionMode) {
+                                            Icon(
+                                                imageVector = if (isRowSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                                                contentDescription = if (isRowSelected) "已选中" else "未选中",
+                                                tint = if (isRowSelected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                                                },
+                                                modifier = Modifier
+                                                    .padding(top = 8.dp, end = 8.dp)
+                                                    .size(22.dp),
+                                            )
+                                        }
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            Column(Modifier.fillMaxWidth().then(hitModifier)) {
                                         when (item) {
                                             is ChatRenderItem.UserTurn -> {
                                                 val msg = item.message
@@ -2768,6 +2939,18 @@ fun ChatScreen(vm: AppViewModel) {
                                             ContextBoundaryDivider(
                                                 onRestore = { vm.clearContextBoundary() },
                                             )
+                                        }
+                                            }
+                                            if (selectionMode) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .matchParentSize()
+                                                        .clickable(
+                                                            interactionSource = remember { MutableInteractionSource() },
+                                                            indication = null,
+                                                        ) { toggleRowSelection() },
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -3421,136 +3604,286 @@ fun ChatScreen(vm: AppViewModel) {
                         ?.let { ToolsetProfiles.findById(it)?.id?.label ?: it }
                         .orEmpty()
                 }
-                InputBar(
-                    value = input,
-                    onValueChange = { input = it },
-                    onSend = {
-                        autoFollow = true
-                        submitCurrentDraft()
-                    },
-                    onStop = {
-                        Haptics.tick(view)
-                        when {
-                            workflowRunState.isRunning -> {
-                                if (workflowRunState.sessionId.isBlank() || workflowRunState.sessionId == session?.id) {
-                                    userStoppedActiveRun = true
+                val activeQueuedPrompts = remember(queuedPromptsBySession, session?.id) {
+                    session?.id?.let { queuedPromptsBySession[it] }.orEmpty()
+                }
+
+                if (selectionMode) {
+                    val selectedChronological = remember(messages, selectedMsgIds) {
+                        messages.filter { it.id in selectedMsgIds }
+                    }
+                    val allSelectedExcluded = selectedChronological.isNotEmpty() &&
+                        selectedChronological.all { it.excludedFromContext }
+                    MessageSelectionBatchBar(
+                        selectedCount = selectedMsgIds.size,
+                        allSelectedExcluded = allSelectedExcluded,
+                        onCopyMerged = {
+                            val merged = selectedChronological
+                                .filter { (it.role == "user" || it.role == "assistant") && it.content.isNotBlank() }
+                                .joinToString("\n\n") { m ->
+                                    val roleTag = if (m.role == "user") "【用户】" else "【助手】"
+                                    "$roleTag\n${m.content.trim()}"
                                 }
-                                vm.stopWorkflowMacro()
-                            }
-                            isArenaRunning -> vm.stopArena()
-                            else -> {
-                                userStoppedActiveRun = true
-                                vm.stop()
-                            }
-                        }
-                    },
-                    running = isBusy,
-                    modelId = curModelId,
-                    modelLabel = modelLabel,
-                    curCtx = session?.contextOverride ?: vm.pendingContext,
-                    effort = settings.reasoningEffort,
-                    modelMaxCtx = modelMaxCtx,
-                    onCtx = { vm.setSessionContext(it) },
-                    onCompact = { vm.compactSessionNow() },
-                    usageOutTokens = (messages.lastOrNull()?.outputTokens ?: 0L).toInt(),
-                    ctxUsedPct = ctxUsedPct,
-                    onEffort = { vm.saveSettings { s2 -> s2.copy(reasoningEffort = it) } },
-                    onPickModel = { regenModelTargetMsgId = null; showModelPicker = true },
-                    onAttach = { fileAttachPicker.launch("*/*") },
-                    webSearch = session?.webSearch == true,
-                    onToggleWebSearch = {
-                        Haptics.tick(view)
-                        vm.toggleSessionFlag("webSearch")
-                        val next = !(session?.webSearch == true)
-                        vm.toast.value = if (next) "已开启本会话联网搜索" else "已关闭本会话联网搜索"
-                    },
-                    attachments = attachments,
-                    onRemoveAttachment = { rel ->
-                        attachments = attachments.filterNot { it.relPath == rel }
-                    },
-                    onOpenTemplates = { showTemplates = true },
-                    reasoningExpanded = showReasoningBar,
-                    onToggleReasoning = {
-                        Haptics.tick(view)
-                        showReasoningBar = !showReasoningBar
-                    },
-                    showSavePasteChip = isLongPaste,
-                    pasteSuggestedName = pasteFileName,
-                    onSavePasteAsAttachment = {
-                        val contentToSave = input
-                        val fname = pasteFileName
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) { vm.workspaceRepo.writeTextFile(fname, contentToSave) }
-                            res.onSuccess { entry ->
-                                val att = ChatAttachment(
-                                    label = entry.name,
-                                    relPath = entry.relativePath,
-                                    file = entry.file,
-                                    isImage = false,
-                                )
-                                attachments = (attachments.filterNot { it.relPath == att.relPath } + att)
-                                input = ""
+                            if (merged.isBlank()) {
+                                vm.toast.value = "所选消息无可复制文本"
+                            } else {
+                                clipboard.setText(AnnotatedString(merged))
                                 Haptics.confirm(view)
-                                vm.toast.value = "已保存为附件：${entry.name}"
-                            }.onFailure { err ->
-                                Haptics.reject(view)
-                                vm.toast.value = "保存附件失败：${err.message}"
+                                vm.toast.value = "已合并复制 ${selectedChronological.size} 条消息"
+                                exitSelectionMode()
                             }
-                        }
-                    },
-                    onOpenContextInspector = {
-                        Haptics.tick(view)
-                        showContextInspector = true
-                    },
-                    onAnnotateAttachment = { att ->
-                        if (att.isImage && att.file != null) {
+                        },
+                        onExportSelected = {
+                            val curSess = session
+                            if (curSess != null && selectedChronological.isNotEmpty()) {
+                                exportCustomSession = curSess.copy(messages = selectedChronological)
+                                exportSingleMsg = null
+                                showExportSheet = true
+                                exitSelectionMode()
+                            }
+                        },
+                        onToggleExclude = {
+                            val sid = session?.id
+                            if (sid != null && selectedMsgIds.isNotEmpty()) {
+                                val nextExcluded = !allSelectedExcluded
+                                vm.excludeMessagesFromContext(sid, selectedMsgIds, nextExcluded)
+                                Haptics.confirm(view)
+                                vm.toast.value = if (nextExcluded) {
+                                    "已将 ${selectedMsgIds.size} 条消息排除出上下文"
+                                } else {
+                                    "已将 ${selectedMsgIds.size} 条消息恢复纳入上下文"
+                                }
+                                exitSelectionMode()
+                            }
+                        },
+                        onDelete = {
+                            if (selectedMsgIds.isNotEmpty()) {
+                                showBatchDeleteConfirm = true
+                            }
+                        },
+                    )
+                } else {
+                    if (activeQueuedPrompts.isNotEmpty()) {
+                        QueuedPromptStrip(
+                            queuedPrompts = activeQueuedPrompts,
+                            isRunning = isCurrentSessionRunning,
+                            onSteer = { pid ->
+                                val sid = session?.id ?: return@QueuedPromptStrip
+                                if (vm.steerActiveRun(sid, pid)) {
+                                    Haptics.confirm(view)
+                                    vm.toast.value = "已插入实时引导"
+                                } else {
+                                    vm.toast.value = "当前未处于执行中，暂无法实时引导"
+                                }
+                            },
+                            onEdit = { pid ->
+                                val sid = session?.id ?: return@QueuedPromptStrip
+                                val popped = vm.popQueuedPromptForEdit(sid, pid)
+                                if (popped != null) {
+                                    input = if (input.isBlank()) popped.text else "$input\n${popped.text}"
+                                }
+                            },
+                            onRemove = { pid ->
+                                val sid = session?.id ?: return@QueuedPromptStrip
+                                vm.removeQueuedPrompt(sid, pid)
+                            },
+                        )
+                    }
+                    preEnhanceDraft?.let { (origDraft, modeLabel) ->
+                        PromptEnhanceUndoChip(
+                            modeLabel = modeLabel,
+                            onUndo = {
+                                input = origDraft
+                                preEnhanceDraft = null
+                                vm.toast.value = "已还原润色前草稿"
+                            },
+                            onDismiss = { preEnhanceDraft = null },
+                        )
+                    }
+                    InputBar(
+                        value = input,
+                        onValueChange = { next ->
+                            input = next
+                            if (next.isBlank()) preEnhanceDraft = null
+                        },
+                        onSend = {
+                            autoFollow = true
+                            submitCurrentDraft()
+                        },
+                        onStop = {
                             Haptics.tick(view)
-                            annotatingAttachment = att
-                        }
-                    },
-                    onStartArena = if (availableArenaSlots.size >= 2) {
-                        {
-                            if (!isBusy) {
-                                arenaPrefillPrompt = input.trim()
-                                showArenaPicker = true
+                            when {
+                                workflowRunState.isRunning -> {
+                                    if (workflowRunState.sessionId.isBlank() || workflowRunState.sessionId == session?.id) {
+                                        userStoppedActiveRun = true
+                                    }
+                                    vm.stopWorkflowMacro()
+                                }
+                                isArenaRunning -> vm.stopArena()
+                                else -> {
+                                    userStoppedActiveRun = true
+                                    vm.stop()
+                                }
                             }
-                        }
-                    } else null,
-                    workspaceRagEnabled = session?.workspaceRagEnabled == true,
-                    onOpenKnowledgeBase = {
-                        Haptics.tick(view)
-                        showKnowledgeBase = true
-                    },
-                    sessionEffortOverride = session?.reasoningEffortOverride,
-                    thinkingBudgetOverride = session?.thinkingBudgetOverride,
-                    onSessionEffortOverride = { overrideVal ->
-                        Haptics.tick(view)
-                        vm.setSessionReasoningEffort(overrideVal)
-                    },
-                    modelDisplayName = curModelId.substringAfterLast('/'),
-                    onModelClick = {
-                        Haptics.tick(view)
-                        regenModelTargetMsgId = null
-                        showModelPicker = true
-                    },
-                    onOpenWorkflows = {
-                        Haptics.tick(view)
-                        showWorkflowSheet = true
-                    },
-                    onOpenToolProfile = {
-                        Haptics.tick(view)
-                        showSessionSettings = true
-                    },
-                    activeToolProfileLabel = activeToolProfileLabel,
-                    onPickGallery = { imageAttachPicker.launch("image/*") },
-                    onTakePhoto = { launchCameraCapture() },
-                    onPickWorkspaceFile = { fileAttachPicker.launch("*/*") },
-                    onSendHighReasoning = {
-                        Haptics.confirm(view)
-                        autoFollow = true
-                        submitCurrentDraft(oneShotReasoningEffort = "high")
-                    },
-                )
+                        },
+                        running = isBusy,
+                        modelId = curModelId,
+                        modelLabel = modelLabel,
+                        curCtx = session?.contextOverride ?: vm.pendingContext,
+                        effort = settings.reasoningEffort,
+                        modelMaxCtx = modelMaxCtx,
+                        onCtx = { vm.setSessionContext(it) },
+                        onCompact = { vm.compactSessionNow() },
+                        usageOutTokens = (messages.lastOrNull()?.outputTokens ?: 0L).toInt(),
+                        ctxUsedPct = ctxUsedPct,
+                        onEffort = { vm.saveSettings { s2 -> s2.copy(reasoningEffort = it) } },
+                        onPickModel = { regenModelTargetMsgId = null; showModelPicker = true },
+                        onAttach = { fileAttachPicker.launch("*/*") },
+                        webSearch = session?.webSearch == true,
+                        onToggleWebSearch = {
+                            Haptics.tick(view)
+                            vm.toggleSessionFlag("webSearch")
+                            val next = !(session?.webSearch == true)
+                            vm.toast.value = if (next) "已开启本会话联网搜索" else "已关闭本会话联网搜索"
+                        },
+                        attachments = attachments,
+                        onRemoveAttachment = { rel ->
+                            attachments = attachments.filterNot { it.relPath == rel }
+                        },
+                        onOpenTemplates = { showTemplates = true },
+                        reasoningExpanded = showReasoningBar,
+                        onToggleReasoning = {
+                            Haptics.tick(view)
+                            showReasoningBar = !showReasoningBar
+                        },
+                        showSavePasteChip = isLongPaste,
+                        pasteSuggestedName = pasteFileName,
+                        onSavePasteAsAttachment = {
+                            val contentToSave = input
+                            val fname = pasteFileName
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) { vm.workspaceRepo.writeTextFile(fname, contentToSave) }
+                                res.onSuccess { entry ->
+                                    val att = ChatAttachment(
+                                        label = entry.name,
+                                        relPath = entry.relativePath,
+                                        file = entry.file,
+                                        isImage = false,
+                                    )
+                                    attachments = (attachments.filterNot { it.relPath == att.relPath } + att)
+                                    input = ""
+                                    preEnhanceDraft = null
+                                    Haptics.confirm(view)
+                                    vm.toast.value = "已保存为附件：${entry.name}"
+                                }.onFailure { err ->
+                                    Haptics.reject(view)
+                                    vm.toast.value = "保存附件失败：${err.message}"
+                                }
+                            }
+                        },
+                        onOpenContextInspector = {
+                            Haptics.tick(view)
+                            showContextInspector = true
+                        },
+                        onAnnotateAttachment = { att ->
+                            if (att.isImage && att.file != null) {
+                                Haptics.tick(view)
+                                annotatingAttachment = att
+                            }
+                        },
+                        onStartArena = if (availableArenaSlots.size >= 2) {
+                            {
+                                if (!isBusy) {
+                                    arenaPrefillPrompt = input.trim()
+                                    showArenaPicker = true
+                                }
+                            }
+                        } else null,
+                        workspaceRagEnabled = session?.workspaceRagEnabled == true,
+                        onOpenKnowledgeBase = {
+                            Haptics.tick(view)
+                            showKnowledgeBase = true
+                        },
+                        sessionEffortOverride = session?.reasoningEffortOverride,
+                        thinkingBudgetOverride = session?.thinkingBudgetOverride,
+                        onSessionEffortOverride = { overrideVal ->
+                            Haptics.tick(view)
+                            vm.setSessionReasoningEffort(overrideVal)
+                        },
+                        modelDisplayName = curModelId.substringAfterLast('/'),
+                        onModelClick = {
+                            Haptics.tick(view)
+                            regenModelTargetMsgId = null
+                            showModelPicker = true
+                        },
+                        onOpenWorkflows = {
+                            Haptics.tick(view)
+                            showWorkflowSheet = true
+                        },
+                        onOpenToolProfile = {
+                            Haptics.tick(view)
+                            showSessionSettings = true
+                        },
+                        activeToolProfileLabel = activeToolProfileLabel,
+                        onPickGallery = { imageAttachPicker.launch("image/*") },
+                        onTakePhoto = { launchCameraCapture() },
+                        onPickWorkspaceFile = { fileAttachPicker.launch("*/*") },
+                        onSendHighReasoning = {
+                            Haptics.confirm(view)
+                            autoFollow = true
+                            submitCurrentDraft(oneShotReasoningEffort = "high")
+                        },
+                        onEnqueue = run {
+                            val enqueueSessionId = session?.id
+                            if (isCurrentSessionRunning && enqueueSessionId != null) {
+                                {
+                                    val textToQueue = input.trim()
+                                    val attPaths = attachments.map { it.relPath }
+                                    if (textToQueue.isNotBlank() || attPaths.isNotEmpty()) {
+                                        val added = vm.enqueuePrompt(enqueueSessionId, textToQueue, attPaths)
+                                        if (added) {
+                                            Haptics.confirm(view)
+                                            input = ""
+                                            attachments = emptyList()
+                                            preEnhanceDraft = null
+                                            vm.toast.value = "已加入发送队列"
+                                        } else {
+                                            Haptics.reject(view)
+                                            vm.toast.value = "队列已满（最多 5 条）"
+                                        }
+                                    }
+                                }
+                            } else {
+                                null
+                            }
+                        },
+                        isEnhancing = isEnhancingPrompt,
+                        selectedEnhanceMode = selectedEnhanceMode,
+                        onSelectEnhanceMode = { mode -> selectedEnhanceMode = mode },
+                        onEnhancePrompt = {
+                            val raw = input
+                            if (raw.trim().length >= 4 && !isBusy) {
+                                val modeNow = selectedEnhanceMode
+                                vm.enhancePrompt(raw, modeNow) { res ->
+                                    res.onSuccess { improved ->
+                                        val cleaned = improved.trim()
+                                        if (cleaned.isNotEmpty()) {
+                                            preEnhanceDraft = raw to modeNow.label
+                                            input = cleaned
+                                            Haptics.confirm(view)
+                                        }
+                                    }.onFailure { err ->
+                                        if (err !is CancellationException) {
+                                            Haptics.reject(view)
+                                            vm.toast.value = err.message ?: "提示词润色失败，请稍后重试"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onCancelEnhance = { vm.cancelEnhancePrompt() },
+                    )
+                }
             }
         }
     }
@@ -3901,9 +4234,9 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
 
-    // ============ W6-3 精美离线导出与打印（HTML / PDF / PNG 卡片 / MD / JSON） ============
+    // ============ W6-3 / W30 精美离线导出与打印（支持整会话 / 单条 / 多选过滤会话） ============
     if (showExportSheet) {
-        val curSess = session
+        val curSess = exportCustomSession ?: session
         if (curSess != null) {
             ChatExportSheet(
                 session = curSess,
@@ -3911,13 +4244,56 @@ fun ChatScreen(vm: AppViewModel) {
                 onDismiss = {
                     showExportSheet = false
                     exportSingleMsg = null
+                    exportCustomSession = null
                 },
                 onMessage = { vm.toast.value = it },
             )
         } else {
             showExportSheet = false
             exportSingleMsg = null
+            exportCustomSession = null
         }
+    }
+
+    // ============ W30 多选批量删除确认弹窗 ============
+    if (showBatchDeleteConfirm) {
+        val count = selectedMsgIds.size
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            title = { ClaudeDialogTitle("删除选中的 $count 条消息？") },
+            text = {
+                Text(
+                    "删除后将从当前会话永久移除所选消息及关联工具记录，此操作不可撤销。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val sid = session?.id
+                        val idsToDelete = selectedMsgIds
+                        if (sid != null && idsToDelete.isNotEmpty()) {
+                            val spokenId = speakingMsgId
+                            if (spokenId != null && spokenId in idsToDelete) {
+                                ttsSpeaker.stop()
+                            }
+                            Haptics.reject(view)
+                            vm.deleteMessagesBatch(sid, idsToDelete)
+                            vm.toast.value = "已删除 ${idsToDelete.size} 条消息"
+                        }
+                        exitSelectionMode()
+                    },
+                ) {
+                    Text("确认删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 
     // ============ W6-2 全局跨库 Spotlight 搜索弹窗 ============
@@ -4552,6 +4928,13 @@ fun ChatScreen(vm: AppViewModel) {
                     SheetActionItem(Icons.Filled.SelectAll, "自由选词复制") {
                         dismissMsgSheetThen { selectTextContent = sm.content }
                     }
+                }
+                SheetActionItem(Icons.Filled.Checklist, "多选消息", enabled = !isBusy) {
+                    Haptics.tick(view)
+                    val initialIds = activeTurn?.allMessageIds?.toSet() ?: setOf(sm.id)
+                    selectedMsgIds = initialIds
+                    selectionMode = true
+                    closeMsgSheet()
                 }
                 if (sm.role == "user") {
                     SheetActionItem(Icons.Filled.Edit, "编辑并重发 / 仅修改文字", enabled = !isBusy) {

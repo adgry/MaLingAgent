@@ -39,8 +39,6 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -92,6 +90,7 @@ import cn.adgry.maling.provider.ProviderHealthResult
 import cn.adgry.maling.provider.ProviderHealthStatus
 import cn.adgry.maling.theme.LocalCodeFontFamily
 import cn.adgry.maling.ui.components.ClaudeCardSurface
+import cn.adgry.maling.ui.components.ClaudeDialogTitle
 import cn.adgry.maling.ui.components.ClaudeFilterChip
 import cn.adgry.maling.ui.components.ClaudeTopBar
 import cn.adgry.maling.ui.components.FallbackRouteSheet
@@ -332,7 +331,7 @@ fun ProvidersScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     deleting?.let { target ->
         AlertDialog(
             onDismissRequest = { deleting = null },
-            title = { Text("删除提供商") },
+            title = { ClaudeDialogTitle("删除提供商") },
             text = { Text("确定要删除「${target.name.ifBlank { target.baseUrl }}」吗？此操作无法撤销。") },
             confirmButton = {
                 TextButton(onClick = {
@@ -696,9 +695,9 @@ private fun ProviderEditDialog(
                     )
 
                     // 接入信息卡片
-                    Card(
-                        Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    ClaudeCardSurface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
                     ) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -825,7 +824,10 @@ private fun ProviderEditDialog(
                                     Text("并发测试（5 路轮转）", style = MaterialTheme.typography.labelMedium)
                                 }
                                 concResult?.let {
-                                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+                                    ClaudeCardSurface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(12.dp),
+                                    ) {
                                         Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(8.dp))
                                     }
                                 }
@@ -865,9 +867,9 @@ private fun ProviderEditDialog(
                     }
 
                     // S5: 独立代理与自定义请求头（可选）
-                    Card(
-                        Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    ClaudeCardSurface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
                     ) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("代理与自定义请求头（可选）", style = MaterialTheme.typography.titleSmall)
@@ -1099,7 +1101,10 @@ private fun ProviderEditDialog(
                     }
 
                     modelTestResult?.let { (m, r) ->
-                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                        ClaudeCardSurface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
                             Column(Modifier.padding(10.dp)) {
                                 Text(m, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
@@ -1116,9 +1121,9 @@ private fun ProviderEditDialog(
                     }
 
                     // 媒体模型：生图与视频
-                    Card(
-                        Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    ClaudeCardSurface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
                     ) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("媒体模型（生图与视频）", style = MaterialTheme.typography.titleSmall)
@@ -1268,7 +1273,7 @@ private fun ModelCapsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("模型参数与单价 · $model", style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        title = { ClaudeDialogTitle("模型参数与单价 · $model") },
         text = {
             Column(
                 modifier = Modifier

@@ -41,6 +41,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
@@ -58,7 +59,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -68,6 +71,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
@@ -75,6 +79,7 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Stop
@@ -83,6 +88,7 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -120,7 +126,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cn.adgry.maling.QueuedPrompt
 import cn.adgry.maling.agent.ApprovalRequest
+import cn.adgry.maling.agent.PromptEnhanceMode
 import cn.adgry.maling.data.Message
 import cn.adgry.maling.data.ToolCall
 import cn.adgry.maling.data.ToolStatus
@@ -1398,9 +1406,16 @@ fun InputBar(
     onTakePhoto: (() -> Unit)? = null,
     onPickWorkspaceFile: (() -> Unit)? = null,
     onSendHighReasoning: (() -> Unit)? = null,
+    onEnqueue: (() -> Unit)? = null,
+    isEnhancing: Boolean = false,
+    selectedEnhanceMode: PromptEnhanceMode = PromptEnhanceMode.POLISH,
+    onSelectEnhanceMode: ((PromptEnhanceMode) -> Unit)? = null,
+    onEnhancePrompt: (() -> Unit)? = null,
+    onCancelEnhance: (() -> Unit)? = null,
 ) {
     var showToolsSheet by remember { mutableStateOf(false) }
     var showSendMenu by remember { mutableStateOf(false) }
+    var showEnhanceMenu by remember { mutableStateOf(false) }
     val sendView = LocalView.current
     val toolsSheetScope = rememberCoroutineScope()
     val codeFont = LocalCodeFontFamily.current
@@ -1868,9 +1883,82 @@ fun InputBar(
                             modifier = Modifier.size(18.dp),
                         )
                     }
+
+                    // W30 一键提示词润色（输入 >=4 字符且非斜杠命令且空闲时显示；润色中切换为动画 Starburst，点击可取消）
+                    val showEnhanceBtn = (isEnhancing && onCancelEnhance != null) ||
+                        (onEnhancePrompt != null && !running && value.trim().length >= 4 && !value.trimStart().startsWith("/"))
+                    if (showEnhanceBtn) {
+                        Box {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isEnhancing) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                                        else Color.Transparent,
+                                    )
+                                    .combinedClickable(
+                                        onClick = {
+                                            Haptics.tick(sendView)
+                                            if (isEnhancing) onCancelEnhance?.invoke() else onEnhancePrompt?.invoke()
+                                        },
+                                        onLongClick = if (!isEnhancing && onSelectEnhanceMode != null) {
+                                            {
+                                                Haptics.longPress(sendView)
+                                                showEnhanceMenu = true
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                    ),
+                            ) {
+                                if (isEnhancing) {
+                                    ClaudeStarburstMark(size = 14.dp, animate = true)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Outlined.AutoAwesome,
+                                        contentDescription = "一键润色提示词（长按切换模式）",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showEnhanceMenu,
+                                onDismissRequest = { showEnhanceMenu = false },
+                            ) {
+                                PromptEnhanceMode.entries.forEach { mode ->
+                                    val chosen = mode == selectedEnhanceMode
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = if (chosen) "${mode.label} · 当前" else mode.label,
+                                                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (chosen) accentColor else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Outlined.AutoAwesome,
+                                                contentDescription = null,
+                                                tint = if (chosen) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            showEnhanceMenu = false
+                                            onSelectEnhanceMode?.invoke(mode)
+                                            onEnhancePrompt?.invoke()
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
-                // 右侧：紧凑模型选择器 + 34dp 圆形主色发送 / 停止按钮
+                // 右侧：紧凑模型选择器 +（运行中非空草稿时）「↑ 排队」胶囊 + 34dp 圆形主色发送 / 停止按钮
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1889,7 +1977,7 @@ fun InputBar(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 148.dp),
+                            modifier = Modifier.widthIn(max = if (running && value.isNotBlank()) 96.dp else 148.dp),
                         )
                         Icon(
                             imageVector = Icons.Filled.KeyboardArrowDown,
@@ -1897,6 +1985,43 @@ fun InputBar(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(16.dp),
                         )
+                    }
+
+                    if (running && (value.isNotBlank() || attachments.isNotEmpty()) && onEnqueue != null) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = accentColor,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            tonalElevation = 0.dp,
+                            modifier = Modifier
+                                .heightIn(min = 32.dp)
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    Haptics.tick(sendView)
+                                    onEnqueue()
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ArrowUpward,
+                                    contentDescription = "加入排队",
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "排队",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
                     }
 
                     val sendBg = when {
@@ -2318,5 +2443,328 @@ private fun ComposerSheetRow(
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
             modifier = Modifier.size(18.dp),
         )
+    }
+}
+
+// ============ W30 运行中消息排队与实时引导条（最多 5 条；支持立即实时引导 / 退回编辑 / 移除） ============
+@Composable
+fun QueuedPromptStrip(
+    queuedPrompts: List<QueuedPrompt>,
+    isRunning: Boolean,
+    onSteer: (String) -> Unit,
+    onEdit: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (queuedPrompts.isEmpty()) return
+    val view = LocalView.current
+    val codeFont = LocalCodeFontFamily.current
+    val accentColor = MaterialTheme.colorScheme.primary
+    val visibleItems = queuedPrompts.take(5)
+
+    ClaudeCardSurface(
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .animateContentSize(),
+    ) {
+        visibleItems.forEachIndexed { idx, item ->
+            if (idx > 0) {
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                )
+            }
+            val preview = remember(item.id, item.text, item.attachments.size) {
+                val flat = item.text.replace(Regex("\\s+"), " ").trim()
+                val core = when {
+                    flat.isNotEmpty() -> "\"$flat\""
+                    item.attachments.isNotEmpty() -> "（${item.attachments.size} 个附件）"
+                    else -> "（空消息）"
+                }
+                if (flat.isNotEmpty() && item.attachments.isNotEmpty()) "$core +${item.attachments.size}附件" else core
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            ) {
+                Text(
+                    text = "排队 ${idx + 1}/${visibleItems.size}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = codeFont,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = accentColor,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    text = preview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isRunning) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f),
+                        tonalElevation = 0.dp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                Haptics.tick(view)
+                                onSteer(item.id)
+                            },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.NearMe,
+                                contentDescription = "实时引导",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                text = "引导",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            Haptics.tick(view)
+                            onEdit(item.id)
+                        },
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Edit,
+                        contentDescription = "编辑排队消息",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            Haptics.tick(view)
+                            onRemove(item.id)
+                        },
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "移除排队消息",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ============ W30 提示词润色撤销还原胶囊（单点立即还原原始草稿） ============
+@Composable
+fun PromptEnhanceUndoChip(
+    modeLabel: String,
+    onUndo: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    Row(
+        horizontalArrangement = Arrangement.Start,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 3.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+            tonalElevation = 0.dp,
+            modifier = Modifier.clip(RoundedCornerShape(50)),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clickable {
+                        Haptics.tick(view)
+                        onUndo()
+                    }
+                    .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.AutoAwesome,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = "已润色（$modeLabel）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Undo,
+                    contentDescription = "撤销还原",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = "撤销还原",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            Haptics.tick(view)
+                            onDismiss()
+                        },
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "隐藏提示",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ============ W30 会话内多选消息批量操作底栏（合并复制 / 导出选定 / 排除或纳入上下文 / 删除） ============
+@Composable
+fun MessageSelectionBatchBar(
+    selectedCount: Int,
+    allSelectedExcluded: Boolean,
+    onCopyMerged: () -> Unit,
+    onExportSelected: () -> Unit,
+    onToggleExclude: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    val enabled = selectedCount > 0
+    val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+
+    @Composable
+    fun BatchActionBtn(
+        icon: ImageVector,
+        label: String,
+        tint: Color,
+        onClick: () -> Unit,
+        btnModifier: Modifier = Modifier,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = btnModifier
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(enabled = enabled) {
+                    Haptics.tick(view)
+                    onClick()
+                }
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (enabled) tint else mutedColor,
+                modifier = Modifier.size(20.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (enabled) tint else mutedColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.background,
+        tonalElevation = 0.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .imePadding()
+            .navigationBarsPadding(),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                BatchActionBtn(
+                    icon = Icons.Filled.ContentCopy,
+                    label = "合并复制",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    onClick = onCopyMerged,
+                    btnModifier = Modifier.weight(1f),
+                )
+                BatchActionBtn(
+                    icon = Icons.Filled.Share,
+                    label = "导出选定",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    onClick = onExportSelected,
+                    btnModifier = Modifier.weight(1f),
+                )
+                BatchActionBtn(
+                    icon = Icons.Filled.Block,
+                    label = if (allSelectedExcluded) "纳入上下文" else "排除上下文",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    onClick = onToggleExclude,
+                    btnModifier = Modifier.weight(1f),
+                )
+                BatchActionBtn(
+                    icon = Icons.Filled.Delete,
+                    label = "删除",
+                    tint = MaterialTheme.colorScheme.error,
+                    onClick = onDelete,
+                    btnModifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }

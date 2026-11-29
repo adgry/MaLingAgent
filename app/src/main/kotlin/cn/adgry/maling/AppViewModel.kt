@@ -11,6 +11,8 @@ import cn.adgry.maling.agent.ArenaComparisonState
 import cn.adgry.maling.agent.ArenaSlotConfig
 import cn.adgry.maling.agent.ConversationBranchHelper
 import cn.adgry.maling.agent.ModelArenaRunner
+import cn.adgry.maling.agent.PromptEnhanceMode
+import cn.adgry.maling.agent.PromptEnhancer
 import cn.adgry.maling.agent.SmartTitleGenerator
 import cn.adgry.maling.agent.ToolsetProfileId
 import cn.adgry.maling.agent.ToolsetProfiles
@@ -86,6 +88,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
@@ -97,6 +100,80 @@ data class AgentFailureInfo(
     val hasPartialOutput: Boolean,
     val msgId: String? = null,
 )
+
+/** Wave 30：会话级待发送排队提示词（支持运行中排队、编辑回填与立即实时引导注入） */
+data class QueuedPrompt(
+    val id: String,
+    val text: String,
+    val attachments: List<String> = emptyList(),
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+internal const val MAX_QUEUED_PROMPTS_PER_SESSION = 5
+
+internal fun enqueueQueuedPrompt(
+    current: Map<String, List<QueuedPrompt>>,
+    sessionId: String,
+    prompt: QueuedPrompt,
+    maxPerSession: Int = MAX_QUEUED_PROMPTS_PER_SESSION,
+): Pair<Map<String, List<QueuedPrompt>>, Boolean> {
+    if (sessionId.isBlank()) return current to false
+    val existing = current[sessionId].orEmpty()
+    if (existing.size >= maxPerSession) return current to false
+    val updated = current.toMutableMap()
+    updated[sessionId] = existing + prompt
+    return updated.toMap() to true
+}
+
+internal fun removeQueuedPromptFromMap(
+    current: Map<String, List<QueuedPrompt>>,
+    sessionId: String,
+    promptId: String,
+): Pair<Map<String, List<QueuedPrompt>>, QueuedPrompt?> {
+    val existing = current[sessionId] ?: return current to null
+    val target = existing.firstOrNull { it.id == promptId } ?: return current to null
+    val remaining = existing.filterNot { it.id == promptId }
+    val updated = current.toMutableMap()
+    if (remaining.isEmpty()) updated.remove(sessionId) else updated[sessionId] = remaining
+    return updated.toMap() to target
+}
+
+internal fun dequeueFirstQueuedPrompt(
+    current: Map<String, List<QueuedPrompt>>,
+    sessionId: String,
+): Pair<Map<String, List<QueuedPrompt>>, QueuedPrompt?> {
+    val existing = current[sessionId]
+    if (existing.isNullOrEmpty()) return current to null
+    val first = existing.first()
+    val remaining = existing.drop(1)
+    val updated = current.toMutableMap()
+    if (remaining.isEmpty()) updated.remove(sessionId) else updated[sessionId] = remaining
+    return updated.toMap() to first
+}
+
+internal fun formatQueuedPromptPayload(prompt: QueuedPrompt): String {
+    val cleanText = prompt.text.trim()
+    val missingMentions = prompt.attachments
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .map { if (it.startsWith("@")) it else "@$it" }
+        .filter { mention -> !cleanText.contains(mention) }
+    return when {
+        missingMentions.isEmpty() -> cleanText
+        cleanText.isEmpty() -> missingMentions.joinToString(" ")
+        else -> "${missingMentions.joinToString(" ")}\n$cleanText"
+    }
+}
+
+internal fun shouldAutoDequeueNextPrompt(
+    isCurrentRun: Boolean,
+    wasCancelled: Boolean,
+    runFailed: Boolean,
+    genClean: Boolean,
+    workflowRunning: Boolean,
+    sessionDeleted: Boolean,
+    hasQueuedItems: Boolean,
+): Boolean = isCurrentRun && !wasCancelled && !runFailed && genClean && !workflowRunning && !sessionDeleted && hasQueuedItems
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -195,6 +272,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _retryStatus = MutableStateFlow<String?>(null)
     val retryStatus: StateFlow<String?> = _retryStatus
+
+    // Wave 30：运行中实时引导（Steering）与会话级待发送队列
+    private val promptQueueLock = Any()
+    private val _queuedPromptsBySession = MutableStateFlow<Map<String, List<QueuedPrompt>>>(emptyMap())
+    val queuedPromptsBySession: StateFlow<Map<String, List<QueuedPrompt>>> = _queuedPromptsBySession
+    private val steeringQueues = ConcurrentHashMap<String, ConcurrentLinkedQueue<String>>()
+
+    // Wave 30：输入区一键提示词增强状态
+    private val _isEnhancingPrompt = MutableStateFlow(false)
+    val isEnhancingPrompt: StateFlow<Boolean> = _isEnhancingPrompt
+    @Volatile private var enhancePromptJob: Job? = null
 
     private val _activeSession = MutableStateFlow<ChatSession?>(null)
     val activeSession: StateFlow<ChatSession?> = _activeSession
@@ -628,6 +716,179 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             expandMentionsForMsgId = if (display.contains('@')) userMsg.id else null,
             oneShotReasoningEffort = oneShotReasoningEffort,
         )
+    }
+
+    /** Wave 30：向指定会话的待发送队列追加一条提示词（每会话上限 5 条） */
+    fun enqueuePrompt(
+        sessionId: String,
+        text: String,
+        attachments: List<String> = emptyList(),
+    ): Boolean {
+        val cleanText = text.trim()
+        val cleanAttachments = attachments.map { it.trim() }.filter { it.isNotEmpty() }
+        if (sessionId.isBlank() || (cleanText.isEmpty() && cleanAttachments.isEmpty())) return false
+        val item = QueuedPrompt(
+            id = UUID.randomUUID().toString(),
+            text = cleanText,
+            attachments = cleanAttachments,
+            createdAt = System.currentTimeMillis(),
+        )
+        val added = synchronized(promptQueueLock) {
+            val (nextMap, ok) = enqueueQueuedPrompt(_queuedPromptsBySession.value, sessionId, item)
+            if (ok) _queuedPromptsBySession.value = nextMap
+            ok
+        }
+        if (!added) {
+            toast.value = "当前会话排队已达上限（${MAX_QUEUED_PROMPTS_PER_SESSION} 条）"
+        }
+        return added
+    }
+
+    /** Wave 30：移除指定会话队列中的某条待发送提示词 */
+    fun removeQueuedPrompt(sessionId: String, promptId: String) {
+        synchronized(promptQueueLock) {
+            val (nextMap, _) = removeQueuedPromptFromMap(_queuedPromptsBySession.value, sessionId, promptId)
+            _queuedPromptsBySession.value = nextMap
+        }
+    }
+
+    /** Wave 30：弹出指定待发送提示词供输入框回填编辑 */
+    fun popQueuedPromptForEdit(sessionId: String, promptId: String): QueuedPrompt? =
+        synchronized(promptQueueLock) {
+            val (nextMap, popped) = removeQueuedPromptFromMap(_queuedPromptsBySession.value, sessionId, promptId)
+            if (popped != null) _queuedPromptsBySession.value = nextMap
+            popped
+        }
+
+    /**
+     * Wave 30：将队列中的某条提示词立即作为「实时引导」注入正在运行的 AgentEngine。
+     * 仅当目标会话正由 AgentEngine 运行且队列项存在时消费并返回 true。
+     */
+    fun steerActiveRun(sessionId: String, promptId: String): Boolean {
+        if (runningSessionId != sessionId || runningJob?.isActive != true) return false
+        val popped = popQueuedPromptForEdit(sessionId, promptId) ?: return false
+        val payload = formatQueuedPromptPayload(popped)
+        if (payload.isBlank()) return false
+        steeringQueues.computeIfAbsent(sessionId) { ConcurrentLinkedQueue() }.offer(payload)
+        toast.value = "已提交实时引导，当前步骤完成后立即生效"
+        return true
+    }
+
+    private fun drainSteeringPrompts(sessionId: String): String? {
+        val q = steeringQueues[sessionId] ?: return null
+        val items = mutableListOf<String>()
+        while (true) {
+            val next = q.poll() ?: break
+            val clean = next.trim()
+            if (clean.isNotEmpty()) items.add(clean)
+        }
+        return if (items.isEmpty()) null else items.joinToString("\n\n")
+    }
+
+    private fun dispatchNextQueuedPrompt(sessionId: String) {
+        if (isRunning.value || _workflowRunState.value.isRunning || deletedSessions.contains(sessionId)) return
+        val nextPrompt = synchronized(promptQueueLock) {
+            val (nextMap, first) = dequeueFirstQueuedPrompt(_queuedPromptsBySession.value, sessionId)
+            if (first != null) _queuedPromptsBySession.value = nextMap
+            first
+        } ?: return
+        val payload = formatQueuedPromptPayload(nextPrompt)
+        if (payload.isBlank()) return
+        val target = findSession(sessionId)
+            ?: _activeSession.value?.takeIf { it.id == sessionId }
+            ?: return
+        val hasProvider = latestSettings.providers.any { it.enabled && (it.enabledModels.isNotEmpty() || !target.modelId.isNullOrBlank()) }
+        if (!hasProvider) {
+            toast.value = "未配置可用 API 提供商，排队消息未发送"
+            return
+        }
+        val now = System.currentTimeMillis()
+        val userMsg = Message(
+            id = UUID.randomUUID().toString(),
+            role = "user",
+            content = payload,
+            timestamp = now,
+        )
+        val updated = target.copy(
+            messages = target.messages + userMsg,
+            title = if (target.title == "新会话") deriveAutoSessionTitle(payload) else target.title,
+            updatedAt = now,
+        )
+        deletedSessions.remove(updated.id)
+        _lastRunFailure.value = null
+        if (_activeSession.value?.id == updated.id) {
+            _activeSession.value = updated
+        }
+        updateSessionsCache(updated)
+        bumpGen(updated.id)
+        saveSessionBg(updated)
+        dispatchSession(
+            session = updated,
+            promptText = payload,
+            expandMentionsForMsgId = if (payload.contains('@')) userMsg.id else null,
+        )
+    }
+
+    /** Wave 30：一键轻量提示词增强（可随时取消，不修改会话历史） */
+    fun enhancePrompt(
+        rawPrompt: String,
+        mode: PromptEnhanceMode = PromptEnhanceMode.POLISH,
+        onResult: (Result<String>) -> Unit,
+    ) {
+        val clean = rawPrompt.trim()
+        if (clean.isEmpty()) {
+            onResult(Result.failure(IllegalArgumentException("请输入提示词后再优化")))
+            return
+        }
+        val sessionSeed = _activeSession.value ?: ChatSession(id = "")
+        val (provider, model) = resolveTitleProviderAndModel(sessionSeed)
+        if (provider == null || model == null) {
+            val err = IllegalStateException("未配置可用聊天模型，请先在「提供商」页启用模型")
+            toast.value = err.message
+            onResult(Result.failure(err))
+            return
+        }
+        cancelEnhancePrompt()
+        val proxyUrl = latestSettings.globalProxyUrl
+        lateinit var myJob: Job
+        myJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    PromptEnhancer.enhance(
+                        rawPrompt = clean,
+                        mode = mode,
+                        provider = provider,
+                        model = model,
+                        globalProxyUrl = proxyUrl,
+                    )
+                }
+                if (enhancePromptJob === myJob) {
+                    onResult(res)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (enhancePromptJob === myJob) {
+                    onResult(Result.failure(e))
+                }
+            } finally {
+                if (enhancePromptJob === myJob) {
+                    enhancePromptJob = null
+                    _isEnhancingPrompt.value = false
+                }
+            }
+        }
+        enhancePromptJob = myJob
+        _isEnhancingPrompt.value = true
+        myJob.start()
+    }
+
+    /** Wave 30：取消正在进行的一键提示词增强 */
+    fun cancelEnhancePrompt() {
+        val job = enhancePromptJob
+        enhancePromptJob = null
+        _isEnhancingPrompt.value = false
+        job?.cancel()
     }
 
     /** 统一路由：按当前选中模型类型决定走媒体直通还是 Agent 循环（供 send / resend / editAndResend / regenerateWithModel 共用） */
@@ -1264,6 +1525,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     },
                     onCheckpointCaptured = { refreshCheckpoints() },
+                    consumeSteeringPrompt = { drainSteeringPrompts(session.id) },
                 ) { s ->
                     val merged = mergeMeta(s, latestSessionMeta(s.id))
                     finalSession = merged
@@ -1331,6 +1593,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (isCurrentRun) {
                     runningJob = null
                     setRunningSessionId(null)
+                    steeringQueues.remove(session.id)
                     isRunning.value = false
                     _pendingApproval.value = null
                     _retryStatus.value = null
@@ -1476,6 +1739,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         genClean = genClean,
                     ),
                 )
+                // Wave 30：仅当正常完成（非用户 Stop、非失败、非工作流模式）且该会话有排队消息时，自动出队发送下一条
+                if (shouldAutoDequeueNextPrompt(
+                        isCurrentRun = isCurrentRun,
+                        wasCancelled = wasCancelled,
+                        runFailed = runFailed,
+                        genClean = genClean,
+                        workflowRunning = _workflowRunState.value.isRunning,
+                        sessionDeleted = deletedSessions.contains(finalSession.id),
+                        hasQueuedItems = !_queuedPromptsBySession.value[finalSession.id].isNullOrEmpty(),
+                    )
+                ) {
+                    val nextSessionId = finalSession.id
+                    viewModelScope.launch { dispatchNextQueuedPrompt(nextSessionId) }
+                }
             }
         }
         myJob.invokeOnCompletion { cause ->
@@ -1505,6 +1782,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val job = runningJob
         runningJob = null
         setRunningSessionId(null)
+        steeringQueues.clear()
         job?.cancel()
         stopArena()
         _pendingApproval.value = null
@@ -1526,6 +1804,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         workflowJob = null
         runningJob = null
         setRunningSessionId(null)
+        steeringQueues.clear()
         arenaJob = null
         _workflowRunState.value = WorkflowRunState()
         _pendingApproval.value = null
@@ -2166,6 +2445,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Wave 30：批量排除或恢复指定消息计入模型上下文（运行中会话拒绝操作，防流式竞态）。
+     */
+    fun excludeMessagesFromContext(sessionId: String, messageIds: Set<String>, excluded: Boolean) {
+        if (sessionId.isBlank() || messageIds.isEmpty()) return
+        if (isSessionActivelyOwned(sessionId)) {
+            toast.value = "当前会话正在运行，请先停止后再批量操作"
+            return
+        }
+        val target = findSession(sessionId) ?: return
+        var matched = 0
+        val nextMessages = target.messages.map { m ->
+            if (m.id !in messageIds) return@map m
+            matched++
+            val nextPinned = if (excluded) false else m.pinnedInContext
+            if (m.excludedFromContext == excluded && m.pinnedInContext == nextPinned) m
+            else m.copy(excludedFromContext = excluded, pinnedInContext = nextPinned)
+        }
+        if (matched == 0) return
+        if (nextMessages != target.messages) {
+            val updated = target.copy(messages = nextMessages, updatedAt = System.currentTimeMillis())
+            if (_activeSession.value?.id == updated.id) {
+                _activeSession.value = updated
+            }
+            updateSessionsCache(updated)
+            saveSessionBg(updated)
+        }
+        toast.value = if (excluded) {
+            "已将 $matched 条消息排除出模型上下文（历史保留）"
+        } else {
+            "已恢复 $matched 条消息计入模型上下文"
+        }
+    }
+
+    /**
      * Wave 19 (#280 P1 #1)：整轮原子钉选 / 取消钉选（压缩时整轮保留；钉选时同步取消排除；绝不 bumpGen，流式期间经 mergeMeta 无损合入）。
      */
     fun togglePinMessageGroup(ids: Set<String>, targetPinned: Boolean) {
@@ -2646,10 +2959,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saveSessionBg(updated)
     }
 
+    /**
+     * Wave 30：批量删除指定会话中的多条消息（运行中会话拒绝删除；同步维护 contextBoundaryMsgId 并仅落盘一次）。
+     */
+    fun deleteMessagesBatch(sessionId: String, messageIds: Set<String>) {
+        if (sessionId.isBlank() || messageIds.isEmpty()) return
+        if (isSessionActivelyOwned(sessionId)) {
+            toast.value = "当前会话正在运行，请先停止后再批量删除"
+            return
+        }
+        val target = findSession(sessionId) ?: return
+        val removedCount = target.messages.count { it.id in messageIds }
+        if (removedCount == 0) return
+        val kept = target.messages.filter { it.id !in messageIds }
+        val updated = target.copy(
+            messages = kept,
+            contextBoundaryMsgId = relocateBoundaryAfterDelete(target.messages, target.contextBoundaryMsgId, messageIds),
+            updatedAt = System.currentTimeMillis(),
+        )
+        bumpGen(updated.id)
+        if (_activeSession.value?.id == updated.id) {
+            _activeSession.value = updated
+        }
+        updateSessionsCache(updated)
+        saveSessionBg(updated)
+        toast.value = "已删除 $removedCount 条消息"
+    }
+
     /** P0-4 / P0 #2：删除会话前标记已删、递增代数并取消该会话上运行中的任务；锁内复验代数与删除标记防 Undo 竞态误删 */
     fun deleteSession(id: String) {
         deletedSessions.add(id)
         clearPendingLocalNotices(id)
+        steeringQueues.remove(id)
+        synchronized(promptQueueLock) {
+            if (_queuedPromptsBySession.value.containsKey(id)) {
+                _queuedPromptsBySession.value = _queuedPromptsBySession.value - id
+            }
+        }
         val delGen = bumpGen(id)
         val refreshToken = sessionsRefreshGen.incrementAndGet()
         if (runningSessionId == id) {

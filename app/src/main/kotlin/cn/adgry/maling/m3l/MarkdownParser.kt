@@ -326,16 +326,24 @@ fun splitContent(text: String, allowUnclosedCodeFence: Boolean = false): List<Co
             appendMarkdown(cursor)
             var quoteEnd = cursor
             val builder = StringBuilder()
+            var lineCount = 0
             while (quoteEnd < text.length) {
                 val qLineEnd = lineEnd(text, quoteEnd)
                 val rawLine = text.substring(quoteEnd, qLineEnd).removeSuffix("\r")
                 val isBlank = rawLine.isBlank()
                 if (!isBlank && !isQuoteLine(rawLine)) break
+                val stripped = if (isBlank) "" else stripQuoteMarker(rawLine)
+                // Break before a new `> [!TYPE]` header when already inside a quote/callout so consecutive
+                // callouts (directly adjacent or separated by a bare `>` line) render as distinct cards (#450).
+                if (lineCount > 0 && !isBlank && CALLOUT_MARKER_REGEX.matches(stripped)) {
+                    break
+                }
                 if (builder.isNotEmpty()) builder.append('\n')
-                builder.append(if (isBlank) "" else stripQuoteMarker(rawLine))
+                builder.append(stripped)
+                lineCount++
                 quoteEnd = nextLineStart(text, qLineEnd)
             }
-            val quoteText = builder.toString()
+            val quoteText = builder.toString().trimEnd()
             val quoteLines = quoteText.split('\n')
             val calloutMatch = CALLOUT_MARKER_REGEX.matchEntire(quoteLines.firstOrNull().orEmpty())
             if (calloutMatch != null) {

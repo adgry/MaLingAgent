@@ -124,4 +124,30 @@ class RichMarkdownParserTest {
             nestedInDetails.any { it.type == ContentType.LATEX_INLINE },
         )
     }
+
+    @Test
+    fun splitsDirectlyAdjacentConsecutiveCalloutsIntoDistinctBlocks() {
+        val md = "> [!TIP]\n> a\n> [!WARNING]\n> b"
+        val segments = splitContent(md)
+        assertEquals("Expected 2 distinct CALLOUT segments", 2, segments.size)
+        assertEquals(ContentType.CALLOUT, segments[0].type)
+        assertEquals("TIP", segments[0].info)
+        assertEquals("a", segments[0].content)
+        assertEquals(ContentType.CALLOUT, segments[1].type)
+        assertEquals("WARNING", segments[1].info)
+        assertEquals("b", segments[1].content)
+    }
+
+    @Test
+    fun splitsBareQuoteSeparatedConsecutiveCalloutsWithTrimmedBodies() {
+        val md = "> [!TIP]\n> a\n>\n> [!WARNING]\n> b"
+        val segments = splitContent(md)
+        assertEquals("Expected 2 distinct CALLOUT segments across bare '>' separator", 2, segments.size)
+        assertEquals(ContentType.CALLOUT, segments[0].type)
+        assertEquals("TIP", segments[0].info)
+        assertEquals("a", segments[0].content)
+        assertEquals(ContentType.CALLOUT, segments[1].type)
+        assertEquals("WARNING", segments[1].info)
+        assertEquals("b", segments[1].content)
+    }
 }

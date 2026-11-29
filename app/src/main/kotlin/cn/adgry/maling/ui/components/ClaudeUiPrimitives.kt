@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,6 +59,26 @@ import cn.adgry.maling.theme.LocalEditorialFontFamily
 fun claudeSheetContainerColor(): Color =
     if (MaterialTheme.colorScheme.background == Color.Black) Color(0xFF121210)
     else MaterialTheme.colorScheme.surfaceContainerLow
+
+/**
+ * Shared Claude Mobile dialog title using [LocalEditorialFontFamily] for calm editorial hierarchy.
+ */
+@Composable
+fun ClaudeDialogTitle(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.titleLarge.copy(
+            fontFamily = LocalEditorialFontFamily.current,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Medium,
+        ),
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = modifier,
+    )
+}
 
 /**
  * Shared Claude Mobile-aligned secondary screen top bar: flat canvas-matched surface,
@@ -183,16 +204,20 @@ fun ClaudeFilterChip(
     label: String,
     modifier: Modifier = Modifier,
     leadingIcon: (@Composable () -> Unit)? = null,
+    enabled: Boolean = true,
+    labelFontFamily: FontFamily? = null,
 ) {
     FilterChip(
         selected = selected,
         onClick = onClick,
         modifier = modifier,
+        enabled = enabled,
         leadingIcon = leadingIcon,
         shape = RoundedCornerShape(10.dp),
         label = {
             Text(
                 text = label,
+                fontFamily = labelFontFamily,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,
@@ -207,7 +232,7 @@ fun ClaudeFilterChip(
             selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
         ),
         border = FilterChipDefaults.filterChipBorder(
-            enabled = true,
+            enabled = enabled,
             selected = selected,
             borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
             selectedBorderColor = MaterialTheme.colorScheme.primary,

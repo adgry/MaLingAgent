@@ -54,7 +54,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -1036,7 +1035,7 @@ fun SessionDrawerContent(
     if (showBatchDeleteConfirm && onBatchDelete != null) {
         AlertDialog(
             onDismissRequest = { showBatchDeleteConfirm = false },
-            title = { Text("批量删除会话？") },
+            title = { ClaudeDialogTitle("批量删除会话？") },
             text = { Text("确定要删除已选中的 ${selectedIds.size} 个会话吗？") },
             confirmButton = {
                 TextButton(
@@ -1125,13 +1124,7 @@ fun SessionFolderTagDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = "设置分组与标签",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        },
+        title = { ClaudeDialogTitle("设置分组与标签") },
         text = {
             Column(
                 modifier = Modifier
@@ -1162,10 +1155,10 @@ fun SessionFolderTagDialog(
                     ) {
                         existingFolders.take(8).forEach { existing ->
                             val selected = folderInput.trim().equals(existing, ignoreCase = true)
-                            FilterChip(
+                            ClaudeFilterChip(
                                 selected = selected,
                                 onClick = { folderInput = if (selected) "" else existing },
-                                label = { Text(existing, style = MaterialTheme.typography.labelSmall) },
+                                label = existing,
                             )
                         }
                     }
@@ -1185,7 +1178,7 @@ fun SessionFolderTagDialog(
                     ) {
                         existingTags.take(10).forEach { existing ->
                             val selected = previewTags.any { it.equals(existing, ignoreCase = true) }
-                            FilterChip(
+                            ClaudeFilterChip(
                                 selected = selected,
                                 onClick = {
                                     val next = if (selected) {
@@ -1195,7 +1188,7 @@ fun SessionFolderTagDialog(
                                     }
                                     tagsInput = next.joinToString(", ")
                                 },
-                                label = { Text("#$existing", style = MaterialTheme.typography.labelSmall) },
+                                label = "#$existing",
                             )
                         }
                     }
@@ -1232,7 +1225,7 @@ private fun BatchMoveFolderDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("移动 $selectedCount 个会话到分组") },
+        title = { ClaudeDialogTitle("移动 $selectedCount 个会话到分组") },
         text = {
             Column(
                 modifier = Modifier
@@ -1256,10 +1249,10 @@ private fun BatchMoveFolderDialog(
                     ) {
                         existingFolders.take(10).forEach { existing ->
                             val selected = folderInput.trim().equals(existing, ignoreCase = true)
-                            FilterChip(
+                            ClaudeFilterChip(
                                 selected = selected,
                                 onClick = { folderInput = if (selected) "" else existing },
-                                label = { Text(existing, style = MaterialTheme.typography.labelSmall) },
+                                label = existing,
                             )
                         }
                     }

@@ -26,7 +26,6 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -361,7 +360,7 @@ private fun CostBudgetEditDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("设置 API 参考费用预算") },
+        title = { ClaudeDialogTitle("设置 API 参考费用预算") },
         text = {
             Column(
                 modifier = Modifier
@@ -401,13 +400,13 @@ private fun CostBudgetEditDialog(
                 ) {
                     val currentDaily = CostBudgetEvaluator.sanitizeBudgetUsd(dailyText)
                     BUDGET_QUICK_PRESETS.forEach { (usd, label) ->
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = currentDaily != null && kotlin.math.abs(currentDaily - usd) < 1e-6,
                             onClick = {
                                 dailyText = formatBudgetInput(usd)
                                 dailyError = null
                             },
-                            label = { Text(label, maxLines = 1, softWrap = false) },
+                            label = label,
                         )
                     }
                 }
@@ -437,13 +436,13 @@ private fun CostBudgetEditDialog(
                 ) {
                     val currentMonthly = CostBudgetEvaluator.sanitizeBudgetUsd(monthlyText)
                     BUDGET_QUICK_PRESETS.forEach { (usd, label) ->
-                        FilterChip(
+                        ClaudeFilterChip(
                             selected = currentMonthly != null && kotlin.math.abs(currentMonthly - usd) < 1e-6,
                             onClick = {
                                 monthlyText = formatBudgetInput(usd)
                                 monthlyError = null
                             },
-                            label = { Text(label, maxLines = 1, softWrap = false) },
+                            label = label,
                         )
                     }
                 }

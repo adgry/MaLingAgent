@@ -62,8 +62,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -1031,31 +1029,11 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             appFonts.forEach { (v, label) ->
                 val isSelected = t.appFont == v
-                FilterChip(
+                ClaudeFilterChip(
                     selected = isSelected,
                     onClick = { save { it.copy(appFont = v) } },
-                    shape = RoundedCornerShape(10.dp),
-                    label = {
-                        Text(
-                            "Aa " + label,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = Color.Transparent,
-                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = isSelected,
-                        borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
-                        selectedBorderColor = MaterialTheme.colorScheme.primary,
-                        borderWidth = 0.8.dp,
-                        selectedBorderWidth = 1.5.dp,
-                    ),
+                    label = "Aa $label",
+                    labelFontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
                 )
             }
         }
@@ -1095,31 +1073,11 @@ private fun ThemePage(vm: AppViewModel, settings: AppSettings, modifier: Modifie
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             chatFonts.forEach { (v, label) ->
                 val isSelected = t.chatFont == v
-                FilterChip(
+                ClaudeFilterChip(
                     selected = isSelected,
                     onClick = { save { it.copy(chatFont = v) } },
-                    shape = RoundedCornerShape(10.dp),
-                    label = {
-                        Text(
-                            "Aa " + label,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
-                        )
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = Color.Transparent,
-                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = isSelected,
-                        borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
-                        selectedBorderColor = MaterialTheme.colorScheme.primary,
-                        borderWidth = 0.8.dp,
-                        selectedBorderWidth = 1.5.dp,
-                    ),
+                    label = "Aa $label",
+                    labelFontFamily = cn.adgry.maling.theme.FlexFonts.byId(v),
                 )
             }
         }
