@@ -1,6 +1,7 @@
 package cn.adgry.maling.data
 
 import cn.adgry.maling.preview.DocxToHtmlConverter
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -281,5 +282,93 @@ class StorageAndRagHardeningTest {
         val count = Regex("UNIQUE_CHOICE_TEXTBOX").findAll(html).count()
         assertEquals("Choice wps:txbx text must appear exactly once", 1, count)
         assertFalse("mc:Fallback duplicate text must not be rendered", html.contains("FALLBACK_DUPLICATE_TEXT"))
+    }
+
+    // ============ 6. Wave 31 (#469 P2 #7): Stage 5 message drop relocates contextBoundaryMsgId ============
+
+    @Test
+    fun sessionRepoStageFiveDropRelocatesContextBoundaryAndKeepsSurvivingBoundary() {
+        val dir = tmp.newFolder("sessions_boundary")
+        val limit = 24L * 1024L
+        val repo = SessionRepo(dir, maxSessionBytes = limit)
+
+        fun bigChat(boundary: String): ChatSession {
+            val list = (0 until 30).map { i ->
+                Message(
+                    id = "m$i",
+                    role = if (i % 2 == 0) "user" else "assistant",
+                    content = "chat-$i-" + "z".repeat(2_000), // non-truncatable content forces Stage 5 drop
+                )
+            }
+            return ChatSession(id = "boundary_$boundary", messages = list, contextBoundaryMsgId = boundary)
+        }
+
+        // Boundary on the OLDEST message -> it is dropped -> must relocate to earliest remaining message
+        repo.save(bigChat("m0"), syncToDisk = false)
+        val reloaded = repo.get("boundary_m0")
+        assertNotNull(reloaded)
+        assertTrue(File(dir, "boundary_m0.json").length() <= limit)
+        assertTrue("oldest messages must be dropped", reloaded!!.messages.first().id != "m0")
+        assertEquals(
+            "Dropped boundary must move to the earliest remaining message",
+            reloaded.messages.first().id,
+            reloaded.contextBoundaryMsgId,
+        )
+
+        // Boundary on the NEWEST message -> survives untouched
+        repo.save(bigChat("m29"), syncToDisk = false)
+        val reloaded2 = repo.get("boundary_m29")
+        assertNotNull(reloaded2)
+        assertEquals("m29", reloaded2!!.contextBoundaryMsgId)
+    }
+
+    // ============ 7. Wave 31 (#469 P1 #6): <= 6 full-session JSON encodes ============
+
+    @Test
+    fun sessionRepoConvergesFiftyMessageOversizedSessionWithAtMostSixFullEncodes() {
+        val dir = tmp.newFolder("sessions_encode_budget")
+        val limit = 64L * 1024L
+        val repo = SessionRepo(dir, maxSessionBytes = limit)
+        val msgs = (0 until 50).map { i ->
+            Message(
+                id = "e$i",
+                role = if (i % 3 == 0) "tool" else "assistant",
+                content = "body-$i-" + "c".repeat(1_500),
+                toolResult = if (i % 3 == 0) "R".repeat(40_000) else null,
+                thinking = "T".repeat(8_000),
+                versions = listOf(MessageVersion(content = "v-" + "x".repeat(6_000))),
+            )
+        }
+        val session = ChatSession(id = "enc_budget", messages = msgs)
+        val before = repo.fullEncodeCount.get()
+        val (converged, bytes) = repo.convergeSessionToBudget(session, limit)
+        val encodes = repo.fullEncodeCount.get() - before
+        assertTrue("Full encodes must be <= 6, was $encodes", encodes <= 6)
+        assertTrue("Converged bytes ${bytes.size} must be <= $limit", bytes.size.toLong() <= limit)
+        assertTrue(converged.messages.isNotEmpty())
+    }
+
+    // ============ 8. Wave 31 (#469 P2 #11): MemoryRepo.rename is lossless for > 256 KB notes ============
+
+    @Test
+    fun memoryRepoRenamePreservesOversizedNoteByteForByte() {
+        val memDir = tmp.newFolder("mem_rename_lossless")
+        val repo = MemoryRepo(memDir)
+        val original = ByteArray(280 * 1024) { ('a'.code + (it % 26)).toByte() }
+        File(memDir, "big_old.md").writeBytes(original)
+
+        val res = repo.rename("big_old", "big_new")
+        assertTrue("Rename should succeed: $res", res.isSuccess)
+        val newFile = File(memDir, "big_new.md")
+        assertTrue(newFile.isFile)
+        assertFalse(File(memDir, "big_old.md").exists())
+        assertEquals(original.size.toLong(), newFile.length())
+        assertArrayEquals("Renamed note must be byte-for-byte identical", original, newFile.readBytes())
+        assertTrue(memDir.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+
+        // Case-only rename also lossless
+        val res2 = repo.rename("big_new", "Big_New")
+        assertTrue(res2.isSuccess)
+        assertEquals(original.size.toLong(), File(memDir, "Big_New.md").length())
     }
 }

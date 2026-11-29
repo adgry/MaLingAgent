@@ -85,6 +85,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
@@ -413,15 +414,23 @@ private fun ThoughtTimelineRow(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size((12f * haloFraction).dp)
+                            .size(12.dp)
+                            .graphicsLayer {
+                                scaleX = haloFraction
+                                scaleY = haloFraction
+                                alpha = 0.24f * pulseAlpha
+                            }
                             .clip(CircleShape)
-                            .background(accentColor.copy(alpha = 0.24f * pulseAlpha)),
+                            .background(accentColor),
                     )
                     Box(
                         modifier = Modifier
                             .size(6.dp)
+                            .graphicsLayer {
+                                alpha = 0.55f + 0.45f * pulseAlpha
+                            }
                             .clip(CircleShape)
-                            .background(dotColor.copy(alpha = 0.55f + 0.45f * pulseAlpha)),
+                            .background(dotColor),
                     )
                 }
             } else {

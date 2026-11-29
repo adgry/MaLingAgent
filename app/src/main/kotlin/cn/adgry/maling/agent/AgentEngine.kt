@@ -525,8 +525,12 @@ class AgentEngine(
         var activeStreamState: StreamTurnState? = null
         var lastHasPartial = false
         val runStartMs = System.currentTimeMillis()
-        // Wave 29 (#441 P1 #5)：单次运行内按 (规范路径, mtime, size) 缓存已编码视觉图片，避免多步工具循环重复读盘与 Base64 峰值 OOM
+        // Wave 29 (#441 P1 #5) / Wave 31 (#469 P1 #2)：按 (规范路径, mtime, size) 惰性预算缓存视觉图片，每步仅保留选中项防堆内存膨胀
         val visionImageCache = HashMap<Triple<String, Long, Long>, ImagePart>()
+        // Wave 31 (#469 P1 #4)：HTTP 400 紧急压缩后在本轮运行后续步数持久化压缩前缀，防止后续每步重复触发 400
+        var persistedCompactedPrefix: List<ChatTurn>? = null
+        var persistedCompactedPinnedIndices: Set<Int> = emptySet()
+        var persistedCompactedMsgCount = 0
         try {
             var steps = 0
             // maxAgentSteps <= 0 表示不限步数
@@ -544,39 +548,84 @@ class AgentEngine(
 
                 // ---- 1. 构造出站上下文（遵守 contextBoundaryMsgId + 排除消息过滤 + 钉选豁免压缩 + 安全配对工具调用）----
                 val visibleMessages = filterActiveContextMessages(current.messages, current.contextBoundaryMsgId)
+                val usePersistedCompact = persistedCompactedPrefix != null &&
+                    visibleMessages.size >= persistedCompactedMsgCount
+                val messagesToEncode = if (usePersistedCompact) {
+                    visibleMessages.drop(persistedCompactedMsgCount)
+                } else {
+                    visibleMessages
+                }
+                val visionEnabled = ModelRegistry.lookup(activeModel).vision
+                val preloadedImagesByIdx: Map<Int, List<ImagePart>> = if (
+                    visionEnabled && messagesToEncode.any { it.role == "user" && it.imagePaths.isNotEmpty() }
+                ) {
+                    withContext(Dispatchers.IO) {
+                        val root = BuiltinTools.workspaceRoot().canonicalFile
+                        val rootPrefix = if (root.path.endsWith(File.separator)) root.path else root.path + File.separator
+                        val prefixImageBytes = if (usePersistedCompact) {
+                            persistedCompactedPrefix.orEmpty().sumOf { t -> t.images.sumOf { it.base64.length.toLong() } }
+                        } else {
+                            0L
+                        }
+                        val remainingVisionBudget = (MAX_VISION_IMAGE_BYTES_PER_REQUEST - prefixImageBytes).coerceAtLeast(0L)
+                        loadVisionImagesWithinBudget(
+                            visibleMessages = messagesToEncode,
+                            cache = visionImageCache,
+                            maxTotalBytes = remainingVisionBudget,
+                            resolveMeta = { rel ->
+                                try {
+                                    val f = File(root, rel).canonicalFile
+                                    if (!f.path.startsWith(rootPrefix) || !f.isFile || f.length() <= 0L || f.length() > MAX_SINGLE_VISION_IMAGE_BYTES) {
+                                        null
+                                    } else {
+                                        Triple(f.path, f.lastModified(), f.length())
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                            },
+                            loadImage = { canonicalPath, _ ->
+                                try {
+                                    val f = File(canonicalPath)
+                                    val mime = when (f.extension.lowercase()) {
+                                        "png" -> "image/png"
+                                        "webp" -> "image/webp"
+                                        else -> "image/jpeg"
+                                    }
+                                    ImagePart(mime, java.util.Base64.getEncoder().encodeToString(f.readBytes()))
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                            },
+                        )
+                    }
+                } else {
+                    visionImageCache.clear()
+                    emptyMap()
+                }
                 val rawConvTurns = mutableListOf<ChatTurn>()
                 val rawPinnedConvIndices = HashSet<Int>()
-                visibleMessages.forEach { m ->
+                if (usePersistedCompact) {
+                    val prefix = persistedCompactedPrefix.orEmpty()
+                    rawConvTurns.addAll(prefix)
+                    persistedCompactedPinnedIndices.forEach { pinIdx ->
+                        if (pinIdx in prefix.indices) rawPinnedConvIndices.add(pinIdx)
+                    }
+                }
+                messagesToEncode.forEachIndexed { idx, m ->
                     when (m.role) {
                         "user" -> {
-                            val c = (m.llmContent ?: m.content)
-                            // 视觉模型：把随消息发送的图片读成 base64 附带（命中本轮缓存则免重复读盘）；非视觉模型仅保留文本中的图片提示
-                            val imgs = if (m.imagePaths.isNotEmpty() && ModelRegistry.lookup(activeModel).vision) {
-                                withContext(Dispatchers.IO) {
-                                    val root = BuiltinTools.workspaceRoot().canonicalFile
-                                    val rootPrefix = if (root.path.endsWith(File.separator)) root.path else root.path + File.separator
-                                    m.imagePaths.mapNotNull { rel ->
-                                        try {
-                                            val f = File(root, rel).canonicalFile
-                                            if (!f.path.startsWith(rootPrefix) || !f.isFile || f.length() > 8L * 1024 * 1024) return@mapNotNull null
-                                            val cacheKey = Triple(f.path, f.lastModified(), f.length())
-                                            visionImageCache[cacheKey]?.let { return@mapNotNull it }
-                                            val mime = when (f.extension.lowercase()) {
-                                                "png" -> "image/png"
-                                                "webp" -> "image/webp"
-                                                else -> "image/jpeg"
-                                            }
-                                            ImagePart(mime, java.util.Base64.getEncoder().encodeToString(f.readBytes())).also {
-                                                visionImageCache[cacheKey] = it
-                                            }
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (_: Throwable) {
-                                            null
-                                        }
-                                    }
-                                }
-                            } else emptyList()
+                            val imgs = preloadedImagesByIdx[idx].orEmpty()
+                            val rawContent = (m.llmContent ?: m.content)
+                            val c = if (rawContent.isBlank() && m.imagePaths.isNotEmpty() && visionEnabled && imgs.isEmpty()) {
+                                "（较早的历史图片已为节省内存上限省略）"
+                            } else {
+                                rawContent
+                            }
                             if (c.isNotBlank() || imgs.isNotEmpty()) {
                                 if (m.pinnedInContext) rawPinnedConvIndices.add(rawConvTurns.size)
                                 rawConvTurns.add(ChatTurn("user", c, images = imgs))
@@ -601,9 +650,9 @@ class AgentEngine(
                         }
                     }
                 }
-                // #102 P1 #7 + Wave 9 (#131 P1 #4) + Wave 11 (#161 P1 #6) + Wave 29 (#441 P1 #5):
-                // - 实施单次请求 16 MB 视觉图片总字节预算（超限时优先丢弃最旧图片，保留最新）；
-                // - 保留未压缩的 preCompactTurns 与精准对齐的 sanitizedPinnedIndices，以便故障转移至更小/更大窗口备用模型时按目标模型重算适配
+                // #102 P1 #7 + Wave 9 (#131 P1 #4) + Wave 11 (#161 P1 #6) + Wave 29/31 (#441/#469):
+                // - 视觉图片已在惰性加载阶段执行 16 MB 预算（enforceVisionImageBudget 作为双保险兜底）；
+                // - 保留未压缩的 preCompactTurns 与精准对齐的 activePinnedConvIndices，支持自动压缩、400 紧急压缩与故障转移适配
                 val budgetedConvTurns = enforceVisionImageBudget(rawConvTurns, MAX_VISION_IMAGE_BYTES_PER_REQUEST)
                 var routeSchemas = if (ModelRegistry.supportsTools(activeModel)) toolSchemas else emptyList()
                 val (sanitizedConv, sanitizedPinnedIndices) = buildOutboundConvTurns(
@@ -613,6 +662,7 @@ class AgentEngine(
                 )
                 val preCompactTurns: List<ChatTurn> = listOf(ChatTurn("system", activeSystemPrompt)) + sanitizedConv
                 var activeTurns: List<ChatTurn> = preCompactTurns
+                var activePinnedConvIndices: Set<Int> = sanitizedPinnedIndices
 
                 // 自动压缩：按会话上下文档位（覆盖或模型上限）的 65% 触发（含图片与工具 Schema 估算），绝不拆散 assistant(toolCalls)+tool 对且豁免钉选消息
                 if (s.autoCompact) {
@@ -621,12 +671,14 @@ class AgentEngine(
                         ?: 128_000)
                     val estTokens = estimateTurnsTokens(activeTurns, toolSchemaCount = routeSchemas.size)
                     if (estTokens > (ctxLimit * AUTO_COMPACT_TRIGGER_RATIO).toLong()) {
-                        activeTurns = compactTurnsSafe(
+                        val (compacted, alignedPins) = compactTurnsSafeWithPins(
                             turns = activeTurns,
                             keepHeadGroups = 2,
                             keepTailGroups = 4,
-                            pinnedConvTurnIndices = sanitizedPinnedIndices,
+                            pinnedConvTurnIndices = activePinnedConvIndices,
                         )
+                        activeTurns = compacted
+                        activePinnedConvIndices = alignedPins
                     }
                 }
 
@@ -811,16 +863,19 @@ class AgentEngine(
                         usedKey = rebuilt.second
                         continue
                     }
-                    // Wave 29 (#441 P1 #4)：上下文超限 HTTP 400/413 优先执行紧急截断 + 安全压缩并保留 tools，不再误触发去工具降级
+                    // Wave 29 (#441 P1 #4) / Wave 31 (#469 P1 #4 & P2 #10)：上下文超限 HTTP 400/413 执行紧急截断（含最新超大工具输出 20K 封顶）+ 钉选对齐安全压缩，并在本轮后续步骤持久化压缩前缀
                     if (!contextCompactedOn400 && isContextOverflowError(msg)) {
                         contextCompactedOn400 = true
-                        activeTurns = compactTurnsSafe(
-                            turns = truncateBulkyToolResults(activeTurns, keepTailCount = 1, maxChars = 1_000),
-                            keepHeadGroups = 1,
-                            keepTailGroups = 2,
-                            pinnedConvTurnIndices = sanitizedPinnedIndices,
+                        val (emergencyTurns, emergencyPins) = emergencyCompactForOverflowWithPins(
+                            turns = activeTurns,
+                            pinnedConvTurnIndices = activePinnedConvIndices,
                         )
-                        cn.adgry.maling.util.DebugLog.w("Agent", "context overflow ($activeModel) — emergency compacting and retrying with tools intact")
+                        activeTurns = emergencyTurns
+                        activePinnedConvIndices = emergencyPins
+                        persistedCompactedPrefix = emergencyTurns.filter { it.role != "system" }
+                        persistedCompactedPinnedIndices = emergencyPins
+                        persistedCompactedMsgCount = visibleMessages.size
+                        cn.adgry.maling.util.DebugLog.w("Agent", "context overflow ($activeModel) — emergency compacting (persisted) and retrying with tools intact")
                         onStatus("上下文超限，已自动紧急压缩重试…")
                         streamState.reset()
                         inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
@@ -943,6 +998,10 @@ class AgentEngine(
                                 budgetVal = fallbackBudget
                                 thinkingDropped = false
                                 contextCompactedOn400 = false
+                                persistedCompactedPrefix = null
+                                persistedCompactedPinnedIndices = emptySet()
+                                persistedCompactedMsgCount = 0
+                                activePinnedConvIndices = sanitizedPinnedIndices
                                 streamState.reset()
                                 inTok = 0L; outTok = 0L; cacheTok = 0L; firstTokMs = 0L; turnT0 = System.currentTimeMillis()
                                 val providerLabel = activeProvider.name.ifBlank { activeProvider.id }
@@ -1054,10 +1113,16 @@ class AgentEngine(
                         )
                     }
                     onUpdate(current)
-                    // Wave 30：若用户在纯文本回复流式期间提交了「立即引导」，将其作为用户消息追加并进入下一轮执行
+                    // Wave 30 / Wave 31 (#469 P2 #8)：若用户在纯文本回复流式期间提交了「立即引导」，展开 @path 附件并作为用户消息追加后进入下一轮执行
                     val trailingSteering = consumeSteeringPrompt?.invoke()?.trim()?.takeIf { it.isNotEmpty() }
                     if (trailingSteering != null) {
-                        val steered = appendSteeringMessage(current, trailingSteering)
+                        val steered = withContext(Dispatchers.IO) {
+                            appendSteeringMessage(
+                                session = current,
+                                steeringText = trailingSteering,
+                                workspaceRoot = BuiltinTools.workspaceRoot(),
+                            )
+                        }
                         if (steered != null) {
                             current = steered
                             onUpdate(current)
@@ -1232,11 +1297,17 @@ class AgentEngine(
                     }
                     onUpdate(current)
                 }
-                // Wave 30：支持运行中实时引导注入（Steering）——工具批次完成后消费用户实时补充指令，
-                // 完整保留已执行工具结果与配对关系，下一轮循环自动将 [实时引导] 用户消息带给 LLM
+                // Wave 30 / Wave 31 (#469 P2 #8)：支持运行中实时引导注入（Steering）——工具批次完成后消费用户实时补充指令，
+                // 展开 @工作区附件（llmContent / imagePaths），完整保留已执行工具结果与配对关系，下一轮循环自动将 [实时引导] 带给 LLM
                 val midRunSteering = consumeSteeringPrompt?.invoke()?.trim()?.takeIf { it.isNotEmpty() }
                 if (midRunSteering != null) {
-                    val steered = appendSteeringMessage(current, midRunSteering)
+                    val steered = withContext(Dispatchers.IO) {
+                        appendSteeringMessage(
+                            session = current,
+                            steeringText = midRunSteering,
+                            workspaceRoot = BuiltinTools.workspaceRoot(),
+                        )
+                    }
                     if (steered != null) {
                         current = steered
                         onUpdate(current)
@@ -1302,6 +1373,7 @@ class AgentEngine(
             events.emit(UiEvent.Error(errMsg))
             onUpdate(current)
         } finally {
+            visionImageCache.clear()
             onStatus(null)
         }
     }
@@ -1310,9 +1382,11 @@ class AgentEngine(
         internal const val MAX_MEMORY_INJECT_BYTES = 4096
         internal const val PINNED_FILE_MAX_SINGLE_BYTES = 24 * 1024
         internal const val PINNED_FILES_MAX_TOTAL_BYTES = 64 * 1024
+        internal const val MAX_SINGLE_VISION_IMAGE_BYTES = 8L * 1024L * 1024L
         internal const val MAX_VISION_IMAGE_BYTES_PER_REQUEST = 16L * 1024L * 1024L
         internal const val MAX_COMPACT_SUMMARY_CHARS = 6_000
         internal const val BULKY_TOOL_RESULT_TRUNCATE_CHARS = 1_500
+        internal const val EMERGENCY_TOOL_RESULT_MAX_CHARS = 20_000
         internal const val MCP_TOOL_CALL_TIMEOUT_MS = 60_000L
         internal const val AUTO_COMPACT_TRIGGER_RATIO = 0.65
         internal val CHECKPOINT_MUTATING_TOOLS: Set<String> =
@@ -1375,6 +1449,53 @@ class AgentEngine(
             return turnTokens + schemaTokens
         }
 
+        /**
+         * Wave 31 (#469 P1 #2)：按消息与图片从新到旧惰性预算并加载视觉图片（默认 16 MB Base64 字节上限）：
+         * - 超出预算的旧图片绝不触发 `loadImage` 读盘与 Base64 编码；
+         * - 每步以本步实际选中的图片重建 `cache`，立即驱逐不再使用的旧图片，防止长多图会话 OOM。
+         */
+        internal fun loadVisionImagesWithinBudget(
+            visibleMessages: List<Message>,
+            cache: MutableMap<Triple<String, Long, Long>, ImagePart>,
+            maxTotalBytes: Long = MAX_VISION_IMAGE_BYTES_PER_REQUEST,
+            resolveMeta: (relPath: String) -> Triple<String, Long, Long>?,
+            loadImage: (canonicalPath: String, relPath: String) -> ImagePart?,
+        ): Map<Int, List<ImagePart>> {
+            val nextCache = HashMap<Triple<String, Long, Long>, ImagePart>()
+            if (maxTotalBytes <= 0L) {
+                cache.clear()
+                return emptyMap()
+            }
+            var usedBytes = 0L
+            val result = HashMap<Int, List<ImagePart>>()
+            for (msgIdx in visibleMessages.lastIndex downTo 0) {
+                val m = visibleMessages[msgIdx]
+                if (m.role != "user" || m.imagePaths.isEmpty()) continue
+                val keptRev = ArrayList<ImagePart>(m.imagePaths.size)
+                for (imgIdx in m.imagePaths.lastIndex downTo 0) {
+                    val rel = m.imagePaths[imgIdx]
+                    val meta = resolveMeta(rel) ?: continue
+                    val cached = nextCache[meta] ?: cache[meta]
+                    val estBase64Bytes = cached?.base64?.length?.toLong()
+                        ?: (((meta.third.coerceAtLeast(0L) + 2L) / 3L) * 4L)
+                    if (usedBytes + estBase64Bytes > maxTotalBytes) continue
+                    val loaded = cached ?: loadImage(meta.first, rel) ?: continue
+                    val actualBytes = loaded.base64.length.toLong()
+                    if (usedBytes + actualBytes > maxTotalBytes) continue
+                    usedBytes += actualBytes
+                    keptRev.add(loaded)
+                    nextCache[meta] = loaded
+                }
+                if (keptRev.isNotEmpty()) {
+                    keptRev.reverse()
+                    result[msgIdx] = keptRev
+                }
+            }
+            cache.clear()
+            cache.putAll(nextCache)
+            return result
+        }
+
         /** Wave 29 (#441 P1 #5)：限制单次请求视觉图片总编码字节数（默认 16 MB），超限时从最旧图片开始丢弃以保留最新图片 */
         internal fun enforceVisionImageBudget(
             turns: List<ChatTurn>,
@@ -1411,7 +1532,7 @@ class AgentEngine(
             return keptReversed
         }
 
-        /** Wave 29 (#441 P1 #4)：判断错误是否为上下文窗口超限（HTTP 400 / 413） */
+        /** Wave 29 (#441 P1 #4) / Wave 31 (#469 P2 #10)：判断错误是否为上下文窗口超限（覆盖 OpenAI/Anthropic/Gemini/DashScope/智谱等） */
         internal fun isContextOverflowError(errorMessage: String): Boolean {
             if (!errorMessage.contains("HTTP 400", ignoreCase = true) &&
                 !errorMessage.contains("HTTP 413", ignoreCase = true)
@@ -1428,7 +1549,12 @@ class AgentEngine(
                 lower.contains("input is too long") ||
                 lower.contains("exceeds the context") ||
                 lower.contains("context window") ||
-                lower.contains("exceeds maximum")
+                lower.contains("exceeds maximum") ||
+                lower.contains("exceeds the maximum number of tokens") ||
+                lower.contains("range of input length") ||
+                lower.contains("max_tokens_exceeded") ||
+                errorMessage.contains("超长") ||
+                errorMessage.contains("超过限制")
         }
 
         /** Wave 29 (#441 P1 #4)：严格仅在 HTTP 400 明确涉及 tools/function/schema 不兼容时降级去工具重试（绝不误伤上下文超限/图片/策略错误） */
@@ -1455,23 +1581,82 @@ class AgentEngine(
                 lower.contains("functions")
         }
 
-        /** Wave 29 (#441 P1 #4)：截断较早的大体积历史 toolResult（保留最近 [keepTailCount] 条工具结果完整，维持工具配对合法） */
+        /**
+         * Wave 29 (#441 P1 #4) / Wave 31 (#469 P1 #3/#4)：截断大体积历史 toolResult 并维持工具配对合法。
+         * - 若指定 [keepTailToolGroups]，按完整工具批次保护最近 `keepTailToolGroups` 组（避免同一轮并行工具读取被拦腰截断）；
+         * - 否则按 [keepTailCount] 保护最近若干条工具结果；[pinnedIndices] 中的钉选轮次豁免常规截断。
+         */
         internal fun truncateBulkyToolResults(
             turns: List<ChatTurn>,
             keepTailCount: Int = 2,
             maxChars: Int = BULKY_TOOL_RESULT_TRUNCATE_CHARS,
             pinnedIndices: Set<Int> = emptySet(),
+            keepTailToolGroups: Int? = null,
+            truncationSuffix: String = "\n…[已截断旧工具输出以防上下文超限]",
         ): List<ChatTurn> {
             val toolPositions = turns.indices.filter { turns[it].role == "tool" }
             if (toolPositions.isEmpty()) return turns
-            val protectedToolIndices = toolPositions.takeLast(keepTailCount.coerceAtLeast(0)).toSet()
+            val protectedToolIndices: Set<Int> = if (keepTailToolGroups != null) {
+                val nGroups = keepTailToolGroups.coerceAtLeast(0)
+                if (nGroups == 0) {
+                    emptySet()
+                } else {
+                    val batches = mutableListOf<MutableList<Int>>()
+                    for (pos in toolPositions) {
+                        if (batches.isEmpty() || pos != batches.last().last() + 1) {
+                            batches.add(mutableListOf(pos))
+                        } else {
+                            batches.last().add(pos)
+                        }
+                    }
+                    batches.takeLast(nGroups).flatten().toSet()
+                }
+            } else {
+                toolPositions.takeLast(keepTailCount.coerceAtLeast(0)).toSet()
+            }
             return turns.mapIndexed { idx, t ->
                 if (t.role == "tool" && idx !in protectedToolIndices && idx !in pinnedIndices && t.content.length > maxChars) {
-                    t.copy(content = t.content.take(maxChars) + "\n…[已截断旧工具输出以防上下文超限]")
+                    t.copy(content = t.content.take(maxChars) + truncationSuffix)
                 } else {
                     t
                 }
             }
+        }
+
+        /**
+         * Wave 31 (#469 P1 #4 & P2 #10)：HTTP 400/413 上下文超限紧急压缩（返回压缩后轮次 + 重新对齐的钉选索引）：
+         * 1. 先按组保护最新工具批次与钉选轮次，将较早的大体积非钉选工具输出截断至 [olderToolMaxChars]；
+         * 2. 再对全部仍超过 [newestToolMaxChars]（默认 20K）的超大工具结果（含最新批次）执行安全封顶，防止单条巨型输出无限 400；
+         * 3. 最后执行 `compactTurnsSafeWithPins(keepHeadGroups = 1, keepTailGroups = 2)` 压缩中间历史。
+         */
+        internal fun emergencyCompactForOverflowWithPins(
+            turns: List<ChatTurn>,
+            pinnedConvTurnIndices: Set<Int> = emptySet(),
+            newestToolMaxChars: Int = EMERGENCY_TOOL_RESULT_MAX_CHARS,
+            olderToolMaxChars: Int = 1_000,
+        ): Pair<List<ChatTurn>, Set<Int>> {
+            val systemTurns = turns.filter { it.role == "system" }
+            val convTurns = turns.filter { it.role != "system" }
+            val validPins = pinnedConvTurnIndices.filterTo(HashSet()) { it in convTurns.indices }
+            val olderTrimmed = truncateBulkyToolResults(
+                turns = convTurns,
+                maxChars = olderToolMaxChars,
+                pinnedIndices = validPins,
+                keepTailToolGroups = 1,
+            )
+            val allCapped = truncateBulkyToolResults(
+                turns = olderTrimmed,
+                maxChars = newestToolMaxChars,
+                pinnedIndices = emptySet(),
+                keepTailToolGroups = 0,
+                truncationSuffix = "\n…[上下文超限，已紧急截断工具输出至 ${newestToolMaxChars} 字符]",
+            )
+            return compactTurnsSafeWithPins(
+                turns = systemTurns + allCapped,
+                keepHeadGroups = 1,
+                keepTailGroups = 2,
+                pinnedConvTurnIndices = validPins,
+            )
         }
 
         /** A5：从变更类文件工具参数中提取待捕获快照的目标工作区路径 */
@@ -2235,12 +2420,27 @@ class AgentEngine(
             keepHeadGroups: Int = 2,
             keepTailGroups: Int = 4,
             pinnedConvTurnIndices: Set<Int> = emptySet(),
-        ): List<ChatTurn> {
+        ): List<ChatTurn> = compactTurnsSafeWithPins(
+            turns = turns,
+            keepHeadGroups = keepHeadGroups,
+            keepTailGroups = keepTailGroups,
+            pinnedConvTurnIndices = pinnedConvTurnIndices,
+        ).first
+
+        /**
+         * Wave 31 (#469 P1 #3 & P2 #10)：执行安全自动压缩并同步返回与新对话轮次严格对齐的钉选索引集合。
+         * - 总组数 <= head+tail+1 时按完整工具组（`keepTailToolGroups = 1`）保护当前轮并行工具批次，仅截断更早的大体积工具结果。
+         */
+        internal fun compactTurnsSafeWithPins(
+            turns: List<ChatTurn>,
+            keepHeadGroups: Int = 2,
+            keepTailGroups: Int = 4,
+            pinnedConvTurnIndices: Set<Int> = emptySet(),
+        ): Pair<List<ChatTurn>, Set<Int>> {
             val systemTurns = turns.filter { it.role == "system" }
             val convTurns = turns.filter { it.role != "system" }
             val groups = groupTurnAtomsWithPins(convTurns, pinnedConvTurnIndices)
             if (groups.size <= keepHeadGroups + keepTailGroups + 1) {
-                // Wave 29 (#441 P1 #4)：即使总组数 <= 7，若包含超大历史工具结果（如多步大文件 fs_read），仍截断较早非钉选工具输出以缩减上下文
                 val flattened = groups.flatMap { it.first }
                 val pinnedFlatIndices = HashSet<Int>()
                 var cursor = 0
@@ -2250,12 +2450,13 @@ class AgentEngine(
                     }
                     cursor += grp.size
                 }
-                return systemTurns + truncateBulkyToolResults(
+                val trimmed = truncateBulkyToolResults(
                     turns = flattened,
-                    keepTailCount = 1,
                     maxChars = BULKY_TOOL_RESULT_TRUNCATE_CHARS,
                     pinnedIndices = pinnedFlatIndices,
+                    keepTailToolGroups = 1,
                 )
+                return (systemTurns + trimmed) to pinnedFlatIndices
             }
             val headGroups = groups.take(keepHeadGroups)
             val tailGroups = groups.takeLast(keepTailGroups)
@@ -2263,7 +2464,16 @@ class AgentEngine(
             val pinnedMiddleGroups = middleGroups.filter { it.second }.map { it.first }
             val dropped = middleGroups.filterNot { it.second }.flatMap { it.first }
             if (dropped.isEmpty()) {
-                return systemTurns + groups.flatMap { it.first }
+                val flattened = groups.flatMap { it.first }
+                val pinnedFlatIndices = HashSet<Int>()
+                var cursor = 0
+                groups.forEach { (grp, isPinned) ->
+                    if (isPinned) {
+                        for (k in cursor until cursor + grp.size) pinnedFlatIndices.add(k)
+                    }
+                    cursor += grp.size
+                }
+                return (systemTurns + flattened) to pinnedFlatIndices
             }
             val head = headGroups.flatMap { it.first }
             val tail = tailGroups.flatMap { it.first }
@@ -2305,31 +2515,120 @@ class AgentEngine(
                 bridge.add(ChatTurn("assistant", "（已了解前文摘要，继续）"))
             }
             val assembled = mutableListOf<ChatTurn>()
-            assembled.addAll(head)
+            val newPinnedIndices = HashSet<Int>()
+            headGroups.forEach { (grp, isPinned) ->
+                val startIdx = assembled.size
+                assembled.addAll(grp)
+                if (isPinned) {
+                    for (k in startIdx until assembled.size) newPinnedIndices.add(k)
+                }
+            }
             assembled.addAll(bridge)
-            pinnedMiddleGroups.forEach { grp -> appendTurnsWithAlternation(assembled, grp) }
-            appendTurnsWithAlternation(assembled, tail)
-            return systemTurns + assembled
+            pinnedMiddleGroups.forEach { grp ->
+                val beforeSize = assembled.size
+                appendTurnsWithAlternation(assembled, grp)
+                val groupStart = (assembled.size - grp.size).coerceAtLeast(beforeSize)
+                for (k in groupStart until assembled.size) newPinnedIndices.add(k)
+            }
+            tailGroups.forEach { (grp, isPinned) ->
+                val beforeSize = assembled.size
+                appendTurnsWithAlternation(assembled, grp)
+                if (isPinned) {
+                    val groupStart = (assembled.size - grp.size).coerceAtLeast(beforeSize)
+                    for (k in groupStart until assembled.size) newPinnedIndices.add(k)
+                }
+            }
+            return (systemTurns + assembled) to newPinnedIndices
         }
 
         internal const val STEERING_MESSAGE_PREFIX = "[实时引导] "
+        private val STEERING_MENTION_RX = Regex("@([\\w\\u4e00-\\u9fa5./\\-]+)")
+        private val STEERING_IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp")
 
         /**
-         * Wave 30：将用户在运行中提交的实时引导追加为新一轮 user 消息。
-         * 严格追加在已有消息（含刚完成的 assistant+tool 工具结果对）之后，绝不破坏工具配对与已有历史。
+         * Wave 31 (#469 P2 #8)：在指定工作区根目录内安全展开 `@path` 文件引用为 `(llmContent, imagePaths)`，
+         * 与常规消息发送保持一致，确保带附件的排队提示词在实时引导注入时模型能够实际读取附件内容。
+         */
+        internal fun expandWorkspaceMentions(
+            display: String,
+            workspaceRoot: File,
+        ): Pair<String?, List<String>> {
+            val mentions = STEERING_MENTION_RX.findAll(display)
+                .map { it.groupValues[1].trimEnd('.', ',', ';', ')') }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .toList()
+            if (mentions.isEmpty()) return null to emptyList()
+            val rootCanonical = runCatching { workspaceRoot.canonicalFile }.getOrNull() ?: return null to emptyList()
+            if (!rootCanonical.isDirectory) return null to emptyList()
+            val rootPrefix = if (rootCanonical.path.endsWith(File.separator)) rootCanonical.path else rootCanonical.path + File.separator
+            val topLevelFiles = runCatching { rootCanonical.listFiles()?.filter { it.isFile }.orEmpty() }.getOrDefault(emptyList())
+            val sb = StringBuilder(display)
+            val imagePaths = mutableListOf<String>()
+            var matchedAny = false
+            for (name in mentions) {
+                val direct = runCatching { File(rootCanonical, name).canonicalFile }.getOrNull()
+                    ?.takeIf { it.path.startsWith(rootPrefix) && it.isFile }
+                val target = direct ?: topLevelFiles.firstOrNull { it.name.equals(name, ignoreCase = true) }
+                    ?: continue
+                val relPath = runCatching { target.canonicalFile.relativeTo(rootCanonical).path }.getOrDefault(target.name)
+                matchedAny = true
+                if (target.extension.lowercase() in STEERING_IMAGE_EXTS) {
+                    imagePaths += relPath
+                    sb.append("\n\n[图片 ").append(target.name).append("]")
+                } else if (isLikelyTextWorkspaceFile(target)) {
+                    sb.append("\n\n[附件 ").append(target.name).append("]\n")
+                        .append(cn.adgry.maling.data.WorkspaceRepo.textPreview(target, 15_000))
+                } else {
+                    sb.append("\n\n[附件 ").append(target.name).append("]（二进制文件，大小 ")
+                        .append(target.length()).append(" B，可用工具按相对路径访问）")
+                }
+            }
+            return if (matchedAny) (sb.toString() to imagePaths.toList()) else (null to emptyList())
+        }
+
+        private fun isLikelyTextWorkspaceFile(file: File): Boolean {
+            val probeLen = minOf(file.length(), 4096L).toInt()
+            if (probeLen <= 0) return true
+            val buf = ByteArray(probeLen)
+            val read = runCatching {
+                file.inputStream().use { it.read(buf) }
+            }.getOrDefault(-1)
+            if (read <= 0) return true
+            var nonText = 0
+            for (i in 0 until read) {
+                val b = buf[i].toInt() and 0xFF
+                if (b == 0) return false
+                if (b < 0x09 || (b in 0x0E..0x1F)) nonText++
+            }
+            return nonText * 10 <= read
+        }
+
+        /**
+         * Wave 30 / Wave 31 (#469 P2 #8)：将用户在运行中提交的实时引导追加为新一轮 user 消息。
+         * 严格追加在已有消息（含刚完成的 assistant+tool 工具结果对）之后，绝不破坏工具配对与已有历史；
+         * 当传入 [workspaceRoot] 时自动展开 `@path` 工作区文本与图片附件。
          */
         internal fun appendSteeringMessage(
             session: ChatSession,
             steeringText: String,
             nowMs: Long = System.currentTimeMillis(),
+            workspaceRoot: File? = null,
         ): ChatSession? {
             val clean = steeringText.trim()
             if (clean.isEmpty()) return null
             val formatted = if (clean.startsWith(STEERING_MESSAGE_PREFIX)) clean else "$STEERING_MESSAGE_PREFIX$clean"
+            val (expandedLlm, imgPaths) = if (workspaceRoot != null && formatted.contains('@')) {
+                expandWorkspaceMentions(formatted, workspaceRoot)
+            } else {
+                null to emptyList()
+            }
             val steeringMsg = Message(
                 id = UUID.randomUUID().toString(),
                 role = "user",
                 content = formatted,
+                llmContent = expandedLlm,
+                imagePaths = imgPaths,
                 timestamp = nowMs,
             )
             return session.copy(

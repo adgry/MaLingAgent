@@ -29,6 +29,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -263,5 +264,101 @@ class EngineAndProviderHardeningTest {
         assertTrue(prefix.startsWith("ERROR_HEAD:ZZZ"))
         // okio 缓冲最多预读一小段（如 8KB），绝不读取完整 256KB
         assertTrue("Expected bounded stream read << 256KB, got ${bytesConsumed.get()}", bytesConsumed.get() < 32 * 1024L)
+    }
+
+    @Test
+    fun lazyVisionBudget_skipsReadingDroppedOldImagesAndEvictsStaleCacheEntries() {
+        // 每张图 raw=450B -> Base64 恰好 600B；预算 1250B 只能容纳最新的 2 张图
+        val readCountByPath = mutableMapOf<String, AtomicInteger>()
+        val cache = HashMap<Triple<String, Long, Long>, ImagePart>()
+        // 预先塞入一张已过时的缓存图，验证本步预算结束后会被彻底驱逐
+        val staleKey = Triple("/ws/stale_old.jpg", 1L, 450L)
+        cache[staleKey] = ImagePart("image/jpeg", "S".repeat(600))
+
+        val messages = listOf(
+            Message(id = "m1", role = "user", content = "old", imagePaths = listOf("old.jpg")),
+            Message(id = "m2", role = "assistant", content = "ok"),
+            Message(id = "m3", role = "user", content = "mid", imagePaths = listOf("mid.jpg")),
+            Message(id = "m4", role = "user", content = "new", imagePaths = listOf("new.jpg")),
+        )
+        val loaded = AgentEngine.loadVisionImagesWithinBudget(
+            visibleMessages = messages,
+            cache = cache,
+            maxTotalBytes = 1_250L,
+            resolveMeta = { rel -> Triple("/ws/$rel", 10L, 450L) },
+            loadImage = { canonical, _ ->
+                readCountByPath.getOrPut(canonical) { AtomicInteger(0) }.incrementAndGet()
+                ImagePart("image/jpeg", "B".repeat(600))
+            },
+        )
+
+        // 被预算丢弃的 old.jpg 必须 0 次读盘！
+        assertEquals(0, readCountByPath["/ws/old.jpg"]?.get() ?: 0)
+        assertEquals(1, readCountByPath["/ws/mid.jpg"]?.get() ?: 0)
+        assertEquals(1, readCountByPath["/ws/new.jpg"]?.get() ?: 0)
+        assertFalse("旧图不应出现在返回结果中", loaded.containsKey(0))
+        assertEquals(1, loaded[2]?.size)
+        assertEquals(1, loaded[3]?.size)
+        // 缓存仅保留当前选中的 2 张图，过时条目与被丢弃条目均被清除
+        assertEquals(2, cache.size)
+        assertFalse(cache.containsKey(staleKey))
+        assertFalse(cache.containsKey(Triple("/ws/old.jpg", 10L, 450L)))
+    }
+
+    @Test
+    fun wholeGroupCompactionAndEmergency400CapNewestHugeToolAndMatchProviderOverflowErrors() {
+        // 1. 同一轮并行 3 个大工具读取全部属于最新工具组，常规自动压缩应整组完整保护，不拆散重读
+        val parallelTurns = listOf(
+            ChatTurn("system", "sys"),
+            ChatTurn("user", "同时读取三个文件"),
+            ChatTurn(
+                role = "assistant",
+                content = "",
+                toolCalls = listOf(
+                    ToolCall("p1", "fs_read", """{"path":"a.kt"}"""),
+                    ToolCall("p2", "fs_read", """{"path":"b.kt"}"""),
+                    ToolCall("p3", "fs_read", """{"path":"c.kt"}"""),
+                ),
+            ),
+            ChatTurn("tool", "A".repeat(4_000), toolCallId = "p1", name = "fs_read"),
+            ChatTurn("tool", "B".repeat(4_000), toolCallId = "p2", name = "fs_read"),
+            ChatTurn("tool", "C".repeat(4_000), toolCallId = "p3", name = "fs_read"),
+        )
+        val compactedParallel = AgentEngine.compactTurnsSafe(parallelTurns, keepHeadGroups = 2, keepTailGroups = 4)
+        assertEquals(4_000, compactedParallel.first { it.toolCallId == "p1" }.content.length)
+        assertEquals(4_000, compactedParallel.first { it.toolCallId == "p2" }.content.length)
+        assertEquals(4_000, compactedParallel.first { it.toolCallId == "p3" }.content.length)
+
+        // 2. HTTP 400 紧急压缩：旧非钉选大输出缩至 ~1K，旧钉选输出（<=20K）完整保留，最新巨型输出（80K）强制封顶至 20K
+        val emergencyTurns = listOf(
+            ChatTurn("system", "sys"),
+            ChatTurn("user", "分析全部日志"),
+            ChatTurn("assistant", "", listOf(ToolCall("old_unpinned", "fs_read", """{"path":"old.log"}"""))),
+            ChatTurn("tool", "O".repeat(12_000), toolCallId = "old_unpinned", name = "fs_read"),
+            ChatTurn("assistant", "", listOf(ToolCall("old_pinned", "fs_read", """{"path":"pin.log"}"""))),
+            ChatTurn("tool", "P".repeat(5_000), toolCallId = "old_pinned", name = "fs_read"),
+            ChatTurn("assistant", "", listOf(ToolCall("newest_huge", "fs_read", """{"path":"huge.log"}"""))),
+            ChatTurn("tool", "N".repeat(80_000), toolCallId = "newest_huge", name = "fs_read"),
+        )
+        // convTurns 中 old_pinned 位于索引 3(assistant), 4(tool)
+        val (emergCompacted, _) = AgentEngine.emergencyCompactForOverflowWithPins(
+            turns = emergencyTurns,
+            pinnedConvTurnIndices = setOf(3, 4),
+        )
+        val oldUnpinnedOut = emergCompacted.first { it.toolCallId == "old_unpinned" }.content
+        val oldPinnedOut = emergCompacted.first { it.toolCallId == "old_pinned" }.content
+        val newestHugeOut = emergCompacted.first { it.toolCallId == "newest_huge" }.content
+        assertTrue("旧非钉选工具输出应压至 ~1K，实际 ${oldUnpinnedOut.length}", oldUnpinnedOut.length < 1_200)
+        assertEquals("旧钉选工具输出（5K <= 20K）应免于 1K 误截", 5_000, oldPinnedOut.length)
+        assertTrue(
+            "最新 80K 巨型工具输出在紧急 400 路径下必须被封顶至 ~20K，实际 ${newestHugeOut.length}",
+            newestHugeOut.length in 20_000..20_200 && newestHugeOut.contains("上下文超限"),
+        )
+
+        // 3. Gemini / DashScope / 智谱 上下文超限错误短语全部命中
+        assertTrue(AgentEngine.isContextOverflowError("HTTP 400: The input token count (1500000) exceeds the maximum number of tokens allowed (1048576)"))
+        assertTrue(AgentEngine.isContextOverflowError("HTTP 400: Range of input length should be [1, 129024]"))
+        assertTrue(AgentEngine.isContextOverflowError("HTTP 400: 输入文本超长，请缩短后重试"))
+        assertTrue(AgentEngine.isContextOverflowError("HTTP 400: token 数量超过限制"))
     }
 }

@@ -18,15 +18,20 @@ enum class PromptEnhanceMode(val label: String) {
 }
 
 /**
- * Wave 30 轻量单次提示词增强器（`maxTokens = 512`、15s 超时、关闭推理链与工具调用、可随时取消）。
- * 严格保留用户原始语言、代码块与 `@file` / `@memory` / `@kb` 等上下文引用标记。
+ * Wave 30 / Wave 31 (#469 P1 #5) 轻量单次提示词增强器：
+ * - 按输入长度动态缩放 `maxTokens`（`768..2048`），15s 超时、关闭推理链与工具调用、可随时取消；
+ * - 超过 `MAX_INPUT_CHARS` 明确拒绝对话提示精简，绝不静默截断；
+ * - 遇到 GPT-5 / o 系列模型因 `temperature` / `max_tokens` 报 HTTP 400 时自动降级省略参数重试一次；
+ * - 检测 `StreamEvent.Done("length"/"max_tokens")` 截断并报错，防止截断残稿覆写用户输入区；
+ * - 严格保留用户原始语言、代码块与 `@file` / `@memory` / `@kb` 等上下文引用标记。
  */
 object PromptEnhancer {
 
     private const val ENHANCE_TIMEOUT_MS = 15_000L
-    private const val MAX_ENHANCE_TOKENS = 512
-    private const val MAX_INPUT_CHARS = 4_000
-    private const val MAX_OUTPUT_CHARS = 4_000
+    internal const val MAX_INPUT_CHARS = 4_000
+    internal const val MIN_ENHANCE_MAX_TOKENS = 768
+    internal const val MAX_ENHANCE_MAX_TOKENS = 2_048
+    private const val MAX_OUTPUT_CHARS = 12_000
 
     private val META_PREFIX_RX = Regex(
         "^(?:好的[，,。！!]?\\s*)?(?:以下是|这是)?(?:为您)?(?:优化|润色|改写|增强|整理)后的(?:提示词|Prompt|内容|版本)(?:如下)?\\s*[:：]?\\s*",
@@ -39,6 +44,40 @@ object PromptEnhancer {
     private val OPENING_FENCE_RX = Regex("^\\s*(`{3,}|~{3,})([A-Za-z0-9_-]*)\\s*$")
     private val CLOSING_FENCE_RX = Regex("^\\s*(`{3,}|~{3,})\\s*$")
     private val WRAPPER_FENCE_LANGS = setOf("", "markdown", "md", "text", "txt", "plain", "prompt")
+
+    /** Wave 31 (#469 P1 #5)：按输入估算 token 比例动态计算润色输出上限（夹在 768..2048） */
+    internal fun computeEnhanceMaxTokens(rawPrompt: String): Int {
+        val estimatedInputTokens = (rawPrompt.trim().length / 2).coerceAtLeast(1)
+        return (estimatedInputTokens * 2).coerceIn(MIN_ENHANCE_MAX_TOKENS, MAX_ENHANCE_MAX_TOKENS)
+    }
+
+    /** Wave 31 (#469 P1 #5)：识别推理/新一代模型（如 GPT-5 / o 系列）因 temperature 或 max_tokens 触发的 HTTP 400 */
+    internal fun isUnsupportedEnhanceParam400(errorMessage: String): Boolean {
+        if (!errorMessage.contains("HTTP 400", ignoreCase = true)) return false
+        val lower = errorMessage.lowercase()
+        return lower.contains("temperature") ||
+            lower.contains("max_tokens") ||
+            lower.contains("max_completion_tokens")
+    }
+
+    /** Wave 31 (#469 P1 #5)：识别输出因长度触顶而被截断的 finishReason */
+    internal fun isTruncatedFinishReason(finishReason: String?): Boolean {
+        val norm = finishReason?.trim()?.lowercase() ?: return false
+        return norm == "length" || norm == "max_tokens" || norm == "max_output_tokens"
+    }
+
+    /** Wave 31 (#469 P1 #5)：校验并清洗流式润色输出，拦截 length/max_tokens 截断残稿 */
+    internal fun evaluateEnhanceStreamResult(rawOutput: String, finishReason: String?): Result<String> {
+        if (isTruncatedFinishReason(finishReason)) {
+            return Result.failure(IllegalStateException("润色输出被长度截断，请重试或缩短内容"))
+        }
+        val cleaned = sanitizeEnhancedOutput(rawOutput)
+        return if (cleaned.isBlank()) {
+            Result.failure(IllegalStateException("模型未返回有效优化内容，请重试"))
+        } else {
+            Result.success(cleaned)
+        }
+    }
 
     fun buildSystemPrompt(mode: PromptEnhanceMode): String {
         val modeInstruction = when (mode) {
@@ -145,7 +184,9 @@ object PromptEnhancer {
         if (cleanInput.isEmpty()) {
             return Result.failure(IllegalArgumentException("请输入提示词后再优化"))
         }
-        val boundedInput = cleanInput.take(MAX_INPUT_CHARS)
+        if (cleanInput.length > MAX_INPUT_CHARS) {
+            return Result.failure(IllegalArgumentException("内容超过 ${MAX_INPUT_CHARS} 字上限，建议精简后再润色"))
+        }
         val effectiveProvider = provider.copy(
             apiKey = apiKey?.takeIf { it.isNotBlank() } ?: provider.apiKey,
             apiKeys = if (!apiKey.isNullOrBlank()) emptyList() else provider.apiKeys,
@@ -153,54 +194,74 @@ object PromptEnhancer {
         )
         val systemPrompt = buildSystemPrompt(mode)
         val turns = if (effectiveProvider.type == ProviderType.ANTHROPIC) {
-            listOf(ChatTurn(role = "user", content = boundedInput))
+            listOf(ChatTurn(role = "user", content = cleanInput))
         } else {
             listOf(
                 ChatTurn(role = "system", content = systemPrompt),
-                ChatTurn(role = "user", content = boundedInput),
+                ChatTurn(role = "user", content = cleanInput),
             )
         }
-        return try {
-            val enhanced = withTimeout(ENHANCE_TIMEOUT_MS) {
-                val req = ProviderGateway.chatRequest(
-                    p = effectiveProvider,
-                    model = model,
-                    systemPrompt = systemPrompt,
-                    turns = turns,
-                    tools = emptyList(),
-                    stream = true,
-                    reasoningEffort = "off",
-                    temperature = 0.35f,
-                    maxTokens = MAX_ENHANCE_TOKENS,
-                )
-                val client = ProviderGateway.httpClient(effectiveProvider, globalProxyUrl)
-                val sb = StringBuilder()
-                var streamError: Throwable? = null
-                streamPost(client, req) { line ->
-                    for (ev in ProviderGateway.parseSseLine(effectiveProvider, line)) {
-                        when (ev) {
-                            is StreamEvent.Delta -> {
-                                if (ev.text.isNotEmpty() && sb.length < MAX_OUTPUT_CHARS) {
-                                    sb.append(ev.text)
-                                }
+        val client = ProviderGateway.httpClient(effectiveProvider, globalProxyUrl)
+
+        suspend fun executeOnce(temperature: Float?, maxTokens: Int?): Pair<String, String?> {
+            val req = ProviderGateway.chatRequest(
+                p = effectiveProvider,
+                model = model,
+                systemPrompt = systemPrompt,
+                turns = turns,
+                tools = emptyList(),
+                stream = true,
+                reasoningEffort = "off",
+                temperature = temperature,
+                maxTokens = maxTokens,
+            )
+            val sb = StringBuilder()
+            var streamError: Throwable? = null
+            var finishReason: String? = null
+            streamPost(client, req) { line ->
+                for (ev in ProviderGateway.parseSseLine(effectiveProvider, line)) {
+                    when (ev) {
+                        is StreamEvent.Delta -> {
+                            if (ev.text.isNotEmpty() && sb.length < MAX_OUTPUT_CHARS) {
+                                sb.append(ev.text)
                             }
-                            is StreamEvent.Error -> {
-                                streamError = ev.throwable
-                            }
-                            else -> Unit
                         }
+                        is StreamEvent.Done -> {
+                            if (!ev.finishReason.isNullOrBlank()) {
+                                finishReason = ev.finishReason
+                            }
+                        }
+                        is StreamEvent.Error -> {
+                            streamError = ev.throwable
+                        }
+                        else -> Unit
                     }
                 }
-                if (streamError != null && sb.isBlank()) {
-                    throw streamError!!
+            }
+            if (streamError != null && sb.isBlank()) {
+                throw streamError!!
+            }
+            return sb.toString() to finishReason
+        }
+
+        return try {
+            val (rawOut, finishReason) = withTimeout(ENHANCE_TIMEOUT_MS) {
+                try {
+                    executeOnce(
+                        temperature = 0.35f,
+                        maxTokens = computeEnhanceMaxTokens(cleanInput),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    if (isUnsupportedEnhanceParam400(e.message.orEmpty())) {
+                        executeOnce(temperature = null, maxTokens = null)
+                    } else {
+                        throw e
+                    }
                 }
-                sanitizeEnhancedOutput(sb.toString())
             }
-            if (enhanced.isBlank()) {
-                Result.failure(IllegalStateException("模型未返回有效优化内容，请重试"))
-            } else {
-                Result.success(enhanced)
-            }
+            evaluateEnhanceStreamResult(rawOut, finishReason)
         } catch (e: TimeoutCancellationException) {
             Result.failure(IllegalStateException("提示词优化超时（15 秒），请稍后重试", e))
         } catch (e: CancellationException) {

@@ -151,6 +151,21 @@ internal fun dequeueFirstQueuedPrompt(
     return updated.toMap() to first
 }
 
+/** Wave 31 (#469 P1 #1)：将未被消费的实时引导项原序插回会话待发送队列头部，防止运行异常/停止时丢字 */
+internal fun restoreUnconsumedSteering(
+    current: Map<String, List<QueuedPrompt>>,
+    sessionId: String,
+    unconsumed: List<QueuedPrompt>,
+): Map<String, List<QueuedPrompt>> {
+    if (sessionId.isBlank() || unconsumed.isEmpty()) return current
+    val existing = current[sessionId].orEmpty()
+    val restoredIds = unconsumed.mapTo(HashSet()) { it.id }
+    val merged = unconsumed + existing.filterNot { it.id in restoredIds }
+    val updated = current.toMutableMap()
+    updated[sessionId] = merged
+    return updated.toMap()
+}
+
 internal fun formatQueuedPromptPayload(prompt: QueuedPrompt): String {
     val cleanText = prompt.text.trim()
     val missingMentions = prompt.attachments
@@ -273,11 +288,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _retryStatus = MutableStateFlow<String?>(null)
     val retryStatus: StateFlow<String?> = _retryStatus
 
-    // Wave 30：运行中实时引导（Steering）与会话级待发送队列
+    // Wave 30 / Wave 31 (#469 P1 #1)：运行中实时引导（Steering）与会话级待发送队列（保留完整 QueuedPrompt 以支持未消费无损回填）
     private val promptQueueLock = Any()
     private val _queuedPromptsBySession = MutableStateFlow<Map<String, List<QueuedPrompt>>>(emptyMap())
     val queuedPromptsBySession: StateFlow<Map<String, List<QueuedPrompt>>> = _queuedPromptsBySession
-    private val steeringQueues = ConcurrentHashMap<String, ConcurrentLinkedQueue<String>>()
+    private val steeringQueues = ConcurrentHashMap<String, ConcurrentLinkedQueue<QueuedPrompt>>()
 
     // Wave 30：输入区一键提示词增强状态
     private val _isEnhancingPrompt = MutableStateFlow(false)
@@ -761,15 +776,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     /**
-     * Wave 30：将队列中的某条提示词立即作为「实时引导」注入正在运行的 AgentEngine。
-     * 仅当目标会话正由 AgentEngine 运行且队列项存在时消费并返回 true。
+     * Wave 30 / Wave 31 (#469 P1 #1)：将队列中的某条提示词立即作为「实时引导」注入正在运行的 AgentEngine。
+     * 仅当目标会话正由 AgentEngine 运行且队列项存在时消费并返回 true；若提交瞬间运行刚结束则立刻无损插回队首。
      */
     fun steerActiveRun(sessionId: String, promptId: String): Boolean {
         if (runningSessionId != sessionId || runningJob?.isActive != true) return false
         val popped = popQueuedPromptForEdit(sessionId, promptId) ?: return false
         val payload = formatQueuedPromptPayload(popped)
         if (payload.isBlank()) return false
-        steeringQueues.computeIfAbsent(sessionId) { ConcurrentLinkedQueue() }.offer(payload)
+        steeringQueues.computeIfAbsent(sessionId) { ConcurrentLinkedQueue() }.offer(popped)
+        if (runningSessionId != sessionId || runningJob?.isActive != true) {
+            restoreUnconsumedSteeringForSession(sessionId)
+            return false
+        }
         toast.value = "已提交实时引导，当前步骤完成后立即生效"
         return true
     }
@@ -779,21 +798,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val items = mutableListOf<String>()
         while (true) {
             val next = q.poll() ?: break
-            val clean = next.trim()
-            if (clean.isNotEmpty()) items.add(clean)
+            val payload = formatQueuedPromptPayload(next).trim()
+            if (payload.isNotEmpty()) items.add(payload)
         }
         return if (items.isEmpty()) null else items.joinToString("\n\n")
     }
 
+    /** Wave 31 (#469 P1 #1)：将未及消费的实时引导项原序插回会话待发送队列头部，绝不静默丢弃 */
+    private fun restoreUnconsumedSteeringForSession(sessionId: String) {
+        val q = steeringQueues.remove(sessionId) ?: return
+        val leftover = mutableListOf<QueuedPrompt>()
+        while (true) {
+            val next = q.poll() ?: break
+            leftover.add(next)
+        }
+        if (leftover.isEmpty() || deletedSessions.contains(sessionId)) return
+        synchronized(promptQueueLock) {
+            _queuedPromptsBySession.value = restoreUnconsumedSteering(
+                current = _queuedPromptsBySession.value,
+                sessionId = sessionId,
+                unconsumed = leftover,
+            )
+        }
+    }
+
+    private fun restoreAllUnconsumedSteering() {
+        val sessionIds = steeringQueues.keys.toList()
+        sessionIds.forEach { restoreUnconsumedSteeringForSession(it) }
+    }
+
     private fun dispatchNextQueuedPrompt(sessionId: String) {
         if (isRunning.value || _workflowRunState.value.isRunning || deletedSessions.contains(sessionId)) return
-        val nextPrompt = synchronized(promptQueueLock) {
-            val (nextMap, first) = dequeueFirstQueuedPrompt(_queuedPromptsBySession.value, sessionId)
-            if (first != null) _queuedPromptsBySession.value = nextMap
-            first
-        } ?: return
-        val payload = formatQueuedPromptPayload(nextPrompt)
-        if (payload.isBlank()) return
+        // Wave 31 (#469 P2 #9)：先校验目标会话与可用提供商，再出队；校验不通过时绝不丢失排队项
         val target = findSession(sessionId)
             ?: _activeSession.value?.takeIf { it.id == sessionId }
             ?: return
@@ -802,6 +838,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             toast.value = "未配置可用 API 提供商，排队消息未发送"
             return
         }
+        val nextPrompt = synchronized(promptQueueLock) {
+            val (nextMap, first) = dequeueFirstQueuedPrompt(_queuedPromptsBySession.value, sessionId)
+            if (first != null) _queuedPromptsBySession.value = nextMap
+            first
+        } ?: return
+        val payload = formatQueuedPromptPayload(nextPrompt)
+        if (payload.isBlank()) return
         val now = System.currentTimeMillis()
         val userMsg = Message(
             id = UUID.randomUUID().toString(),
@@ -1588,12 +1631,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             } finally {
-                // P0-5 修复：仅当当前任务仍是活跃 runningJob 时才清理运行态，避免 Stop→Send 后旧任务覆写新任务状态
+                // P0-5 / Wave 31 (#469 P1 #1)：仅当当前任务仍是活跃 runningJob 时才清理运行态，并将未消费的实时引导项插回队首
                 val isCurrentRun = runningJob === myJob
                 if (isCurrentRun) {
                     runningJob = null
                     setRunningSessionId(null)
-                    steeringQueues.remove(session.id)
+                    restoreUnconsumedSteeringForSession(session.id)
                     isRunning.value = false
                     _pendingApproval.value = null
                     _retryStatus.value = null
@@ -1782,7 +1825,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val job = runningJob
         runningJob = null
         setRunningSessionId(null)
-        steeringQueues.clear()
+        restoreAllUnconsumedSteering()
         job?.cancel()
         stopArena()
         _pendingApproval.value = null
@@ -1804,7 +1847,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         workflowJob = null
         runningJob = null
         setRunningSessionId(null)
-        steeringQueues.clear()
+        restoreAllUnconsumedSteering()
         arenaJob = null
         _workflowRunState.value = WorkflowRunState()
         _pendingApproval.value = null

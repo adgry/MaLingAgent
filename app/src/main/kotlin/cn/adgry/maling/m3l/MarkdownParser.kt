@@ -665,6 +665,24 @@ private fun findUnclosedDetailsOpenOffset(text: String): Int {
     return unclosedOffset
 }
 
+/** Returns the still-open fenced code block (if any) in [text] starting the scan at [fromOffset]. */
+private fun activeFenceAtTail(text: String, fromOffset: Int): MarkdownFence? {
+    var activeFence: MarkdownFence? = null
+    var cursor = fromOffset.coerceIn(0, text.length)
+    while (cursor < text.length) {
+        val end = lineEnd(text, cursor)
+        val line = text.substring(cursor, end).removeSuffix("\r")
+        val currentFence = activeFence
+        if (currentFence == null) {
+            parseFenceLine(line)?.fence?.let { activeFence = it }
+        } else if (isClosingFence(line, currentFence)) {
+            activeFence = null
+        }
+        cursor = nextLineStart(text, end)
+    }
+    return activeFence
+}
+
 internal fun stabilizeStreamingMarkdown(text: String): String {
     val unclosedDetailsAt = findUnclosedDetailsOpenOffset(text)
     if (unclosedDetailsAt >= 0) {
@@ -676,7 +694,16 @@ internal fun stabilizeStreamingMarkdown(text: String): String {
             return text.substring(0, unclosedDetailsAt).trimEnd()
         }
         // Gracefully close the live streaming <details> block so its summary & streamed body render cleanly.
-        return if (tail.endsWith('\n')) "$text</details>" else "$text\n</details>"
+        // If the streamed body currently sits inside an unclosed fenced code block, close that fence FIRST so
+        // `</details>` never renders as literal code text.
+        val openFence = activeFenceAtTail(text, unclosedDetailsAt)
+        val builder = StringBuilder(text)
+        if (!tail.endsWith('\n')) builder.append('\n')
+        if (openFence != null) {
+            builder.append(openFence.marker.toString().repeat(openFence.length)).append('\n')
+        }
+        builder.append("</details>")
+        return builder.toString()
     }
 
     val lastLineBreak = text.lastIndexOf('\n')

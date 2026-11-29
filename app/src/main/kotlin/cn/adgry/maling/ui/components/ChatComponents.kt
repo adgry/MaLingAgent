@@ -88,7 +88,7 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
-import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -216,12 +216,15 @@ fun UserBubble(
     val totalLines = remember(msg.id, msg.content) {
         if (msg.content.isEmpty()) 0 else msg.content.count { it == '\n' } + 1
     }
-    val isCollapsible = remember(msg.id, msg.content) {
-        msg.content.length > 360 || msg.content.count { it == '\n' } >= 6
+    val maybeCollapsible = remember(msg.id, msg.content) {
+        msg.content.length > 180 || msg.content.count { it == '\n' } >= 6
     }
     var userExpanded by remember(msg.id) { mutableStateOf(false) }
+    var hasVisualOverflow by remember(msg.id, msg.content) { mutableStateOf(false) }
     val searchForceExpand = searchQuery.isNotBlank() && msg.content.contains(searchQuery, ignoreCase = true)
-    val isCollapsed = isCollapsible && !userExpanded && !searchForceExpand
+    val shouldLimitLines = maybeCollapsible && !userExpanded && !searchForceExpand
+    val showCollapseControl = maybeCollapsible && !searchForceExpand && (userExpanded || hasVisualOverflow)
+    val isCollapsed = shouldLimitLines && hasVisualOverflow
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             MessageContextBadges(msg)
@@ -257,7 +260,7 @@ fun UserBubble(
                     }
                 }
             }
-            if (!isCollapsible) {
+            if (!maybeCollapsible) {
                 DynamicBubble(
                     text = msg.content,
                     backgroundColor = bubbleBg,
@@ -291,13 +294,18 @@ fun UserBubble(
                                     lineHeight = 23.sp,
                                 ),
                                 color = bubbleFg,
-                                maxLines = if (isCollapsed) 6 else Int.MAX_VALUE,
+                                maxLines = if (shouldLimitLines) 6 else Int.MAX_VALUE,
                                 overflow = TextOverflow.Ellipsis,
+                                onTextLayout = { layout ->
+                                    if (shouldLimitLines) {
+                                        hasVisualOverflow = layout.hasVisualOverflow
+                                    }
+                                },
                                 modifier = Modifier.padding(
                                     start = 15.dp,
                                     end = 15.dp,
                                     top = 10.dp,
-                                    bottom = if (isCollapsed) 14.dp else 8.dp,
+                                    bottom = if (isCollapsed) 14.dp else if (showCollapseControl) 8.dp else 10.dp,
                                 ),
                             )
                             if (isCollapsed) {
@@ -314,35 +322,42 @@ fun UserBubble(
                                 )
                             }
                         }
-                        HorizontalDivider(
-                            thickness = 0.5.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    Haptics.tick(view)
-                                    userExpanded = !userExpanded
+                        if (showCollapseControl) {
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        Haptics.tick(view)
+                                        userExpanded = !userExpanded
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                val expandLabel = if (totalLines >= 6) {
+                                    "展开全文 · $totalLines 行"
+                                } else {
+                                    "展开全文 · ${msg.content.length} 字"
                                 }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = if (isCollapsed) "展开全文 · $totalLines 行" else "收起",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                            Spacer(Modifier.width(3.dp))
-                            Icon(
-                                imageVector = if (isCollapsed) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
-                                contentDescription = if (isCollapsed) "展开全文" else "收起",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp),
-                            )
+                                Text(
+                                    text = if (isCollapsed) expandLabel else "收起",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Icon(
+                                    imageVector = if (isCollapsed) Icons.Filled.ExpandMore else Icons.Filled.ExpandLess,
+                                    contentDescription = if (isCollapsed) "展开全文" else "收起",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1917,7 +1932,7 @@ fun InputBar(
                                     ClaudeStarburstMark(size = 14.dp, animate = true)
                                 } else {
                                     Icon(
-                                        imageVector = Icons.Outlined.AutoAwesome,
+                                        imageVector = Icons.Outlined.AutoFixHigh,
                                         contentDescription = "一键润色提示词（长按切换模式）",
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(18.dp),
@@ -1940,7 +1955,7 @@ fun InputBar(
                                         },
                                         leadingIcon = {
                                             Icon(
-                                                imageVector = Icons.Outlined.AutoAwesome,
+                                                imageVector = Icons.Outlined.AutoFixHigh,
                                                 contentDescription = null,
                                                 tint = if (chosen) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 modifier = Modifier.size(16.dp),
@@ -2617,7 +2632,7 @@ fun PromptEnhanceUndoChip(
                     .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.AutoAwesome,
+                    imageVector = Icons.Outlined.AutoFixHigh,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(13.dp),

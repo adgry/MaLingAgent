@@ -9,6 +9,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -96,46 +97,70 @@ class SessionRepo private constructor(
         }
     }
 
+    /** 完整会话 JSON 编码次数（仅用于单测断言收敛路径不会触发重复整会话序列化风暴） */
+    internal val fullEncodeCount = AtomicInteger(0)
+
     /**
-     * 分级收敛会话大小至 [limitBytes] 以内，杜绝 > 16MB 线性会话落盘后重启被 `readFileBoundedUtf8` 静默丢弃：
-     * 1) 裁剪最旧非活跃分支 (`ConversationBranch`)
-     * 2) 裁剪最旧非活跃版本快照 (`Message.versions`)
-     * 3) 截断最近 20 条消息之外最旧的超大 `toolResult` / `llmContent` / `thinking`
-     * 4) 极端兜底：必要时逐级收紧截断阈值直至严格 `<= limitBytes`
+     * 分级收敛会话大小至 [limitBytes] 以内，杜绝 > 16MB 线性会话落盘后重启被 `readFileBoundedUtf8` 静默丢弃。
+     *
+     * 性能约束（#469 P1 #6）：整会话 JSON 编码仅在「入口 / 各阶段汇总后复核」发生，**总计 <= 5 次**；
+     * 各阶段内部使用「单条消息编码字节长度」做算术增量估算，杜绝每改一个字段就重编码整个 16MB 会话导致的 GC 风暴。
+     *
+     * 阶段：1) 裁剪最旧非活跃分支 2) 清理最旧版本快照 3) 截断最近 20 条之外的超大 toolResult/llmContent/thinking
+     * 3b) 收紧截断阈值 4) 全量收紧 5) 丢弃最旧未固定消息（并把被丢弃的 `contextBoundaryMsgId` 迁移到最早保留消息，
+     * 与 `relocateBoundaryAfterDelete` 语义一致，避免已清空的旧上下文在重启后悄悄回流）。
      */
     internal fun convergeSessionToBudget(
         session: ChatSession,
         limitBytes: Long = maxSessionBytes,
     ): Pair<ChatSession, ByteArray> {
-        var working = session
-        var payloadBytes = encodeUtf8(working)
+        var payloadBytes = encodeUtf8(session)
         val pruneThreshold = minOf(BRANCH_PRUNE_THRESHOLD_BYTES, (limitBytes * 3L) / 4L)
+        if (payloadBytes.size.toLong() <= pruneThreshold) return session to payloadBytes
 
-        // Stage 1: prune oldest inactive branches
+        val msgs = session.messages.toMutableList()
+        val sizes = ArrayList<Long>(msgs.size).also { list -> msgs.forEach { list.add(messageUtf8Size(it)) } }
+        var current = payloadBytes.size.toLong()
+        val droppedIds = HashSet<String>()
+        var boundaryId = session.contextBoundaryMsgId
+
+        fun setMessage(i: Int, updated: Message) {
+            val ns = messageUtf8Size(updated)
+            current += ns - sizes[i]
+            sizes[i] = ns
+            msgs[i] = updated
+        }
+
+        // Stage 1: prune oldest inactive branches (size delta applied per changed message only)
         var prunedBranches = 0
-        while (payloadBytes.size.toLong() > pruneThreshold && prunedBranches < MAX_BRANCH_PRUNE_STEPS) {
-            val (prunedMessages, didPrune) = ConversationBranchHelper.pruneOldestInactiveBranch(working.messages)
+        while (current > pruneThreshold && prunedBranches < MAX_BRANCH_PRUNE_STEPS) {
+            val (pruned, didPrune) = ConversationBranchHelper.pruneOldestInactiveBranch(msgs.toList())
             if (!didPrune) break
-            working = working.copy(messages = prunedMessages)
-            payloadBytes = encodeUtf8(working)
+            if (pruned.size == msgs.size) {
+                for (i in pruned.indices) {
+                    if (pruned[i] !== msgs[i]) setMessage(i, pruned[i])
+                }
+            } else {
+                val oldSum = sizes.sum()
+                msgs.clear(); msgs.addAll(pruned)
+                sizes.clear(); pruned.forEach { sizes.add(messageUtf8Size(it)) }
+                current += sizes.sum() - oldSum
+            }
             prunedBranches++
         }
         if (prunedBranches > 0) {
             DebugLog.w("SessionRepo", "会话 ${session.id} 体积接近上限，已自动裁剪 $prunedBranches 条较早历史分支")
         }
 
-        // Stage 2: prune oldest Message.versions snapshots (active content is preserved on Message)
-        if (payloadBytes.size.toLong() > limitBytes) {
+        // Stage 2: prune oldest Message.versions snapshots (active content stays on Message)
+        if (current > limitBytes) {
             var prunedVersions = 0
-            val msgs = working.messages.toMutableList()
             for (i in msgs.indices) {
-                if (payloadBytes.size.toLong() <= limitBytes) break
+                if (current <= limitBytes) break
                 val m = msgs[i]
                 if (m.versions.isNotEmpty()) {
-                    msgs[i] = m.copy(versions = emptyList(), activeVersionIndex = 0)
+                    setMessage(i, m.copy(versions = emptyList(), activeVersionIndex = 0))
                     prunedVersions++
-                    working = working.copy(messages = msgs.toList())
-                    payloadBytes = encodeUtf8(working)
                 }
             }
             if (prunedVersions > 0) {
@@ -143,123 +168,104 @@ class SessionRepo private constructor(
             }
         }
 
-        // Stage 3: truncate bulky toolResult / llmContent / thinking outside last PROTECTED_TAIL_MESSAGES
-        if (payloadBytes.size.toLong() > limitBytes) {
-            val resultPair = truncateBulkyFields(
-                session = working,
-                currentBytes = payloadBytes,
-                limitBytes = limitBytes,
-                protectTailCount = PROTECTED_TAIL_MESSAGES,
-                toolResultCap = BULKY_TOOL_RESULT_CHARS,
-                thinkingCap = BULKY_THINKING_CHARS,
-            )
-            working = resultPair.first
-            payloadBytes = resultPair.second
-        }
-
-        // Stage 3b: tighten caps outside last PROTECTED_TAIL_MESSAGES if still over limitBytes
-        if (payloadBytes.size.toLong() > limitBytes) {
-            val resultPair = truncateBulkyFields(
-                session = working,
-                currentBytes = payloadBytes,
-                limitBytes = limitBytes,
-                protectTailCount = PROTECTED_TAIL_MESSAGES,
-                toolResultCap = TIGHT_TOOL_RESULT_CHARS,
-                thinkingCap = TIGHT_THINKING_CHARS,
-            )
-            working = resultPair.first
-            payloadBytes = resultPair.second
-        }
-
-        // Stage 4: emergency fallback across all messages so disk file never exceeds limitBytes
-        if (payloadBytes.size.toLong() > limitBytes) {
-            val resultPair = truncateBulkyFields(
-                session = working,
-                currentBytes = payloadBytes,
-                limitBytes = limitBytes,
-                protectTailCount = 0,
-                toolResultCap = TIGHT_TOOL_RESULT_CHARS,
-                thinkingCap = TIGHT_THINKING_CHARS,
-            )
-            working = resultPair.first
-            payloadBytes = resultPair.second
-        }
-
-        if (payloadBytes.size.toLong() > limitBytes) {
-            val msgs = working.messages.toMutableList()
-            while (payloadBytes.size.toLong() > limitBytes && msgs.size > 2) {
-                val dropIdx = msgs.indexOfFirst { !it.pinnedInContext }.takeIf { it >= 0 } ?: 0
-                msgs.removeAt(dropIdx)
-                working = working.copy(messages = msgs.toList())
-                payloadBytes = encodeUtf8(working)
+        // Stage 3 / 3b / 4: truncate bulky fields outside protected tail, then tighten, then everywhere
+        val truncationPlan = listOf(
+            Triple(PROTECTED_TAIL_MESSAGES, BULKY_TOOL_RESULT_CHARS, BULKY_THINKING_CHARS),
+            Triple(PROTECTED_TAIL_MESSAGES, TIGHT_TOOL_RESULT_CHARS, TIGHT_THINKING_CHARS),
+            Triple(0, TIGHT_TOOL_RESULT_CHARS, TIGHT_THINKING_CHARS),
+        )
+        var truncatedCount = 0
+        for ((protectTail, toolCap, thinkCap) in truncationPlan) {
+            if (current <= limitBytes) break
+            val endExclusive = (msgs.size - protectTail).coerceAtLeast(0)
+            for (i in 0 until endExclusive) {
+                if (current <= limitBytes) break
+                val m = msgs[i]
+                val truncated = truncateBulkyMessage(m, toolCap, thinkCap)
+                if (truncated != m) {
+                    setMessage(i, truncated)
+                    truncatedCount++
+                }
             }
         }
+        if (truncatedCount > 0) {
+            DebugLog.w("SessionRepo", "会话 ${session.id} 超出落盘上限，已截断 $truncatedCount 条较早消息的大体积工具结果/思考文本")
+        }
 
+        // Stage 5: drop oldest unpinned messages (estimated), relocating the boundary
+        fun dropOldestUntil(targetBytes: Long): Int {
+            var dropped = 0
+            while (current > targetBytes && msgs.size > 2) {
+                val idx = msgs.indexOfFirst { !it.pinnedInContext }.takeIf { it >= 0 } ?: 0
+                droppedIds.add(msgs[idx].id)
+                current -= sizes[idx] + 1L
+                msgs.removeAt(idx); sizes.removeAt(idx)
+                dropped++
+            }
+            // 丢弃后不留孤儿 tool 消息作为队首
+            while (dropped > 0 && msgs.size > 2 && msgs.first().role == "tool") {
+                droppedIds.add(msgs.first().id)
+                current -= sizes[0] + 1L
+                msgs.removeAt(0); sizes.removeAt(0)
+                dropped++
+            }
+            return dropped
+        }
+
+        var droppedTotal = dropOldestUntil(limitBytes)
+        fun relocatedBoundary(): String? {
+            val b = boundaryId ?: return null
+            if (b !in droppedIds) return b
+            val origIdx = session.messages.indexOfFirst { it.id == b }
+            if (origIdx > 0) {
+                for (i in origIdx - 1 downTo 0) {
+                    val cand = session.messages[i]
+                    if (cand.id !in droppedIds && cand.role != "system") return cand.id
+                }
+            }
+            return msgs.firstOrNull()?.id
+        }
+
+        var working = session.copy(messages = msgs.toList(), contextBoundaryMsgId = relocatedBoundary())
+        payloadBytes = encodeUtf8(working)
+
+        // 估算漂移兜底复核（最多 3 次，各一次整会话编码）
+        var verifyRounds = 0
+        while (payloadBytes.size.toLong() > limitBytes && verifyRounds < 3 && msgs.size > 2) {
+            current = payloadBytes.size.toLong()
+            val extra = dropOldestUntil(limitBytes)
+            if (extra == 0) break
+            droppedTotal += extra
+            working = session.copy(messages = msgs.toList(), contextBoundaryMsgId = relocatedBoundary())
+            payloadBytes = encodeUtf8(working)
+            verifyRounds++
+        }
+        if (droppedTotal > 0) {
+            DebugLog.w("SessionRepo", "会话 ${session.id} 极端超限，已丢弃最旧 $droppedTotal 条消息以保证可重新加载")
+        }
         if (payloadBytes.size.toLong() > limitBytes) {
-            DebugLog.w(
-                "SessionRepo",
-                "会话 ${session.id} 经分级收敛后体积仍为 ${payloadBytes.size}B（上限 ${limitBytes}B）",
-            )
+            DebugLog.w("SessionRepo", "会话 ${session.id} 经分级收敛后体积仍为 ${payloadBytes.size}B（上限 ${limitBytes}B）")
         }
         return working to payloadBytes
     }
 
-    private fun encodeUtf8(session: ChatSession): ByteArray =
-        json.encodeToString(ChatSession.serializer(), session).toByteArray(Charsets.UTF_8)
+    private fun encodeUtf8(session: ChatSession): ByteArray {
+        fullEncodeCount.incrementAndGet()
+        return json.encodeToString(ChatSession.serializer(), session).toByteArray(Charsets.UTF_8)
+    }
 
-    private fun truncateBulkyFields(
-        session: ChatSession,
-        currentBytes: ByteArray,
-        limitBytes: Long,
-        protectTailCount: Int,
-        toolResultCap: Int,
-        thinkingCap: Int,
-    ): Pair<ChatSession, ByteArray> {
-        var working = session
-        var payloadBytes = currentBytes
-        val msgs = working.messages.toMutableList()
-        val endExclusive = (msgs.size - protectTailCount).coerceAtLeast(0)
-        var truncatedCount = 0
-        for (i in 0 until endExclusive) {
-            if (payloadBytes.size.toLong() <= limitBytes) break
-            val m = msgs[i]
-            val newToolResult = m.toolResult?.let { tr ->
-                if (tr.length > toolResultCap) tr.take(toolResultCap) + TRUNCATED_SUFFIX else tr
-            }
-            val newLlmContent = m.llmContent?.let { lc ->
-                if (lc.length > toolResultCap) lc.take(toolResultCap) + TRUNCATED_SUFFIX else lc
-            }
-            val newThinking = m.thinking?.let { th ->
-                if (th.length > thinkingCap) th.take(thinkingCap) + TRUNCATED_SUFFIX else th
-            }
-            val newContent = if (m.role == "tool" && m.content.length > toolResultCap) {
-                m.content.take(toolResultCap) + TRUNCATED_SUFFIX
-            } else {
-                m.content
-            }
-            if (newToolResult != m.toolResult ||
-                newLlmContent != m.llmContent ||
-                newThinking != m.thinking ||
-                newContent != m.content
-            ) {
-                msgs[i] = m.copy(
-                    toolResult = newToolResult,
-                    llmContent = newLlmContent,
-                    thinking = newThinking,
-                    content = newContent,
-                )
-                truncatedCount++
-                working = working.copy(messages = msgs.toList())
-                payloadBytes = encodeUtf8(working)
-            }
+    private fun messageUtf8Size(m: Message): Long =
+        utf8Length(json.encodeToString(Message.serializer(), m))
+
+    private fun truncateBulkyMessage(m: Message, toolCap: Int, thinkCap: Int): Message {
+        val newToolResult = m.toolResult?.let { tr -> if (tr.length > toolCap) tr.take(toolCap) + TRUNCATED_SUFFIX else tr }
+        val newLlmContent = m.llmContent?.let { lc -> if (lc.length > toolCap) lc.take(toolCap) + TRUNCATED_SUFFIX else lc }
+        val newThinking = m.thinking?.let { th -> if (th.length > thinkCap) th.take(thinkCap) + TRUNCATED_SUFFIX else th }
+        val newContent = if (m.role == "tool" && m.content.length > toolCap) m.content.take(toolCap) + TRUNCATED_SUFFIX else m.content
+        if (newToolResult == m.toolResult && newLlmContent == m.llmContent && newThinking == m.thinking && newContent == m.content) {
+            return m
         }
-        if (truncatedCount > 0) {
-            DebugLog.w(
-                "SessionRepo",
-                "会话 ${session.id} 超出落盘上限，已截断 $truncatedCount 条较早消息的大体积工具结果/思考文本",
-            )
-        }
-        return working to payloadBytes
+        return m.copy(toolResult = newToolResult, llmContent = newLlmContent, thinking = newThinking, content = newContent)
     }
 
     fun delete(id: String) {
@@ -322,6 +328,26 @@ class SessionRepo private constructor(
         private val VALID_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
 
         fun isValidSessionId(id: String): Boolean = VALID_ID_REGEX.matches(id)
+
+        /** 不分配字节数组地计算字符串 UTF-8 字节长度 */
+        internal fun utf8Length(text: String): Long {
+            var n = 0L
+            var i = 0
+            while (i < text.length) {
+                val c = text[i]
+                when {
+                    c.code < 0x80 -> n += 1
+                    c.code < 0x800 -> n += 2
+                    Character.isHighSurrogate(c) && i + 1 < text.length && Character.isLowSurrogate(text[i + 1]) -> {
+                        n += 4
+                        i++
+                    }
+                    else -> n += 3
+                }
+                i++
+            }
+            return n
+        }
 
         internal fun readFileBoundedUtf8(file: File, maxBytes: Long = MAX_SESSION_BYTES): String? {
             if (!file.isFile) return null

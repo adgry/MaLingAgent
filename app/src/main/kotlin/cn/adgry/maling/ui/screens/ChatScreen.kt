@@ -539,6 +539,7 @@ fun ChatScreen(vm: AppViewModel) {
 
     // W4-7 每会话草稿自动加载与 400ms 防抖自动持久化（避免覆盖正在入队的分享/发到对话负载）
     LaunchedEffect(session?.id) {
+        vm.cancelEnhancePrompt()
         val sid = session?.id ?: return@LaunchedEffect
         val startSeq = bridgeOverrideSeq
         val matchedBridge = ChatDraftBridge.pending.value != null ||
@@ -725,6 +726,7 @@ fun ChatScreen(vm: AppViewModel) {
         val rawText = (overrideText ?: input).trim()
         val curAttachments = overrideAttachments ?: attachments
         if (rawText.isBlank() && curAttachments.isEmpty()) return false
+        vm.cancelEnhancePrompt()
 
         if (isRunning || arenaState?.isRunning == true) {
             Haptics.reject(view)
@@ -954,6 +956,14 @@ fun ChatScreen(vm: AppViewModel) {
         )
     }
     val bottomAnchorIndex = renderItems.size + (if (activeArena != null) 1 else 0)
+    val selectedTurnCount = remember(renderItems, selectedMsgIds) {
+        renderItems.count { item ->
+            when (item) {
+                is ChatRenderItem.UserTurn -> item.message.id in selectedMsgIds
+                is ChatRenderItem.AssistantTurn -> item.allMessageIds.any { it in selectedMsgIds }
+            }
+        }
+    }
 
     fun openVersionDiffFor(target: Message) {
         val choices = target.versions.mapIndexed { i, v ->
@@ -1878,14 +1888,6 @@ fun ChatScreen(vm: AppViewModel) {
                                     is ChatRenderItem.AssistantTurn -> item.allMessageIds
                                 }
                             }.toSet()
-                        }
-                        val selectedTurnCount = remember(renderItems, selectedMsgIds) {
-                            renderItems.count { item ->
-                                when (item) {
-                                    is ChatRenderItem.UserTurn -> item.message.id in selectedMsgIds
-                                    is ChatRenderItem.AssistantTurn -> item.allMessageIds.any { it in selectedMsgIds }
-                                }
-                            }
                         }
                         val allSelected = allSelectableIds.isNotEmpty() && selectedMsgIds.containsAll(allSelectableIds)
                         Column(Modifier.fillMaxWidth()) {
@@ -3615,7 +3617,7 @@ fun ChatScreen(vm: AppViewModel) {
                     val allSelectedExcluded = selectedChronological.isNotEmpty() &&
                         selectedChronological.all { it.excludedFromContext }
                     MessageSelectionBatchBar(
-                        selectedCount = selectedMsgIds.size,
+                        selectedCount = selectedTurnCount,
                         allSelectedExcluded = allSelectedExcluded,
                         onCopyMerged = {
                             val merged = selectedChronological
@@ -3629,7 +3631,7 @@ fun ChatScreen(vm: AppViewModel) {
                             } else {
                                 clipboard.setText(AnnotatedString(merged))
                                 Haptics.confirm(view)
-                                vm.toast.value = "已合并复制 ${selectedChronological.size} 条消息"
+                                vm.toast.value = "已合并复制 $selectedTurnCount 条对话"
                                 exitSelectionMode()
                             }
                         },
@@ -3649,9 +3651,9 @@ fun ChatScreen(vm: AppViewModel) {
                                 vm.excludeMessagesFromContext(sid, selectedMsgIds, nextExcluded)
                                 Haptics.confirm(view)
                                 vm.toast.value = if (nextExcluded) {
-                                    "已将 ${selectedMsgIds.size} 条消息排除出上下文"
+                                    "已将 $selectedTurnCount 条对话排除出上下文"
                                 } else {
-                                    "已将 ${selectedMsgIds.size} 条消息恢复纳入上下文"
+                                    "已将 $selectedTurnCount 条对话恢复纳入上下文"
                                 }
                                 exitSelectionMode()
                             }
@@ -3680,7 +3682,32 @@ fun ChatScreen(vm: AppViewModel) {
                                 val sid = session?.id ?: return@QueuedPromptStrip
                                 val popped = vm.popQueuedPromptForEdit(sid, pid)
                                 if (popped != null) {
-                                    input = if (input.isBlank()) popped.text else "$input\n${popped.text}"
+                                    if (popped.text.isNotBlank()) {
+                                        input = if (input.isBlank()) popped.text else "$input\n${popped.text}"
+                                    }
+                                    if (popped.attachments.isNotEmpty()) {
+                                        scope.launch {
+                                            val restored = withContext(Dispatchers.IO) {
+                                                popped.attachments.mapNotNull { rel ->
+                                                    val f = vm.workspaceRepo.resolve(rel)
+                                                    if (f.exists() && f.isFile) {
+                                                        ChatAttachment(
+                                                            label = f.name,
+                                                            relPath = rel,
+                                                            file = f,
+                                                            isImage = f.extension.lowercase() in IMAGE_EXTENSIONS,
+                                                        )
+                                                    } else null
+                                                }
+                                            }
+                                            if (restored.isNotEmpty() && session?.id == sid) {
+                                                val mergedMap = LinkedHashMap<String, ChatAttachment>()
+                                                attachments.forEach { mergedMap[it.relPath] = it }
+                                                restored.forEach { mergedMap[it.relPath] = it }
+                                                attachments = mergedMap.values.toList()
+                                            }
+                                        }
+                                    }
                                 }
                             },
                             onRemove = { pid ->
@@ -3861,14 +3888,16 @@ fun ChatScreen(vm: AppViewModel) {
                         selectedEnhanceMode = selectedEnhanceMode,
                         onSelectEnhanceMode = { mode -> selectedEnhanceMode = mode },
                         onEnhancePrompt = {
-                            val raw = input
-                            if (raw.trim().length >= 4 && !isBusy) {
+                            val reqRaw = input
+                            val reqSessionId = session?.id
+                            if (reqRaw.trim().length >= 4 && !isBusy) {
                                 val modeNow = selectedEnhanceMode
-                                vm.enhancePrompt(raw, modeNow) { res ->
+                                vm.enhancePrompt(reqRaw, modeNow) { res ->
+                                    if (session?.id != reqSessionId || input != reqRaw) return@enhancePrompt
                                     res.onSuccess { improved ->
                                         val cleaned = improved.trim()
                                         if (cleaned.isNotEmpty()) {
-                                            preEnhanceDraft = raw to modeNow.label
+                                            preEnhanceDraft = reqRaw to modeNow.label
                                             input = cleaned
                                             Haptics.confirm(view)
                                         }
@@ -4257,10 +4286,10 @@ fun ChatScreen(vm: AppViewModel) {
 
     // ============ W30 多选批量删除确认弹窗 ============
     if (showBatchDeleteConfirm) {
-        val count = selectedMsgIds.size
+        val count = selectedTurnCount
         AlertDialog(
             onDismissRequest = { showBatchDeleteConfirm = false },
-            title = { ClaudeDialogTitle("删除选中的 $count 条消息？") },
+            title = { ClaudeDialogTitle("删除选中的 $count 条对话？") },
             text = {
                 Text(
                     "删除后将从当前会话永久移除所选消息及关联工具记录，此操作不可撤销。",
@@ -4273,6 +4302,7 @@ fun ChatScreen(vm: AppViewModel) {
                     onClick = {
                         val sid = session?.id
                         val idsToDelete = selectedMsgIds
+                        val deletedTurnCount = selectedTurnCount
                         if (sid != null && idsToDelete.isNotEmpty()) {
                             val spokenId = speakingMsgId
                             if (spokenId != null && spokenId in idsToDelete) {
@@ -4280,7 +4310,7 @@ fun ChatScreen(vm: AppViewModel) {
                             }
                             Haptics.reject(view)
                             vm.deleteMessagesBatch(sid, idsToDelete)
-                            vm.toast.value = "已删除 ${idsToDelete.size} 条消息"
+                            vm.toast.value = "已删除 $deletedTurnCount 条对话"
                         }
                         exitSelectionMode()
                     },
@@ -4847,7 +4877,7 @@ fun ChatScreen(vm: AppViewModel) {
                                                         selected = curCtx == opt,
                                                         onClick = { if (support) vm.setSessionContext(opt) },
                                                         label = labels[opt] ?: "默认",
-                                                        modifier = if (support) Modifier else Modifier.alpha(0.42f),
+                                                        enabled = support,
                                                     )
                                                 }
                                             }
@@ -5707,7 +5737,7 @@ private fun SessionSettingsSheet(
                         selected = thinkingBudgetVal == budget,
                         onClick = { if (budgetEnabled) thinkingBudgetVal = budget },
                         label = lbl,
-                        modifier = if (budgetEnabled) Modifier else Modifier.alpha(0.42f),
+                        enabled = budgetEnabled,
                     )
                 }
             }

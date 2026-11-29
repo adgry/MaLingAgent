@@ -67,6 +67,8 @@ fun claudeSheetContainerColor(): Color =
 fun ClaudeDialogTitle(
     text: String,
     modifier: Modifier = Modifier,
+    maxLines: Int = 2,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
 ) {
     Text(
         text = text,
@@ -76,6 +78,8 @@ fun ClaudeDialogTitle(
             fontWeight = FontWeight.Medium,
         ),
         color = MaterialTheme.colorScheme.onSurface,
+        maxLines = maxLines,
+        overflow = overflow,
         modifier = modifier,
     )
 }

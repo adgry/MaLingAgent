@@ -42,6 +42,7 @@ private data class MarkwonCacheKey(
     val linkifyMask: Int,
     val isDarkTheme: Boolean,
     val includeTaskAndImages: Boolean,
+    val isAmoled: Boolean = false,
 )
 
 private object MarkwonCache {
@@ -54,8 +55,9 @@ private object MarkwonCache {
         linkifyMask: Int,
         isDarkTheme: Boolean,
         includeTaskAndImages: Boolean,
+        isAmoled: Boolean = false,
     ): Markwon {
-        val key = MarkwonCacheKey(linkColorArgb, linkifyMask, isDarkTheme, includeTaskAndImages)
+        val key = MarkwonCacheKey(linkColorArgb, linkifyMask, isDarkTheme, includeTaskAndImages, isAmoled)
         lru.get(key)?.let { return it }
         val appCtx = context.applicationContext
         return synchronized(lru) {
@@ -80,7 +82,11 @@ private object MarkwonCache {
                 override fun configureTheme(themeBuilder: MarkwonTheme.Builder) {
                     themeBuilder.linkColor(linkColorArgb)
                     themeBuilder.headingBreakHeight(0)
-                    val codeBg = if (isDarkTheme) 0xFF262624.toInt() else 0xFFF3F1EA.toInt()
+                    val codeBg = when {
+                        isDarkTheme && isAmoled -> 0xFF262624.toInt()
+                        isDarkTheme -> 0xFF2F2E2B.toInt()
+                        else -> 0xFFF3F1EA.toInt()
+                    }
                     val codeFg = if (isDarkTheme) 0xFFECEBE6.toInt() else 0xFF141413.toInt()
                     themeBuilder.codeBackgroundColor(codeBg)
                     themeBuilder.codeTextColor(codeFg)
@@ -98,12 +104,14 @@ internal fun cachedMarkwon(
     linkifyMask: Int,
     isDarkTheme: Boolean,
     includeTaskAndImages: Boolean,
+    isAmoled: Boolean = false,
 ): Markwon = MarkwonCache.getOrCreate(
     context = context,
     linkColorArgb = linkColorArgb,
     linkifyMask = linkifyMask,
     isDarkTheme = isDarkTheme,
     includeTaskAndImages = includeTaskAndImages,
+    isAmoled = isAmoled,
 )
 
 /** Android text adapter with explicit styling; uses in-app dark state rather than system uiMode. */
@@ -121,6 +129,7 @@ internal fun MarkdownText(
     typeface: Typeface? = null,
     styleKey: Any? = null,
     isDarkTheme: Boolean = LocalCodeBlockDark.current,
+    isAmoled: Boolean = false,
 ) {
     val context = LocalContext.current
     val linkHandler = LocalMarkdownLinkHandler.current
@@ -129,13 +138,14 @@ internal fun MarkdownText(
     val textSizePx = with(density) { style.fontSize.toPx() }
     val lineHeightPx = with(density) { style.lineHeight.toPx() }
     val linkColorArgb = linkColor.toArgb()
-    val markwon = remember(context, linkColorArgb, linkifyMask, isDarkTheme) {
+    val markwon = remember(context, linkColorArgb, linkifyMask, isDarkTheme, isAmoled) {
         cachedMarkwon(
             context = context,
             linkColorArgb = linkColorArgb,
             linkifyMask = linkifyMask,
             isDarkTheme = isDarkTheme,
             includeTaskAndImages = true,
+            isAmoled = isAmoled,
         )
     }
     AndroidView(

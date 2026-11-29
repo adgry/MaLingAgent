@@ -150,4 +150,34 @@ class RichMarkdownParserTest {
         assertEquals("WARNING", segments[1].info)
         assertEquals("b", segments[1].content)
     }
+
+    @Test
+    fun stabilizesStreamingUnclosedDetailsWithUnclosedCodeFenceBeforeClosingTag() {
+        val backtickStreaming = "<details><summary>代码演示</summary>\n```kotlin\nval x = 1"
+        val backtickStabilized = stabilizeStreamingMarkdown(backtickStreaming)
+        val closeFenceIdx = backtickStabilized.indexOf("\n```")
+        val closeDetailsIdx = backtickStabilized.indexOf("</details>")
+        assertTrue("Expected closing backtick fence before </details>: $backtickStabilized", closeFenceIdx in 0 until closeDetailsIdx)
+
+        val backtickSegments = splitContent(backtickStabilized, allowUnclosedCodeFence = true)
+        assertEquals("Expected single DETAILS segment", 1, backtickSegments.size)
+        assertEquals(ContentType.DETAILS, backtickSegments[0].type)
+        assertEquals("代码演示", backtickSegments[0].info)
+        val nestedBacktick = splitContent(backtickSegments[0].content)
+        val codeSeg = nestedBacktick.firstOrNull { it.type == ContentType.CODE_BLOCK }
+        assertTrue("Expected nested CODE_BLOCK inside stabilized DETAILS", codeSeg != null)
+        assertEquals("kotlin", codeSeg!!.info)
+        assertTrue("Expected code body preserved without </details>", codeSeg.content.contains("val x = 1") && !codeSeg.content.contains("</details>"))
+
+        val tildeStreaming = "<details><summary>脚本</summary>\n~~~~sh\necho hi"
+        val tildeStabilized = stabilizeStreamingMarkdown(tildeStreaming)
+        val closeTildeIdx = tildeStabilized.indexOf("\n~~~~")
+        val closeTildeDetailsIdx = tildeStabilized.indexOf("</details>")
+        assertTrue("Expected closing tilde fence before </details>: $tildeStabilized", closeTildeIdx in 0 until closeTildeDetailsIdx)
+        val tildeSegments = splitContent(tildeStabilized, allowUnclosedCodeFence = true)
+        assertEquals(ContentType.DETAILS, tildeSegments.single().type)
+        val nestedTildeCode = splitContent(tildeSegments.single().content).single { it.type == ContentType.CODE_BLOCK }
+        assertEquals("sh", nestedTildeCode.info)
+        assertTrue(!nestedTildeCode.content.contains("</details>"))
+    }
 }

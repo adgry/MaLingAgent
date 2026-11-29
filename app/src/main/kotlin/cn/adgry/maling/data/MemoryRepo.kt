@@ -103,21 +103,27 @@ class MemoryRepo(private val dir: File) {
             if (!sameCanonical && newFile.exists()) {
                 throw IllegalArgumentException("目标记忆键已存在：$safeNew")
             }
-            val content = readBoundedUtf8(oldFile)
             if (sameCanonical) {
-                // 大小写敏感转换（兼容 macOS/部分不区分大小写文件系统）
+                // 大小写敏感转换（兼容 macOS/部分不区分大小写文件系统）：纯文件系统重命名，绝不读取内容
                 val tmp = File(dir, ".rename_${UUID.randomUUID().toString().take(8)}.tmp")
                 try {
-                    if (!oldFile.renameTo(tmp) || !tmp.renameTo(newFile)) {
-                        atomicWrite(newFile, content)
+                    if (!oldFile.renameTo(tmp)) {
+                        throw IllegalStateException("重命名失败：$safeOld")
+                    }
+                    if (!tmp.renameTo(newFile)) {
+                        copyFileLossless(tmp, newFile)
                     }
                 } finally {
                     if (tmp.exists()) tmp.delete()
                 }
             } else {
-                atomicWrite(newFile, content)
-                oldFile.delete()
+                // 无损迁移：优先直接 renameTo（零拷贝、字节级保持原样），失败时流式复制到 .tmp 再原子重命名并删除源文件
+                if (!oldFile.renameTo(newFile)) {
+                    copyFileLossless(oldFile, newFile)
+                    oldFile.delete()
+                }
             }
+            val content = readBoundedUtf8(newFile)
             MemoryEntry(
                 key = safeNew,
                 content = content,
@@ -190,6 +196,26 @@ class MemoryRepo(private val dir: File) {
             return Result.failure(IllegalArgumentException("记忆文件路径越界"))
         }
         return Result.success(targetCanon)
+    }
+
+    /** 流式字节级无损复制：先写同目录 .tmp（fsync），再原子重命名到目标，不经过任何字符串解码/截断 */
+    private fun copyFileLossless(src: File, dst: File) {
+        val parent = dst.parentFile?.apply { mkdirs() } ?: dir
+        val tmp = File(parent, ".${dst.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            src.inputStream().buffered().use { ins ->
+                tmp.outputStream().use { fos ->
+                    ins.copyTo(fos)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+            }
+            if (!tmp.renameTo(dst)) {
+                tmp.copyTo(dst, overwrite = true)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
     }
 
     private fun atomicWrite(target: File, content: String) {

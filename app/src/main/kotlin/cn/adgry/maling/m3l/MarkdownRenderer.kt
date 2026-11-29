@@ -141,6 +141,7 @@ fun MixedMarkdownLatex(
 ) {
     val theme = LocalMarkdownRendererTheme.current
     val isDarkTheme = LocalCodeBlockDark.current
+    val isAmoled = isDarkTheme && theme.surface == Color.Black
     val (inlineBgArgb, inlineTextArgb) = remember(theme, isDarkTheme) {
         resolveInlineCodeColors(theme, isDarkTheme)
     }
@@ -181,11 +182,19 @@ fun MixedMarkdownLatex(
         }
     }
 
+    val blockGap = if (compact) 3.dp else 5.dp
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 5.dp),
     ) {
+        var previousType: ContentType? = null
         segments.forEach { segment ->
+            // Vertical block rhythm only around true blocks; consecutive MARKDOWN / LATEX_INLINE lines stay tight
+            // so multi-line inline math derivations keep a smooth, uniform line spacing.
+            val prev = previousType
+            if (prev != null && (isBlockContentType(prev) || isBlockContentType(segment.type))) {
+                Spacer(modifier = Modifier.height(blockGap))
+            }
+            previousType = segment.type
             when (segment.type) {
                 ContentType.MARKDOWN -> {
                     val markdown = remember(segment.content) {
@@ -193,7 +202,7 @@ fun MixedMarkdownLatex(
                             normalizeEscapedEmphasis(normalizeHtmlToMarkdown(segment.content))
                         )
                     }
-                    key(markdownLinkColor, textColor, isDarkTheme) {
+                    key(markdownLinkColor, textColor, isDarkTheme, isAmoled) {
                         MarkdownText(
                             markdown = markdown,
                             modifier = Modifier.fillMaxWidth(),
@@ -210,6 +219,7 @@ fun MixedMarkdownLatex(
                             typeface = resolvedTypeface,
                             styleKey = listOf(inlineCodeBackground, inlineCodeText, resolvedTypeface, localMonoTypeface),
                             isDarkTheme = isDarkTheme,
+                            isAmoled = isAmoled,
                             afterSetMarkdown = { textView ->
                                 textView.typeface = resolvedTypeface ?: Typeface.DEFAULT
                                 applyInlineCodeStyle(
@@ -291,6 +301,17 @@ fun MixedMarkdownLatex(
             }
         }
     }
+}
+
+private fun isBlockContentType(type: ContentType): Boolean = when (type) {
+    ContentType.TABLE,
+    ContentType.CODE_BLOCK,
+    ContentType.LATEX_BLOCK,
+    ContentType.QUOTE,
+    ContentType.CALLOUT,
+    ContentType.DETAILS,
+    ContentType.HR -> true
+    else -> false
 }
 
 @Composable
@@ -414,7 +435,7 @@ private fun CalloutBlockView(
             ) {
                 Icon(
                     imageVector = spec.icon,
-                    contentDescription = spec.label,
+                    contentDescription = null,
                     tint = spec.accent,
                     modifier = Modifier.size(15.dp),
                 )
